@@ -27,6 +27,7 @@
 #include "core/LiveInput.h"
 #include "core/VisualFx.h"
 #include "core/HardwareOutput.h"
+#include "core/PerformanceOutput.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -743,6 +744,8 @@ public:
     void setInsertRecordDryToo (int track, bool on);
 
     // --- hardware output targets (REA round 156) ---
+    // Device-only output controls; independent of Song and offline rendering.
+    performanceoutput::Processor& performanceOutputControls() noexcept { return performanceOutput; }
     // Names of the open device's output channels (all of them, open or not); empty without a device.
     std::vector<std::string> getOutputChannelNames() const;
     // Whether device output channel `c` is open (gets sound) right now.
@@ -1960,7 +1963,8 @@ private:
     std::atomic<int> masterOutChannel { outputDefault };  // the Master's target (UI -> audio)
     std::atomic<int> masterOutMode { 0 };
     std::vector<float> masterScratch = std::vector<float> (2 * HardwareOutput::capacity, 0.0f);
-    void routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // audio thread
+    performanceoutput::Processor performanceOutput;
+    std::pair<int, int> routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // master callback slots
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};
     std::array<int, LiveInput::maxChannels> inputSlot {}; // device input channel -> callback input index (-1: closed)
     // audio thread: its copy of the markers' actions (Transport::readMarkers) and how many marker jumps it made

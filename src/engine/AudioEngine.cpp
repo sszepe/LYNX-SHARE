@@ -9027,7 +9027,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         transport.inDeviceCallback.store (true, std::memory_order_relaxed);
         player.audioDeviceIOCallbackWithContext (inputs.data(), numInputChannels, outputs.data(), numOutputChannels, n, context);
         transport.inDeviceCallback.store (false, std::memory_order_relaxed);
-        routeOutputs (outputs.data(), numOutputChannels, n);
+        const auto [paA, paB] = routeOutputs (outputs.data(), numOutputChannels, n);
         // round 190jl: what the MIDI Out channels on a hardware output's port played in this part, timed like the clock
         if (rackProcessor != nullptr && midiSync.hasPorts())
         {
@@ -9106,6 +9106,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 muteTicksLeft.compare_exchange_strong (expected, rest, std::memory_order_relaxed);
             }
         }
+
+        const auto paOutput = [&] (int slot) -> const float* {
+            return slot >= 0 && slot < numOutputChannels ? outputs[(std::size_t) slot] : nullptr;
+        };
+        performanceOutput.observe (paOutput (paA), paOutput (paB), n);
 
         for (int ch = 0; ch < numOutputChannels; ++ch)
             if (outputs[(std::size_t) ch] != nullptr)
@@ -9265,6 +9270,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
         slotAudioCapture.store (false);
     }
     transport.sampleRate.store (device->getCurrentSampleRate());
+    performanceOutput.prepare (device->getCurrentSampleRate());
     meters.rollingLog.setSampleRate (device->getCurrentSampleRate()); // (the audio thread isn't running yet: it may allocate)
     midiSync.deviceStarted (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples(), device->getOutputLatencyInSamples());
     abletonLink.deviceStarted (device->getCurrentSampleRate()); // (round 190gl: the Link session's sample clock starts over)
@@ -9302,6 +9308,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 
 void AudioEngine::audioDeviceStopped()
 {
+    performanceOutput.clearMeters();
     hwOutput.active.store (false);
     player.audioDeviceStopped();
     joinDeviceWorkgroup (nullptr);
@@ -9373,9 +9380,13 @@ void AudioEngine::joinDeviceWorkgroup ([[maybe_unused]] juce::AudioIODevice* dev
 
 // The Master's own target (its default: the graph's output as it is, on the first open pair) and the inserts'
 // hardware outputs, added into the device channels they chose. A channel that is not open drops its sound.
-void AudioEngine::routeOutputs (float* const* outputs, int numOutputs, int n) noexcept
+std::pair<int, int> AudioEngine::routeOutputs (float* const* outputs, int numOutputs, int n) noexcept
 {
     const auto slotOf = [this] (int c) { return c >= 0 && c < HardwareOutput::maxChannels ? outputSlot[(std::size_t) c] : -1; };
+
+    int paA = numOutputs > 0 ? 0 : -1;
+    int paB = numOutputs > 1 ? 1 : -1;
+    performanceOutput.process (paA >= 0 ? outputs[paA] : nullptr, paB >= 0 ? outputs[paB] : nullptr, n);
 
     if (const auto channel = masterOutChannel.load (std::memory_order_relaxed); channel != outputDefault && numOutputs > 0 && n <= HardwareOutput::capacity)
     {
@@ -9383,7 +9394,8 @@ void AudioEngine::routeOutputs (float* const* outputs, int numOutputs, int n) no
         auto* r = masterScratch.data() + HardwareOutput::capacity;
         const auto* srcR = numOutputs > 1 && outputs[1] != nullptr ? outputs[1] : outputs[0];
         if (outputs[0] == nullptr)
-            return;
+            return { -1, -1 };
+        paA = paB = -1;
         std::copy (outputs[0], outputs[0] + n, l);
         std::copy (srcR, srcR + n, r);
         for (int k = 0; k < std::min (numOutputs, 2); ++k)
@@ -9396,11 +9408,16 @@ void AudioEngine::routeOutputs (float* const* outputs, int numOutputs, int n) no
         {
             const auto a = slotOf (first), b = count > 1 ? slotOf (first + 1) : -1;
             if (a >= 0 && a < numOutputs)
-                addToOutput (l, r, mode, outputs[a], b >= 0 && b < numOutputs ? outputs[b] : nullptr, n);
+            {
+                paA = a;
+                paB = b >= 0 && b < numOutputs ? b : -1;
+                addToOutput (l, r, mode, outputs[a], paB >= 0 ? outputs[paB] : nullptr, n);
+            }
         }
     }
 
     hwOutput.drainInto (outputs, numOutputs, slotOf, n);
+    return { paA, paB };
 }
 
 std::vector<std::string> AudioEngine::getOutputChannelNames() const
