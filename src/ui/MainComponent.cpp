@@ -3519,6 +3519,9 @@ bool MainComponent::runAction (const std::string& id)
     }
     else if (is ("pattern.next")) selectPattern (stepPattern (engine.getSong(), 1));
     else if (is ("pattern.previous")) selectPattern (stepPattern (engine.getSong(), -1));
+    else if (is ("song.next")) engine.stepSong (1); // (set list, core/SetList.h)
+    else if (is ("song.previous")) engine.stepSong (-1);
+    else if (is ("song.restart")) engine.stepSong (0);
     else if (is ("pattern.nextEmpty")) nextEmptyPattern();
     else if (is ("pattern.firstEmpty")) { engine.editSong ([] (Song& s) { gotoFirstEmptyPattern (s); }); showRenamePattern (engine.getSong().currentPattern); }
     else if (is ("pattern.nextEmptyNoName")) engine.editSong ([] (Song& s) { gotoNextEmptyPattern (s); });

@@ -4,6 +4,7 @@
 #include "engine/SafeWrite.h"
 #include <cstring> // (round 190nw: the module import's sample files)
 #include "core/AutomationModes.h" // round 190pa (P21)
+#include "core/SetList.h"
 #include "core/History.h" // (keepProjectClock: round 190re)
 #include "core/SongBytes.h" // round 190rn: the undo history's byte cap
 #include "core/AutoLook.h"
@@ -3588,6 +3589,7 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
 
     if (m.isProgramChange()) // (round 165c: the selected channel's plugin / VFX Sequencer, as FL passes it on)
     {
+        pendingSongProgram.store (m.getProgramChangeNumber()); // (set list: the timer launches the song when the grid asks for it)
         playControl (NoteEvent::controlProgram, (float) m.getProgramChangeNumber() / 127.0f);
         return;
     }
@@ -4144,6 +4146,53 @@ void AudioEngine::updateRecording()
     takeHasUndoStep = true;
 }
 
+bool AudioEngine::launchSong (int index)
+{
+    if (! song.clipGrid)
+        return false;
+    const auto scene = setlist::firstSceneOf (*song.clipGrid, index);
+    if (scene < 0)
+        return false;
+    launcherCommand ({ launcher::Command::Type::launchScene, 0, scene });
+    return true;
+}
+
+bool AudioEngine::stepSong (int delta)
+{
+    if (! song.clipGrid || song.clipGrid->songs.empty())
+        return false;
+    const auto& grid = *song.clipGrid;
+    const auto current = clipLauncher != nullptr ? clipLauncher->lastScene.load (std::memory_order_relaxed) : -1;
+    const auto playing = setlist::songOf (grid, current);
+    // the current song again: the one that plays, else the next one from there
+    return launchSong (delta == 0 && playing >= 0 ? playing : setlist::stepSong (grid, current, delta == 0 ? 1 : delta));
+}
+
+// A launched scene's own tempo and meter go to the song (a hand launch: launcherCommand; a follow action's launch, a set
+// list's next song included: the timer, when the launcher says another scene was launched)
+void AudioEngine::applySceneTempo (int scene)
+{
+    tempoScene = scene;
+    if (! song.clipGrid || scene < 0 || scene >= (int) song.clipGrid->scenes.size())
+        return;
+    if (const auto& info = song.clipGrid->scenes[(std::size_t) scene]; info.tempo > 0.0 || info.beatsPerBar > 0)
+        editSong ([tempo = info.tempo, bar = info.beatsPerBar, unit = info.beatUnit] (Song& s) {
+            if (tempo > 0.0)
+            {
+                s.bpm = tempo;
+                // round 190hq (Live-exact): the scene's tempo wins over the Playlist's tempo automation / tempo
+                // markers until Back to Playlist
+                s.sceneTempoHold = tempomap::tempoAutomation (s) >= 0 || tempomap::hasTempoEvents (s);
+            }
+            if (bar > 0)
+            {
+                // round 190fg: the song takes the scene's meter as it is (6 / 8: six eighths a bar; it was 3/4)
+                s.beatsPerBar = bar;
+                s.beatUnit = session::sceneBeatUnit (unit);
+            }
+        }, false);
+}
+
 void AudioEngine::launcherCommand (const launcher::Command& command)
 {
     if (clipLauncher == nullptr || ! song.clipGrid)
@@ -4158,23 +4207,8 @@ void AudioEngine::launcherCommand (const launcher::Command& command)
     if (starts && song.mode != PlayMode::song) // the grid plays with the song
         editSong ([] (Song& s) { s.mode = PlayMode::song; }, false);
     // a scene with its own tempo and bar length: the song takes them when it is launched
-    if (command.type == T::launchScene && command.scene >= 0 && command.scene < (int) song.clipGrid->scenes.size())
-        if (const auto& scene = song.clipGrid->scenes[(std::size_t) command.scene]; scene.tempo > 0.0 || scene.beatsPerBar > 0)
-            editSong ([tempo = scene.tempo, bar = scene.beatsPerBar, unit = scene.beatUnit] (Song& s) {
-                if (tempo > 0.0)
-                {
-                    s.bpm = tempo;
-                    // round 190hq (Live-exact): the scene's tempo wins over the Playlist's tempo automation / tempo
-                    // markers until Back to Playlist
-                    s.sceneTempoHold = tempomap::tempoAutomation (s) >= 0 || tempomap::hasTempoEvents (s);
-                }
-                if (bar > 0)
-                {
-                    // round 190fg: the song takes the scene's meter as it is (6 / 8: six eighths a bar; it was 3/4)
-                    s.beatsPerBar = bar;
-                    s.beatUnit = session::sceneBeatUnit (unit);
-                }
-            }, false);
+    if (command.type == T::launchScene)
+        applySceneTempo (command.scene);
     if (command.type == T::backToArrangement && song.sceneTempoHold) // (round 190hq: the tempo map plays again)
         editSong ([] (Song& s) { s.sceneTempoHold = false; }, false);
     if (starts && ! transport.playing.load() && ! isCountingIn())
@@ -7251,6 +7285,14 @@ void AudioEngine::timerCallback()
         releasedTargets.clear();
     else if (! releasedTargets.empty())
         publishReleasedTargets(); // (the slots follow the song: an automation added or removed renumbers them)
+    if (const auto program = pendingSongProgram.exchange (-1); program >= 0 && song.clipGrid && song.clipGrid->songsByProgram)
+        launchSong (program);
+    // set list: a scene of a song launched by a follow action (the next song too) brings its tempo and meter, as a hand
+    // launch does (a grid without songs keeps the behaviour it had: only hand launches change the tempo)
+    if (clipLauncher != nullptr && song.clipGrid && ! song.clipGrid->songs.empty())
+        if (const auto launched = clipLauncher->lastScene.load (std::memory_order_relaxed); launched != std::exchange (launchSeen, launched)
+                                                                                            && launched != tempoScene)
+            applySceneTempo (launched);
     if (const auto note = pendingMarkerNote.exchange (-1); note >= 0)
         jumpToMarker (note); // FL's "Song marker jump": note 0 = the first marker
     updateRecording();

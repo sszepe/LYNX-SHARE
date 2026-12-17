@@ -42,6 +42,7 @@
 #include "core/ProjectSafety.h"
 #include "core/RemotePlugins.h"
 #include "core/SessionOps.h"
+#include "core/SetList.h"
 #include "engine/Text.h"
 
 namespace lynx::ProjectFile
@@ -1851,6 +1852,26 @@ juce::var clipGridToVar (const ClipGrid& grid, const std::vector<int>* envelopes
         scenes.add (juce::var (o.release()));
     }
     root->setProperty ("scenes", scenes);
+    if (! grid.songs.empty()) // set list (core/SetList.h): only when there are songs (older LYNX ignores the key)
+    {
+        juce::Array<juce::var> songs;
+        for (const auto& s : grid.songs)
+        {
+            auto o = std::make_unique<juce::DynamicObject>();
+            o->setProperty ("name", str (s.name));
+            if (s.colour != 0)
+                o->setProperty ("colour", (juce::int64) s.colour);
+            o->setProperty ("first", s.firstScene);
+            o->setProperty ("count", s.sceneCount);
+            o->setProperty ("end", (int) s.end);
+            if (s.end == SongEnd::jumpSong)
+                o->setProperty ("jump", s.jumpSong);
+            songs.add (juce::var (o.release()));
+        }
+        root->setProperty ("songs", songs);
+    }
+    if (grid.songsByProgram)
+        root->setProperty ("songsByProgram", true);
     juce::Array<juce::var> clips;
     for (const auto& clip : grid.clips)
     {
@@ -1980,6 +2001,20 @@ std::optional<ClipGrid> clipGridFromVar (const juce::var& v, const Song& song)
         }
     if (grid.scenes.empty())
         grid.scenes.emplace_back();
+    if (const auto* songs = v["songs"].getArray()) // set list (core/SetList.h)
+        for (const auto& o : *songs)
+        {
+            ClipGridSong s;
+            s.name = o["name"].toString().toStdString();
+            s.colour = (std::uint32_t) (juce::int64) o.getProperty ("colour", 0);
+            s.firstScene = (int) o.getProperty ("first", 0);
+            s.sceneCount = (int) o.getProperty ("count", 1);
+            s.end = (SongEnd) juce::jlimit (0, (int) SongEnd::jumpSong, (int) o.getProperty ("end", 0));
+            s.jumpSong = (int) o.getProperty ("jump", 0);
+            grid.songs.push_back (std::move (s));
+        }
+    grid.songsByProgram = (bool) v.getProperty ("songsByProgram", false);
+    setlist::normalise (grid);
     return grid;
 }
 

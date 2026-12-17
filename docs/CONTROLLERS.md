@@ -147,6 +147,7 @@ first element's.
 | `transport.rewind`, `transport.forward` | One bar back / forward. |
 | `transport.jog` | A relative control moves the song position by beats. |
 | `edit.undo`, `pattern.previous`, `pattern.next` | Undo; previous / next pattern. |
+| `song.previous`, `song.next`, `song.restart` | Set list: launch the previous / next song of the clip grid, or the current song again from its first scene. |
 | `mixer.volume`, `mixer.pan` | A strip's fader and pan. |
 | `mixer.mute`, `mixer.solo`, `mixer.arm`, `mixer.select` | A strip's switches (a press toggles) and selection. |
 | `mixer.touch`, `master.touch` | A touch-sensitive fader is held: LYNX does not move its motor until release. |

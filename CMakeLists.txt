@@ -74,6 +74,7 @@ add_library(lynx_core STATIC
     src/core/MarkerPlan.cpp
     src/core/Performance.cpp
     src/core/ClipLauncher.cpp
+    src/core/SetList.cpp
     src/core/SessionOps.cpp
     src/core/TrackClips.cpp
     src/core/TrackerGrid.cpp

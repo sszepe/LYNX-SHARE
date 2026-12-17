@@ -143,6 +143,11 @@ std::vector<Action> makeActions()
         { "pattern.insert", TR_NOOP ("Insert an empty pattern before the current one"), Context::global, { chord (insert, ctrl | shift) } },
         // (round 190ri: Alt+C was a second key; in FL it is the Playlist's Slice tool while the typing keyboard is on, findToolWithAlt)
         { "pattern.clone", TR_NOOP ("Clone the current pattern"), Context::global, { chord ('C', ctrl | shift) } },
+
+        // set list (core/SetList.h): the clip grid's songs; no default key (Settings › Keys, the palette, controllers)
+        { "song.next", TR_NOOP ("Launch the next song of the set list"), Context::global, {} },
+        { "song.previous", TR_NOOP ("Launch the previous song of the set list"), Context::global, {} },
+        { "song.restart", TR_NOOP ("Launch the current song of the set list again"), Context::global, {} },
         { "pattern.delete", TR_NOOP ("Delete the current pattern"), Context::global, { chord (del, ctrl | shift) } },
         { "pattern.moveUp", TR_NOOP ("Move the current pattern up"), Context::global, { chord (up, ctrl | shift) } },
         { "pattern.moveDown", TR_NOOP ("Move the current pattern down"), Context::global, { chord (down, ctrl | shift) } },

@@ -2912,6 +2912,23 @@ struct ClipGridScene
     bool operator== (const ClipGridScene&) const = default;
 };
 
+// Set list (LYNX extra, core/SetList.h): a song of the clip grid is a run of scenes [firstScene, firstScene + sceneCount).
+// Scene follow actions stay inside the song they start from (Next after its last scene, Previous before its first, First,
+// Last, Any and Other count only its scenes; Jump still goes to any scene); `end` says what Next does after the song's
+// last scene. Scenes outside every song behave as before. Saved in .lynx ("songs") only when there are some.
+enum class SongEnd : std::uint8_t { loop, stop, nextSong, jumpSong };
+
+struct ClipGridSong
+{
+    std::string name;
+    std::uint32_t colour = 0; // 0xFFRRGGBB, 0 = none
+    int firstScene = 0;
+    int sceneCount = 1;
+    SongEnd end = SongEnd::loop; // loop: back to the song's first scene, as one grid of scenes does
+    int jumpSong = 0;            // end == jumpSong: the song (index in ClipGrid::songs) whose first scene comes next
+    bool operator== (const ClipGridSong&) const = default;
+};
+
 // The Session mixer under the clip grid (round 190dr): Live's View > Mixer (the set's MixerInSession) and View > Mixer
 // Controls > In/Out, Sends, Volume, Track Options (SessionIO, SessionSends, SessionVolume, SessionTrackOptions). The
 // defaults are those of Live's default set. View only: the strips show and edit the mixer inserts the tracks play
@@ -2950,6 +2967,9 @@ struct ClipGrid
     bool backOnStop = false; // "Give tracks back to the Playlist when the transport stops" (off: they stay taken until asked)
     SessionMixerView mixerView; // round 190dr: the Session mixer's sections
     SessionCue cue;             // round 190nc (DL-110): the Main strip's Solo/Cue switch, Cue Out and Cue Volume
+    // Set list (core/SetList.h): the songs, in set order, sorted by firstScene and never overlapping
+    std::vector<ClipGridSong> songs;
+    bool songsByProgram = false; // an incoming MIDI Program Change n launches song n (0 = the first)
     bool operator== (const ClipGrid&) const = default;
 };
 

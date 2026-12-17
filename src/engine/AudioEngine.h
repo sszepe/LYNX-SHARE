@@ -315,6 +315,11 @@ public:
     void launcherCommand (const launcher::Command& command);
     // What plays per track, or nullptr while no project has had a grid (never with Pattern workflow).
     const launcher::Runtime* launcherState() const noexcept { return clipLauncher.get(); }
+    // Set list (core/SetList.h; message thread): launches song `index` of the clip grid (its first scene, with that
+    // scene's tempo and meter), or the song `delta` songs from the one that plays (0: the current one again). False when
+    // there is no such song.
+    bool launchSong (int index);
+    bool stepSong (int delta);
 
     // --- recording into the clip grid's slots (round 190bv; core/SessionOps.h, docs/analise/REA_rodada190bv.md) ---
     // A column of the grid is a Playlist track. Armed, it records what is played on its instrument's channel (a track
@@ -1657,6 +1662,10 @@ private:
     bool followProjectOnDevice(); // true when the song changed (FL's insert inputs placed on the device)
     void applyControllers();
     std::atomic<int> pendingMarkerNote { -1 }; // MIDI thread -> timer: a "Song marker jump" note
+    void applySceneTempo (int scene);
+    int tempoScene = -1; // the scene whose tempo and meter the song took last (applySceneTempo)
+    int launchSeen = -1; // the launcher's last launched scene as the timer last saw it
+    std::atomic<int> pendingSongProgram { -1 }; // MIDI thread -> timer: a Program Change (set list: ClipGrid::songsByProgram)
     std::vector<RecordedEvent> uiRecorded;           // PC keyboard -> recording
     NoteRecorder recorder;
     // last tweaked parameters and automation recording (REA round 143)

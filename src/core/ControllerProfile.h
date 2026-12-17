@@ -27,6 +27,9 @@ enum class Command : std::uint8_t
     undo,
     previousPattern,
     nextPattern,
+    previousSong,    // set list (core/SetList.h): launches the previous / next song of the clip grid, or the current one again
+    nextSong,
+    restartSong,
     count
 };
 
