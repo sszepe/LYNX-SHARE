@@ -19,6 +19,7 @@
 #include "core/ClipWarp.h" // round 190ug: auto-warp on drop
 #include "core/ClipLoopOps.h"
 #include "core/Comping.h"
+#include "core/SessionRing.h"
 #include "core/TrackStates.h"
 #include "core/SessionMixer.h"
 #include "core/DetailChain.h"
@@ -378,6 +379,8 @@ public:
             g.setColour (c::accent);
             g.drawRect (juce::Rectangle<int> (columnX (deviceDropTrack), 0, columnWidth, cells.getBottom() + statusHeight).reduced (1), 2);
         }
+
+        paintRings (g, cells); // round 190xl: the slots a grid controller's pads show
 
         // round 190iv: without the button row, Stop All Clips is the Main column's status cell (Live: a 9 x 9 square there,
         // design190ia CL-25, ref/live-session.png x 1550 y 566)
@@ -1438,6 +1441,24 @@ public:
     juce::Component::SafePointer<juce::Component> dragGhost; // (round 190td) JUCE's drag image while a clip is dragged
     bool clipDragStarted = false;                            // (round 190td) this press started a clip drag
     std::uint64_t dragUid = 0;          // (round 190rw) its uid at the press
+    // Round 190xl: Live's session ring: a box around the slots a grid controller (a Launchpad) shows on its pads. Its
+    // column is a shown column (the controller skips take lanes and hidden tracks as this view does).
+    std::vector<sessionring::Ring> drawnRings;
+    void paintRings (juce::Graphics& g, juce::Rectangle<int> cells) const
+    {
+        const auto columns = shownColumns(), scenes = (int) gridOf()->scenes.size();
+        if (columns <= 0 || scenes <= 0)
+            return;
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (cells);
+        g.setColour (juce::Colour (0xffe8453c));
+        for (const auto& ring : engine.getControllers().rings())
+        {
+            const auto r = sessionring::clamped (ring, columns, scenes);
+            const auto w = juce::jmin (r.width, columns - r.track), h = juce::jmin (r.height, scenes - r.scene);
+            g.drawRect (juce::Rectangle<int> (xOfColumn (r.track), rowY (r.scene), w * columnWidth, h * rowHeight), 2);
+        }
+    }
     int dropTrack = -1, dropScene = -1; // the slot a drag is over
     int deviceDropTrack = -1;           // round 190dr: the track a dragged device is over
     // round 190ef: a scene (its cell clicked) or a column's title is the selection Duplicate / Rename act on
@@ -3807,6 +3828,11 @@ private:
             mixer->tick(); // (its meters and arm buttons repaint themselves when they change)
             if (! ui::paintSavings()) // (LYNX_PAINT_SAVINGS=0: the whole mixer every tick, as before)
                 mixer->repaint();
+        }
+        if (auto rings = engine.getControllers().rings(); rings != drawnRings) // round 190xl: a ring moved, came or went
+        {
+            drawnRings = std::move (rings);
+            repaint();
         }
         // round 190im (R6): a launched scene's pulse and its end (before the paths below that return early)
         stepQueuedScene (juce::jmax (0, juce::jmin (columnCount(), launcher::maxTracks)));

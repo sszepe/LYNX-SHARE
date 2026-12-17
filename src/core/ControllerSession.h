@@ -23,11 +23,29 @@
 
 #include "core/ControllerProfile.h"
 #include "core/Preferences.h"
+#include "core/SessionRing.h"
 
 namespace lynx::controller
 {
 enum class Param : std::uint8_t { volume, pan };
 enum class Switch : std::uint8_t { mute, solo, arm };
+
+// Round 190xl: a clip grid slot as a grid controller's pad shows it.
+enum class SlotState : std::uint8_t
+{
+    empty,
+    stopped,      // a clip that does not play
+    queued,       // launched, waiting for its quantisation point
+    playing,
+    stopping,     // playing, its stop waits for the quantisation point
+    recordQueued, // a recording waits for its start
+    recording
+};
+struct Slot
+{
+    SlotState state = SlotState::empty;
+    std::uint32_t colour = 0; // 0xRRGGBB (alpha ignored); 0 = none (the pad takes a light grey)
+};
 
 // LYNX as a controller sees it. Values are 0…1 as automation and MIDI links use them (a pan's centre is 0.5).
 // Mixer track 0 is the Master, 1… are the inserts. Message thread only.
@@ -74,6 +92,21 @@ public:
     virtual bool step (int index) const = 0;
     virtual void setStep (int index, bool on) = 0;
 
+    // Round 190xl: the clip grid (Clip-launch workflow) as the columns and scenes its view shows. All of it is empty
+    // while the project has no grid; a surface without one (tests, older bridges) keeps these defaults.
+    virtual int gridColumns() const { return 0; }
+    virtual int gridScenes() const { return 0; }
+    virtual Slot gridSlot (int /*column*/, int /*scene*/) const { return {}; }
+    virtual std::uint32_t sceneColour (int /*scene*/) const { return 0; } // 0xRRGGBB, 0 = none
+    virtual bool columnPlaying (int column) const; // a clip of the column plays, waits to start, or records
+    virtual void launchSlot (int /*column*/, int /*scene*/, bool /*press*/) {} // an empty slot: stops the track (its stop button)
+    virtual void launchScene (int /*scene*/) {}
+    virtual void stopColumn (int /*column*/) {}
+    virtual void stopAllClips() {}
+    // Where the beat is, for the lights that blink: the song position in beats while it plays, else a free clock at
+    // 120 BPM.
+    virtual double beats() const { return 0.0; }
+
     // a controller the user linked by hand (project or global link): the profile leaves it alone
     virtual bool linkedByHand (int cc, int channel) const = 0;
 
@@ -90,6 +123,8 @@ struct Shared
     int page = 0;        // the plugin parameter page
     int layer = 0;
     int strips = 8;      // all units together
+    sessionring::Ring ring; // round 190xl: the part of the clip grid the pads show (width / height: the profile's grid)
+    bool usesGrid = false;  // a unit of the group launches clips (its ring is drawn in the clip grid)
 };
 
 // The messages a profile takes, for a quick test on the MIDI thread (every layer's lines).
@@ -137,6 +172,7 @@ private:
     int paramIndex (int strip, const Surface& surface, const Shared& shared) const noexcept;
     void apply (const Binding& b, int element, int value14, bool is14, Surface& surface, Shared& shared);
     int feedbackValue (const FeedbackLine& f, int element, const Surface& surface, const Shared& shared) const;
+    int slotValue (const FeedbackLine& f, SlotState state, std::uint32_t colour, double beats) const;
     std::string displayText (const DisplayRow& row, int cell, const Surface& surface, const Shared& shared) const;
     void sendValue (const FeedbackLine& f, int element, int value, const Send& send) const;
     void invalidateMotor (Feedback what, int strip) noexcept;
@@ -174,6 +210,8 @@ public:
     bool input (const std::string& device, const std::uint8_t* bytes, std::size_t size, Surface& surface);
     void refresh (const Surface& surface, const DeviceSend& send);
     const Shared* shared (const std::string& group) const noexcept;
+    // Round 190xl: the session rings of the groups whose devices launch clips (the clip grid draws them).
+    std::vector<sessionring::Ring> rings() const;
 
 private:
     struct Entry
