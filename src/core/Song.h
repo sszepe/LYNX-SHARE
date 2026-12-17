@@ -20,6 +20,7 @@
 #include "core/Adr.h"
 #include "core/AraLink.h"
 #include "core/CowVector.h" // round 190sp: the undo history shares the big containers
+#include "core/HardwareReturn.h"
 #include "core/MidiGenerateOptions.h"
 #include "core/NoteCurves.h"
 #include "core/VideoTrack.h"
@@ -1163,6 +1164,9 @@ struct ChannelDef
     // 1 chord tones (each note moves to the nearest note of the chord under it), 2 bass (to the chord's bass / root).
     // The pattern keeps its notes; only what plays moves. Saved as the channel's "followChords" when not 0.
     std::uint8_t followChords = 0;
+    // A MIDI Out channel's audio return (core/HardwareReturn.h: Bitwig's "HW Instrument"; a LYNX extra): the hardware
+    // synth's sound back from device inputs, latency-compensated. Saved as the channel's "hwReturn" when on or set.
+    HardwareReturn hwReturn;
     InstanceTag instance; // runtime identity of the channel (never saved)
 
     bool hasKeyRegion() const noexcept { return keyLow > 0 || keyHigh < 127; }

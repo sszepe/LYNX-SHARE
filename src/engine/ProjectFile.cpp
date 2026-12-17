@@ -2160,6 +2160,16 @@ juce::var channelToVar (const ChannelDef& c)
         o->setProperty ("editorScale", c.editorScale);
     if (c.followChords != 0) // round 190pf: the channel's notes follow the Chord lane (absent = off, as every project before)
         o->setProperty ("followChords", (int) c.followChords);
+    if (c.hwReturn != HardwareReturn {}) // the hardware instrument's audio return (core/HardwareReturn.h; absent = none)
+    {
+        auto* r = new juce::DynamicObject();
+        r->setProperty ("on", c.hwReturn.on);
+        r->setProperty ("input", c.hwReturn.input);
+        r->setProperty ("stereo", c.hwReturn.stereo);
+        r->setProperty ("latencyMs", (double) c.hwReturn.latencyMs);
+        r->setProperty ("gainDb", (double) c.hwReturn.gainDb);
+        o->setProperty ("hwReturn", juce::var (r));
+    }
         if (c.flWrapperFlags >= 0)
             o->setProperty ("flWrapperFlags", c.flWrapperFlags);
         if (c.smartDisable) // (round 190ok: FL's generator smart disable; absent = off, as every project before it)
@@ -2511,6 +2521,14 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
     def.flWrapperFlags = (int) c.getProperty ("flWrapperFlags", -1);
     def.smartDisable = (bool) c.getProperty ("smartDisable", false); // (round 190ok)
     def.followChords = (std::uint8_t) juce::jlimit (0, 2, (int) c.getProperty ("followChords", 0)); // (round 190pf)
+    if (const auto& r = c["hwReturn"]; r.isObject()) // (the hardware instrument's audio return)
+    {
+        def.hwReturn.on = (bool) r.getProperty ("on", false);
+        def.hwReturn.input = juce::jlimit (-1, LiveInput::maxChannels - 1, (int) r.getProperty ("input", -1));
+        def.hwReturn.stereo = (bool) r.getProperty ("stereo", true);
+        def.hwReturn.latencyMs = hwreturn::clampLatency ((float) (double) r.getProperty ("latencyMs", 0.0));
+        def.hwReturn.gainDb = hwreturn::clampGain ((float) (double) r.getProperty ("gainDb", 0.0));
+    }
     if (c.hasProperty ("flOrigin"))
         def.flOrigin = flOriginFromVar (c["flOrigin"]);
     if (const auto& from = c["receiveFrom"]; from.isArray() && from.size() >= 2)

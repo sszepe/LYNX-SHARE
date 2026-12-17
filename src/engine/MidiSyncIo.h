@@ -67,7 +67,8 @@ public:
     bool sending() const noexcept { return anySync.load (std::memory_order_relaxed); }
     // Round 190jl, audio thread: a short message a MIDI Out channel (or a plugin) sent on `port`, at `sample` of the
     // device block (beginBlock's), from MIDI input `source` (0 = none). Queued for every output device on that port.
-    void channelMessage (int port, int sample, const std::uint8_t* bytes, int size, int source) noexcept;
+    // `early`: due when rendered, without the heard latency (a hardware instrument: core/HardwareReturn.h)
+    void channelMessage (int port, int sample, const std::uint8_t* bytes, int size, int source, bool early = false) noexcept;
     bool hasPorts() const noexcept { return anyPorts.load (std::memory_order_relaxed); }
     // message / audio thread: every note a port device was sent and that still sounds ends (a note off for each; transport
     // stop, panic), in the device's queue after what was already played (the sender thread sends them)

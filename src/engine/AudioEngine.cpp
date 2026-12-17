@@ -5015,6 +5015,10 @@ void AudioEngine::publishRenderAheadTargets()
             if (port >= 0 && port < 256 && (hardwareMidiPorts[(std::size_t) port >> 6] >> (port & 63) & 1u) != 0)
                 add ((int) c);
         }
+    // a hardware instrument (a MIDI Out channel with an audio return): it reads the device inputs as it renders
+    for (std::size_t c = 0; c < song.channels.size(); ++c)
+        if (song.channels[c].instrument == InstrumentKind::midiOut && song.channels[c].hwReturn.returns())
+            add ((int) c);
     // hosted plugin editors on screen: their channel or insert
     std::array<int, renderahead::Targets::maxTracks> tracks {};
     int trackCount = 0;
@@ -9031,7 +9035,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             for (int k = 0; k < count; ++k)
             {
                 const auto& h = hardwareMidiTaken[(std::size_t) k];
-                midiSync.channelMessage (h.port, done + h.sample, h.bytes.data(), h.size, h.source);
+                midiSync.channelMessage (h.port, done + h.sample, h.bytes.data(), h.size, h.source, h.early);
             }
             // the transport stopped: every note the port devices still sound ends ("Send all notes off": CC 123 too).
             // Round 190mh: from the state this part was PLAYED with (`playing`, what the rack saw), not a fresh read of

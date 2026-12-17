@@ -142,6 +142,8 @@ private:
     onboarding::EmptyHint kind;
     std::function<juce::Rectangle<int>()> where;
     juce::OwnedArray<juce::TextButton> buttons;
+    juce::TextButton closeButton { juce::String::fromUTF8 ("\xc3\x97") };
+    bool dismissed = false;
     juce::Component::SafePointer<juce::Component> watched;
 };
 

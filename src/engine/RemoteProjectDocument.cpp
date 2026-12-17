@@ -80,6 +80,7 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
         add (S::mixer, "notes");
         add (S::arrangement, "markerNotes playlistClipNotes");
         add (S::channel, "followChords");
+        add (S::channel, "hwReturn"); // (the hardware instrument's audio return, core/HardwareReturn.h)
         add (S::channel, "ara polyEdit", S::readOnly);
         add (S::effect, "displayView");
         add (S::effect, "ara", S::readOnly);
