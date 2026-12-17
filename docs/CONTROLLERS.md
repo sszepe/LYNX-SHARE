@@ -37,6 +37,9 @@ device yet: each file lists what the document does not say and has to be checked
 | Akai APC Key 25 mk2 | the device's second port (`MIDIIN2 (APC Key 25 mk2*`, `APC Key 25 mk2 Control*`) | 8 relative knobs (Volume / Pan / Device by the Scene Launch buttons), top two pad rows as 16 steps with lights, lower rows as notes, track buttons select, bank left / right, play, stop, record | APC Key 25 mk2 Communication Protocol v1.1 (Akai Professional) |
 | Arturia KeyLab Essential mk3 (Mackie Control port) | `*KL Essential*MCU*`, `*KeyLab Essential*MCU*` | The Mackie Control map on the keyboard's MCU/HUI port (set the keyboard's DAW mode to Mackie Control) | KeyLab Essential mk3 user manual (Arturia) |
 | Korg nanoKONTROL2 (Mackie Control mode) | never: choose it by hand | The Mackie Control map. Start the device in one of its Mackie Control DAW modes (hold a button while plugging in, see its manual) | nanoKONTROL2 Owner's Manual and Parameter Guide (Korg) |
+| Behringer BCR2000 | `*BCR2000*` | Factory preset 1 (CC mode): the 3 lower encoder rows as mixer volume, mixer pan and Channel Rack volume; the 32 push encoders (all 4 groups) as the selected instrument's parameters 1-32; the button rows as mute and solo; the button box as mixer bank left / right and previous / next channel; every LED ring and button light follows LYNX | B-CONTROL user manual (Behringer); the factory preset's numbers as Mixxx's BCR2000 mapping uses them |
+| Behringer BCF2000 | `*BCF2000*` | Factory preset 1 (CC mode): 8 motor faders as mixer volume; the push encoders by group as pan, instrument parameters 1-16 and Channel Rack volume; the button rows as mute and solo; the button box as mixer bank left / right, play and stop (its numbers are assumed, check on a unit) | the same |
+| Behringer BCF2000 (Mackie Control mode) | never: choose it by hand | The Mackie Control map, for the unit started in one of its Mackie Control / Logic Control emulation modes | B-CONTROL user manual (Behringer); Ardour's manual |
 
 Not covered, because the maker publishes no MIDI map for them: Akai MPK mini mk3 and the first APC Key 25 (use
 *Generic controller* and link by hand), and the nanoKONTROL2's own CC mode (its numbers are set in Korg's editor).
@@ -172,6 +175,7 @@ Options:
 | `pickup=on` / `off` | Soft takeover for an absolute control. On by default; off by default for `bend` (motor faders). |
 | `layer=<name>` | The line applies only while this layer is active. |
 | `key=36` | `pad.note`: the first element's note number. |
+| `button=latch` | The device's button sends on and off on alternate presses (Behringer B-Control's *Toggle On*), so every message counts as one press. `button=momentary` (the default): a press is a value above 0, a release does nothing. |
 
 ### `[feedback]` states
 

@@ -200,6 +200,140 @@ source = KeyLab Essential mk3 User Manual (Arturia), chapters on the DAW mode an
 match = *KL Essential*MCU*, *KeyLab Essential*MCU*
 group = keylab-essential
 )lynxctl" },
+    { "behringer-bcf2000", R"lynxctl(# Behringer B-Control Fader BCF2000 in its normal (CC) mode, factory preset 1. docs/CONTROLLERS.md explains the format.
+# For its Mackie Control emulation, choose "Behringer BCF2000 (Mackie Control mode)" instead.
+#
+# Sources:
+#  - "B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000" user manual (Behringer): 8 motor faders, 8 push encoders
+#    in 4 groups (chosen by the GROUP buttons on the unit, which send nothing), 2 button rows and a box of 4 buttons;
+#    the faders move and the LEDs light to a value the unit receives on the control's own message. Factory preset 1
+#    "contains all CC-commands from CC1 to CC 94 on MIDI channel 1".
+#  - the numbers per control follow the B-Control factory layout the BCR2000 shares (Mixxx's BCR2000 mapping,
+#    https://github.com/mixxxdj/mixxx): push encoders CC 1-32 (group 1 = 1-8 ... group 4 = 25-32), their push
+#    buttons CC 33-64, button rows CC 65-72 and 73-80; the faders take the first encoder row's CC 81-88.
+#  - [ASSUMED] the button box (bottom right) sends CC 89-92: the manual's "CC1 to CC 94" leaves 89-94 for the 4
+#    buttons and the 2 foot pedal inputs. Check on a unit.
+#  - the buttons' factory mode is "Toggle On": a press sends 127, the next press 0. "button=latch" below takes every
+#    message as a press. If you set the buttons to momentary ("Toggle Off"), change it to "button=momentary".
+#
+# None of this was tried on a unit yet. Check on hardware: the port names below, and that preset 1 still has its
+# factory settings (load preset 1 or do a factory reset). The encoder push buttons (CC 33-64) are left free: link
+# them by hand (right-click a control > Link to controller).
+
+[device]
+name = Behringer BCF2000
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer)
+source = Mixxx's BCR2000 mapping (the shared B-Control factory layout), https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Behringer-BCR2000-preset-scripts.js
+match = *BCF2000*
+strips = 8
+
+[input]
+# motor faders: mixer volume (LYNX moves them, so no soft takeover)
+cc 81-88 ch 1 = mixer.volume pickup=off
+
+# the push encoders, by group: 1 = pan, 2 and 3 = the selected channel's instrument (parameters 1-16),
+# 4 = Channel Rack volume
+cc 1-8 ch 1 = mixer.pan
+cc 9-24 ch 1 = plugin.param
+cc 25-32 ch 1 = channel.volume
+
+# button rows: mute and solo of the 8 mixer tracks
+cc 65-72 ch 1 = mixer.mute button=latch
+cc 73-80 ch 1 = mixer.solo button=latch
+
+# button box (bottom right)
+cc 89 ch 1 = mixer.bank.left button=latch
+cc 90 ch 1 = mixer.bank.right button=latch
+cc 91 ch 1 = transport.play button=latch
+cc 92 ch 1 = transport.stop button=latch
+
+[feedback]
+mixer.volume = cc 81-88 ch 1
+mixer.pan = cc 1-8 ch 1
+plugin.param = cc 9-24 ch 1
+channel.volume = cc 25-32 ch 1
+mixer.mute = cc 65-72 ch 1
+mixer.solo = cc 73-80 ch 1
+transport.play = cc 91 ch 1
+)lynxctl" },
+    { "behringer-bcf2000-mcu", R"lynxctl(# Behringer B-Control Fader BCF2000 in its Mackie Control (Logic Control) emulation. docs/CONTROLLERS.md explains the
+# format.
+#
+# Sources:
+#  - the BCF2000's emulation modes (firmware 1.06 or later): besides its own B-Control mode the unit can emulate
+#    Mackie Control (for Cubase / Nuendo and for Sonar), Logic Control and HUI. Start it in one of the Mackie Control
+#    or Logic Control modes as the manual's "emulation modes" section says (not the HUI one). Ardour's manual uses the
+#    same mode and lists the global settings (USB mode U-1, device ID 1):
+#    https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/
+#  - in this mode the unit sends the Mackie Control messages, so this profile is the plain Mackie Control map
+#    (resources/controllers/mackie-control.lynxctl): motor faders as pitch bend, encoders as V-Pots with LED rings,
+#    the button rows as the strips' switches. The BCF2000 has no Mackie text display (only its preset number), so display messages do nothing.
+#
+# Not detected automatically: the port name is the same as in the normal CC mode. Choose this type by hand in
+# Settings > MIDI after starting the unit in its Mackie Control mode.
+
+[device]
+extends = mackie-control
+name = Behringer BCF2000 (Mackie Control mode)
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer), emulation modes
+source = Ardour manual, "Behringer Devices in Mackie/Logic Control Mode", https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/
+)lynxctl" },
+    { "behringer-bcr2000", R"lynxctl(# Behringer B-Control Rotary BCR2000 in its normal (CC) mode, factory preset 1. docs/CONTROLLERS.md explains the format.
+#
+# Sources:
+#  - "B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000" user manual (Behringer): 32 presets; the push encoders in 4
+#    groups (chosen by the GROUP buttons on the unit, which send nothing), 2 button rows, 3 rows of encoders and a box
+#    of 4 buttons; every LED (encoder rings, buttons) shows a value the unit receives on the control's own message.
+#  - the factory preset 1's numbers, all control changes on MIDI channel 1, as Mixxx's BCR2000 mapping uses them
+#    ("Behringer-BCR2000-preset-scripts.js", https://github.com/mixxxdj/mixxx, "works out-of-the-box for the factory
+#    settings of controller preset 1"): push encoders CC 1-32 (group 1 = 1-8 ... group 4 = 25-32), their push
+#    buttons CC 33-64, button rows CC 65-72 and 73-80, encoder rows CC 81-88, 89-96 and 97-104, button box
+#    CC 105-108.
+#  - the buttons' factory mode is "Toggle On": a press sends 127, the next press 0. "button=latch" below takes
+#    every message as a press, so mute / solo toggle on every press. If you set the buttons to momentary
+#    ("Toggle Off") in the unit's edit mode, change "button=latch" to "button=momentary".
+#
+# None of this was tried on a unit yet. Check on hardware: the port names below, and that preset 1 still has its
+# factory settings (a unit that was edited may send other numbers: load preset 1 or do a factory reset).
+# The encoder push buttons (CC 33-64) are left free: link them by hand (right-click a control > Link to controller).
+
+[device]
+name = Behringer BCR2000
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer)
+source = Mixxx's BCR2000 mapping, factory preset 1 numbers, https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Behringer-BCR2000-preset-scripts.js
+match = *BCR2000*
+strips = 8
+
+[input]
+# the three encoder rows at the bottom: mixer volume, mixer pan, Channel Rack volume
+cc 81-88 ch 1 = mixer.volume
+cc 89-96 ch 1 = mixer.pan
+cc 97-104 ch 1 = channel.volume
+
+# the push encoders, all four groups: the selected channel's instrument, parameters 1-32
+cc 1-32 ch 1 = plugin.param
+
+# button rows: mute and solo of the 8 mixer tracks
+cc 65-72 ch 1 = mixer.mute button=latch
+cc 73-80 ch 1 = mixer.solo button=latch
+
+# button box (bottom right): mixer bank, and which channel's instrument the push encoders show
+cc 105 ch 1 = mixer.bank.left button=latch
+cc 106 ch 1 = mixer.bank.right button=latch
+cc 107 ch 1 = channel.previous button=latch
+cc 108 ch 1 = channel.next button=latch
+
+[feedback]
+mixer.volume = cc 81-88 ch 1
+mixer.pan = cc 89-96 ch 1
+channel.volume = cc 97-104 ch 1
+plugin.param = cc 1-32 ch 1
+mixer.mute = cc 65-72 ch 1
+mixer.solo = cc 73-80 ch 1
+)lynxctl" },
     { "korg-nanokontrol2", R"lynxctl(# Korg nanoKONTROL2 in one of its Mackie Control modes. docs/CONTROLLERS.md explains the format.
 #
 # Sources (maker documents only): "nanoKONTROL2 Owner's Manual" and "nanoKONTROL2 MIDI Implementation" (Korg),

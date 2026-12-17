@@ -377,6 +377,12 @@ struct Parser
                 if (b.layer < 0)
                     return;
             }
+            else if (key == "button")
+            {
+                if (v != "latch" && v != "momentary")
+                    return error ("button is latch or momentary");
+                b.latch = v == "latch";
+            }
             else if (key == "key")
             {
                 const auto k = number (value);
