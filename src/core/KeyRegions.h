@@ -62,10 +62,11 @@ inline State stateOf (const Marker& m)
     return { m.keyFlScale == noScale ? State::none : State::editor, {} };
 }
 
-inline bool hasKeyMarkers (const Pattern& p) noexcept
+inline bool hasKeyMarkers (const std::vector<Marker>& markers) noexcept
 {
-    return std::any_of (p.markers.begin(), p.markers.end(), [] (const Marker& m) { return isKeyMarker (m); });
+    return std::any_of (markers.begin(), markers.end(), [] (const Marker& m) { return isKeyMarker (m); });
 }
+inline bool hasKeyMarkers (const Pattern& p) noexcept { return hasKeyMarkers (p.markers); }
 
 // The key marker in force at `tick` (the last one at or before it); −1 when none.
 inline int markerIndexAt (const Pattern& p, std::int64_t tick) noexcept
@@ -91,10 +92,10 @@ struct Span
     std::int64_t from = 0, to = 0;
     State state;
 };
-inline std::vector<Span> spans (const Pattern& p, std::int64_t end)
+inline std::vector<Span> spans (const std::vector<Marker>& markers, std::int64_t end)
 {
     std::vector<std::pair<std::int64_t, State>> cuts;
-    for (const auto& m : p.markers)
+    for (const auto& m : markers)
         if (isKeyMarker (m) && m.tick < end)
         {
             if (! cuts.empty() && cuts.back().first == m.tick)
@@ -116,6 +117,7 @@ inline std::vector<Span> spans (const Pattern& p, std::int64_t end)
     out.push_back ({ at, std::max (at, end), now });
     return out;
 }
+inline std::vector<Span> spans (const Pattern& p, std::int64_t end) { return spans (p.markers, end); }
 
 // --- names (FL's: "C Major (Ionian)", the root with sharps; Default / Black notes as FL's menu says them) ---------------
 inline std::string nameOf (const State& s)
@@ -206,6 +208,70 @@ inline int addKeyMarker (std::vector<Marker>& markers, std::int64_t tick, const 
         if (markers[(std::size_t) i] == m)
             return i;
     return -1;
+}
+
+// --- the Piano roll following the Playlist's key markers (LYNX extra, off by default) ---------------------------------
+// Bitwig 6 keeps the key on the transport (Root Note and Scale lanes, automated in the Arranger), so a clip's editor
+// shows and snaps to the key changes under it. FL's Piano roll reads only its pattern's own key markers (190ti, 190tm
+// above); with the option on, LYNX's also takes the Playlist's key markers under the pattern's clip.
+
+// The pattern clip whose song time the Piano roll follows for pattern `pattern`: the one playing at `songTick` (the
+// song position), else the first one in the Playlist; −1 when the pattern has no clip.
+inline int followedClip (const Song& song, int pattern, std::int64_t songTick)
+{
+    int first = -1;
+    for (int i = 0; i < (int) song.playlist.size(); ++i)
+    {
+        const auto& c = song.playlist[(std::size_t) i];
+        if (c.kind != ClipKind::pattern || c.pattern != pattern || c.length <= 0)
+            continue;
+        if (songTick >= c.start && songTick < c.start + c.length)
+            return i;
+        if (first < 0 || c.start < song.playlist[(std::size_t) first].start)
+            first = i;
+    }
+    return first;
+}
+
+// The Playlist key markers (`songMarkers`) seen through pattern clip `c`, in pattern ticks: the key in force where the
+// clip starts applies from the pattern's start (so the notes before the clip's offset have it too), and each key marker
+// inside the clip from its place in the pattern.
+inline std::vector<Marker> clipKeyMarkers (const std::vector<Marker>& songMarkers, const Clip& c)
+{
+    std::vector<Marker> out;
+    for (int i = 0; i < (int) songMarkers.size(); ++i)
+    {
+        const auto& m = songMarkers[(std::size_t) i];
+        if (! isKeyMarker (m) || m.tick <= c.start || m.tick >= c.start + c.length)
+            continue;
+        auto inClip = m;
+        inClip.tick = c.offset + (m.tick - c.start);
+        out.push_back (inClip);
+    }
+    if (const auto atStart = stateAt (songMarkers, c.start); ! (atStart == State {}))
+    {
+        auto first = keyMarker (0, atStart);
+        out.insert (out.begin(), first);
+    }
+    std::stable_sort (out.begin(), out.end(), [] (const Marker& x, const Marker& y) { return x.tick < y.tick; });
+    return out;
+}
+
+// The key markers the Piano roll uses for pattern `pattern`: its own, and with `followPlaylist` the Playlist's under its
+// followed clip too. The last change before a note wins; at the same tick the pattern's own marker wins.
+inline std::vector<Marker> editorKeyMarkers (const Song& song, int pattern, bool followPlaylist, std::int64_t songTick)
+{
+    std::vector<Marker> out;
+    if (pattern < 0 || pattern >= (int) song.patterns.size())
+        return out;
+    if (followPlaylist)
+        if (const auto clip = followedClip (song, pattern, songTick); clip >= 0)
+            out = clipKeyMarkers (song.markers(), song.playlist[(std::size_t) clip]);
+    for (const auto& m : song.patterns[(std::size_t) pattern].markers)
+        if (isKeyMarker (m))
+            out.push_back (m); // (after the Playlist's: stateAt and spans take the last one at a tick)
+    std::stable_sort (out.begin(), out.end(), [] (const Marker& x, const Marker& y) { return x.tick < y.tick; });
+    return out;
 }
 
 // LYNX extra: the key `s` over [from, to) only. The key markers inside go, a key marker at `from` sets `s`, and at `to`
