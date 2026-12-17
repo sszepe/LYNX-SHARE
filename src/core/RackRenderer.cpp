@@ -1622,7 +1622,8 @@ void RackState::buildMixerGraph()
         const auto& ch = song.channels[(std::size_t) c];
         // (and a generator Patcher holding a Hardware Insert, round 165c: the device-output buses are not shared between threads)
         const auto pinned = (ch.instrument == InstrumentKind::plugin && ! ch.plugin.threaded)
-                            || (ch.instrument == InstrumentKind::patcher && patcher::usesHardwareIo (ch.patcher));
+                            || (ch.instrument == InstrumentKind::patcher && patcher::usesHardwareIo (ch.patcher))
+                            || (ch.instrument == InstrumentKind::midiOut && ch.hwReturn.returns()); // (a hardware instrument's input)
         (pinned ? audioThreadChannels : threadedChannels).push_back (c);
     }
     threadedLayers.assign (mixerLayers.size(), {});
@@ -4645,6 +4646,8 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
         instrument.setHardwareIo (liveInput, hwOut != nullptr && hwOut->active.load (std::memory_order_relaxed) ? hwOut : nullptr, liveInputOffset);
         instrument.setStoppedSleep (sleepNow()); // (round 190ts: before idle() is asked below)
     }
+    else if (c.instrument == InstrumentKind::midiOut && c.hwReturn.returns()) // a hardware instrument: its synth's return
+        instrument.setHardwareIo (liveInput, hwOut != nullptr && hwOut->active.load (std::memory_order_relaxed) ? hwOut : nullptr, liveInputOffset);
 
     // idle channel, no notes in this chunk and no PDC: nothing to do (neither clear nor sum into the mixer)
     const auto hasDelay = (std::size_t) i < state.channelDelays.size() && state.channelDelays[(std::size_t) i] != nullptr
@@ -6241,7 +6244,7 @@ int RackRenderer::takeHardwareMidi (HardwareMidiEvent* out, int max) noexcept
     return count;
 }
 
-void RackRenderer::addHardwareMidi (int sample, int port, const std::uint8_t* bytes, int size, int source) noexcept
+void RackRenderer::addHardwareMidi (int sample, int port, const std::uint8_t* bytes, int size, int source, bool early) noexcept
 {
     if (hwMidiCount >= hardwareMidiCapacity || port < 0 || port > 255 || size < 1 || size > 3)
         return; // (nobody took the last blocks: dropped, never allocated)
@@ -6250,6 +6253,7 @@ void RackRenderer::addHardwareMidi (int sample, int port, const std::uint8_t* by
     m.port = (std::uint8_t) port;
     m.size = (std::uint8_t) size;
     m.source = (std::uint8_t) std::clamp (source, 0, 255);
+    m.early = early;
     m.bytes = { bytes[0], size > 1 ? bytes[1] : std::uint8_t { 0 }, size > 2 ? bytes[2] : std::uint8_t { 0 } };
 }
 
@@ -6367,11 +6371,12 @@ void RackRenderer::hardwareMidiAfterChunk (const RackState& state, int n) noexce
             || state.instruments[(std::size_t) c] == nullptr)
             continue;
         const auto count = state.instruments[(std::size_t) c]->takeHardwareMidi (hwMidiScratch.data(), (int) hwMidiScratch.size());
+        const auto early = state.instruments[(std::size_t) c]->hardwareMidiEarly();
         for (int k = 0; k < count; ++k)
         {
             const auto& h = hwMidiScratch[(std::size_t) k];
             addHardwareMidi (liveInputOffset + std::clamp (h.sample, 0, std::max (0, n - 1)), state.hardwareMidiPort[(std::size_t) c], h.bytes.data(), h.size,
-                             h.source);
+                             h.source, early);
         }
     }
     // (stable: each channel's own order stays; a few events, insertion sort)
@@ -7017,7 +7022,8 @@ void RackRenderer::chunkPrelude (const RackState& state, bool playing, double st
             {
                 const auto m = sent[(std::size_t) k];
                 const std::uint8_t bytes[3] { (std::uint8_t) (m & 0xff), (std::uint8_t) ((m >> 8) & 127), (std::uint8_t) ((m >> 16) & 127) };
-                addHardwareMidi (liveInputOffset, state.hardwareMidiPort[(std::size_t) c], bytes, (bytes[0] & 0xE0) == 0xC0 ? 2 : 3, 0);
+                addHardwareMidi (liveInputOffset, state.hardwareMidiPort[(std::size_t) c], bytes, (bytes[0] & 0xE0) == 0xC0 ? 2 : 3, 0,
+                                 state.instruments[(std::size_t) c]->hardwareMidiEarly());
             }
         if (count <= 0 || (std::size_t) c >= state.midiTargets.size())
             continue;

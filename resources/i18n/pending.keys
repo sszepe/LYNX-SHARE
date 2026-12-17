@@ -2,3 +2,21 @@
 # A new UI string needs its pt-BR translation right away; if you can't translate it into the other languages,
 # list it here so the tests pass — the table maintainers translate the pending keys and empty this file.
 # python3 tools/i18n_tool.py pending   rewrites this file with every key some table still lacks.
+"Audio return"
+"A hardware instrument: the synth this channel plays comes back from audio inputs and plays through the channel, in time with the song (its latency is compensated)"
+"The audio inputs the synth is connected to"
+"Measure"
+"Plays a test note (middle C) on the synth and times its sound on the input: the latency the song is compensated by. Measure again after changing the audio buffer size"
+"From a note leaving on the MIDI output to its sound arriving on the input; the rest of the song waits as long"
+"The return's level, before the channel's volume"
+"Measuring..."
+"No sound came back on the input: check the synth's MIDI channel and audio cables"
+"The input is not quiet: stop the synth and try again"
+"No MIDI output device on this port, or no audio input open (Settings > MIDI, Audio)"
+"The audio device does not play: start it (Options > Audio settings) and measure again"
+"Measured: {0} ms"
+"Input: none"
+"Input: {0}"
+"Choose the input the synth is connected to"
+"Hardware instruments are silent in an export (tick \"Render through the hardware in real time\" to record their synths)"
+"{0} MIDI Out channel(s) lose their audio return: the hardware synth still plays, but is no longer heard through the channel"

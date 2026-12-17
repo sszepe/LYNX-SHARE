@@ -2622,6 +2622,16 @@ void toRelease0133 (juce::var& root, Losses& lost)
     flattenEffects (root, { "diptych" },
                     TR_NOOP ("Diptych (the dimension chorus) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
                     lost);
+    // the hardware instrument (a MIDI Out channel's audio return, core/HardwareReturn.h): 0.1.33 plays the MIDI Out alone,
+    // so the synth is no longer heard through LYNX nor compensated
+    int returns = 0;
+    if (auto* channels = arrayOf (root["channels"]))
+        for (auto& ch : *channels)
+            if (auto* co = objectOf (ch); co != nullptr && drop (*co, "hwReturn"))
+                ++returns;
+    if (returns > 0)
+        lost.push_back ({ TR_NOOP ("{0} MIDI Out channel(s) lose their audio return: the hardware synth still plays, but is no longer heard through the channel"),
+                          juce::String (returns), true });
 }
 
 // --- 0.1.33 → 0.1.32 ------------------------------------------------------------------------------------------------------

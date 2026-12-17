@@ -58,6 +58,24 @@ std::vector<Entry> entries (AudioEngine& engine, bool withUnavailable)
         midictl::writeMidiOut (c.pluginState.edit(), settings);
         return std::optional<ChannelDef> (c);
     });
+    // a hardware synth played and heard as an instrument (Bitwig's "HW Instrument", Live's "External Instrument"): a MIDI
+    // Out channel with its audio return on (core/HardwareReturn.h), from the device's first input pair
+    add ("Hardware Instrument", juce::String ("Hardware Instrument"), juce::String ("built-in"), 0, 1, InstrumentKind::midiOut, [&engine] {
+        ChannelDef c;
+        c.name = "Hardware Instrument";
+        c.instrument = InstrumentKind::midiOut;
+        int count = 0;
+        for (const auto& ch : engine.getSong().channels)
+            count += ch.instrument == InstrumentKind::midiOut;
+        midictl::MidiOutSettings settings;
+        settings.channel = count % 15 >= 9 ? count % 15 + 1 : count % 15;
+        midictl::writeMidiOut (c.pluginState.edit(), settings);
+        const auto inputs = (int) engine.getInputChannelNames().size();
+        c.hwReturn.on = true;
+        c.hwReturn.input = 0; // (the device's first input; chosen again in the channel's window)
+        c.hwReturn.stereo = inputs != 1;
+        return std::optional<ChannelDef> (c);
+    });
     builtIn ("Layer", juce::String ("Layer"), 1, InstrumentKind::layer);
     builtIn ("Dashboard", "Dashboard", 1, InstrumentKind::dashboard, [] (ChannelDef& c) { c.patcher.surface = surface::starterControls(); });
     builtIn ("Voltage Controller", "Voltage Controller", 1, InstrumentKind::voltage,

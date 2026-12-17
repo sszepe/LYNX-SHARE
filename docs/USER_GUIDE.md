@@ -146,6 +146,24 @@ mixer slot (mixer menu › Open audio editor / ...and record) and records with i
 follows FL's layout (Content, Playback with loop points, Time stretching, Precomputed effects); LYNX's own controls are
 in its last box, LYNX extras.
 
+## Play a hardware synth as an instrument
+
+Add **Hardware Instrument** from the Channel rack's add menu (or open any **MIDI Out** channel and tick **Audio return**).
+The channel's notes go to the synth on its MIDI output port (Settings › MIDI, Output "Port"; the window shows its MIDI
+channel and port), and the synth's sound comes back from the audio inputs you pick with **Input**. It plays through the
+channel's mixer insert like any instrument, with its effects, volume and sends.
+
+1. Cable the synth's audio outputs to inputs of your audio interface and its MIDI input to a MIDI output.
+2. In the channel's window pick the **Input**, then press **Measure**: a short middle C goes to the synth and the time
+   until its sound arrives becomes the channel's **Latency**. The rest of the song waits that long, so the synth plays
+   in time. Measure again after changing the audio device or its buffer size, and with a patch that sounds at once
+   (no slow attack). You can also type the latency in milliseconds.
+3. **Gain** sets the return's level before the channel's volume.
+
+A hardware synth can't play faster than real time, so a normal export has it silent: tick **Render through the
+hardware in real time** in the Export window to record it. The same project opened by an older LYNX SHARE keeps the
+MIDI Out channel without its return.
+
 ## Drag samples into plugins
 
 Drag a sample from the Browser (or Edison's drag button, or an audio clip from the Playlist) onto a plugin's own
