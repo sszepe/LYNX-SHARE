@@ -800,6 +800,18 @@ EmptyHintCard::EmptyHintCard (onboarding::EmptyHint k, std::vector<Button> list,
         button->onClick = std::move (b.run);
         addAndMakeVisible (button);
     }
+    if (kind == onboarding::EmptyHint::clipGrid)
+    {
+        closeButton.setComponentID ("empty.close");
+        closeButton.setTooltip (tr ("Close"));
+        closeButton.setWantsKeyboardFocus (false);
+        styleSecondary (closeButton);
+        closeButton.onClick = [this] {
+            dismissed = true;
+            setVisible (false);
+        };
+        addAndMakeVisible (closeButton);
+    }
     setBufferedToImage (true); // (static: drawn once, then a copy whenever the view under it repaints)
     setSize (width, idealHeight());
 }
@@ -853,6 +865,11 @@ void EmptyHintCard::attachTo (juce::Component* view)
 
 void EmptyHintCard::place (bool force)
 {
+    if (dismissed)
+    {
+        setVisible (false);
+        return;
+    }
     auto* view = watched.getComponent();
     if (view == nullptr || getParentComponent() == nullptr || view->getParentComponent() != getParentComponent())
         return;
@@ -918,6 +935,8 @@ void EmptyHintCard::paint (juce::Graphics& g)
 
 void EmptyHintCard::resized()
 {
+    if (closeButton.isVisible())
+        closeButton.setBounds (getWidth() - 36, 8, 28, 28);
     if (buttons.isEmpty())
         return;
     const auto w = [] (juce::Button& b) { return juce::roundToInt (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::body), b.getButtonText())) + 28; };
@@ -934,6 +953,8 @@ void EmptyHintCard::resized()
 
 bool EmptyHintCard::hitTest (int x, int y)
 {
+    if (closeButton.isVisible() && closeButton.getBounds().contains (x, y))
+        return true;
     for (auto* b : buttons)
         if (b->isVisible() && b->getBounds().contains (x, y))
             return true;
