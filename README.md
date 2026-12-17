@@ -326,7 +326,9 @@ filter types, eight macros, drawn LFOs, chaos sources and a rack of effects.
 
 Notes from the computer keyboard or a MIDI keyboard (MPE too), and audio with punch in / out, loop takes and comping.
 MIDI Out channels play hardware synths, and a hardware insert brings outboard gear into the mixer with delay
-compensation.
+compensation. A **Hardware Instrument** (a MIDI Out channel with its *Audio return* on) plays a hardware synth like a
+built-in one: its sound comes back from audio inputs into the channel, and *Measure* times the synth's latency so it
+plays in time with the rest of the song.
 
 ### Working in LYNX SHARE
 

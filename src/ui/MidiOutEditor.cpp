@@ -11,6 +11,8 @@
 #include <array>
 #include <cmath>
 
+#include "core/HardwareReturn.h"
+#include "core/LiveInput.h"
 #include "core/MidiControls.h"
 #include "core/MidiOut.h"
 #include "core/MidiOutView.h"
@@ -259,7 +261,8 @@ private:
 // ---------------------------------------------------------------------------------------------------
 
 class MidiOutEditor final : public juce::Component,
-                            private juce::ChangeListener
+                            private juce::ChangeListener,
+                            private juce::Timer
 {
 public:
     // `locate` finds the MIDI Out's ChannelDef in a song (a Channel Rack channel, or a node inside a Patcher: round
@@ -364,6 +367,8 @@ public:
         listeners.setMinimumHorizontalScale (1.0f);
         addAndMakeVisible (listeners);
 
+        setupReturn();
+
         engine.addChangeListener (this);
         refresh();
         setSize (editorWidth, editorHeight);
@@ -375,13 +380,17 @@ public:
     // left empty margins), the page row lines up with the Channel / Patch columns, and the knob grid has room for each
     // knob's cog (top-right) and name (under it) without touching the next row.
     static constexpr int editorWidth = 800, margin = 16, rowGap = 10, knobRowHeight = 100;
-    static constexpr int editorHeight = margin + 44 + rowGap + 26 + rowGap + (8 + 3 * knobRowHeight + 8) + rowGap + 28 + 8 + 30 + margin;
+    // (+ the audio return: a hardware instrument, core/HardwareReturn.h)
+    static constexpr int returnHeight = rowGap + 1 + rowGap + 28 + 6 + 24;
+    static constexpr int editorHeight = margin + 44 + rowGap + 26 + rowGap + (8 + 3 * knobRowHeight + 8) + rowGap + 28 + 8 + 30 + returnHeight + margin;
 
     void paint (juce::Graphics& g) override
     {
         g.fillAll (theme::colour::bg2);
         g.setColour (theme::colour::bg3);
         g.fillRoundedRectangle (knobArea.toFloat(), 6.0f);
+        if (returnToggle.isVisible())
+            g.fillRect (returnLine);
     }
 
     void resized() override
@@ -449,6 +458,27 @@ public:
             extra.removeFromLeft (12);
         }
         listeners.setBounds (extra);
+
+        // the audio return (a hardware instrument): the synth's sound back from device inputs, latency-compensated
+        area.removeFromTop (rowGap);
+        returnLine = area.removeFromTop (1);
+        area.removeFromTop (rowGap);
+        auto row = area.removeFromTop (28);
+        returnToggle.setBounds (row.removeFromLeft (150));
+        row.removeFromLeft (6);
+        returnInput.setBounds (row.removeFromLeft (220));
+        row.removeFromLeft (8);
+        measure.setBounds (row.removeFromLeft (100));
+        row.removeFromLeft (10);
+        returnStatus.setBounds (row);
+        area.removeFromTop (6);
+        auto levels = area.removeFromTop (24);
+        levels.removeFromLeft (24);
+        latencyLabel.setBounds (levels.removeFromLeft (64));
+        latency.setBounds (levels.removeFromLeft (150));
+        levels.removeFromLeft (20);
+        gainLabel.setBounds (levels.removeFromLeft (44));
+        returnGain.setBounds (levels.removeFromLeft (150));
     }
 
 private:
@@ -856,6 +886,7 @@ private:
         mapColour.setToggleState (s.mapNoteColour, juce::dontSendNotification);
         for (auto& k : knobs)
             k->repaint();
+        refreshReturn();
 
         if (channel < 0) // inside a Patcher (round 162)
         {
@@ -875,6 +906,172 @@ private:
                            juce::dontSendNotification);
     }
 
+    // --- the audio return (a hardware instrument, core/HardwareReturn.h) --------------------------------------------
+    void setupReturn()
+    {
+        returnToggle.setButtonText (tr ("Audio return"));
+        returnToggle.onClick = [this] { editReturn ([v = returnToggle.getToggleState()] (HardwareReturn& r) { r.on = v; }); };
+        ui::setHint (returnToggle, tr ("A hardware instrument: the synth this channel plays comes back from audio inputs and plays "
+                                       "through the channel, in time with the song (its latency is compensated)"));
+        returnInput.onClick = [this] { showReturnInputs(); };
+        ui::setHint (returnInput, tr ("The audio inputs the synth is connected to"));
+        measure.setButtonText (tr ("Measure"));
+        measure.onClick = [this] { startMeasure(); };
+        ui::setHint (measure, tr ("Plays a test note (middle C) on the synth and times its sound on the input: the latency the "
+                                  "song is compensated by. Measure again after changing the audio buffer size"));
+        latency.setSliderStyle (juce::Slider::IncDecButtons);
+        latency.setRange (0.0, hwreturn::maxLatencyMs, 0.1);
+        latency.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 22);
+        latency.setTextValueSuffix (" ms");
+        latency.onValueChange = [this] { editReturn ([v = (float) latency.getValue()] (HardwareReturn& r) { r.latencyMs = hwreturn::clampLatency (v); }); };
+        ui::setHint (latency, tr ("From a note leaving on the MIDI output to its sound arriving on the input; the rest of the song "
+                                  "waits as long"));
+        returnGain.setSliderStyle (juce::Slider::IncDecButtons);
+        returnGain.setRange (hwreturn::minGainDb, hwreturn::maxGainDb, 0.5);
+        returnGain.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 22);
+        returnGain.setTextValueSuffix (" dB");
+        returnGain.onValueChange = [this] { editReturn ([v = (float) returnGain.getValue()] (HardwareReturn& r) { r.gainDb = hwreturn::clampGain (v); }); };
+        ui::setHint (returnGain, tr ("The return's level, before the channel's volume"));
+        latencyLabel.setText (tr ("Latency"), juce::dontSendNotification);
+        gainLabel.setText (tr ("Gain"), juce::dontSendNotification);
+        for (auto* l : { &latencyLabel, &gainLabel, &returnStatus })
+        {
+            l->setFont (theme::font (theme::type::small));
+            l->setColour (juce::Label::textColourId, theme::colour::textSecondary);
+            l->setJustificationType (juce::Justification::centredLeft);
+        }
+        returnStatus.setMinimumHorizontalScale (0.8f);
+        for (juce::Component* c : { (juce::Component*) &returnToggle, (juce::Component*) &returnInput, (juce::Component*) &measure,
+                                    (juce::Component*) &latency, (juce::Component*) &returnGain, (juce::Component*) &latencyLabel,
+                                    (juce::Component*) &gainLabel, (juce::Component*) &returnStatus })
+        {
+            addAndMakeVisible (*c);
+            c->setVisible (channel >= 0); // (inside a Patcher the node's notes go to its cables: no return there)
+        }
+    }
+
+    HardwareReturn currentReturn() const
+    {
+        const auto* c = cowRead ([&] { return locate (const_cast<Song&> (engine.getSong())); });
+        return c != nullptr ? c->hwReturn : HardwareReturn {};
+    }
+
+    void editReturn (std::function<void (HardwareReturn&)> change)
+    {
+        engine.editSong ([this, change] (Song& song) {
+            auto* c = locate (song);
+            if (c == nullptr || c->instrument != InstrumentKind::midiOut)
+                return;
+            change (c->hwReturn);
+        });
+        if (currentReturn().returns())
+            engine.openHardwareInsertIo(); // (the device opens the input: no trip to Audio settings)
+        refresh();
+    }
+
+    void showReturnInputs()
+    {
+        const auto r = currentReturn();
+        juce::PopupMenu menu;
+        menu.addItem (tr ("None"), true, r.input < 0, [this] { editReturn ([] (HardwareReturn& x) { x.input = -1; }); });
+        const auto names = engine.getInputChannelNames();
+        if (names.empty())
+            menu.addItem (tr ("Open the audio input"), true, false, [this] {
+                if (const auto result = engine.openAudioInput(); result.issue != AudioEngine::InputIssue::none)
+                    returnStatus.setText (tr ("No audio input could be opened (Options > Audio settings)"), juce::dontSendNotification);
+                refresh();
+            });
+        for (const auto& source : inputSources (names))
+            menu.addItem (juce::String::fromUTF8 (source.name.c_str()), true, r.input == source.channel && r.stereo == source.stereo, [this, source] {
+                editReturn ([source] (HardwareReturn& x) {
+                    x.input = source.channel;
+                    x.stereo = source.stereo;
+                    x.on = true;
+                });
+            });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&returnInput));
+    }
+
+    HardwareReturnMeasure* measurer() const
+    {
+        if (channel < 0)
+            return nullptr;
+        measuredInstrument = engine.getChannelInstrument (channel);
+        return dynamic_cast<HardwareReturnMeasure*> (measuredInstrument.get());
+    }
+
+    static juce::String measureText (hwreturn::Measure m)
+    {
+        switch (m)
+        {
+            case hwreturn::Measure::running: return tr ("Measuring...");
+            case hwreturn::Measure::noSignal: return tr ("No sound came back on the input: check the synth's MIDI channel and audio cables");
+            case hwreturn::Measure::noisy: return tr ("The input is not quiet: stop the synth and try again");
+            case hwreturn::Measure::noOutput: return tr ("No MIDI output device on this port, or no audio input open (Settings > MIDI, Audio)");
+            case hwreturn::Measure::idle:
+            case hwreturn::Measure::done: break;
+        }
+        return {};
+    }
+
+    void startMeasure()
+    {
+        auto* m = measurer();
+        if (m == nullptr || ! currentReturn().returns())
+            return;
+        measureSerialSeen = m->measureSerial();
+        m->startMeasure();
+        measureStarted = juce::Time::getMillisecondCounterHiRes();
+        returnStatus.setText (measureText (hwreturn::Measure::running), juce::dontSendNotification);
+        measure.setEnabled (false);
+        startTimer (50);
+    }
+
+    void timerCallback() override
+    {
+        auto* m = measurer();
+        if (m == nullptr || m->measureSerial() == measureSerialSeen)
+        {
+            // (the audio device does not play: nothing renders the channel)
+            if (m == nullptr || juce::Time::getMillisecondCounterHiRes() - measureStarted > 1000.0 * (hwreturn::timeoutSeconds + 2.0))
+            {
+                stopTimer();
+                measure.setEnabled (true);
+                returnStatus.setText (tr ("The audio device does not play: start it (Options > Audio settings) and measure again"),
+                                      juce::dontSendNotification);
+            }
+            return;
+        }
+        stopTimer();
+        measure.setEnabled (true);
+        const auto state = m->measureState();
+        if (state != hwreturn::Measure::done)
+        {
+            returnStatus.setText (measureText (state), juce::dontSendNotification);
+            return;
+        }
+        const auto ms = hwreturn::msOfSamples (m->measuredSamples(), m->measureRate());
+        editReturn ([ms] (HardwareReturn& r) { r.latencyMs = hwreturn::clampLatency (ms); });
+        returnStatus.setText (tr ("Measured: {0} ms", { juce::String (ms, 1) }), juce::dontSendNotification);
+    }
+
+    void refreshReturn()
+    {
+        const auto r = currentReturn();
+        returnToggle.setToggleState (r.on, juce::dontSendNotification);
+        const auto names = engine.getInputChannelNames();
+        returnInput.setButtonText (r.input < 0 ? tr ("Input: none") : tr ("Input: {0}", { juce::String::fromUTF8 (inputSourceName (r.input, r.stereo, names).c_str()) }));
+        latency.setValue (r.latencyMs, juce::dontSendNotification);
+        returnGain.setValue (r.gainDb, juce::dontSendNotification);
+        measure.setEnabled (r.returns() && ! isTimerRunning());
+        for (auto* c : { (juce::Component*) &latency, (juce::Component*) &returnGain, (juce::Component*) &returnInput })
+            c->setAlpha (r.on ? 1.0f : 0.5f);
+        if (! isTimerRunning() && r.on && r.input < 0)
+            returnStatus.setText (tr ("Choose the input the synth is connected to"), juce::dontSendNotification);
+        else if (! isTimerRunning() && returnStatus.getText() == tr ("Choose the input the synth is connected to"))
+            returnStatus.setText ({}, juce::dontSendNotification);
+    }
+
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
 
     AudioEngine& engine;
@@ -890,6 +1087,15 @@ private:
     juce::ToggleButton sendPanVol, mapColour;
     juce::Label channelLabel, patchLabel, bankLabel, portLabel, pageLabel, listeners;
     std::unique_ptr<juce::FileChooser> chooser;
+    // the audio return
+    juce::ToggleButton returnToggle;
+    juce::TextButton returnInput, measure;
+    juce::Slider latency, returnGain;
+    juce::Label latencyLabel, gainLabel, returnStatus;
+    juce::Rectangle<int> returnLine;
+    mutable std::shared_ptr<Instrument> measuredInstrument; // (kept while measuring: the rack may rebuild meanwhile)
+    int measureSerialSeen = 0;
+    double measureStarted = 0.0;
 };
 } // namespace
 

@@ -187,7 +187,7 @@ std::array<std::uint64_t, 4> MidiSyncIo::hardwarePorts() const noexcept
     return portBits;
 }
 
-void MidiSyncIo::channelMessage (int port, int sample, const std::uint8_t* bytes, int size, int source) noexcept
+void MidiSyncIo::channelMessage (int port, int sample, const std::uint8_t* bytes, int size, int source, bool early) noexcept
 {
     if (! anyPorts.load (std::memory_order_relaxed) || port < 0 || bytes == nullptr || size < 1 || size > 3)
         return;
@@ -202,7 +202,9 @@ void MidiSyncIo::channelMessage (int port, int sample, const std::uint8_t* bytes
         // (REA midiout190jl: FL's MIDI thread sends what the played position reached; the master sync offset is the
         // clock's alone, FLEngine 0xbb0b00 / 0x15e05e8). Rollup 0.1.30: the rack's delay compensation too (round
         // 190hq's heardLatencyMs, as the clock): the block's audio is heard that much later behind latent plugins
-        t.dueMs = blockStartMs + heardLatencyMs() + 1000.0 * sample / sampleRate;
+        // A hardware instrument's (`early`, core/HardwareReturn.h): when rendered. Its synth comes back through the inputs
+        // its measured latency later, and the delay compensation holds the rest of the mix back as long.
+        t.dueMs = blockStartMs + (early ? 0.0 : heardLatencyMs()) + 1000.0 * sample / sampleRate;
         t.message.sample = (int) ((blockSample + sample) & 0x7fffffff); // (the stream's sample: Timed's note in the header)
         t.message.size = (std::uint8_t) size;
         std::copy (bytes, bytes + size, t.message.bytes.begin());
@@ -471,7 +473,12 @@ void MidiSyncIo::run()
             while (slot.queue.pop (t))
                 pending[(std::size_t) i].push_back (t);
             while (slot.portQueue.pop (t))
-                pendingPort[(std::size_t) i].push_back (t);
+            {
+                // (in due order: a hardware instrument's messages are due sooner than those of the plain MIDI Out
+                // channels on the same port; equal times keep their order)
+                auto& q = pendingPort[(std::size_t) i];
+                q.insert (std::upper_bound (q.begin(), q.end(), t, [] (const Timed& a, const Timed& b) { return a.dueMs < b.dueMs; }), t);
+            }
             any = any || ! pending[(std::size_t) i].empty() || ! pendingPort[(std::size_t) i].empty();
         }
         if (! any)

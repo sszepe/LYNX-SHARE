@@ -18095,6 +18095,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Custom190ssTests.inc" // round 190ss: toolbar presets, pinned actions, working time, widths by hand, track header elements
 #include "Menus190trTests.inc" // round 190tr: #300 the menu editor, #349 the defaults for clip fades and crossfades
 #include "MidiOutHw190jlTests.inc" // round 190jl: MIDI Out channels to hardware MIDI outputs (Discord #help)
+#include "HardwareInstrumentTests.inc" // the hardware instrument: a MIDI Out channel's audio return (core/HardwareReturn.h)
 #include "Hosting190jgTests.inc" // round 190jg: sample-accurate automation for hosted plugins (BUILD-LIST 18)
 #include "G1menus190jeTests.inc" // round 190je: contrast floors, one state language, grid intensity, FL menus (design190ia G1, FW-S3)
 #include "Capfix190jjTests.inc" // round 190jj: capture190ji changes (transport states per look, the master bar meter)
