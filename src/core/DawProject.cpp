@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -29,6 +30,8 @@
 #include "core/FlWrapper.h"
 #include "core/GeneratorPresets.h"
 #include "core/MissingFiles.h"
+#include "core/Mpe.h"
+#include "core/NoteCurves.h"
 #include "core/NativeEngines.h"
 #include "core/PluginPresets.h"
 #include "core/Sections.h"
@@ -538,6 +541,45 @@ std::string numText (double v)
     const auto r = std::to_chars (buf, buf + sizeof buf, v);
     return std::string (buf, r.ptr);
    #endif
+}
+
+// A note's MPE expression as per-note timelines (the reverse of the importer's readNoteExpressions): the pitch curve
+// (plus the fine pitch) as "transpose" in semitones, the timbre curve (or Mod X) as "timbre" from −1 to 1, the pressure
+// curve (or Mod Y above its centre) as "pressure" 0..1; times in beats from the note's start. One timeline goes in the
+// note itself, several in a Lanes [XSD: the note's content is one timeline].
+void writeNoteExpressions (Node& note, const Note& n)
+{
+    std::vector<Node> lanes;
+    // (values kept to 6 decimals: the curves are floats, and 0.8f written in full reads 0.7999999523162842)
+    auto text = [] (double v) { return numText (std::round (v * 1.0e6) / 1.0e6); };
+    auto add = [&] (const char* expression, const char* unit, const std::vector<NoteCurvePoint>& points, float own, auto&& valueOf) {
+        Node pts ("Points");
+        pts.set ("unit", unit);
+        pts.add ("Target").set ("expression", expression);
+        if (points.empty())
+            pts.add ("RealPoint").set ("time", "0").set ("value", text (valueOf (own))).set ("interpolation", "linear");
+        for (const auto& p : points)
+            pts.add ("RealPoint").set ("time", text ((double) p.tick / ppq)).set ("value", text (valueOf (p.value))).set ("interpolation", "linear");
+        lanes.push_back (std::move (pts));
+    };
+    const auto& c = *n.curves;
+    const auto& pitch = c.lane (NoteCurveLane::pitch);
+    const auto& timbre = c.lane (NoteCurveLane::timbre);
+    const auto& pressure = c.lane (NoteCurveLane::pressure);
+    if (! pitch.empty() || n.finePitch != 0.0f)
+        add ("transpose", "semitones", pitch, 0.0f, [&] (float cents) { return ((double) n.finePitch + (pitch.empty() ? 0.0 : (double) cents)) / 100.0; });
+    if (! timbre.empty() || n.modX != 0.5f)
+        add ("timbre", "linear", timbre, n.modX, [] (float v) { return (double) v * 2.0 - 1.0; });
+    if (! pressure.empty() || n.modY > 0.5f)
+        add ("pressure", "linear", pressure, mpe::pressureOfModY (n.modY), [] (float v) { return (double) v; });
+    if (lanes.size() == 1)
+        note.kids.push_back (std::move (lanes.front()));
+    else if (! lanes.empty())
+    {
+        auto& l = note.add ("Lanes");
+        for (auto& p : lanes)
+            l.kids.push_back (std::move (p));
+    }
 }
 std::string boolText (bool b) { return b ? "true" : "false"; }
 
@@ -1456,6 +1498,118 @@ struct Imp
         }
     }
 
+    // Per-note expressions (MPE): a Note holds one Points timeline, or a Lanes of them [XSD: the note's content is a
+    // choice of one timeline]; a point's time is from the note's start [DAWproject reference, Note.java: "Per-note
+    // expressions can be stored within the note object as timelines"]. They become the note's MPE curves
+    // (core/NoteCurves.h); a lane of one point at the start that fits the note's own field becomes that field (fine
+    // pitch, Mod X, Mod Y), so a note exported without curves comes back the same.
+    //   transpose   semitones                         -> pitch curve (cents)
+    //   pitchBend   normalized 0..1, 0.5 = none        -> pitch curve, over the MPE range of ±48 semitones
+    //               (or semitones when unit="semitones")
+    //   timbre      unit="normalized": 0..1 as LYNX's Mod X law (0.5 = the centre);
+    //               otherwise ("linear", Bitwig's note expression) −1..1, 0 = the centre  [ASSUMED: Bitwig's Timbre
+    //               expression is bipolar in its editor; check against a Bitwig export]
+    //   pressure    0..1 ("linear" or "normalized")
+    // Returns true when the note had anything else (gain, pan, formant, MIDI expressions, unreadable timelines).
+    bool readNoteExpressions (const Element& n, const Scope& s, Note& x)
+    {
+        std::vector<Element> timelines;
+        auto other = false;
+        for (const auto& c : n.children())
+        {
+            if (c.name() == "Points")
+                timelines.push_back (c);
+            else if (c.name() == "Lanes")
+            {
+                for (const auto& l : c.children())
+                    if (l.name() == "Points")
+                        timelines.push_back (l);
+                    else
+                        other = true;
+            }
+            else
+                other = true;
+        }
+        if (timelines.empty())
+            return other;
+        const auto noteTime = num (n, "time", 0.0);
+        NoteCurves curves;
+        for (const auto& pts : timelines)
+        {
+            const auto target = pts.child ("Target");
+            const auto what = target ? target.attr ("expression") : std::string();
+            const auto unit = pts.attr ("unit");
+            auto lane = NoteCurveLane::pitch;
+            std::function<float (double)> valueOf;
+            if (what == "transpose")
+                valueOf = [] (double v) { return (float) (v * 100.0); };
+            else if (what == "pitchBend")
+            {
+                if (unit == "semitones")
+                    valueOf = [] (double v) { return (float) (v * 100.0); };
+                else
+                    valueOf = [] (double v) { return (float) ((std::clamp (v, 0.0, 1.0) - 0.5) * 2.0 * notecurves::maxPitchCents); };
+            }
+            else if (what == "timbre")
+            {
+                lane = NoteCurveLane::timbre;
+                if (unit == "normalized")
+                    valueOf = [] (double v) { return (float) v; };
+                else
+                    valueOf = [] (double v) { return (float) ((std::clamp (v, -1.0, 1.0) + 1.0) * 0.5); };
+            }
+            else if (what == "pressure")
+            {
+                lane = NoteCurveLane::pressure;
+                valueOf = [] (double v) { return (float) v; };
+            }
+            if (! valueOf || (pts.hasAttr ("timeUnit") && (pts.attr ("timeUnit") == "seconds") != s.seconds))
+            {
+                other = true;
+                continue;
+            }
+            std::vector<NoteCurvePoint> points;
+            for (const auto& pt : pts.children())
+            {
+                if (pt.name() == "Target")
+                    continue;
+                if (pt.name() != "RealPoint" || ! pt.hasAttr ("time") || ! pt.hasAttr ("value"))
+                {
+                    other = true;
+                    continue;
+                }
+                const auto at = std::max (0.0, spanBeats (noteTime, num (pt, "time", 0.0), s));
+                points.push_back ({ (float) (at * ppq), notecurves::clampValue (lane, valueOf (num (pt, "value", 0.0))) });
+            }
+            if (points.empty())
+                continue;
+            std::stable_sort (points.begin(), points.end(), [] (const NoteCurvePoint& a, const NoteCurvePoint& b) { return a.tick < b.tick; });
+            // one point at the start: the note's own field when it holds the value
+            if (points.size() == 1 && points.front().tick == 0.0f)
+            {
+                const auto v = points.front().value;
+                if (lane == NoteCurveLane::pitch && std::abs (v) <= 120.0f)
+                {
+                    x.finePitch = v;
+                    continue;
+                }
+                if (lane == NoteCurveLane::timbre)
+                {
+                    x.modX = v;
+                    continue;
+                }
+                if (lane == NoteCurveLane::pressure)
+                {
+                    x.modY = mpe::modYOfPressure (v);
+                    continue;
+                }
+            }
+            curves.lane (lane) = std::move (points);
+        }
+        x.curves = std::move (curves);
+        return other;
+    }
+
     void readNotes (const Element& notes, const Scope& s)
     {
         const auto row = rowOf (s.track);
@@ -1503,13 +1657,13 @@ struct Imp
                 x.velocity = (float) std::clamp (num (n, "vel", 100.0 / 127.0), 0.0, 1.0);
                 x.release = (float) std::clamp (num (n, "rel", 0.5), 0.0, 1.0);
                 midiChannels = midiChannels || (int) num (n, "channel", 0) != 0;
-                expressions = expressions || ! n.children().empty();
+                expressions = readNoteExpressions (n, s, x) || expressions;
                 p.notes.push_back (x);
             }
             if (midiChannels)
                 note (&FlpImportReport::approximated, "MIDI channels of notes (all play on the track's instrument)");
             if (expressions)
-                note (&FlpImportReport::notReproduced, "Per-note expressions");
+                note (&FlpImportReport::notReproduced, "Per-note expressions other than pitch, timbre and pressure");
             p.sortNotes();
             song.patterns.push_back (std::move (p));
             pattern = (int) song.patterns.size() - 1;
@@ -3132,14 +3286,15 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
                     mutedNotes = true;
                     continue;
                 }
-                noteExtras = noteExtras || n.pan != 0.0f || n.finePitch != 0.0f || n.slide || n.porta || n.hasChance() || n.modX != 0.5f || n.modY != 0.5f;
-                notes.add ("Note")
-                    .set ("time", numText ((double) n.start / ppq))
-                    .set ("duration", numText ((double) n.length / ppq))
-                    .set ("channel", "0")
-                    .set ("key", std::to_string (n.key))
-                    .set ("vel", numText (n.velocity))
-                    .set ("rel", numText (n.release));
+                noteExtras = noteExtras || n.pan != 0.0f || n.slide || n.porta || n.hasChance() || n.modY < 0.5f;
+                writeNoteExpressions (notes.add ("Note")
+                                          .set ("time", numText ((double) n.start / ppq))
+                                          .set ("duration", numText ((double) n.length / ppq))
+                                          .set ("channel", "0")
+                                          .set ("key", std::to_string (n.key))
+                                          .set ("vel", numText (n.velocity))
+                                          .set ("rel", numText (n.release)),
+                                      n);
             }
         }
         if (c->offset + c->length > p.effectiveLength (song.meter()) && stretchedClipsLoop())
@@ -3165,7 +3320,7 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             }
     }
     if (noteExtras)
-        x.note ("Note pan, fine pitch, slide, porta, Mod X / Y and chance (not written)");
+        x.note ("Note pan, slide, porta, chance and Mod Y under its centre (not written)");
     // audio clips
     bool clipExtras = false;
     // an audio clip as a Clip in `parent` at `time` ticks; `seconds`: its content (playStart, loops) is in seconds
