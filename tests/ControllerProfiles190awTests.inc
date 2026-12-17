@@ -30,7 +30,7 @@ TEST (controller190aw_builtin_profiles_parse_and_match_their_files)
         CHECK (files.count (f->id) == 1);
         CHECK (files[f->id] == f->text);
     }
-    CHECK (embedded == (int) files.size() && (int) lib.profiles.size() == embedded && embedded == 6);
+    CHECK (embedded == (int) files.size() && (int) lib.profiles.size() == embedded && embedded == 9);
 
     // every profile names its maker and where its map comes from, and no profile is a user profile
     for (const auto& p : lib.profiles)
@@ -60,7 +60,7 @@ TEST (controller190aw_builtin_profiles_parse_and_match_their_files)
     // the Mackie Control relatives carry the whole map, in groups of their own
     const auto mcu = lib.find ("mackie-control");
     CHECK (mcu != nullptr && mcu->group == "mackie" && mcu->layers.size() == 3 && mcu->display.cells == 8 && mcu->display.width == 7);
-    for (const char* relative : { "mackie-control-xt", "arturia-keylab-essential-mk3", "korg-nanokontrol2" })
+    for (const char* relative : { "mackie-control-xt", "arturia-keylab-essential-mk3", "korg-nanokontrol2", "behringer-bcf2000-mcu" })
     {
         const auto p = lib.find (relative);
         CHECK (p != nullptr && p->bindings.size() == mcu->bindings.size() && p->feedback.size() == mcu->feedback.size()

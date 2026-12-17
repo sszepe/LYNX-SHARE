@@ -320,7 +320,7 @@ filter types, eight macros, drawn LFOs, chaos sources and a rack of effects.
   velocity can move any knob around its own value, also on third-party plugins; drag a modulator onto a knob or use
   *Modulate with* in the knob's menu, and a ring on the knob shows the movement.
 - **MIDI controllers:** link any parameter, or use the profiles for common controllers (Mackie Control, Launchkey,
-  APC Key 25, KeyLab Essential, nanoKONTROL2). MPE controllers play each note with its own bend, timbre and pressure.
+  APC Key 25, KeyLab Essential, nanoKONTROL2, Behringer BCR2000 and BCF2000). MPE controllers play each note with its own bend, timbre and pressure.
 
 ### Recording
 

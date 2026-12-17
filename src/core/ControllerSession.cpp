@@ -294,7 +294,7 @@ bool Session::input (const std::uint8_t* bytes, std::size_t size, Surface& surfa
             case ValueMode::relativeTwos: delta = (value & 0x7F) < 64 ? (value & 0x7F) : (value & 0x7F) - 128; break;
             case ValueMode::relativeOffset: delta = (value & 0x7F) - 64; break;
         }
-        const auto pressed = value > 0;
+        const auto pressed = b.latch || value > 0; // (a latching button: each message is a press)
 
         if (set)
         {

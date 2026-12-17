@@ -1,0 +1,53 @@
+# Behringer B-Control Rotary BCR2000 in its normal (CC) mode, factory preset 1. docs/CONTROLLERS.md explains the format.
+#
+# Sources:
+#  - "B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000" user manual (Behringer): 32 presets; the push encoders in 4
+#    groups (chosen by the GROUP buttons on the unit, which send nothing), 2 button rows, 3 rows of encoders and a box
+#    of 4 buttons; every LED (encoder rings, buttons) shows a value the unit receives on the control's own message.
+#  - the factory preset 1's numbers, all control changes on MIDI channel 1, as Mixxx's BCR2000 mapping uses them
+#    ("Behringer-BCR2000-preset-scripts.js", https://github.com/mixxxdj/mixxx, "works out-of-the-box for the factory
+#    settings of controller preset 1"): push encoders CC 1-32 (group 1 = 1-8 ... group 4 = 25-32), their push
+#    buttons CC 33-64, button rows CC 65-72 and 73-80, encoder rows CC 81-88, 89-96 and 97-104, button box
+#    CC 105-108.
+#  - the buttons' factory mode is "Toggle On": a press sends 127, the next press 0. "button=latch" below takes
+#    every message as a press, so mute / solo toggle on every press. If you set the buttons to momentary
+#    ("Toggle Off") in the unit's edit mode, change "button=latch" to "button=momentary".
+#
+# None of this was tried on a unit yet. Check on hardware: the port names below, and that preset 1 still has its
+# factory settings (a unit that was edited may send other numbers: load preset 1 or do a factory reset).
+# The encoder push buttons (CC 33-64) are left free: link them by hand (right-click a control > Link to controller).
+
+[device]
+name = Behringer BCR2000
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer)
+source = Mixxx's BCR2000 mapping, factory preset 1 numbers, https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Behringer-BCR2000-preset-scripts.js
+match = *BCR2000*
+strips = 8
+
+[input]
+# the three encoder rows at the bottom: mixer volume, mixer pan, Channel Rack volume
+cc 81-88 ch 1 = mixer.volume
+cc 89-96 ch 1 = mixer.pan
+cc 97-104 ch 1 = channel.volume
+
+# the push encoders, all four groups: the selected channel's instrument, parameters 1-32
+cc 1-32 ch 1 = plugin.param
+
+# button rows: mute and solo of the 8 mixer tracks
+cc 65-72 ch 1 = mixer.mute button=latch
+cc 73-80 ch 1 = mixer.solo button=latch
+
+# button box (bottom right): mixer bank, and which channel's instrument the push encoders show
+cc 105 ch 1 = mixer.bank.left button=latch
+cc 106 ch 1 = mixer.bank.right button=latch
+cc 107 ch 1 = channel.previous button=latch
+cc 108 ch 1 = channel.next button=latch
+
+[feedback]
+mixer.volume = cc 81-88 ch 1
+mixer.pan = cc 89-96 ch 1
+channel.volume = cc 97-104 ch 1
+plugin.param = cc 1-32 ch 1
+mixer.mute = cc 65-72 ch 1
+mixer.solo = cc 73-80 ch 1

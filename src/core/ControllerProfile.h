@@ -115,6 +115,8 @@ struct Binding
     bool pickup = true;    // absolute controls: soft takeover
     float step = 0.01f;    // relative controls: the change per tick
     int key = 60;          // padNote: the first element's key
+    bool latch = false;    // "button=latch": the device's button sends on and off on alternate presses (Behringer
+                           // B-Control's "Toggle On"), so every message is one press
     int line = 0;
 };
 
