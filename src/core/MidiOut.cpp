@@ -7,8 +7,10 @@
 #include <limits>
 #include <utility>
 
+#include "core/HardwareReturn.h"
 #include "core/HostNotePitch.h"
 #include "core/Instruments.h"
+#include "core/LiveInput.h"
 
 namespace lynx::midiout
 {
@@ -578,7 +580,7 @@ struct Snapshot
     State state;
 };
 
-class MidiOutDevice final : public Instrument
+class MidiOutDevice final : public Instrument, public HardwareReturnMeasure
 {
 public:
     MidiOutDevice()
@@ -591,7 +593,7 @@ public:
         songValue.fill (unset);
     }
 
-    void prepare (double) noexcept override {}
+    void prepare (double sampleRate) noexcept override { rate.store (sampleRate > 0.0 ? sampleRate : 48000.0, std::memory_order_relaxed); }
     // Round 190jl: its notes go to the hardware MIDI outputs on its port (FL's Options › MIDI › Output "Port") with its
     // MIDI channel (or the note's colour with "Map note color to MIDI channel"); the plugins on its port get them from
     // the rack's MIDI routes, not from here.
@@ -626,8 +628,34 @@ public:
     }
     // (the samples rendered since the chunk began: where the next note falls in it)
     void beginChunk (int) noexcept override { hwPos = 0; }
-    void render (float*, float*, int n, float, float) noexcept override { hwPos += n; }
-    bool idle() const noexcept override { return true; }
+    void render (float* left, float* right, int n, float gainLeft, float gainRight) noexcept override
+    {
+        if (retOn.load (std::memory_order_relaxed))
+            renderReturn (left, right, n, gainLeft, gainRight);
+        hwPos += n;
+    }
+    // (with an audio return it sounds while the synth does: never skipped)
+    bool idle() const noexcept override { return ! retOn.load (std::memory_order_relaxed); }
+
+    // ---- the audio return: a hardware instrument (core/HardwareReturn.h) --------------------------------------------
+    void setHardwareIo (const LiveInput* in, HardwareOutput*, int offset) noexcept override
+    {
+        liveIn = in;
+        ioOffset = offset;
+    }
+    int latencySamples() const noexcept override
+    {
+        if (! retOn.load (std::memory_order_relaxed))
+            return 0;
+        return (int) std::lround ((double) retLatencyMs.load (std::memory_order_relaxed) * 0.001 * rate.load (std::memory_order_relaxed));
+    }
+    bool hardwareMidiEarly() const noexcept override { return retOn.load (std::memory_order_relaxed); }
+
+    void startMeasure() noexcept override { measureAsked.store (true, std::memory_order_release); }
+    hwreturn::Measure measureState() const noexcept override { return measureNow.load (std::memory_order_acquire); }
+    int measuredSamples() const noexcept override { return measureResult.load (std::memory_order_relaxed); }
+    int measureSerial() const noexcept override { return measureCount.load (std::memory_order_acquire); }
+    double measureRate() const noexcept override { return rate.load (std::memory_order_relaxed); }
     void setFlWrapperVelocity (bool on) noexcept override { flVelocity = on; }
     void setNextNoteColour (int colour) noexcept override { nextColour = colour & 15; }
     void setNoteSource (int source) noexcept override { noteSource = (std::uint8_t) std::clamp (source, 0, 255); }
@@ -664,6 +692,14 @@ public:
     // (the build thread; the audio thread may run meanwhile: it only reads what is published atomically)
     void configure (const ChannelDef& channel, double) noexcept override
     {
+        // the audio return (before the FL state: a channel whose state does not read still returns)
+        const auto& r = channel.hwReturn;
+        retInput.store (r.input, std::memory_order_relaxed);
+        retStereo.store (r.stereo, std::memory_order_relaxed);
+        retGain.store (hwreturn::gainOf (r), std::memory_order_relaxed);
+        retLatencyMs.store (hwreturn::clampLatency (r.latencyMs), std::memory_order_relaxed);
+        retOn.store (r.returns(), std::memory_order_relaxed);
+
         State s;
         try
         {
@@ -755,7 +791,7 @@ public:
     void transportStarted() noexcept override { resetPending.store (1, std::memory_order_release); dirty.store (true, std::memory_order_release); }
     void transportStopped() noexcept override
     {
-        allNotesOff(); // (the hardware outputs' notes; round 190jl)
+        allNotesOff(); // (the hardware outputs' notes; round 190jl; a running measurement's test note too)
         cutPending.store (true, std::memory_order_release);
         dirty.store (true, std::memory_order_release);
     }
@@ -869,6 +905,88 @@ private:
         m.size = data2 < 0 ? 2 : 3;
     }
 
+    // the synth's sound from the device inputs into the channel; and the latency measurement (audio thread)
+    void renderReturn (float* left, float* right, int n, float gainLeft, float gainRight) noexcept
+    {
+        const auto input = retInput.load (std::memory_order_relaxed);
+        const float* inL = nullptr;
+        const float* inR = nullptr;
+        if (liveIn != nullptr && input >= 0)
+        {
+            inL = liveIn->channel (input, ioOffset + hwPos);
+            inR = retStereo.load (std::memory_order_relaxed) ? liveIn->channel (input + 1, ioOffset + hwPos) : inL;
+            if (inR == nullptr)
+                inR = inL; // (the pair's second channel is not open: the first on both sides)
+        }
+        if (measureAsked.exchange (false, std::memory_order_acq_rel))
+            beginMeasure (inL, n);
+        else if (measuring)
+            measureBlock (inL, n);
+        if (inL == nullptr)
+            return;
+        const auto g = retGain.load (std::memory_order_relaxed);
+        const auto gl = g * gainLeft, gr = g * gainRight;
+        for (int i = 0; i < n; ++i)
+        {
+            left[i] += inL[i] * gl;
+            right[i] += inR[i] * gr;
+        }
+    }
+
+    void beginMeasure (const float* in, int n) noexcept
+    {
+        if (measuring)
+            endTestNote();
+        measuring = false;
+        if (in == nullptr || ! hardware)
+            return finishMeasure (hwreturn::Measure::noOutput, 0);
+        for (int i = 0; i < n; ++i)
+            if (std::abs (in[i]) > hwreturn::quietThreshold)
+                return finishMeasure (hwreturn::Measure::noisy, 0);
+        measureNow.store (hwreturn::Measure::running, std::memory_order_release);
+        adopt(); // (the channel's MIDI channel: the settings the build thread published last)
+        measuring = true;
+        measureElapsed = 0;
+        testChannel = channelNow() & 15;
+        testHeld = true;
+        hwPush (0x90 | testChannel, hwreturn::testKey, hwreturn::testVelocity, 0); // (at this render's first sample)
+        measureElapsed += n; // (this block was heard before the note: its sound starts in a later one)
+    }
+
+    void measureBlock (const float* in, int n) noexcept
+    {
+        const auto sr = rate.load (std::memory_order_relaxed);
+        if (in != nullptr)
+            if (const auto onset = hwreturn::onsetSample (in, n); onset >= 0)
+            {
+                endTestNote();
+                measuring = false;
+                return finishMeasure (hwreturn::Measure::done, measureElapsed + onset);
+            }
+        measureElapsed += n;
+        if (testHeld && measureElapsed >= (int) (hwreturn::noteSeconds * sr))
+            endTestNote();
+        if (measureElapsed >= (int) (hwreturn::timeoutSeconds * sr))
+        {
+            endTestNote();
+            measuring = false;
+            finishMeasure (hwreturn::Measure::noSignal, 0);
+        }
+    }
+
+    void endTestNote() noexcept
+    {
+        if (std::exchange (testHeld, false))
+            hwPush (0x80 | testChannel, hwreturn::testKey, 0, 0);
+    }
+
+    void finishMeasure (hwreturn::Measure result, int samples) noexcept
+    {
+        measureResult.store (samples, std::memory_order_relaxed);
+        measureNow.store (result, std::memory_order_release);
+        measureCount.fetch_add (1, std::memory_order_acq_rel);
+    }
+
     void releaseKey (int key, std::uint8_t source) noexcept
     {
         const auto mask = std::exchange (hwHeld[(std::size_t) key], std::uint16_t { 0 });
@@ -947,6 +1065,18 @@ private:
     std::uint8_t noteSource = 0;
     std::array<std::uint16_t, 128> hwHeld {}; // [key] the MIDI channels it sounds on at the device
     bool hardware = false, flVelocity = false;
+    // the audio return (configure() → audio thread) and its latency measurement
+    std::atomic<bool> retOn { false }, retStereo { true };
+    std::atomic<int> retInput { -1 };
+    std::atomic<float> retGain { 1.0f }, retLatencyMs { 0.0f };
+    std::atomic<double> rate { 48000.0 };
+    const LiveInput* liveIn = nullptr;
+    int ioOffset = 0;
+    std::atomic<bool> measureAsked { false };
+    std::atomic<hwreturn::Measure> measureNow { hwreturn::Measure::idle };
+    std::atomic<int> measureResult { 0 }, measureCount { 0 };
+    bool measuring = false, testHeld = false;
+    int measureElapsed = 0, testChannel = 0;
 
 public:
     ~MidiOutDevice() override

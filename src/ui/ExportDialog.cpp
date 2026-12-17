@@ -658,7 +658,9 @@ public:
                                        "in the file (the export takes as long as the song). At the device's sample rate, played once, "
                                        "with the playback quality: what you hear"));
         // (not for a list of tracks: the real-time pass records the full mix only)
-        realtimeToggle.setVisible (onlyTracks.empty() && hwinsert::countActive (engine.getSong()) > 0);
+        // (and a hardware instrument's synth: the MIDI Out channel's audio return)
+        realtimeToggle.setVisible (onlyTracks.empty()
+                                   && hwinsert::countActive (engine.getSong()) + hwinsert::countInstruments (engine.getSong()) > 0);
         polyToggle.setTooltip (tr ("The channels' Max polyphony is lifted for the export, so no note is cut by the voice limit"));
         showToggle.setTooltip (tr ("Opens the file manager on the exported file when the export is done"));
         hqToggle.setTooltip (tr ("Plugins with a separate render quality use it, and HQ switches are turned on for the export. "
@@ -1693,6 +1695,8 @@ private:
                           { juce::String (formatDuration (seconds)) });
         else if (hwinsert::countActive (song) > 0) // round 164d: outboard gear can't run faster than real time
             warning = tr ("Hardware inserts pass their dry signal in an export (tick \"Render through the hardware in real time\" to keep their return)");
+        else if (hwinsert::countInstruments (song) > 0) // a hardware synth can't play faster than real time either
+            warning = tr ("Hardware instruments are silent in an export (tick \"Render through the hardware in real time\" to record their synths)");
         warningLabel.setText (warning, juce::dontSendNotification);
         resized();
         repaint();

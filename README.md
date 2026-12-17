@@ -326,7 +326,9 @@ filter types, eight macros, drawn LFOs, chaos sources and a rack of effects.
 
 Notes from the computer keyboard or a MIDI keyboard (MPE too), and audio with punch in / out, loop takes and comping.
 MIDI Out channels play hardware synths, and a hardware insert brings outboard gear into the mixer with delay
-compensation.
+compensation. A **Hardware Instrument** (a MIDI Out channel with its *Audio return* on) plays a hardware synth like a
+built-in one: its sound comes back from audio inputs into the channel, and *Measure* times the synth's latency so it
+plays in time with the rest of the song.
 
 ### Working in LYNX SHARE
 
@@ -466,7 +468,7 @@ approximated or left out. The original file is never changed: saving writes a `.
 |---|:---:|:---:|---|
 | **FL Studio** `.flp`, zipped `.zip` | ✅ | ✅ | Channels, samples, patterns, every arrangement, automation, the mixer and native plugins with their settings. Export as `.flp` or as a zipped loop package with every sample. |
 | **Ableton Live** `.als` (Live 11 and 12) | ✅ | ✅ | Tracks, clips, warp markers, groups, returns, automation, racks and many of Live's devices. Session clips land in the clip grid. |
-| **DAWproject** `.dawproject` (Bitwig, Studio One, Cubase and other apps) | ✅ | ✅ | Tracks, folders, clips, notes, audio with its warp markers, automation, tempo and markers, the mixer with sends, and VST3 / VST2 / CLAP plugins with their state. The clip grid, other arrangements and some per-note details stay behind (listed in the report). |
+| **DAWproject** `.dawproject` (Bitwig, Studio One, Cubase and other apps) | ✅ | ✅ | Tracks, folders, clips, notes, audio with its warp markers, automation, tempo and markers, the mixer with sends, VST3 / VST2 / CLAP plugins with their state, and the clip grid as scenes (both ways). Launch modes, follow actions, other arrangements and some per-note details stay behind (listed in the report). |
 | **FL Studio Mobile** `.flm` | ✅ partial | ✅ a copy, with losses listed | Arrangement, samples, drum kits, several instruments and effects, automation and chord sets. Export is *File › Save a copy as FL Studio Mobile project (.flm)...*; see below. |
 | **GarageBand** `.band` (GarageBand 10, GarageBand for iOS) | ✅ partial | — | Tracks, MIDI and audio regions, tempo, key, levels, pan and mute, as Simple-layout tracks. |
 | **BandLab** `.blx` (BandLab project downloaded by Cakewalk / Sonar) | ✅ partial | — | Tracks, MIDI and audio regions with their loops, tempo, key, levels, pan, mute, volume and pan automation and the common effects, as Simple-layout tracks. |

@@ -18097,6 +18097,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Custom190ssTests.inc" // round 190ss: toolbar presets, pinned actions, working time, widths by hand, track header elements
 #include "Menus190trTests.inc" // round 190tr: #300 the menu editor, #349 the defaults for clip fades and crossfades
 #include "MidiOutHw190jlTests.inc" // round 190jl: MIDI Out channels to hardware MIDI outputs (Discord #help)
+#include "HardwareInstrumentTests.inc" // the hardware instrument: a MIDI Out channel's audio return (core/HardwareReturn.h)
 #include "Hosting190jgTests.inc" // round 190jg: sample-accurate automation for hosted plugins (BUILD-LIST 18)
 #include "G1menus190jeTests.inc" // round 190je: contrast floors, one state language, grid intensity, FL menus (design190ia G1, FW-S3)
 #include "Capfix190jjTests.inc" // round 190jj: capture190ji changes (transport states per look, the master bar meter)
@@ -18106,6 +18107,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Livefix190jdCTests.inc" // round 190jd: Mixer peak hold and Extra large list, Limiter / Maximus history
 #include "Folders190jfTests.inc" // round 190jf: B17 Playlist folders (nested groups, FL group mute / solo, Alt+drag)
 #include "DawProject190jfTests.inc" // round 190jf B22: DAWproject import / export (core/DawProject.h, core/ZipLite.h)
+#include "DawProjectScenesTests.inc" // DAWproject export of the clip grid as Scenes (core/DawProject.cpp)
 #include "Iox190rmTests.inc" // round 190rm: the 0.1.32 import / export sweep (DAWproject audio formats)
 #include "Polish190jpTests.inc" // round 190jp: Theme Adjustments and colour dots, bold interface text, Simple follow-ups
 #include "LiveLook190jnTests.inc" // round 190jn: the Clip-launch layout in Live's look (the Info View key)
