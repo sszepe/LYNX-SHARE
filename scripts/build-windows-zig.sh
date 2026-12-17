@@ -18,6 +18,21 @@ VERSION="$(sed -n 's/^project(LYNX VERSION \([0-9]*\.[0-9]*\.[0-9]*\(\.[0-9]*\)\
 # the release stage (round 190vr): set(LYNX_RELEASE_STAGE "beta") in CMakeLists.txt, the suffix of the release tag
 STAGE="$(sed -n 's/^set(LYNX_RELEASE_STAGE "\([A-Za-z0-9.]*\)").*/\1/p' CMakeLists.txt)"
 
+mkdir -p "$OUT"
+# The shim names deliberately differ only by case from SDK headers.
+# Refuse an incompatible output filesystem before starting a long build.
+probe="$(mktemp -d "$OUT/.lynx-case-probe.XXXXXX")"
+touch "$probe/Windows.h"
+if [[ -e "$probe/windows.h" ]]; then
+    rm -f "$probe/Windows.h"
+    rmdir "$probe"
+    echo "error: Zig output must be on a case-sensitive filesystem: $OUT" >&2
+    echo 'Set OUT to a directory in your native WSL home (not /mnt/c).' >&2
+    exit 1
+fi
+rm -f "$probe/Windows.h"
+rmdir "$probe"
+
 mkdir -p "$OUT/juce" "$OUT/app" "$OUT/shim"
 
 # MinGW headers are lowercase; JUCE includes some with capitals (on Windows it does not matter).
