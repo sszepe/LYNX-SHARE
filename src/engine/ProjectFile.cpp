@@ -3084,6 +3084,8 @@ juce::String toJson (const Song& song, bool stampVersion)
     root->setProperty ("warpLaw190ik", true); // round 190ik: channels without laws of their own use PitchAware Beats and the new engines
     root->setProperty ("clipNotes190lq", true); // round 190lq: audio clip channels without "clipNoteLegacy" play notes on FL's law
     root->setProperty ("bpm", song.bpm);
+    if (! song.performanceDashboard.pins().empty())
+        root->setProperty ("performanceDashboard", str (song.performanceDashboard.toText()));
     root->setProperty ("beatsPerBar", song.beatsPerBar);
     if (song.beatUnit != 4) // (round 190fg: the meter's denominator; older files read n/4)
         root->setProperty ("beatUnit", meterUnit (song.beatUnit));
@@ -4257,6 +4259,8 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
 
     Song song;
     song.bpm = juce::jlimit (10.0, 999.0, (double) root.getProperty ("bpm", 130.0));
+    if (root.hasProperty ("performanceDashboard"))
+        song.performanceDashboard.fromText (root["performanceDashboard"].toString().toStdString());
     song.beatsPerBar = juce::jlimit (1, 32, (int) root.getProperty ("beatsPerBar", 4));
     song.beatUnit = meterUnit ((int) root.getProperty ("beatUnit", 4));
     song.flAutomationPpq = juce::jlimit (0, 960, (int) root.getProperty ("flAutomationPpq", 0)); // (round 190tk)
