@@ -136,6 +136,7 @@ public:
     bool isScaleSnapOn() const noexcept { return scaleSnap; }
     void setScaleSnap (bool on);
     bool hasScale() const { return scaleIndex() > 0; } // a scale is chosen in the toolbar
+    bool canSnapToScale() const { return snapAvailable(); } // a scale is chosen, or a key marker is in force
     int scaleTonic() const { return hasScale() ? scaleRoot() : -1; } // its root (pitch class), or -1
     // "Fold to the scale" (round 166d, issue #14; LYNX's own — FL only highlights the scale): only the in-scale keys
     // are shown, and the notes on the other keys are hidden and left alone by the edits.
@@ -200,6 +201,9 @@ public:
     // Issue #183: "Preview notes while playing" (the Piano roll's menu; LYNX's, off: FL keeps the notes you place silent
     // while the song or pattern plays). Saved with the UI settings (prPreviewPlaying).
     static inline bool previewWhilePlaying = false;
+    // LYNX extra (Bitwig's key changes along the arrangement, off by default as FL's Piano roll): the rows and Snap to
+    // scale also follow the Playlist's key markers under the pattern's clip (core/KeyRegions.h editorKeyMarkers)
+    static inline bool followPlaylistKeys = false;
     // the keys of the selection, on every change (the toolbar's chord panel)
     static inline std::function<void (const std::vector<int>&)> onSelectedKeys;
     // View › Background waveform (Alt+N): an audio file dropped on the Piano roll is drawn behind the notes from the
@@ -778,8 +782,15 @@ private:
     int autoKeyPattern = -1, autoKeyChannel = -1;
     std::vector<int> autoKeySelection;
     juce::PopupMenu scaleHighlightMenu(); // View › Scale highlighting
-    int snapKey (int key) const; // the key itself, or the nearest in-scale key while scale snap is on
+    // the key itself, or the nearest in-scale key of the key at `tick` (a key marker's, else the chosen scale) while
+    // scale snap is on
+    int snapKey (int key, std::int64_t tick) const;
     scalesnap::Scale snapScale() const; // the chosen scale and the Snap to scale switch (core/ScaleSnap.h)
+    // the key markers in force in this editor (the pattern's, and the Playlist's with followPlaylistKeys) and the snap
+    // scale along them; snapAvailable: a scale is chosen or a key marker applies (Snap to scale can be switched on)
+    std::vector<Marker> keyMarkersShown() const;
+    scalesnap::ScaleAt snapScaleAlong() const;
+    bool snapAvailable() const;
     void publishScale();
     bool scaleSnap = false;
     double panStartTicks = 0.0;

@@ -4429,6 +4429,8 @@ void MainComponent::loadUiSettings()
             mixerops::newTrackSlots() = juce::jlimit (1, maxEffectSlots, line.fromFirstOccurrenceOf ("=", false, false).trim().getIntValue());
         else if (key == "prPreviewPlaying") // issue #183: the Piano roll's "Preview notes while playing" (off)
             PianoRollComponent::previewWhilePlaying = on;
+        else if (key == "prFollowPlaylistKeys") // LYNX extra: the Piano roll's "Follow the Playlist's key markers" (off)
+            PianoRollComponent::followPlaylistKeys = on;
         else if (key == "limitEditors") // FL's LimitEditors (round 189o; on unless saved off)
             editorlimit::enabled() = on;
         else if (key == "sampleAccurateAutomation") // round 190jg (core/Instruments.h; on unless saved off)
@@ -4939,6 +4941,7 @@ void MainComponent::saveUiSettings()
                                       + "\naltMeterScale=" + juce::String (meterscale::alternate() ? 1 : 0)
                                       + "\nnewTrackSlots=" + juce::String (mixerops::newTrackSlots())
                                       + "\nprPreviewPlaying=" + juce::String (PianoRollComponent::previewWhilePlaying ? 1 : 0)
+                                      + "\nprFollowPlaylistKeys=" + juce::String (PianoRollComponent::followPlaylistKeys ? 1 : 0)
                                       + "\nlimitEditors=" + juce::String (editorlimit::enabled() ? 1 : 0)
                                       + "\nsampleAccurateAutomation=" + juce::String (sampleAccurateAutomation() ? 1 : 0)
                                       + "\ndetachNewPlugins=" + juce::String (engine.detachesNewPlugins() ? 1 : 0)
@@ -6731,7 +6734,7 @@ void MainComponent::addPanelMenuItems (Panel panel, juce::PopupMenu& menu)
             action (menu, "pianoRoll.quantizeHalf", tr ("Quantize starts 50% (halfway to the grid)"));
             action (menu, "pianoRoll.follow", tr ("Follow the playhead (auto scrolling)"), true, EditorGlobals::get().isFollowing (true));
             menu.addSubMenu (tr ("Zoom"), zoomMenu ("pianoRoll."));
-            menu.addItem (tr ("Snap notes to the scale") + shortcutText ("pianoRoll.scaleSnap"), pianoRoll.hasScale(), pianoRoll.isScaleSnapOn(),
+            menu.addItem (tr ("Snap notes to the scale") + shortcutText ("pianoRoll.scaleSnap"), pianoRoll.canSnapToScale(), pianoRoll.isScaleSnapOn(),
                           [this] { pianoRoll.setScaleSnap (! pianoRoll.isScaleSnapOn()); });
             break;
         }
