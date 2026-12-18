@@ -62,8 +62,17 @@ enum class Action : std::uint8_t
     pluginPageLeft, pluginPageRight,
     padNote,                         // plays `key` (+ the range index) on the selected channels
     padStep,                         // toggles a step of the selected channel
-    layer                            // arg = layer index
+    layer,                           // arg = layer index
+    // the clip grid through the session ring (the box of `grid` slots the pads show; core/SessionRing.h)
+    clipLaunch,                      // strip = the ring's column, row = its row: launches the slot (release: gate / repeat modes)
+    sceneLaunch,                     // strip = the ring's row: launches that scene
+    trackStop,                       // strip = the ring's column: stops its track
+    stopAllClips,
+    ringMove                         // arg = RingMove
 };
+
+// Where a ring button moves the session ring.
+enum class RingMove : std::uint8_t { up, down, left, right, pageUp, pageDown, pageLeft, pageRight };
 
 // Which value a feedback line sends.
 enum class Feedback : std::uint8_t
@@ -73,7 +82,13 @@ enum class Feedback : std::uint8_t
     channelVolume, channelPan, channelMute, channelSelect,
     pluginParam,
     padStep,
-    layer    // arg = layer index
+    layer,   // arg = layer index
+    // the clip grid (round 190xl: grid controllers such as the Launchpad)
+    clipState,    // strip = the ring's column, row = its row: the slot's colour and state
+    sceneState,   // strip = the ring's row: the scene's colour, and whether its clips play
+    trackStop,    // strip = the ring's column: lit while its track plays a clip
+    stopAllClips, // lit while any clip plays
+    ringMove      // arg = RingMove: lit while the ring can move that way
 };
 
 // How a continuous value is sent.
@@ -117,6 +132,7 @@ struct Binding
     int key = 60;          // padNote: the first element's key
     bool latch = false;    // "button=latch": the device's button sends on and off on alternate presses (Behringer
                            // B-Control's "Toggle On"), so every message is one press
+    int row = 0;           // clipLaunch: the ring's row (0 = top)
     int line = 0;
 };
 
@@ -129,7 +145,21 @@ struct FeedbackLine
     MessageRange message;
     int on = 127, off = 0;
     Encoding encoding = Encoding::plain;
+    int row = 0;           // clipState: the ring's row (0 = top)
+    // clipState / sceneState: the value sent per state (a colour index of the device's palette; −1 = `on` / `off`)
+    // and `rgb`: the profile's [device] rgb message with the clip's colour instead
+    int empty = -1, stopped = -1, playing = -1, queued = -1, recording = -1;
+    bool rgb = false;
     int line = 0;
+};
+
+// Round 190xl: a full-colour pad. `write` is the message with the place holders below; {num} is the note / controller
+// number of the feedback line's element, {r} {g} {b} the colour scaled to 0…`scale`.
+struct RgbMessage
+{
+    enum Token : int { num = -1, r = -2, g = -3, b = -4 };
+    std::vector<int> write; // bytes 0…255 or a Token
+    int scale = 127;
 };
 
 // What a display row shows.
@@ -176,6 +206,8 @@ struct Profile
     std::vector<Binding> bindings;
     std::vector<FeedbackLine> feedback;
     Display display;
+    RgbMessage rgb;       // round 190xl: how a pad takes a colour (empty: palette values only)
+    int gridColumns = 8, gridRows = 8; // the session ring's size ([device] grid = 8x8)
     bool user = false;    // from the user's folder (the list labels it)
 };
 

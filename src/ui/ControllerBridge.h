@@ -60,6 +60,18 @@ public:
     bool step (int index) const override;
     void setStep (int index, bool on) override;
 
+    // round 190xl: the clip grid (grid controllers such as the Launchpad)
+    int gridColumns() const override;
+    int gridScenes() const override;
+    controller::Slot gridSlot (int column, int scene) const override;
+    std::uint32_t sceneColour (int scene) const override;
+    bool columnPlaying (int column) const override;
+    void launchSlot (int column, int scene, bool press) override;
+    void launchScene (int scene) override;
+    void stopColumn (int column) override;
+    void stopAllClips() override;
+    double beats() const override;
+
     bool linkedByHand (int cc, int channel) const override;
     void beginBatch() override;
     void endBatch() override;
@@ -70,11 +82,18 @@ private:
     float value (const AutomationTarget& t) const;
     void set (const AutomationTarget& t, float v);
     void flush();
+    // the Playlist track of a grid column (the columns the Clip-launch layout shows: no take lanes, no hidden tracks
+    // unless Show hidden tracks), −1 = none
+    int trackOfColumn (int column) const;
+    const std::vector<int>& columnTracks() const;
 
     AudioEngine& engine;
     Window window;
     std::vector<std::pair<AutomationTarget, float>> pending; // values set since beginBatch
     int batch = 0;
     controls::TapTempo taps;
+    mutable std::vector<int> columns;         // (columnTracks' cache)
+    mutable std::uint64_t columnsStamp = ~0ull;
+    mutable bool columnsHidden = false;
 };
 } // namespace lynx

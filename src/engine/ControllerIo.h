@@ -40,6 +40,8 @@ public:
     // The profile a device runs (null: a generic controller), and the output port its feedback goes to ("" = none).
     std::shared_ptr<const controller::Profile> profileOf (const std::string& input) const;
     std::string outputOf (const std::string& input) const;
+    // Round 190xl: the session rings of the grid controllers (the clip grid draws them).
+    std::vector<sessionring::Ring> rings() const { return hub.rings(); }
     // Each timer tick: the queued messages into the sessions, then what changed back to the devices. `learning`:
     // a MIDI learn was waiting this tick, so controller moves made the link and are not also run by the profile.
     void pump (bool learning);

@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/ClipLauncher.h"
 #include "core/ClipOps.h"
+#include "core/Comping.h"
+#include "core/TrackStates.h"
 #include "core/ModelParams.h"
 #include "core/ProjectContents.h"
 #include "engine/ClapFormat.h"
+#include "ui/PlaylistComponent.h"
 
 namespace lynx
 {
@@ -332,6 +336,155 @@ void ControllerBridge::setStep (int index, bool on)
         if (song.currentPattern >= 0 && song.currentPattern < (int) song.patterns.size())
             song.activePattern().toggleStep (channel, index);
     });
+}
+
+// --- the clip grid (round 190xl) -------------------------------------------------------------------------------------
+const std::vector<int>& ControllerBridge::columnTracks() const
+{
+    const auto& song = engine.getSong();
+    if (columnsStamp == engine.getSongStamp() && columnsHidden == PlaylistComponent::showHiddenTracks)
+        return columns;
+    columnsStamp = engine.getSongStamp();
+    columnsHidden = PlaylistComponent::showHiddenTracks;
+    columns.clear();
+    if (! song.clipGrid)
+        return columns;
+    // as the Clip-launch layout's columns (ClipGridComponent::columnMap): the Playlist's tracks and any track that holds
+    // grid clips, without take lanes (unless they hold clips) and hidden tracks
+    auto bound = (int) song.playlistTracks.size();
+    std::vector<char> holds ((std::size_t) launcher::maxTracks, 0);
+    for (const auto& c : song.clipGrid->clips)
+        if (c.track >= 0 && c.track < launcher::maxTracks)
+        {
+            bound = std::max (bound, c.track + 1);
+            holds[(std::size_t) c.track] = 1;
+        }
+    for (int t = 0; t < std::min (bound, launcher::maxTracks); ++t)
+        if (! ((! holds[(std::size_t) t] && comp::isTakeLane (song, t)) || (! PlaylistComponent::showHiddenTracks && trackstates::isHidden (song, t))))
+            columns.push_back (t);
+    return columns;
+}
+
+int ControllerBridge::trackOfColumn (int column) const
+{
+    const auto& c = columnTracks();
+    return column >= 0 && column < (int) c.size() ? c[(std::size_t) column] : -1;
+}
+
+int ControllerBridge::gridColumns() const { return (int) columnTracks().size(); }
+
+int ControllerBridge::gridScenes() const
+{
+    const auto& song = engine.getSong();
+    return song.clipGrid ? (int) song.clipGrid->scenes.size() : 0;
+}
+
+controller::Slot ControllerBridge::gridSlot (int column, int scene) const
+{
+    using controller::SlotState;
+    const auto& song = engine.getSong();
+    const auto t = trackOfColumn (column);
+    if (! song.clipGrid || t < 0 || scene < 0 || scene >= (int) song.clipGrid->scenes.size())
+        return {};
+    const auto& grid = *song.clipGrid;
+    const auto* state = engine.launcherState();
+    const auto* view = state != nullptr ? &state->tracks[(std::size_t) t] : nullptr;
+    auto is = [] (const std::atomic<int>& a, int scene) { return a.load (std::memory_order_relaxed) == scene; };
+    controller::Slot out;
+    if (view != nullptr && is (view->recording, scene))
+        out.state = SlotState::recording;
+    else if (view != nullptr && is (view->recordPending, scene))
+        out.state = SlotState::recordQueued;
+    const auto* clip = launcher::clipAt (grid, t, scene);
+    if (clip == nullptr || clip->length <= 0) // (an empty slot, or one without its stop button)
+        return out;
+    // the colour the Clip-launch layout fills the clip with: its own, else its track's, else its pattern's / audio's
+    const auto& slot = grid.slots[(std::size_t) clip->gridSlot];
+    if (slot.colour != 0)
+        out.colour = slot.colour;
+    else if (t < (int) song.playlistTracks.size() && song.playlistTracks[(std::size_t) t].colour != 0)
+        out.colour = song.playlistTracks[(std::size_t) t].colour;
+    else
+        out.colour = (clip->kind == ClipKind::audio ? juce::Colour (0xff5fa8d3) : PlaylistComponent::patternColour (song, clip->pattern)).getARGB();
+    if (out.state != SlotState::empty)
+        return out;
+    const auto playing = view != nullptr && is (view->playing, scene);
+    if (playing)
+        out.state = view->stopping.load (std::memory_order_relaxed) ? SlotState::stopping : SlotState::playing;
+    else if (view != nullptr && is (view->pending, scene))
+        out.state = SlotState::queued;
+    else
+        out.state = SlotState::stopped;
+    return out;
+}
+
+std::uint32_t ControllerBridge::sceneColour (int scene) const
+{
+    const auto& song = engine.getSong();
+    return song.clipGrid && scene >= 0 && scene < (int) song.clipGrid->scenes.size() ? song.clipGrid->scenes[(std::size_t) scene].colour : 0u;
+}
+
+bool ControllerBridge::columnPlaying (int column) const
+{
+    const auto t = trackOfColumn (column);
+    const auto* state = engine.launcherState();
+    if (t < 0 || state == nullptr)
+        return false;
+    const auto& view = state->tracks[(std::size_t) t];
+    return view.playing.load (std::memory_order_relaxed) >= 0 || view.pending.load (std::memory_order_relaxed) >= 0
+           || view.recording.load (std::memory_order_relaxed) >= 0 || view.recordPending.load (std::memory_order_relaxed) >= 0;
+}
+
+void ControllerBridge::launchSlot (int column, int scene, bool press)
+{
+    const auto& song = engine.getSong();
+    const auto t = trackOfColumn (column);
+    if (! song.clipGrid || t < 0 || scene < 0 || scene >= (int) song.clipGrid->scenes.size())
+        return;
+    flush();
+    // as a click on the slot's launch zone in the Clip-launch layout
+    const auto* clip = launcher::clipAt (*song.clipGrid, t, scene);
+    const auto filled = clip != nullptr && clip->length > 0;
+    if (! press)
+    {
+        if (filled) // (Gate and Repeat clips stop or stop repeating on release)
+            engine.launcherCommand ({ launcher::Command::Type::release, t, scene });
+        return;
+    }
+    const auto* state = engine.launcherState();
+    if (state != nullptr && state->tracks[(std::size_t) t].recording.load (std::memory_order_relaxed) == scene)
+        engine.endSlotRecording (t, true); // the recording clip's button: on into loop playback
+    else if (filled)
+        engine.launcherCommand ({ launcher::Command::Type::launch, t, scene });
+    else if (engine.isGridTrackArmed (t))
+        engine.recordSlot (t, scene); // an armed track's empty slot records
+    else if (launcher::hasStopButton (*song.clipGrid, t, scene))
+        engine.launcherCommand ({ launcher::Command::Type::stopTrack, t }); // an empty slot's stop button
+}
+
+void ControllerBridge::launchScene (int scene)
+{
+    if (scene >= 0 && scene < gridScenes())
+    {
+        flush();
+        engine.launcherCommand ({ launcher::Command::Type::launchScene, 0, scene });
+    }
+}
+
+void ControllerBridge::stopColumn (int column)
+{
+    if (const auto t = trackOfColumn (column); t >= 0)
+        engine.launcherCommand ({ launcher::Command::Type::stopTrack, t });
+}
+
+void ControllerBridge::stopAllClips() { engine.launcherCommand ({ launcher::Command::Type::stopAll }); }
+
+double ControllerBridge::beats() const
+{
+    // the song's beat while it plays (the lights blink with the music), else a steady 120 BPM
+    if (engine.getTransport().playing.load())
+        return engine.getTransport().positionTicks.load() / (double) ppq;
+    return juce::Time::getMillisecondCounterHiRes() / 500.0;
 }
 
 bool ControllerBridge::linkedByHand (int cc, int channel) const

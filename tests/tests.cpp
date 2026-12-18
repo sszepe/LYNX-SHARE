@@ -17910,6 +17910,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Controller190awTests.inc"
 #include "ControllerProfiles190awTests.inc"
 #include "ControllerBehringerTests.inc"
+#include "ControllerLaunchpadTests.inc" // round 190xl: clip launching from grid controllers (Launchpad X / Mini MK3)
 #include "Bugs190axInsert6Tests.inc"
 #include "Snap190axTests.inc"
 #include "PluginState190azTests.inc"

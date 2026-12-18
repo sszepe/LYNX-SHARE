@@ -11,6 +11,26 @@ float clamp01 (float v) noexcept { return std::isfinite (v) ? std::fmin (1.0f, s
 
 bool isRing (Encoding e) noexcept { return e != Encoding::plain; }
 
+// round 190xl: the ring kept inside the grid as it is now (the grid can shrink under it)
+sessionring::Ring ringOf (const Surface& surface, const Shared& shared) noexcept
+{
+    return sessionring::clamped (shared.ring, surface.gridColumns(), surface.gridScenes());
+}
+
+bool sounds (SlotState s) noexcept { return s != SlotState::empty && s != SlotState::stopped; }
+
+// a colour 0xRRGGBB at `level` (0…1) on the device's 0…scale steps, packed as r << 16 | g << 8 | b
+int rgbLevel (std::uint32_t colour, float level, int scale) noexcept
+{
+    auto part = [&] (int shift) {
+        const auto c = (int) ((colour >> shift) & 0xFFu);
+        if (c == 0 || level <= 0.0f)
+            return 0;
+        return std::clamp ((int) std::lround ((float) c / 255.0f * (float) scale * level), 1, scale); // (a dim part stays on)
+    };
+    return part (16) << 16 | part (8) << 8 | part (0);
+}
+
 // a held state shown by an LED (not a position)
 bool isLed (Feedback f) noexcept
 {
@@ -24,6 +44,15 @@ bool isLed (Feedback f) noexcept
     }
 }
 } // namespace
+
+// --- Surface ------------------------------------------------------------------------------------------------------
+bool Surface::columnPlaying (int column) const
+{
+    for (int scene = 0, n = gridScenes(); scene < n; ++scene)
+        if (sounds (gridSlot (column, scene).state))
+            return true;
+    return false;
+}
 
 // --- Claims -------------------------------------------------------------------------------------------------------
 Claims::Claims (const Profile& profile)
@@ -172,7 +201,8 @@ void Session::close (const Send& send)
         const auto& f = prof->feedback[i];
         if (f.message.kind == MessageKind::bend)
             continue; // (a motor fader stays where it is)
-        const auto rest = isLed (f.what) ? f.off : 0;
+        const auto rest = f.rgb ? 0 : (f.what == Feedback::clipState || f.what == Feedback::sceneState) && f.empty >= 0 ? f.empty
+                                                                                                                       : isLed (f.what) ? f.off : 0;
         for (int e = 0; e < f.message.count; ++e)
             if (sent[i][(std::size_t) e] >= 0 && sent[i][(std::size_t) e] != rest)
                 sendValue (f, e, rest, send);
@@ -394,6 +424,44 @@ bool Session::input (const std::uint8_t* bytes, std::size_t size, Surface& surfa
                 if (pressed)
                     shared.layer = b.arg;
                 break;
+            case Action::clipLaunch:
+            {
+                int column = 0, scene = 0;
+                if (sessionring::slotOf (ringOf (surface, shared), strip, b.row, column, scene) && column < surface.gridColumns()
+                    && scene < surface.gridScenes())
+                    surface.launchSlot (column, scene, pressed); // (a release matters to Gate and Repeat clips)
+                break;
+            }
+            case Action::sceneLaunch:
+                if (const auto scene = ringOf (surface, shared).scene + strip; pressed && strip >= 0 && scene < surface.gridScenes())
+                    surface.launchScene (scene);
+                break;
+            case Action::trackStop:
+                if (const auto column = ringOf (surface, shared).track + strip; pressed && strip >= 0 && column < surface.gridColumns())
+                    surface.stopColumn (column);
+                break;
+            case Action::stopAllClips:
+                if (pressed)
+                    surface.stopAllClips();
+                break;
+            case Action::ringMove:
+                if (pressed)
+                {
+                    const auto cols = surface.gridColumns(), scenes = surface.gridScenes();
+                    const auto r = ringOf (surface, shared);
+                    switch ((RingMove) b.arg)
+                    {
+                        case RingMove::up: shared.ring = sessionring::moved (r, 0, -1, cols, scenes); break;
+                        case RingMove::down: shared.ring = sessionring::moved (r, 0, 1, cols, scenes); break;
+                        case RingMove::left: shared.ring = sessionring::moved (r, -1, 0, cols, scenes); break;
+                        case RingMove::right: shared.ring = sessionring::moved (r, 1, 0, cols, scenes); break;
+                        case RingMove::pageUp: shared.ring = sessionring::paged (r, 0, -1, cols, scenes); break;
+                        case RingMove::pageDown: shared.ring = sessionring::paged (r, 0, 1, cols, scenes); break;
+                        case RingMove::pageLeft: shared.ring = sessionring::paged (r, -1, 0, cols, scenes); break;
+                        case RingMove::pageRight: shared.ring = sessionring::paged (r, 1, 0, cols, scenes); break;
+                    }
+                }
+                break;
             default: break;
         }
         if (before.mixerBank != shared.mixerBank || before.channelBank != shared.channelBank || before.page != shared.page || before.layer != shared.layer)
@@ -451,6 +519,68 @@ int Session::feedbackValue (const FeedbackLine& f, int element, const Surface& s
             const auto index = f.strip + element;
             return led (index >= 0 && index < surface.steps() && surface.step (index));
         }
+        case Feedback::clipState:
+        {
+            int column = 0, scene = 0;
+            if (! sessionring::slotOf (ringOf (surface, shared), strip, f.row, column, scene) || column >= surface.gridColumns()
+                || scene >= surface.gridScenes())
+                return slotValue (f, SlotState::empty, 0, 0.0);
+            const auto slot = surface.gridSlot (column, scene);
+            return slotValue (f, slot.state, slot.colour, surface.beats());
+        }
+        case Feedback::sceneState:
+        {
+            const auto scene = ringOf (surface, shared).scene + strip;
+            if (strip < 0 || scene >= surface.gridScenes())
+                return slotValue (f, SlotState::empty, 0, 0.0);
+            // the row's clips together: recording, then waiting, then playing, then holding clips
+            auto state = SlotState::empty;
+            auto rank = [] (SlotState s) {
+                switch (s)
+                {
+                    case SlotState::empty: return 0;
+                    case SlotState::stopped: return 1;
+                    case SlotState::playing: return 2;
+                    case SlotState::stopping: return 3;
+                    case SlotState::queued: return 4;
+                    case SlotState::recordQueued: return 5;
+                    case SlotState::recording: return 6;
+                }
+                return 0;
+            };
+            for (int c = 0, n = surface.gridColumns(); c < n; ++c)
+                if (const auto s = surface.gridSlot (c, scene).state; rank (s) > rank (state))
+                    state = s;
+            auto colour = surface.sceneColour (scene);
+            if (colour == 0 && state != SlotState::stopped)
+                colour = 0x00FF00; // (a scene without a colour plays in green, as Live's)
+            return slotValue (f, state, colour, surface.beats());
+        }
+        case Feedback::trackStop:
+        {
+            const auto column = ringOf (surface, shared).track + strip;
+            return led (strip >= 0 && column < surface.gridColumns() && surface.columnPlaying (column));
+        }
+        case Feedback::stopAllClips:
+        {
+            auto any = false;
+            for (int c = 0, n = surface.gridColumns(); c < n && ! any; ++c)
+                any = surface.columnPlaying (c);
+            return led (any);
+        }
+        case Feedback::ringMove:
+        {
+            const auto r = ringOf (surface, shared);
+            const auto cols = surface.gridColumns(), scenes = surface.gridScenes();
+            switch ((RingMove) f.arg)
+            {
+                case RingMove::up: case RingMove::pageUp: return led (r.scene > 0);
+                case RingMove::down: case RingMove::pageDown: return led (r.scene + r.height < scenes);
+                case RingMove::left: case RingMove::pageLeft: return led (r.track > 0);
+                case RingMove::right: case RingMove::pageRight: return led (r.track + r.width < cols);
+            }
+            return led (false);
+        }
         case Feedback::mixerVolume: case Feedback::mixerPan:
             if (const auto t = mixerTrack (strip, surface, shared); t >= 0)
                 value = surface.mixerValue (t, f.what == Feedback::mixerVolume ? Param::volume : Param::pan);
@@ -489,11 +619,69 @@ int Session::feedbackValue (const FeedbackLine& f, int element, const Surface& s
     return (int) std::lround (v * 127.0f);
 }
 
+int Session::slotValue (const FeedbackLine& f, SlotState state, std::uint32_t colour, double beats) const
+{
+    // the lights that move follow the beat: a launch that waits blinks on the eighth notes, a playing clip pulses on
+    // the beat (bright on its first half), a stop that waits blinks between bright and dim
+    const auto beat = beats - std::floor (beats);
+    const auto blink = beats * 2.0 - std::floor (beats * 2.0) < 0.5;
+    const auto pulse = beat < 0.5;
+    if (f.rgb)
+    {
+        const auto scale = prof->rgb.scale;
+        const auto c = (colour & 0xFFFFFFu) != 0 ? colour & 0xFFFFFFu : 0xB4B4B4u; // (no colour: a light grey)
+        constexpr std::uint32_t red = 0xFF0000u;
+        switch (state)
+        {
+            case SlotState::empty: return 0;
+            case SlotState::stopped: return rgbLevel (c, 0.25f, scale);
+            case SlotState::queued: return blink ? rgbLevel (c, 1.0f, scale) : 0;
+            case SlotState::playing: return rgbLevel (c, pulse ? 1.0f : 0.45f, scale);
+            case SlotState::stopping: return rgbLevel (c, blink ? 1.0f : 0.25f, scale);
+            case SlotState::recordQueued: return blink ? rgbLevel (red, 1.0f, scale) : 0;
+            case SlotState::recording: return rgbLevel (red, pulse ? 1.0f : 0.45f, scale);
+        }
+        return 0;
+    }
+    // a palette: the line's value per state (unset: on / off)
+    const auto empty = f.empty >= 0 ? f.empty : f.off;
+    const auto stopped = f.stopped >= 0 ? f.stopped : f.on;
+    const auto playing = f.playing >= 0 ? f.playing : f.on;
+    const auto queued = f.queued >= 0 ? f.queued : playing;
+    const auto recording = f.recording >= 0 ? f.recording : f.on;
+    switch (state)
+    {
+        case SlotState::empty: return empty;
+        case SlotState::stopped: return stopped;
+        case SlotState::queued: return blink ? queued : empty;
+        case SlotState::playing: return playing;
+        case SlotState::stopping: return blink ? playing : stopped;
+        case SlotState::recordQueued: return blink ? recording : empty;
+        case SlotState::recording: return recording;
+    }
+    return empty;
+}
+
 void Session::sendValue (const FeedbackLine& f, int element, int value, const Send& send) const
 {
     const auto& m = f.message;
     const auto ch = (std::uint8_t) ((m.channelRange ? m.channel + element : m.channel) & 0x0F);
     const auto num = (std::uint8_t) ((m.channelRange ? m.number : m.number + element) & 0x7F);
+    if (f.rgb && ! prof->rgb.write.empty())
+    {
+        std::vector<std::uint8_t> bytes;
+        for (const auto token : prof->rgb.write)
+            switch (token)
+            {
+                case RgbMessage::num: bytes.push_back (num); break;
+                case RgbMessage::r: bytes.push_back ((std::uint8_t) ((value >> 16) & 0xFF)); break;
+                case RgbMessage::g: bytes.push_back ((std::uint8_t) ((value >> 8) & 0xFF)); break;
+                case RgbMessage::b: bytes.push_back ((std::uint8_t) (value & 0xFF)); break;
+                default: bytes.push_back ((std::uint8_t) token); break;
+            }
+        send (bytes.data(), bytes.size());
+        return;
+    }
     std::uint8_t bytes[3] {};
     switch (m.kind)
     {
@@ -618,6 +806,18 @@ void Session::refresh (const Surface& surface, const Shared& shared, const Send&
 // --- Hub ------------------------------------------------------------------------------------------------------------
 namespace
 {
+// round 190xl: the profile drives the clip grid
+bool launchesClips (const Profile& p) noexcept
+{
+    for (const auto& b : p.bindings)
+        if (b.action == Action::clipLaunch || b.action == Action::sceneLaunch || b.action == Action::ringMove)
+            return true;
+    for (const auto& f : p.feedback)
+        if (f.what == Feedback::clipState)
+            return true;
+    return false;
+}
+
 std::string groupKey (const Hub::Device& d) { return d.profile->group.empty() ? std::string ("\x01") + d.input : d.profile->group; }
 } // namespace
 
@@ -674,9 +874,29 @@ void Hub::configure (const std::vector<Device>& devices, const Surface& surface,
     for (auto it = groups.begin(); it != groups.end();)
         it = totals.count (it->first) != 0 ? std::next (it) : groups.erase (it);
     for (const auto& [key, strips] : totals)
+    {
         groups[key].strips = strips;
+        groups[key].usesGrid = false;
+    }
+    for (const auto& e : entries) // round 190xl: a group with a grid controller has a session ring of its pads' size
+        if (launchesClips (e.session->profile()))
+        {
+            auto& g = groups[e.group];
+            g.usesGrid = true;
+            g.ring.width = e.session->profile().gridColumns;
+            g.ring.height = e.session->profile().gridRows;
+        }
     for (const auto i : fresh)
         entries[i].session->open (surface, groups[entries[i].group], sendTo (entries[i].input));
+}
+
+std::vector<sessionring::Ring> Hub::rings() const
+{
+    std::vector<sessionring::Ring> out;
+    for (const auto& [key, g] : groups)
+        if (g.usesGrid)
+            out.push_back (g.ring);
+    return out;
 }
 
 void Hub::closeAll (const DeviceSend& send)
