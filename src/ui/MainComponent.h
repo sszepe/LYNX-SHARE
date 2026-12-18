@@ -49,6 +49,7 @@
 #include "ui/ValueControl.h"
 #include "ui/Workspace.h"
 #include "ui/ActionSearch.h" // round 190nq (#228)
+#include "engine/SetListRunner.h"
 
 namespace lynx
 {
@@ -459,6 +460,30 @@ private:
     void importFlp (const juce::File& file);
     void flpImported (const juce::File& file); // after the import: title, recent files, missing files
     void openLynxProject (const juce::File& file, bool withoutPlugins = false);
+    // a .lynx read already (openLynxProject; the set list's preloaded next project) becomes the open project
+    void adoptLynxProject (const juce::File& file, Song&& song, const juce::String& savedBy, const ProjectFile::WindowLayout& layout,
+                           bool withoutPlugins);
+
+    // --- set list of projects (core/SetListFile.h, engine/SetListRunner.h, ui/SetListPanel.h) ---
+public:
+    SetListRunner& setListRunner() noexcept { return *setList; }
+    juce::File openProjectFile() const { return currentFile; }
+    bool isPlaying() const { return engine.getTransport().playing.load(); }
+    // Opens entry `entry` of the set list (its unsaved changes as the set list says), and plays it when `play`
+    void openSetListEntry (int entry, bool play);
+    // Next / previous song (+1 / −1, 0: restart): the selected set-list navigation mode.
+    void stepSetSong (int delta);
+    void showSetListWindow();
+    void newSetList();
+    void chooseSetListToOpen();
+    void saveSetList (bool askForFile);
+private:
+    std::unique_ptr<SetListRunner> setList;
+    juce::File setListSeenProject;   // the open project the set list was last told about (timer)
+    juce::File playWhenOpened;       // a set list entry opened the usual way: play once it is open
+    bool canReplaceSetList();
+    void setListSongEnded();
+    void playOpenedSetSong();
     // round 190ap: "Open without third-party plugins" (File menu; --no-plugins on the command line): the project opens
     // with every hosted plugin switched off, its settings kept; the panel switches them back on
     void chooseFileToOpenWithoutPlugins();

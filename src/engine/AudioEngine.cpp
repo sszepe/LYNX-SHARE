@@ -4325,6 +4325,11 @@ std::vector<std::shared_ptr<const SampleData>> decodeSamplesInParallel (SampleLi
 }
 } // namespace
 
+std::vector<std::shared_ptr<const SampleData>> AudioEngine::decodeSamplesAhead (const Song& forSong)
+{
+    return decodeSamplesInParallel (samples, forSong);
+}
+
 void AudioEngine::setSong (Song newSong)
 {
     // round 190ap: another project in the engine that was opened without third-party plugins: the mode ends
@@ -7285,8 +7290,14 @@ void AudioEngine::timerCallback()
         releasedTargets.clear();
     else if (! releasedTargets.empty())
         publishReleasedTargets(); // (the slots follow the song: an automation added or removed renumbers them)
-    if (const auto program = pendingSongProgram.exchange (-1); program >= 0 && song.clipGrid && song.clipGrid->songsByProgram)
-        launchSong (program);
+    if (const auto program = pendingSongProgram.exchange (-1); program >= 0)
+    {
+        const auto taken = onSongProgram != nullptr && onSongProgram (program); // (the set list of projects first)
+        if (! taken && song.clipGrid && song.clipGrid->songsByProgram)
+            launchSong (program);
+    }
+    if (transport.songEndReached.exchange (false) && onSongEnd != nullptr) // (set list of projects)
+        onSongEnd();
     // set list: a scene of a song launched by a follow action (the next song too) brings its tempo and meter, as a hand
     // launch does (a grid without songs keeps the behaviour it had: only hand launches change the tempo)
     if (clipLauncher != nullptr && song.clipGrid && ! song.clipGrid->songs.empty())
@@ -8961,6 +8972,22 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 
             n = transportSamplesUntil (position, loopEnd, tps, n);
         }
+        // set list of projects: the song played on to its end (no wrap: linear song): the timer is told once
+        if (playing && ! regionOn && linear && ! transport.recording.load (std::memory_order_relaxed)
+            && transport.stopAtSongEnd.load (std::memory_order_relaxed) && transport.songMode.load (std::memory_order_relaxed))
+        {
+            const auto end = transport.songEnd.load (std::memory_order_relaxed);
+            const auto at = transport.positionTicks.load (std::memory_order_relaxed);
+            if (end > 0.0 && at >= end && ! songEndTold)
+            {
+                songEndTold = true;
+                transport.songEndReached.store (true, std::memory_order_relaxed);
+            }
+            else if (at < end)
+                songEndTold = false;
+        }
+        else
+            songEndTold = false;
 
         // FL's marker actions (Song mode): the block ends where the position reaches a marker jump / pause, or a
         // quantized jump the user asked for; it is made after the block (below), like the loop's wrap
