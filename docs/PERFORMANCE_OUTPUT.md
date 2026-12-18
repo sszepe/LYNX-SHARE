@@ -154,3 +154,93 @@ certification test or a substitute for real interface tests.
 - Check recording, MIDI timing, hardware monitoring and export parity
   on the actual device. Do not use the limiter as a substitute for
   PA protection or switch device configurations during a performance.
+
+## V4: PA MIDI assignments
+
+Choose **Performance output → MIDI…** while stopped. PA MIDI is disabled
+by default. Select an enabled MIDI input and an action, press **Learn control**,
+move the intended control, check its channel and number, then **Save binding**.
+Repeat for other actions and enable PA MIDI when ready. Changes are saved
+globally in `performance-output-midi.txt` alongside venue profiles. They do
+not belong to songs, and switching venue profiles does not replace them.
+Disable or remove assignments while stopped; if the mapping file is invalid,
+LYNX leaves it intact and disables the mappings. Back it up and remove or
+repair it with LYNX closed before retrying.
+
+| Action | MIDI input / feedback |
+| --- | --- |
+| Stereo, Dual mono, Mono bass | Note/CC button; selected-mode LED |
+| Output trim (−24 to 0 dB) | Absolute CC with soft takeover; current position |
+| Bass frequency (40–250 Hz) | Absolute CC with soft takeover; current position |
+| PA mute | Note/CC button; mute LED |
+| PA unmute | Separate momentary button, hold 0.5–5 s and release; no output feedback |
+| Clear overload | Momentary button; no feedback |
+| Overload, limiter active, restart pending | LED-only address; input is consumed but has no action |
+
+For remote unmute, release the button once after connecting/learning,
+then hold and release deliberately. A subsequent mute, audio device restart,
+missing active master output, or pending limiter restart prevents unmute.
+The limiter enable/ceiling, profile loading and device reconfiguration remain
+on the PA panel rather than on MIDI buttons. The on-screen PA mute remains
+available. Use a hardware emergency mute at the venue; MIDI is not a
+fail-safe physical control.
+
+### Controller coexistence
+
+PA owns only the exact learned input device, MIDI channel, type (note or CC)
+and number when enabled. Other controls work normally. It takes precedence
+over project MIDI links on that exact address. An address used by any input
+or feedback entry in a controller profile, including an inactive layer, is
+protected: choose an unused address, or deliberately free one in a **copy**
+of the profile. A conflicting mapping becomes inactive rather than silently
+stealing a profile control. Duplicate device names are suspended. Feedback
+uses LYNX's existing paired controller MIDI output; check the assignment
+status to confirm a matching port.
+
+- **BCF2000**: use an unused fader programmed for absolute 7-bit CC. Assign
+  output trim and enable position feedback for the motor fader if desired.
+  Check the actual returned values and disable firmware MIDI echo/thru.
+- **BCR2000**: use an unused encoder in absolute 7-bit CC mode. Assign bass
+  frequency or trim, with position feedback for its ring if supported by
+  that preset. Relative encoder and 14-bit protocols are not part of V4.
+- **Launchpad Mini MK3 / X** with the clip-launching profile: the default
+  profile already reserves the clip grid and associated buttons. To dedicate
+  two top-row buttons to PA mute/unmute, make a personal copy of the profile
+  under Settings/Controllers, rename its `name`, and remove its input lines
+  `cc 96 ch 1 = transport.play` and `cc 97 ch 1 = clips.stop`, and the two
+  corresponding feedback lines for `transport.play` (CC 96) and `clips.stop`
+  (CC 97). Reload controller profiles and explicitly select the renamed copy
+  for the MIDI/programmer interface. Learn CC 96 as PA mute (LED on value 5,
+  typically red), CC 97 as PA unmute (feedback always off). Check the actual
+  addresses/palette on the hardware. This **replaces** the two hardware
+  transport/stop-all assignments only; the clip pads, scenes, navigation
+  and Stop layer remain available. No built-in profiles are modified.
+
+LED feedback is ordinary note-on velocity / CC value, with zero for off
+and a configurable on value 1–127 for discrete status. Continuous controls
+receive 0–127. MIDI feedback is sent only when its value changes, with a
+short echo-suppression window; keep device MIDI thru/echo off. The mute
+action always wins, even if an echoed mute LED causes another mute.
+
+### V4 acceptance checklist (in addition to V3)
+
+- With PA MIDI disabled, confirm existing controllers and project MIDI
+  links behave exactly as before. Save/reopen to verify mappings persist.
+- Learn a dedicated trim fader; change trim with the mouse and verify the
+  fader does not jump the value until it crosses the current position.
+- Select different modes via the UI and check LED feedback on the paired
+  MIDI output; verify disconnected inputs suspend and reconnect cleanly.
+- Confirm a profile-reserved address is rejected, including a Launchpad
+  clip pad. Test profile switching and ordinary controller maps.
+- Test mute/unmute at low monitoring level first, including quick tap,
+  held release, a second mute during the hold, device restart, and pending
+  limiter changes. Verify the controller never unmutes from feedback.
+- Verify feedback-only addresses never modify the audio settings; check
+  the limiter active, overload and restart-pending indicators.
+- Test both Windows portable builds and Debian native builds with real
+  interfaces/controllers before relying on any of these features live.
+
+The standalone command above now also tests mapping persistence and
+strict input validation, soft takeover, feedback, device/address matching
+and guarded unmute. Full application and hardware testing are still
+necessary.

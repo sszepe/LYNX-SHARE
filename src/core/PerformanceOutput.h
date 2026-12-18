@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include "core/PerformanceOutputLimiter.h"
 
 namespace lynx::performanceoutput
@@ -68,8 +69,20 @@ public:
                 || (getLimiterActive() && getCeilingDb() != getActiveCeilingDb()));
     }
     bool isDeviceRunning() const noexcept { return deviceRunning.load (std::memory_order_relaxed); }
-    void setMuted (bool on) noexcept { muted.store (on, std::memory_order_relaxed); }
-    bool isMuted() const noexcept { return muted.load (std::memory_order_relaxed); }
+    void setMuted (bool on) noexcept
+    {
+        auto old = muteState.load (std::memory_order_relaxed);
+        while (! muteState.compare_exchange_weak (old, on ? ((old + 2u) | 1u) : (old & ~std::uint64_t (1)),
+                                                  std::memory_order_relaxed)) {}
+    }
+    std::uint64_t getMuteEpoch() const noexcept { return muteState.load (std::memory_order_relaxed) & ~std::uint64_t (1); }
+    bool isMuted() const noexcept { return (muteState.load (std::memory_order_relaxed) & 1u) != 0; }
+    // A held remote unmute cannot undo a later mute (including from another thread).
+    bool tryUnmute (std::uint64_t epoch) noexcept
+    {
+        auto expected = epoch | 1u;
+        return muteState.compare_exchange_strong (expected, epoch, std::memory_order_relaxed);
+    }
     float getReductionDb() const noexcept { return reductionDb.load (std::memory_order_relaxed); }
     Settings getSettings() const noexcept
     {
@@ -105,6 +118,7 @@ public:
         limiterActive.store (enabled, std::memory_order_relaxed);
         activeCeilingDb.store (getCeilingDb(), std::memory_order_relaxed);
         limiterLatency.store (enabled ? limiter.latencySamples() : 0, std::memory_order_relaxed);
+        if (isMuted()) setMuted (true); // invalidate a held MIDI unmute over a restart
         muteGain.reset (isMuted() ? 0.0f : 1.0f);
         routeA = routeB = -2;
         outputDetector.reset();
@@ -341,8 +355,9 @@ private:
     std::atomic<float> peakA { 0.0f }, peakB { 0.0f }, correlation { 2.0f };
     std::atomic<float> truePeakA { 0.0f }, truePeakB { 0.0f }, reductionDb { 0.0f };
     std::atomic<float> ceilingDb { -1.0f }, activeCeilingDb { -1.0f };
-    std::atomic<bool> limiterRequested { false }, limiterActive { false }, deviceRunning { false }, muted { false };
+    std::atomic<bool> limiterRequested { false }, limiterActive { false }, deviceRunning { false };
     std::atomic<int> limiterLatency { 0 };
+    std::atomic<std::uint64_t> muteState { 0 };
     Limiter limiter;
     Peak4x outputDetector;
     Ramp muteGain { 1.0f, 1.0f };

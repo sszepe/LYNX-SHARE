@@ -769,7 +769,10 @@ AudioEngine::AudioEngine (bool openAudioDevice, int workerThreads, bool userPlug
         // Do this before the device opens so lookahead can be prepared once.
         paProfileStorage = userPluginList;
         if (paProfileStorage)
+        {
             readPerformanceOutputProfiles();
+            readPerformanceMidi();
+        }
         // the settings that do not need the device (the window reads them; round 190go: built before the device opens)
         if (rackProcessor != nullptr)
         {
@@ -877,6 +880,229 @@ juce::String AudioEngine::resetPerformanceOutputProfile()
     }
     performanceOutput.applySettings ({});
     return {};
+}
+
+namespace
+{
+juce::File paMidiFile() { return PluginHost::settingsFolder().getChildFile ("performance-output-midi.txt"); }
+}
+
+void AudioEngine::readPerformanceMidi()
+{
+    const auto file = paMidiFile();
+    if (! file.exists()) return;
+    if (! file.existsAsFile() || file.getSize() > 32768 || ! paMidiBindings.fromText (file.loadFileAsString().toStdString()))
+        paMidiError = "PA MIDI file is unreadable or invalid; mappings disabled and file preserved.";
+}
+
+bool AudioEngine::performanceMidiDeviceAvailable (const std::string& device) const
+{
+    // Match exactly one enabled input by its current device name, not merely
+    // a MIDI channel/CC and never another device with a similar name.
+    return midiPrefs.input (device).enabled
+        && std::count_if (lastMidiPorts.begin(), lastMidiPorts.end(), [&] (const prefs::MidiPort& p) {
+            return p.id.rfind ("in:", 0) == 0 && p.name == device;
+        }) == 1;
+}
+
+juce::String AudioEngine::writePerformanceMidi (performanceoutput::MidiBindingStore next)
+{
+    if (! canEditPerformanceMidi()) return paMidiError.isNotEmpty() ? paMidiError : juce::String ("PA MIDI storage disabled.");
+    if (transport.playing.load() || isCountingIn()) return "Stop playback before changing PA MIDI assignments.";
+    const auto file = paMidiFile();
+    if (file.getParentDirectory().createDirectory().failed()) return "Cannot create PA MIDI settings folder.";
+    juce::TemporaryFile temporary (file);
+    if (! temporary.getFile().replaceWithText (juce::String::fromUTF8 (next.toText().c_str()))
+        || ! temporary.overwriteTargetFileWithTemporary())
+        return "Could not save PA MIDI assignments; previous settings kept.";
+    paMidiBindings = std::move (next);
+    cancelPerformanceMidiLearn();
+    refreshPerformanceMidi (true);
+    return {};
+}
+
+juce::String AudioEngine::setPerformanceMidiEnabled (bool enabled)
+{
+    auto next = paMidiBindings;
+    next.enabled = enabled;
+    return writePerformanceMidi (std::move (next));
+}
+
+juce::String AudioEngine::addPerformanceMidiBinding (performanceoutput::MidiBinding binding)
+{
+    const auto& a = binding.address;
+    if (! performanceMidiDeviceAvailable (a.device)) return "Choose an enabled, uniquely named MIDI input.";
+    if (controllerIo.reservesAddress (a.device, a.note, a.channel, a.number))
+        return "Already reserved by the controller profile. Choose an unused control.";
+    auto next = paMidiBindings;
+    if (! next.add (std::move (binding)))
+        return "Invalid or duplicate PA address, or assignment limit reached. Remove the old binding first.";
+    return writePerformanceMidi (std::move (next));
+}
+
+juce::String AudioEngine::removePerformanceMidiBinding (std::size_t index)
+{
+    auto next = paMidiBindings;
+    if (! next.erase (index)) return "PA MIDI assignment not found.";
+    return writePerformanceMidi (std::move (next));
+}
+
+juce::String AudioEngine::performanceMidiBindingStatus (const performanceoutput::MidiBinding& b) const
+{
+    const auto& a = b.address;
+    if (! paMidiBindings.enabled) return "PA MIDI disabled";
+    if (! performanceMidiDeviceAvailable (a.device)) return "Input offline, disabled or ambiguous";
+    if (controllerIo.reservesAddress (a.device, a.note, a.channel, a.number)) return "Reserved by controller profile";
+    if (b.feedback)
+    {
+        const auto output = controllerIo.outputOf (a.device);
+        if (output.empty()) return "Active — feedback port unavailable";
+        return "Active — feedback: " + juce::String::fromUTF8 (output.c_str());
+    }
+    return "Active";
+}
+
+void AudioEngine::refreshPerformanceMidi (bool force)
+{
+    std::vector<performanceoutput::MidiBinding> active;
+    std::vector<std::string> outputs;
+    if (paMidiBindings.enabled)
+        for (const auto& b : paMidiBindings.bindings)
+        {
+            const auto& a = b.address;
+            if (! performanceMidiDeviceAvailable (a.device) || controllerIo.reservesAddress (a.device, a.note, a.channel, a.number))
+                continue;
+            active.push_back (b);
+            if (b.feedback) outputs.push_back (a.device);
+        }
+    if (force || active != paMidiActive)
+    {
+        for (const auto& old : paMidiActive)
+            if (old.feedback && ! performanceoutput::continuous (old.action)
+                && std::find (active.begin(), active.end(), old) == active.end())
+                controllerIo.sendPaFeedback (old.address.device, old.address.note, old.address.channel, old.address.number, 0);
+        std::vector<performanceoutput::MidiRuntime> runtime;
+        for (const auto& b : active) runtime.emplace_back (b);
+        {
+            const juce::SpinLock::ScopedLockType lock (paMidiLock);
+            paMidiRuntime.swap (runtime);
+            paMidiInUse.store (! paMidiRuntime.empty() || paMidiLearn.has_value(), std::memory_order_release);
+        }
+        paMidiActive = std::move (active);
+    }
+    controllerIo.setPaFeedbackInputs (std::move (outputs));
+}
+
+juce::String AudioEngine::beginPerformanceMidiLearn (const std::string& device, performanceoutput::MidiAction action)
+{
+    if (! canEditPerformanceMidi()) return "PA MIDI settings unavailable.";
+    if (transport.playing.load() || isCountingIn()) return "Stop playback before learning PA controls.";
+    if (! performanceMidiDeviceAvailable (device)) return "Choose an enabled, uniquely named MIDI input.";
+    PaMidiLearn learn { device, action };
+    {
+        const juce::SpinLock::ScopedLockType lock (paMidiLock);
+        for (auto& r : paMidiRuntime)
+            if (r.binding.action == performanceoutput::MidiAction::unmute) r.cancelPress();
+        paMidiLearn = std::move (learn);
+        paMidiInUse.store (true, std::memory_order_release);
+    }
+    return {};
+}
+
+void AudioEngine::cancelPerformanceMidiLearn()
+{
+    const juce::SpinLock::ScopedLockType lock (paMidiLock);
+    paMidiLearn.reset();
+    paMidiInUse.store (! paMidiRuntime.empty(), std::memory_order_release);
+}
+
+std::optional<performanceoutput::MidiAddress> AudioEngine::capturedPerformanceMidi()
+{
+    const juce::SpinLock::ScopedLockType lock (paMidiLock);
+    if (! paMidiLearn || paMidiLearn->channel < 0) return {};
+    return performanceoutput::MidiAddress { paMidiLearn->device, paMidiLearn->note, paMidiLearn->channel, paMidiLearn->number };
+}
+
+bool AudioEngine::takePerformanceMidi (const std::string& device, const juce::MidiMessage& m)
+{
+    if (! paMidiInUse.load (std::memory_order_acquire) || (! m.isNoteOnOrOff() && ! m.isController())) return false;
+    const auto note = m.isNoteOnOrOff();
+    const auto number = note ? m.getNoteNumber() : m.getControllerNumber();
+    const auto channel = m.getChannel() - 1;
+    const auto value = note ? (m.isNoteOn() ? (int) m.getVelocity() : 0) : m.getControllerValue();
+    const auto now = (std::uint64_t) juce::Time::getMillisecondCounterHiRes();
+    const juce::SpinLock::ScopedLockType lock (paMidiLock);
+    for (auto& r : paMidiRuntime)
+        if (r.binding.action == performanceoutput::MidiAction::mute && r.binding.address.matches (device, note, channel, number))
+        {
+            r.input (performanceOutput, value, now);
+            return true;
+        }
+    // Learn is only armed while stopped and for one exact input. No learned
+    // value is executed before the user explicitly saves the assignment.
+    if (paMidiLearn && ! transport.playing.load() && ! isCountingIn() && paMidiLearn->device == device)
+    {
+        auto& learn = *paMidiLearn;
+        if (learn.channel >= 0)
+        {
+            if (learn.note == note && learn.channel == channel && learn.number == number) return true;
+        }
+        else if ((! note || ! performanceoutput::continuous (learn.action)) && (! note || value > 0)
+                 && (performanceoutput::continuous (learn.action) || value > 0))
+        {
+            learn.note = note;
+            learn.channel = channel;
+            learn.number = number;
+            return true;
+        }
+    }
+    for (auto& r : paMidiRuntime)
+        if (r.binding.address.matches (device, note, channel, number))
+        {
+            // The normal project's MIDI Map Mode cannot accidentally move
+            // PA controls. The dedicated emergency mute above always works.
+            if (! mapCaptureNotes.load (std::memory_order_relaxed))
+                r.input (performanceOutput, value, now);
+            else
+                r.cancelPress();
+            return true;
+        }
+    return false;
+}
+
+void AudioEngine::pumpPerformanceMidi()
+{
+    if (transport.playing.load() || isCountingIn())
+        cancelPerformanceMidiLearn();
+    const auto now = (std::uint64_t) juce::Time::getMillisecondCounterHiRes();
+    // Message thread only: no physical MIDI output while holding the lock.
+    for (std::size_t i = 0; i < paMidiActive.size(); ++i)
+    {
+        const auto& b = paMidiActive[i];
+        if (! b.feedback) continue;
+        if (! controllerIo.onSend && controllerIo.outputOf (b.address.device).empty())
+        {
+            const juce::SpinLock::ScopedLockType lock (paMidiLock);
+            if (i < paMidiRuntime.size()) paMidiRuntime[i].lastSent = -1;
+            continue;
+        }
+        const auto value = performanceoutput::feedbackValue (b, performanceOutput);
+        if (! value) continue;
+        bool send = false;
+        {
+            const juce::SpinLock::ScopedLockType lock (paMidiLock);
+            if (i < paMidiRuntime.size() && paMidiRuntime[i].lastSent != *value)
+            {
+                paMidiRuntime[i].markFeedback (*value, now);
+                send = true;
+            }
+        }
+        if (send && ! controllerIo.sendPaFeedback (b.address.device, b.address.note, b.address.channel, b.address.number, *value))
+        {
+            const juce::SpinLock::ScopedLockType lock (paMidiLock);
+            if (i < paMidiRuntime.size()) paMidiRuntime[i].lastSent = -1;
+        }
+    }
 }
 
 void AudioEngine::openAudioDevice()
@@ -3492,6 +3718,11 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
     if (m.getRawDataSize() > 0 && prefs::midiMeansPlaying (m.getRawData()[0]))
         midiPlayed.fetch_add (1, std::memory_order_relaxed); // what holds a backup back (not clock or active sensing)
 
+    // PA reservations are explicit, device-specific and global: take only
+    // the assigned controls before project links, profiles or instruments.
+    if (source != nullptr && takePerformanceMidi (deviceName, m))
+        return;
+
     // FL's "Song marker jump (MIDI channel)": notes on that channel move the song to a marker instead of playing
     if (jumpChannel > 0 && m.getChannel() == jumpChannel && m.isNoteOnOrOff())
     {
@@ -3843,6 +4074,7 @@ void AudioEngine::enableAllMidiInputs()
     for (const auto& port : available)
         names.push_back (port.name);
     controllerIo.configure (midiPrefs, names, true);
+    refreshPerformanceMidi (change.changed);
 
     if (change.changed && ! firstList)
     {
@@ -7340,6 +7572,7 @@ void AudioEngine::timerCallback()
     applyControllers();
     pumpGrossBeatPicks();
     controllerIo.pump (controllerLearnTick); // (controller profiles, round 190aw)
+    pumpPerformanceMidi();
     // playback started: the moved controls follow their automation again (the renderer cleared its own mask)
     if (const auto playing = transport.playing.load(); playing != std::exchange (releasedWasPlaying, playing) && playing
                                                        && ! liveAutomationOverride) // (round 190oa: Live keeps them until Re-Enable)

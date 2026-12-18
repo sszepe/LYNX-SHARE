@@ -4,6 +4,7 @@
 #include <memory>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "engine/AudioEngine.h"
+#include "ui/PerformanceOutputMidiPanel.h"
 
 namespace lynx::performanceoutput
 {
@@ -60,6 +61,23 @@ public:
                  &peak, &correlation, &status, &clip, &reset, &clear, &mute, &close })
             addAndMakeVisible (*c);
         title.setText ("Performance output", juce::dontSendNotification);
+        addAndMakeVisible (midiPage);
+        midiPage.setButtonText ("MIDI...");
+        midiPage.onClick = [this] {
+            if (owner == nullptr) return;
+            engine.cancelPerformanceMidiLearn();
+            midiView = std::make_unique<MidiPanel> (engine, *owner);
+            midiView->onBack = [this] {
+                if (owner == nullptr) return;
+                midiView->setVisible (false);
+                readControls();
+                for (int i = 0; i < getNumChildComponents(); ++i)
+                    if (auto* child = getChildComponent (i); child != midiView.get()) child->setVisible (true);
+            };
+            for (int i = 0; i < getNumChildComponents(); ++i) getChildComponent (i)->setVisible (false);
+            addAndMakeVisible (*midiView);
+            midiView->setBounds (getLocalBounds());
+        };
         title.setFont (juce::Font (juce::FontOptions (19.0f)));
         profiles.setTextWhenNothingSelected ("Choose venue profile");
         profiles.setTitle ("Saved venue profiles");
@@ -168,7 +186,10 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (14);
-        title.setBounds (r.removeFromTop (30));
+        auto top = r.removeFromTop (30);
+        midiPage.setBounds (top.removeFromRight (75));
+        title.setBounds (top);
+        if (midiView != nullptr) midiView->setBounds (getLocalBounds());
         r.removeFromTop (4);
         auto pick = r.removeFromTop (29);
         remove.setBounds (pick.removeFromRight (62)); pick.removeFromRight (4);
@@ -269,6 +290,15 @@ private:
             dismiss();
             return;
         }
+        // An external PA MIDI move must be reflected in the same controls,
+        // without fighting the user's mouse drag or typed slider value.
+        if (! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+        {
+            mode.setSelectedId ((int) controls.getMode() + 1, juce::dontSendNotification);
+            if (! trim.hasKeyboardFocus (true)) trim.setValue (controls.getTrimDb(), juce::dontSendNotification);
+            if (! bass.hasKeyboardFocus (true)) bass.setValue (controls.getBassHz(), juce::dontSendNotification);
+            bass.setEnabled (controls.getMode() == Mode::monoBass);
+        }
         const auto count = controls.getActiveOutputs();
         const auto a = controls.takeTruePeakA(), b = controls.takeTruePeakB();
         controls.takePeakA(); controls.takePeakB();
@@ -306,7 +336,8 @@ private:
     juce::TextEditor profileName;
     juce::Slider trim, bass, ceiling;
     juce::ToggleButton limiter;
-    juce::TextButton load, remove, save, reset, clear, mute, close;
+    juce::TextButton load, remove, save, reset, clear, mute, close, midiPage;
+    std::unique_ptr<MidiPanel> midiView;
 };
 
 inline void showPanel (AudioEngine& engine, juce::Component& parent)

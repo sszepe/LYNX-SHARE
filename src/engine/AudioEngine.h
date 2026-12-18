@@ -29,6 +29,7 @@
 #include "core/HardwareOutput.h"
 #include "core/PerformanceOutput.h"
 #include "core/PerformanceOutputProfiles.h"
+#include "core/PerformanceOutputMidi.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -755,6 +756,18 @@ public:
     juce::String loadPerformanceOutputProfile (const std::string& name);
     juce::String deletePerformanceOutputProfile (const std::string& name);
     juce::String resetPerformanceOutputProfile();
+    // Device-global PA MIDI (not Song mappings); message thread.
+    const performanceoutput::MidiBindingStore& performanceMidiBindings() const noexcept { return paMidiBindings; }
+    juce::String performanceMidiError() const { return paMidiError; }
+    bool canEditPerformanceMidi() const noexcept { return paProfileStorage && paMidiError.isEmpty(); }
+    juce::String setPerformanceMidiEnabled (bool enabled);
+    juce::String addPerformanceMidiBinding (performanceoutput::MidiBinding binding);
+    juce::String removePerformanceMidiBinding (std::size_t index);
+    juce::String performanceMidiBindingStatus (const performanceoutput::MidiBinding& binding) const;
+    juce::String beginPerformanceMidiLearn (const std::string& device, performanceoutput::MidiAction action);
+    void cancelPerformanceMidiLearn();
+    std::optional<performanceoutput::MidiAddress> capturedPerformanceMidi();
+
     // Names of the open device's output channels (all of them, open or not); empty without a device.
     std::vector<std::string> getOutputChannelNames() const;
     // Whether device output channel `c` is open (gets sound) right now.
@@ -1979,6 +1992,29 @@ private:
     void readPerformanceOutputProfiles();
     juce::String writePerformanceOutputProfiles (performanceoutput::ProfileStore next);
     std::atomic<bool> paPingInterrupted { false };
+    // Message thread owns the saved table and refreshes the active table on
+    // device/profile changes; MIDI thread uses only the bounded runtime + learn.
+    performanceoutput::MidiBindingStore paMidiBindings;
+    std::vector<performanceoutput::MidiBinding> paMidiActive;
+    juce::String paMidiError;
+    juce::SpinLock paMidiLock;
+    std::vector<performanceoutput::MidiRuntime> paMidiRuntime;
+    struct PaMidiLearn
+    {
+        std::string device;
+        performanceoutput::MidiAction action = performanceoutput::MidiAction::stereo;
+        int channel = -1, number = -1;
+        bool note = false;
+    };
+    std::optional<PaMidiLearn> paMidiLearn;
+    std::atomic<bool> paMidiInUse { false };
+    void readPerformanceMidi();
+    juce::String writePerformanceMidi (performanceoutput::MidiBindingStore next);
+    bool performanceMidiDeviceAvailable (const std::string& device) const;
+    void refreshPerformanceMidi (bool force = false);
+    bool takePerformanceMidi (const std::string& device, const juce::MidiMessage& message);
+    void pumpPerformanceMidi();
+
     std::pair<int, int> routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // master callback slots
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};
     std::array<int, LiveInput::maxChannels> inputSlot {}; // device input channel -> callback input index (-1: closed)

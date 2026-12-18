@@ -2,6 +2,7 @@
 // c++ -std=c++20 -O2 -Wall -Wextra -pedantic -Isrc tests/PerformanceOutputModeTests.cpp -o /tmp/lynx-performance-output-tests
 #include "core/PerformanceOutput.h"
 #include "core/PerformanceOutputProfiles.h"
+#include "core/PerformanceOutputMidi.h"
 #include <cassert>
 #include <array>
 #include <iostream>
@@ -206,6 +207,121 @@ void profiles()
     assert (! pAudio.getLimiterActive() && pAudio.getLatencySamples() == 0 && pAudio.isMuted());
 }
 
+void midiAssignments()
+{
+    using namespace lynx::performanceoutput;
+    const MidiAddress knob { "BCF 2000", false, 0, 7 };
+    const MidiAddress pad { "Launchpad X", true, 0, 81 };
+    MidiBindingStore store;
+    assert (! store.enabled);
+    assert (store.add ({ knob, MidiAction::trim, true, 127 }));
+    assert (store.add ({ pad, MidiAction::mute, true, 5 }));
+    assert (! store.add ({ knob, MidiAction::bassHz, true, 127 }));
+    assert (! store.add ({ { "Bad", true, 0, 30 }, MidiAction::bassHz, false, 127 }));
+    assert (! store.add ({ { "Bad", false, 0, 30 }, MidiAction::unmute, true, 127 }));
+    assert (! store.add ({ { "Bad", false, 0, 30 }, MidiAction::overloadLight, false, 127 }));
+    assert (! store.add ({ { "Bad", false, 16, 30 }, MidiAction::mute, true, 127 }));
+    assert (! store.add ({ { "Bad", false, 0, 128 }, MidiAction::mute, true, 127 }));
+    assert (! store.add ({ { "Bad", false, 0, 30 }, MidiAction::mute, true, 0 }));
+    assert (store.add ({ { "BCR \"2000\" \\ venue", false, 1, 21 }, MidiAction::bassHz, false, 127 }));
+    store.enabled = true;
+    MidiBindingStore restored;
+    const auto text = store.toText();
+    assert (restored.fromText (text) && restored.toText() == text);
+    assert (restored.bindings == store.bindings);
+    assert (! restored.fromText ("LYNX-PA-MIDI 1\n1\n\"Bad\" 0 0 5 99 0 127\n"));
+    assert (! restored.fromText (text + "\"BCF 2000\" 0 0 7 3 1 127\n"));
+    assert (! restored.fromText ("LYNX-PA-MIDI 2\n0\n"));
+    assert (restored.toText() == text);
+    assert (restored.erase (0) && ! restored.erase (99));
+    assert (knob.matches ("BCF 2000", false, 0, 7));
+    assert (! knob.matches ("Another BCF 2000", false, 0, 7));
+    assert (! knob.matches ("BCF 2000", false, 1, 7));
+    assert (! knob.matches ("BCF 2000", true, 0, 7));
+
+    Processor p;
+    p.prepare (rate);
+    p.setTrimDb (-12.0f);
+    MidiRuntime fader ({ knob, MidiAction::trim, true, 127 });
+    fader.input (p, 0, 1000);
+    fader.input (p, 40, 1001);
+    assert (p.getTrimDb() == -12.0f);
+    fader.input (p, 65, 1002);
+    assert (near (p.getTrimDb(), -24.0f + 24.0f * 65 / 127));
+    fader.input (p, 100, 1003);
+    assert (midiPosition (p, MidiAction::trim) == 100);
+    p.setTrimDb (-18.0f); // a profile or mouse edit invalidates pickup
+    fader.input (p, 95, 1004);
+    assert (p.getTrimDb() == -18.0f);
+    fader.input (p, 30, 1005);
+    assert (midiPosition (p, MidiAction::trim) == 30);
+    assert (feedbackValue (fader.binding, p) == 30);
+    fader.markFeedback (100, 2000);
+    fader.input (p, 100, 2050); // don't treat an echoed motor message as an edit
+    assert (midiPosition (p, MidiAction::trim) == 30);
+
+    MidiRuntime mode ({ pad, MidiAction::dualMono, true, 21 });
+    mode.input (p, 127, 3000);
+    assert (p.getMode() == Mode::dualMono && feedbackValue (mode.binding, p) == 21);
+    p.setMode (Mode::stereo);
+    mode.input (p, 127, 3001); // repeat is not a new press
+    assert (p.getMode() == Mode::stereo && feedbackValue (mode.binding, p) == 0);
+    mode.input (p, 0, 3002);
+    mode.input (p, 127, 3003);
+    assert (p.getMode() == Mode::dualMono);
+
+    MidiRuntime mute ({ pad, MidiAction::mute, true, 5 });
+    MidiRuntime unmute ({ { "Launchpad X", false, 0, 97 }, MidiAction::unmute, false, 127 });
+    assert (! feedbackValue (unmute.binding, p));
+    mute.input (p, 127, 4000);
+    assert (p.isMuted() && feedbackValue (mute.binding, p) == 5);
+    // Initial press, short click, and a hold without a release cannot unmute.
+    float l = 0.1f, r = 0.1f;
+    p.observe (&l, &r, 1);
+    unmute.input (p, 127, 4000);
+    unmute.input (p, 0, 4600);
+    assert (p.isMuted());
+    unmute.input (p, 127, 4700);
+    unmute.input (p, 0, 4800);
+    assert (p.isMuted());
+    unmute.input (p, 127, 4900);
+    assert (p.isMuted());
+    mute.input (p, 127, 5000); // intervening mute cancels a stale held release
+    unmute.input (p, 0, 5600);
+    assert (p.isMuted());
+    unmute.input (p, 127, 5700);
+    unmute.input (p, 0, 6300);
+    assert (! p.isMuted());
+
+    p.setMuted (true);
+    p.setLimiterRequested (true);
+    unmute.input (p, 127, 6400);
+    unmute.input (p, 0, 7000);
+    assert (p.isMuted() && p.needsRestart());
+    p.prepare (rate);
+    p.observe (&l, &r, 1);
+    unmute.input (p, 127, 7100);
+    p.stopped();
+    p.prepare (rate);
+    p.observe (&l, &r, 1);
+    unmute.input (p, 0, 7700); // device restart invalidates held unmute
+    assert (p.isMuted());
+    unmute.input (p, 127, 7800);
+    unmute.input (p, 0, 14000); // stuck button
+    assert (p.isMuted());
+    unmute.input (p, 127, 14100);
+    unmute.input (p, 0, 14700);
+    assert (! p.isMuted());
+
+    MidiRuntime status ({ pad, MidiAction::limiterLight, true, 21 });
+    status.input (p, 127, 15000);
+    assert (! p.isMuted() && p.getMode() == Mode::dualMono && feedbackValue (status.binding, p) == 21);
+    p.setMuted (true);
+    const auto stale = p.getMuteEpoch();
+    p.setMuted (true);
+    assert (! p.tryUnmute (stale) && p.isMuted());
+}
+
 void safetyMuteAndDelay()
 {
     Processor p;
@@ -324,6 +440,7 @@ int main()
     meterAndSingleChannel();
     profiles();
     safetyMuteAndDelay();
+    midiAssignments();
     for (int sr : { 44100, 48000, 96000 }) intersampleLimiter (sr);
-    std::cout << "Performance output DSP tests passed.\n";
+    std::cout << "Performance output DSP, profile and MIDI tests passed.\n";
 }
