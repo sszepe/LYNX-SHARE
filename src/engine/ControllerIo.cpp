@@ -67,7 +67,11 @@ void ControllerIo::configure (const prefs::MidiPrefs& prefs, const std::vector<s
                                                                    return it != ports.end() && it->second.device != nullptr;
                                                                }));
     const auto sameDevices = devices == wanted;
-    if (sameDevices && sameOutputs)
+    const auto samePaOutputs = ! openOutputs || std::all_of (paFeedbackInputs.begin(), paFeedbackInputs.end(), [this] (const std::string& input) {
+        const auto it = ports.find (input);
+        return it != ports.end() && it->second.device != nullptr;
+    });
+    if (sameDevices && sameOutputs && samePaOutputs)
         return; // (called every two seconds with the device list: nothing changed)
     wanted = std::move (devices);
     wantOutputs = openOutputs;
@@ -79,20 +83,24 @@ void ControllerIo::apply (bool devicesChanged)
     if (surface == nullptr)
         return; // (the main window is not there yet: setSurface applies)
 
+    // One output port per input, shared by ordinary controller and PA feedback.
+    auto outputInputs = paFeedbackInputs;
+    for (const auto& d : wanted)
+        if (std::find (outputInputs.begin(), outputInputs.end(), d.input) == outputInputs.end())
+            outputInputs.push_back (d.input);
     // the output ports first, so a new session's opening messages reach its device
     for (auto it = ports.begin(); it != ports.end();)
-        it = std::any_of (wanted.begin(), wanted.end(), [&] (const controller::Hub::Device& d) { return d.input == it->first; }) ? std::next (it)
-                                                                                                                               : ports.erase (it);
-    if (wantOutputs && ! wanted.empty())
+        it = std::find (outputInputs.begin(), outputInputs.end(), it->first) != outputInputs.end() ? std::next (it) : ports.erase (it);
+    if (wantOutputs && ! outputInputs.empty())
     {
         const auto available = juce::MidiOutput::getAvailableDevices();
         std::vector<std::string> names;
         for (const auto& d : available)
             names.push_back (d.name.toStdString());
-        for (const auto& d : wanted)
+        for (const auto& input : outputInputs)
         {
-            auto& port = ports[d.input];
-            const auto name = controller::pairedOutput (d.input, names);
+            auto& port = ports[input];
+            const auto name = controller::pairedOutput (input, names);
             const auto listed = std::any_of (available.begin(), available.end(), [&port] (const juce::MidiDeviceInfo& info) {
                 return info.identifier.toStdString() == port.id;
             });
@@ -140,6 +148,36 @@ std::string ControllerIo::outputOf (const std::string& input) const
 {
     const auto it = ports.find (input);
     return it != ports.end() && it->second.device != nullptr ? it->second.name : std::string();
+}
+
+bool ControllerIo::reservesAddress (const std::string& input, bool note, int channel, int number) const
+{
+    if (const auto p = profileOf (input))
+    {
+        const auto kind = note ? controller::MessageKind::note : controller::MessageKind::cc;
+        const auto matches = [&] (const auto& line) { return line.message.element (kind, channel, number) >= 0; };
+        return std::any_of (p->bindings.begin(), p->bindings.end(), matches)
+            || std::any_of (p->feedback.begin(), p->feedback.end(), matches);
+    }
+    return false;
+}
+
+void ControllerIo::setPaFeedbackInputs (std::vector<std::string> inputs)
+{
+    std::sort (inputs.begin(), inputs.end());
+    inputs.erase (std::unique (inputs.begin(), inputs.end()), inputs.end());
+    if (inputs == paFeedbackInputs) return;
+    paFeedbackInputs = std::move (inputs);
+    apply (false);
+}
+
+bool ControllerIo::sendPaFeedback (const std::string& input, bool note, int channel, int number, int value)
+{
+    if (reservesAddress (input, note, channel, number) || (! onSend && outputOf (input).empty())) return false;
+    const std::uint8_t bytes[] = { (std::uint8_t) ((note ? 0x90 : 0xb0) | (channel & 15)),
+                                  (std::uint8_t) (number & 127), (std::uint8_t) (value & 127) };
+    send (input, bytes, 3);
+    return true;
 }
 
 void ControllerIo::send (const std::string& input, const std::uint8_t* bytes, std::size_t size)

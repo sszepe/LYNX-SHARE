@@ -27,6 +27,10 @@
 #include "core/LiveInput.h"
 #include "core/VisualFx.h"
 #include "core/HardwareOutput.h"
+#include "core/PerformanceOutput.h"
+#include "core/PerformanceOutputProfiles.h"
+#include "core/PerformanceOutputMidi.h"
+#include "core/PerformanceOutputMidiPresets.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -761,6 +765,34 @@ public:
     void setInsertRecordDryToo (int track, bool on);
 
     // --- hardware output targets (REA round 156) ---
+    // Device-only output controls; independent of Song and offline rendering.
+    performanceoutput::Processor& performanceOutputControls() noexcept { return performanceOutput; }
+    // Venue profiles: message thread only. Return an empty string on success.
+    const performanceoutput::ProfileStore& performanceOutputProfiles() const noexcept { return paProfiles; }
+    juce::String performanceOutputProfileError() const { return paProfileError; }
+    bool canSavePerformanceOutputProfiles() const noexcept { return paProfileStorage && paProfileError.isEmpty(); }
+    juce::String savePerformanceOutputProfile (const std::string& name);
+    juce::String loadPerformanceOutputProfile (const std::string& name);
+    juce::String deletePerformanceOutputProfile (const std::string& name);
+    juce::String resetPerformanceOutputProfile();
+    // Device-global PA MIDI (not Song mappings); message thread.
+    const performanceoutput::MidiBindingStore& performanceMidiBindings() const noexcept { return paMidiBindings; }
+    juce::String performanceMidiError() const { return paMidiError; }
+    bool canEditPerformanceMidi() const noexcept { return paProfileStorage && paMidiError.isEmpty(); }
+    juce::String setPerformanceMidiEnabled (bool enabled);
+    juce::String addPerformanceMidiBinding (performanceoutput::MidiBinding binding);
+    juce::String removePerformanceMidiBinding (std::size_t index);
+    juce::String performanceMidiBindingStatus (const performanceoutput::MidiBinding& binding) const;
+    juce::String beginPerformanceMidiLearn (const std::string& device, performanceoutput::MidiAction action);
+    void cancelPerformanceMidiLearn();
+    std::optional<performanceoutput::MidiAddress> capturedPerformanceMidi();
+    const performanceoutput::MidiControllerPresetStore& performanceMidiPresets() const noexcept { return paMidiPresets; }
+    juce::String performanceMidiPresetError() const { return paMidiPresetError; }
+    juce::String savePerformanceMidiPreset (const std::string& name, const std::string& input);
+    juce::String deletePerformanceMidiPreset (const std::string& name);
+    juce::String applyPerformanceMidiPreset (const std::string& input, const performanceoutput::MidiControllerPreset& preset);
+
+
     // Names of the open device's output channels (all of them, open or not); empty without a device.
     std::vector<std::string> getOutputChannelNames() const;
     // Whether device output channel `c` is open (gets sound) right now.
@@ -1983,7 +2015,41 @@ private:
     std::atomic<int> masterOutChannel { outputDefault };  // the Master's target (UI -> audio)
     std::atomic<int> masterOutMode { 0 };
     std::vector<float> masterScratch = std::vector<float> (2 * HardwareOutput::capacity, 0.0f);
-    void routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // audio thread
+    performanceoutput::Processor performanceOutput;
+    performanceoutput::ProfileStore paProfiles; // message thread only
+    bool paProfileStorage = false;
+    juce::String paProfileError;
+    void readPerformanceOutputProfiles();
+    juce::String writePerformanceOutputProfiles (performanceoutput::ProfileStore next);
+    std::atomic<bool> paPingInterrupted { false };
+    // Message thread owns the saved table and refreshes the active table on
+    // device/profile changes; MIDI thread uses only the bounded runtime + learn.
+    performanceoutput::MidiBindingStore paMidiBindings;
+    std::vector<performanceoutput::MidiBinding> paMidiActive;
+    juce::String paMidiError;
+    juce::SpinLock paMidiLock;
+    std::vector<performanceoutput::MidiRuntime> paMidiRuntime;
+    struct PaMidiLearn
+    {
+        std::string device;
+        performanceoutput::MidiAction action = performanceoutput::MidiAction::stereo;
+        int channel = -1, number = -1;
+        bool note = false;
+    };
+    std::optional<PaMidiLearn> paMidiLearn;
+    std::atomic<bool> paMidiInUse { false };
+    performanceoutput::MidiControllerPresetStore paMidiPresets;
+    juce::String paMidiPresetError;
+    void readPerformanceMidiPresets();
+    juce::String writePerformanceMidiPresets (performanceoutput::MidiControllerPresetStore next);
+    void readPerformanceMidi();
+    juce::String writePerformanceMidi (performanceoutput::MidiBindingStore next);
+    bool performanceMidiDeviceAvailable (const std::string& device) const;
+    void refreshPerformanceMidi (bool force = false);
+    bool takePerformanceMidi (const std::string& device, const juce::MidiMessage& message);
+    void pumpPerformanceMidi();
+
+    std::pair<int, int> routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // master callback slots
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};
     std::array<int, LiveInput::maxChannels> inputSlot {}; // device input channel -> callback input index (-1: closed)
     // audio thread: its copy of the markers' actions (Transport::readMarkers) and how many marker jumps it made

@@ -34,6 +34,10 @@ public:
     const controller::Library& library() const noexcept { return profiles; }
     // The input devices now and their settings. `openOutputs`: open the ports for the feedback (the app; not tests).
     void configure (const prefs::MidiPrefs& prefs, const std::vector<std::string>& inputNames, bool openOutputs);
+    // PA reservations do not override any profile input/feedback, even on an inactive layer.
+    bool reservesAddress (const std::string& input, bool note, int channel, int number) const;
+    void setPaFeedbackInputs (std::vector<std::string> inputs);
+    bool sendPaFeedback (const std::string& input, bool note, int channel, int number, int value);
     // The MIDI device list changed (round 190gh, hot-plug): a feedback port whose device is no longer listed under its
     // identifier is closed and looked for again by name.
     void devicesChanged() { apply (false); }
@@ -81,6 +85,7 @@ private:
     controller::Hub hub;
     std::vector<controller::Hub::Device> wanted; // the devices with a profile, in the list's order
     bool wantOutputs = false;
+    std::vector<std::string> paFeedbackInputs;
     std::map<std::string, Port> ports;           // input name -> its output port
 
     juce::SpinLock claimLock;                    // guards `claimed` and `generation` (message thread writes, MIDI thread reads)
