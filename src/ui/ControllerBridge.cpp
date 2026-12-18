@@ -104,6 +104,9 @@ void ControllerBridge::command (Command c)
         case Command::undo: run ("edit.undo"); break;
         case Command::previousPattern: run ("pattern.previous"); break;
         case Command::nextPattern: run ("pattern.next"); break;
+        case Command::previousSong: run ("song.previous"); break; // (set list, core/SetList.h)
+        case Command::nextSong: run ("song.next"); break;
+        case Command::restartSong: run ("song.restart"); break;
         case Command::count: break;
     }
 }

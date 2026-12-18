@@ -152,6 +152,13 @@ Link** to play in sync with Live and other Link apps. Live sets bring their Sess
 grid, with their MIDI clip envelopes, and *Create Follow Action Chain* (Ctrl+Shift+Enter) links the selected clips as Live
 does. The Pattern layout stays the default, and nothing is taken away from it.
 
+**Set list.** Group the grid's scenes into songs (a scene's menu › *Set list* › *New song from this scene*). Scene
+follow actions stay inside their song, and each song says what happens after its last scene: loop the song, stop, go to
+the next song or jump to a chosen one. So a whole set can play hands-free, or song by song from a foot switch:
+*Launch next / previous song* are keyboard actions (Settings › Keys) and controller-profile actions (`song.next`,
+`song.previous`, `song.restart`), and with *MIDI Program Change launches a song* on, Program Change 0 (program 1 on
+many devices) starts the first song, 1 the second, and so on. Songs are saved in the `.lynx` project; other formats leave them out.
+
 ### The Simple layout, in the style of BandLab and FL Studio Mobile
 
 *View › Layout style › Simple layout* mixes BandLab's approachable one-window style with the way FL Studio Mobile
