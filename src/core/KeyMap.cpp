@@ -148,6 +148,7 @@ std::vector<Action> makeActions()
         { "song.next", TR_NOOP ("Launch the next song of the set list"), Context::global, {} },
         { "song.previous", TR_NOOP ("Launch the previous song of the set list"), Context::global, {} },
         { "song.restart", TR_NOOP ("Launch the current song of the set list again"), Context::global, {} },
+        { "setlist.show", TR_NOOP ("Show the set list of projects"), Context::global, {} },
         { "pattern.delete", TR_NOOP ("Delete the current pattern"), Context::global, { chord (del, ctrl | shift) } },
         { "pattern.moveUp", TR_NOOP ("Move the current pattern up"), Context::global, { chord (up, ctrl | shift) } },
         { "pattern.moveDown", TR_NOOP ("Move the current pattern down"), Context::global, { chord (down, ctrl | shift) } },

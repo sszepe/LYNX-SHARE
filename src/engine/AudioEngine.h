@@ -320,6 +320,19 @@ public:
     // there is no such song.
     bool launchSong (int index);
     bool stepSong (int delta);
+    // Set list of projects (core/SetListFile.h, ui): the song stops looping at its end; `onSongEnd` runs on the message
+    // thread (the engine's timer) once the playing song reaches its end. `onSongProgram`: a MIDI Program Change, offered
+    // first to the set list (true: it took it; else the clip grid's songs may).
+    void setStopAtSongEnd (bool on)
+    {
+        if (transport.stopAtSongEnd.exchange (on) != on)
+            transport.songEndReached.store (false);
+        updateLinearSong();
+    }
+    std::function<void()> onSongEnd;
+    std::function<bool (int program)> onSongProgram;
+    // The samples of a song decoded ahead (any thread): kept alive by the result until the song is set.
+    std::vector<std::shared_ptr<const SampleData>> decodeSamplesAhead (const Song& forSong);
 
     // --- recording into the clip grid's slots (round 190bv; core/SessionOps.h, docs/analise/REA_rodada190bv.md) ---
     // A column of the grid is a Playlist track. Armed, it records what is played on its instrument's channel (a track
@@ -1665,6 +1678,7 @@ private:
     void applySceneTempo (int scene);
     int tempoScene = -1; // the scene whose tempo and meter the song took last (applySceneTempo)
     int launchSeen = -1; // the launcher's last launched scene as the timer last saw it
+    bool songEndTold = false; // audio thread: the set list's song end was told (Transport::songEndReached)
     std::atomic<int> pendingSongProgram { -1 }; // MIDI thread -> timer: a Program Change (set list: ClipGrid::songsByProgram)
     std::vector<RecordedEvent> uiRecorded;           // PC keyboard -> recording
     NoteRecorder recorder;
@@ -2008,7 +2022,10 @@ private:
     {
         const auto on = (takeCount > 0 || automationLinear || noteTakeLinear) && linearRecording();
         playsOnPastEnd = songRunsOnPastEnd();
-        liveInput.linearSong.store (on || bouncing || playsOnPastEnd);
+        // (set list: a song that waits at its end, or goes to the next project, does not loop back; the loop region
+        // still loops)
+        const auto setListEnd = transport.stopAtSongEnd.load (std::memory_order_relaxed) && ! song.loopPlays();
+        liveInput.linearSong.store (on || bouncing || playsOnPastEnd || setListEnd);
         liveInput.noLoopRegion.store ((on && song.loopPlays()) || bouncing);
     }
     bool songRunsOnPastEnd() const noexcept;

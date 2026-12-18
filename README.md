@@ -159,6 +159,17 @@ the next song or jump to a chosen one. So a whole set can play hands-free, or so
 `song.previous`, `song.restart`), and with *MIDI Program Change launches a song* on, Program Change 0 (program 1 on
 many devices) starts the first song, 1 the second, and so on. Songs are saved in the `.lynx` project; other formats leave them out.
 
+**Set list of projects.** *File › Set list* keeps the projects of a gig in order in a `.lynxset` file (plain text,
+relative paths, so it moves with the projects). While one project plays, the next `.lynx` is read in the background,
+its samples decoded and its third-party plugins created one at a time, so opening it takes a moment instead of a full
+load (other formats open the usual way). A project of the set does not loop at its end: it waits there, or opens the
+next project and plays it (arrangements without clip-grid song groups; a live scene set follows its own end actions).
+*Song navigation* in the set-list window chooses Projects only (default), Scenes only, or Scenes then projects.
+Scenes only leaves the original scene song behavior in place without project auto-advance.
+With *MIDI Program Change opens a project* on in a project mode, Program Change 0 opens the first. Unsaved
+changes are asked about, saved or discarded, as the set list says. Preloading plugins keeps the next project's plugins
+in memory beside the current ones; plugin preloading is off by default and can be enabled explicitly.
+
 ### The Simple layout, in the style of BandLab and FL Studio Mobile
 
 *View › Layout style › Simple layout* mixes BandLab's approachable one-window style with the way FL Studio Mobile
