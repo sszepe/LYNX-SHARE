@@ -30,6 +30,7 @@
 #include "core/PerformanceOutput.h"
 #include "core/PerformanceOutputProfiles.h"
 #include "core/PerformanceOutputMidi.h"
+#include "core/PerformanceOutputMidiPresets.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -767,6 +768,12 @@ public:
     juce::String beginPerformanceMidiLearn (const std::string& device, performanceoutput::MidiAction action);
     void cancelPerformanceMidiLearn();
     std::optional<performanceoutput::MidiAddress> capturedPerformanceMidi();
+    const performanceoutput::MidiControllerPresetStore& performanceMidiPresets() const noexcept { return paMidiPresets; }
+    juce::String performanceMidiPresetError() const { return paMidiPresetError; }
+    juce::String savePerformanceMidiPreset (const std::string& name, const std::string& input);
+    juce::String deletePerformanceMidiPreset (const std::string& name);
+    juce::String applyPerformanceMidiPreset (const std::string& input, const performanceoutput::MidiControllerPreset& preset);
+
 
     // Names of the open device's output channels (all of them, open or not); empty without a device.
     std::vector<std::string> getOutputChannelNames() const;
@@ -2008,6 +2015,10 @@ private:
     };
     std::optional<PaMidiLearn> paMidiLearn;
     std::atomic<bool> paMidiInUse { false };
+    performanceoutput::MidiControllerPresetStore paMidiPresets;
+    juce::String paMidiPresetError;
+    void readPerformanceMidiPresets();
+    juce::String writePerformanceMidiPresets (performanceoutput::MidiControllerPresetStore next);
     void readPerformanceMidi();
     juce::String writePerformanceMidi (performanceoutput::MidiBindingStore next);
     bool performanceMidiDeviceAvailable (const std::string& device) const;

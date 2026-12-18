@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "engine/AudioEngine.h"
+#include "ui/PerformanceOutputMidiPresetPanel.h"
 #include <functional>
 
 namespace lynx::performanceoutput
@@ -19,7 +20,7 @@ public:
     MidiPanel (AudioEngine& e, juce::Component& parent) : engine (e), owner (&parent)
     {
         for (auto* c : std::initializer_list<juce::Component*> {
-                 &title, &back, &enable, &deviceLabel, &device, &actionLabel, &action,
+                 &title, &back, &presets, &enable, &deviceLabel, &device, &actionLabel, &action,
                  &learn, &cancel, &capture, &feedback, &ledLabel, &ledValue, &save,
                  &mappingLabel, &mappings, &remove, &mappingInfo, &message })
             addAndMakeVisible (*c);
@@ -27,6 +28,23 @@ public:
         title.setFont (juce::Font (juce::FontOptions (19.0f)));
         back.setButtonText ("Back");
         back.onClick = [this] { if (owner == nullptr) return; stopLearn(); if (onBack) onBack(); };
+        presets.setButtonText ("Presets...");
+        presets.onClick = [this] {
+            if (owner == nullptr || device.getSelectedId() <= 0) return;
+            stopLearn();
+            presetView = std::make_unique<MidiPresetPanel> (engine, *owner, device.getText().toStdString());
+            presetView->onBack = [this] {
+                if (owner == nullptr) return;
+                presetView->setVisible (false);
+                refreshDevices();
+                refreshMappings();
+                for (int i = 0; i < getNumChildComponents(); ++i)
+                    if (auto* c = getChildComponent (i); c != presetView.get()) c->setVisible (true);
+            };
+            for (int i = 0; i < getNumChildComponents(); ++i) getChildComponent (i)->setVisible (false);
+            addAndMakeVisible (*presetView);
+            presetView->setBounds (getLocalBounds());
+        };
         enable.setButtonText ("Enable PA MIDI globally");
         enable.onClick = [this] {
             if (owner == nullptr) return;
@@ -119,7 +137,10 @@ public:
         auto r = getLocalBounds().reduced (14);
         auto top = r.removeFromTop (30);
         back.setBounds (top.removeFromRight (70));
+        top.removeFromRight (5);
+        presets.setBounds (top.removeFromRight (85));
         title.setBounds (top);
+        if (presetView != nullptr) presetView->setBounds (getLocalBounds());
         r.removeFromTop (4);
         enable.setBounds (r.removeFromTop (30));
         r.removeFromTop (8);
@@ -192,6 +213,7 @@ private:
         const auto editable = stopped && engine.canEditPerformanceMidi();
         const auto a = selectedAction();
         enable.setEnabled (editable);
+        presets.setEnabled (editable && device.getSelectedId() > 0);
         device.setEnabled (editable);
         action.setEnabled (editable);
         learn.setEnabled (editable && device.getSelectedId() > 0 && ! learning);
@@ -245,7 +267,8 @@ private:
     juce::ComboBox device, action, mappings;
     juce::ToggleButton enable, feedback;
     juce::Slider ledValue;
-    juce::TextButton back, learn, cancel, save, remove;
+    juce::TextButton back, presets, learn, cancel, save, remove;
+    std::unique_ptr<MidiPresetPanel> presetView;
     std::optional<MidiAddress> captured;
     bool learning = false;
     int deviceVersion = -1;

@@ -772,6 +772,7 @@ AudioEngine::AudioEngine (bool openAudioDevice, int workerThreads, bool userPlug
         {
             readPerformanceOutputProfiles();
             readPerformanceMidi();
+            readPerformanceMidiPresets();
         }
         // the settings that do not need the device (the window reads them; round 190go: built before the device opens)
         if (rackProcessor != nullptr)
@@ -885,6 +886,7 @@ juce::String AudioEngine::resetPerformanceOutputProfile()
 namespace
 {
 juce::File paMidiFile() { return PluginHost::settingsFolder().getChildFile ("performance-output-midi.txt"); }
+juce::File paMidiPresetFile() { return PluginHost::settingsFolder().getChildFile ("performance-output-midi-presets.txt"); }
 }
 
 void AudioEngine::readPerformanceMidi()
@@ -893,6 +895,60 @@ void AudioEngine::readPerformanceMidi()
     if (! file.exists()) return;
     if (! file.existsAsFile() || file.getSize() > 32768 || ! paMidiBindings.fromText (file.loadFileAsString().toStdString()))
         paMidiError = "PA MIDI file is unreadable or invalid; mappings disabled and file preserved.";
+}
+
+void AudioEngine::readPerformanceMidiPresets()
+{
+    const auto file = paMidiPresetFile();
+    if (! file.exists()) return;
+    if (! file.existsAsFile() || file.getSize() > (juce::int64) performanceoutput::MidiControllerPresetStore::maxTextSize
+        || ! paMidiPresets.fromText (file.loadFileAsString().toStdString()))
+        paMidiPresetError = "PA MIDI preset file invalid; saved presets unavailable and file preserved.";
+}
+
+juce::String AudioEngine::writePerformanceMidiPresets (performanceoutput::MidiControllerPresetStore next)
+{
+    if (! canEditPerformanceMidi()) return "PA MIDI storage disabled.";
+    if (paMidiPresetError.isNotEmpty()) return paMidiPresetError;
+    if (transport.playing.load() || isCountingIn()) return "Stop playback before editing presets.";
+    const auto file = paMidiPresetFile();
+    if (file.getParentDirectory().createDirectory().failed()) return "Cannot create PA MIDI preset folder.";
+    juce::TemporaryFile temporary (file);
+    if (! temporary.getFile().replaceWithText (juce::String::fromUTF8 (next.toText().c_str()))
+        || ! temporary.overwriteTargetFileWithTemporary())
+        return "Could not save PA MIDI presets; previous presets kept.";
+    paMidiPresets = std::move (next);
+    return {};
+}
+
+juce::String AudioEngine::savePerformanceMidiPreset (const std::string& name, const std::string& input)
+{
+    if (! performanceMidiDeviceAvailable (input)) return "Choose an enabled, uniquely named MIDI input.";
+    auto next = paMidiPresets;
+    if (! next.save (name, paMidiBindings, input)) return "Invalid preset name or preset limit reached.";
+    return writePerformanceMidiPresets (std::move (next));
+}
+
+juce::String AudioEngine::deletePerformanceMidiPreset (const std::string& name)
+{
+    auto next = paMidiPresets;
+    if (! next.erase (name)) return "Saved controller preset not found.";
+    return writePerformanceMidiPresets (std::move (next));
+}
+
+juce::String AudioEngine::applyPerformanceMidiPreset (const std::string& input,
+                                                     const performanceoutput::MidiControllerPreset& preset)
+{
+    if (! canEditPerformanceMidi()) return "PA MIDI storage disabled.";
+    if (transport.playing.load() || isCountingIn()) return "Stop playback before applying presets.";
+    if (paMidiBindings.enabled) return "Disable PA MIDI globally before applying a controller preset.";
+    if (! performanceMidiDeviceAvailable (input)) return "Choose an enabled, uniquely named MIDI input.";
+    auto next = performanceoutput::replaceControllerPreset (paMidiBindings, input, preset);
+    if (! next) return "Invalid preset or too many total PA bindings. No assignments changed.";
+    for (const auto& b : next->bindings)
+        if (b.address.device == input && controllerIo.reservesAddress (input, b.address.note, b.address.channel, b.address.number))
+            return "Preset conflicts with a controller-profile address. No assignments changed. Free the address or learn a different one.";
+    return writePerformanceMidi (std::move (*next));
 }
 
 bool AudioEngine::performanceMidiDeviceAvailable (const std::string& device) const

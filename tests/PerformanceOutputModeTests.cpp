@@ -3,6 +3,7 @@
 #include "core/PerformanceOutput.h"
 #include "core/PerformanceOutputProfiles.h"
 #include "core/PerformanceOutputMidi.h"
+#include "core/PerformanceOutputMidiPresets.h"
 #include <cassert>
 #include <array>
 #include <iostream>
@@ -322,6 +323,70 @@ void midiAssignments()
     assert (! p.tryUnmute (stale) && p.isMuted());
 }
 
+void midiControllerPresets()
+{
+    using namespace lynx::performanceoutput;
+    const auto& factory = builtInMidiControllerPresets();
+    assert (factory.size() == 7);
+    for (const auto& p : factory) assert (validControllerPreset (p));
+    assert (factory[5].bindings.empty()); // don't consume K-Board expressive data
+    assert (factory[6].bindings.size() == 2);
+    for (const auto& b : factory[6].bindings)
+        assert (! b.address.note && continuous (b.action) && ! b.feedback);
+
+    MidiBindingStore rig;
+    assert (rig.add ({ { "BCF", false, 0, 7 }, MidiAction::trim, true, 127 }));
+    assert (rig.add ({ { "Launchpad", false, 0, 96 }, MidiAction::mute, true, 5 }));
+    assert (rig.add ({ { "K-Board-C", true, 1, 60 }, MidiAction::mute, false, 127 }));
+    const auto original = rig.toText();
+    auto next = replaceControllerPreset (rig, "BCF", factory[0]);
+    assert (next && ! next->enabled && next->bindings.size() == 10);
+    assert (next->bindings[0] == rig.bindings[1] && next->bindings[1] == rig.bindings[2]);
+    for (std::size_t i = 0; i < factory[0].bindings.size(); ++i)
+    {
+        auto expected = factory[0].bindings[i];
+        expected.address.device = "BCF";
+        assert (next->bindings[i + 2] == expected);
+    }
+    assert (rig.toText() == original);
+    rig.enabled = true;
+    assert (! replaceControllerPreset (rig, "BCF", factory[0])); // cannot arm/reconfigure a live mapping
+    rig.enabled = false;
+    assert (! replaceControllerPreset (rig, "", factory[0]));
+    auto protectedKeyboard = replaceControllerPreset (rig, "K-Board-C", factory[5]);
+    assert (protectedKeyboard && protectedKeyboard->bindings.size() == 2);
+    assert (protectedKeyboard->bindings[0] == rig.bindings[0] && protectedKeyboard->bindings[1] == rig.bindings[1]);
+
+    MidiControllerPresetStore presets;
+    assert (presets.save ("My \"BCF\" / live", rig, "BCF"));
+    assert (presets.save ("Keys only", *protectedKeyboard, "K-Board-C"));
+    assert (! presets.save ("bad\nname", rig, "BCF"));
+    assert (presets.find ("My \"BCF\" / live")->bindings.size() == 1);
+    assert (presets.find ("My \"BCF\" / live")->bindings[0].address.device == presetInput);
+    const auto saved = presets.toText();
+    MidiControllerPresetStore roundTrip;
+    assert (roundTrip.fromText (saved) && roundTrip.toText() == saved);
+    assert (! roundTrip.fromText ("LYNX-PA-CONTROLLER-PRESETS 2\n"));
+    assert (! roundTrip.fromText ("LYNX-PA-CONTROLLER-PRESETS 1\n\"truncated\" 1\n"));
+    assert (! roundTrip.fromText (saved + "\"Keys only\" 0\n"));
+    assert (! roundTrip.fromText ("LYNX-PA-CONTROLLER-PRESETS 1\n\"wrong input\" 1\n\"BCF\" 0 0 7 3 1 127\n"));
+    assert (! roundTrip.fromText ("LYNX-PA-CONTROLLER-PRESETS 1\n\"bad count\" 33\n"));
+    assert (roundTrip.toText() == saved); // malformed file is transactional
+    auto restored = replaceControllerPreset (rig, "New BCF port", *roundTrip.find ("My \"BCF\" / live"));
+    assert (restored && restored->bindings.size() == 4 && ! restored->enabled);
+    assert (restored->bindings.back().address.device == "New BCF port");
+    assert (restored->bindings.back().address.number == 7 && restored->bindings.back().feedback);
+    assert (roundTrip.erase ("Keys only") && ! roundTrip.erase ("Keys only"));
+    assert (roundTrip.save ("My \"BCF\" / live", *next, "BCF"));
+    assert (roundTrip.find ("My \"BCF\" / live")->bindings.size() == 8);
+
+    MidiBindingStore full;
+    for (int i = 0; i < 32; ++i)
+        assert (full.add ({ { "Other", false, 0, i }, MidiAction::mute, false, 127 }));
+    assert (! replaceControllerPreset (full, "BCF", factory[0])); // no partial replacement
+    assert (full.bindings.size() == 32);
+}
+
 void safetyMuteAndDelay()
 {
     Processor p;
@@ -441,6 +506,7 @@ int main()
     profiles();
     safetyMuteAndDelay();
     midiAssignments();
+    midiControllerPresets();
     for (int sr : { 44100, 48000, 96000 }) intersampleLimiter (sr);
-    std::cout << "Performance output DSP, profile and MIDI tests passed.\n";
+    std::cout << "Performance output DSP, profile, MIDI and controller-preset tests passed.\n";
 }

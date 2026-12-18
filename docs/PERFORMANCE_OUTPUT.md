@@ -244,3 +244,117 @@ The standalone command above now also tests mapping persistence and
 strict input validation, soft takeover, feedback, device/address matching
 and guarded unmute. Full application and hardware testing are still
 necessary.
+
+## V4.1: reusable PA controller layouts
+
+**Performance output → MIDI… → select your MIDI input → Presets…**
+
+A controller preset stores only PA MIDI addresses/actions and feedback
+preferences. It is not a venue profile, a controller session profile, a
+hardware configuration dump or a project. It never switches physical
+audio outputs, changes PA processing/venue settings, or starts music.
+All edits require stopped transport; applying a layout additionally
+requires the global PA MIDI checkbox to be **off**. Select the input and
+layout, review the addresses, explicitly confirm replacement and apply.
+Only the chosen input's PA entries are replaced. Other input mappings
+remain intact. A controller-profile collision rejects the entire layout.
+After checking addresses, return to MIDI, deliberately re-enable PA MIDI
+and test at low level. No layout is selected automatically.
+
+### Included programmable layouts
+
+The channel/CC numbers below are **LYNX custom conventions, not claims
+about hardware factory defaults**. They are keyboard/controller-side
+programming instructions. No hardware editor files, automatic SysEx,
+controller firmware changes or native MASCHINE integration are included.
+Use V4 MIDI learn for a layout that differs, and save that layout as your own.
+
+| Control / action | BCF2000 | BCR2000 | MASCHINE JAM |
+| --- | --- | --- | --- |
+| Trim | spare fader | spare absolute encoder | spare absolute-CC touch strip |
+| Bass frequency | spare encoder | spare absolute encoder | spare absolute-CC touch strip |
+| Stereo, dual mono, mono bass | 3 momentary buttons | 3 momentary buttons | 3 momentary buttons |
+| Mute, unmute, clear overload | 3 momentary buttons | 3 momentary buttons | 3 momentary buttons |
+
+Program each on channel 16 **only if that channel is free on that device**:
+trim CC102, bass frequency CC103, stereo CC104, dual mono CC105,
+mono bass CC106, mute CC107, unmute CC108, clear overload CC109.
+Continuous values are absolute 0–127, buttons are momentary 127 down / 0 up.
+BCF/BCR templates return normal MIDI position/state feedback except on
+unmute and clear; test the fader/ring/LED and disable hardware echo/thru.
+JAM's generic template uses no output feedback by default: configure
+Controller Editor's MIDI template and test in MIDI mode, not the native
+MASCHINE integration. Native protocols/relative/14-bit modes are not V4.
+Unused mixer controls must remain free; a profile that owns those
+addresses should be adjusted deliberately, not force-overridden.
+
+**Launchpad Mini MK3 / X:** both layouts use Programmer channel 1 CC96
+as mute (red palette 5) and CC97 as guarded unmute. The default clip
+profile uses them for play/pause and stop-all. Follow the V4 instructions
+above to free those exact input AND feedback entries in a personal copy.
+Verify the actual hardware mode/address. Without that change the preset
+will be rejected. Your other launching, navigation, scene and Stop-layer
+controls should remain unchanged.
+
+**Keith McMillen K-Board-C:** the MPE-safe layout has zero PA assignments.
+Applying it deliberately removes any PA mappings on the selected
+keyboard, not MIDI instrument routing or other controller assignments.
+The K-Board-C uses musical key, pressure, tilt/bend, sustain and MPE
+member-channel messages; do not turn these into venue mute or trim
+commands. Use a separate device for PA control. This is a safe clearing
+layout, not a new MPE engine feature.
+
+**Synthstrom Deluge:** set up an empty MIDI clip on an unused channel
+(the example is 16), assign one Gold knob to CC20 (trim) and the other
+to CC21 (mono-bass frequency). Save the MIDI clip as a reusable MIDI
+preset in the Deluge. Use it as a manual control surface; do not record
+or play CC automation into PA controls. No unmute/mute, mode change or
+feedback is assigned by this layout. A sequencer could otherwise
+trigger PA changes at unintended times. Use a different channel or CC
+via MIDI learn if the example addresses are occupied. Firmware versions
+can differ; check your MIDI clip settings.
+
+### Save your own portable layouts
+
+Choose the input containing the desired learned mappings, open Presets,
+enter a unique name and click Save / update. Same-name saves update the
+named layout. All mappings for that input are saved, including feedback
+and LED palette values; a zero-entry preset is valid (clears PA mappings).
+After selecting another input, e.g. a port name on Windows rather than
+Debian, recall that saved layout only if the physical controller sends
+the same MIDI data. A selected user preset can be deleted without removing
+any active assignments. User layouts are saved in
+`performance-output-midi-presets.txt` alongside the active mapping file.
+Copy these files with LYNX closed between portable installations as needed.
+An invalid preset file is preserved and user-preset editing disabled;
+built-in layouts and current active mappings remain available.
+
+Physical master/cue channel routing stays in Audio Device settings. Check
+it independently on every interface and venue. The controller layouts
+are not a substitute for checking physical PA cables or hardware mute.
+
+### Reference documentation
+
+- Novation Launchpad X / Mini default MIDI mappings:
+  https://userguides.novationmusic.com/hc/en-gb/articles/23731456402962-Launchpad-X-s-default-MIDI-mappings
+  and https://userguides.novationmusic.com/hc/en-gb/articles/23731330800146-Launchpad-Mini-s-default-MIDI-mappings
+- Native Instruments MASCHINE JAM manual (Controller Editor MIDI templates):
+  https://www.native-instruments.com/fileadmin/ni_media/downloads/manuals/maschine/MASCHINE_JAM_Manual_English_2016_09_30.pdf
+- Keith McMillen K-Board-C manual (Editor/MPE):
+  https://files.keithmcmillen.com/downloads/k-board/K-Board-C-Manual_v1.2.1.pdf
+- Deluge Community guidebook, MIDI out and preset setup:
+  https://delugecommunity.com/guidebook/18-midi/08-midi-out-settings/
+  and https://delugecommunity.com/guidebook/03-clips/04-presets/
+
+### V4.1 regression and acceptance
+
+Run the earlier standalone test command; it now verifies the seven
+built-ins, per-input isolation, disabled-only replacement, rebinding a
+saved layout to a new device name, empty MPE-safe clearing, strict
+serialization, same-name update/deletion and rejection of over-capacity
+or malformed layouts. On hardware, also check that selection alone does
+nothing, a profile collision makes no changes, and applying a preset
+does not enable the mappings or change the current venue/PA state.
+Verify controller-specific feedback and exact channel/number at low
+monitoring level. Full native/portable JUCE and hardware tests are still
+needed.
