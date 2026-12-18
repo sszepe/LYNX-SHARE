@@ -765,6 +765,11 @@ AudioEngine::AudioEngine (bool openAudioDevice, int workerThreads, bool userPlug
     if (openAudioDevice)
     {
         player.setProcessor (&graph);
+        // Only the real user's live engine loads/writes venue settings.
+        // Do this before the device opens so lookahead can be prepared once.
+        paProfileStorage = userPluginList;
+        if (paProfileStorage)
+            readPerformanceOutputProfiles();
         // the settings that do not need the device (the window reads them; round 190go: built before the device opens)
         if (rackProcessor != nullptr)
         {
@@ -786,6 +791,92 @@ AudioEngine::AudioEngine (bool openAudioDevice, int workerThreads, bool userPlug
     }
 
     startTimerHz (30); // recording and collection of retired snapshots
+}
+
+namespace
+{
+juce::File paProfilesFile()
+{
+    return PluginHost::settingsFolder().getChildFile ("performance-output-profiles.txt");
+}
+}
+
+void AudioEngine::readPerformanceOutputProfiles()
+{
+    const auto file = paProfilesFile();
+    if (! file.exists()) return;
+    if (! file.existsAsFile() || file.getSize() > 32768
+        || ! paProfiles.fromText (file.loadFileAsString().toStdString()))
+    {
+        paProfileError = "Venue profile file is unreadable or invalid. Existing file preserved.";
+        performanceOutput.setMuted (true); // fail closed; explicit unmute is still available
+        return;
+    }
+    if (const auto* p = paProfiles.find (paProfiles.activeName()))
+    {
+        performanceOutput.applySettings (p->settings);
+        // A restored venue must be deliberately unmuted after checking patch
+        // cables and the limiter status; a default app launch remains neutral.
+        performanceOutput.setMuted (true);
+    }
+}
+
+juce::String AudioEngine::writePerformanceOutputProfiles (performanceoutput::ProfileStore next)
+{
+    if (! paProfileStorage) return "Venue profile storage is disabled for this engine.";
+    if (paProfileError.isNotEmpty()) return paProfileError;
+    const auto file = paProfilesFile();
+    if (file.getParentDirectory().createDirectory().failed())
+        return "Cannot create the venue profile settings folder.";
+    juce::TemporaryFile temporary (file);
+    const auto text = next.toText();
+    if (! temporary.getFile().replaceWithText (juce::String::fromUTF8 (text.c_str()))
+        || ! temporary.overwriteTargetFileWithTemporary())
+        return "Could not save venue profiles. The previous settings were kept.";
+    paProfiles = std::move (next);
+    return {};
+}
+
+juce::String AudioEngine::savePerformanceOutputProfile (const std::string& name)
+{
+    auto next = paProfiles;
+    if (! next.upsert (name, performanceOutput.getSettings()) || ! next.select (name))
+        return "Invalid profile name/settings, or profile limit reached.";
+    return writePerformanceOutputProfiles (std::move (next));
+}
+
+juce::String AudioEngine::loadPerformanceOutputProfile (const std::string& name)
+{
+    auto next = paProfiles;
+    const auto* p = next.find (name);
+    if (p == nullptr) return "Venue profile not found.";
+    const auto settings = p->settings;
+    if (! next.select (name)) return "Venue profile not found.";
+    const auto error = writePerformanceOutputProfiles (std::move (next));
+    if (error.isEmpty()) performanceOutput.applySettings (settings);
+    return error;
+}
+
+juce::String AudioEngine::deletePerformanceOutputProfile (const std::string& name)
+{
+    auto next = paProfiles;
+    if (! next.erase (name)) return "Venue profile not found.";
+    // Keep the currently audible settings (and mute) unchanged.
+    return writePerformanceOutputProfiles (std::move (next));
+}
+
+juce::String AudioEngine::resetPerformanceOutputProfile()
+{
+    // Clear the startup selection transactionally; never implicitly unmute.
+    if (! paProfiles.activeName().empty())
+    {
+        auto next = paProfiles;
+        next.select ({});
+        const auto error = writePerformanceOutputProfiles (std::move (next));
+        if (error.isNotEmpty()) return error;
+    }
+    performanceOutput.applySettings ({});
+    return {};
 }
 
 void AudioEngine::openAudioDevice()
@@ -2602,6 +2693,8 @@ juce::String AudioEngine::startLatencyPing()
         return TR_NOOP ("no audio device is open");
     if (transport.playing.load() || isCountingIn())
         return TR_NOOP ("stop playback first");
+    if (performanceOutput.isMuted() || performanceOutput.getLimiterActive())
+        return "Release PA mute and disable the PA limiter before a latency ping.";
     if (! hasAudioInput())
         if (const auto r = openAudioInput(); r.issue != InputIssue::none)
             return TR_NOOP ("no audio input is open");
@@ -2625,6 +2718,7 @@ juce::String AudioEngine::startLatencyPing()
     pingInput = slotOf (device->getActiveInputChannels(), in);
     pingOutputs = { slotOf (device->getActiveOutputChannels(), out), slotOf (device->getActiveOutputChannels(), out + 1) };
     const auto rate = device->getCurrentSampleRate() > 0.0 ? device->getCurrentSampleRate() : 48000.0;
+    paPingInterrupted.store (false, std::memory_order_relaxed);
     ping.start (8, juce::jmax (4096, (int) (rate / 4.0)), 0.5f);
     return {};
 }
@@ -2632,6 +2726,7 @@ juce::String AudioEngine::startLatencyPing()
 takes::LatencyPing::Result AudioEngine::finishLatencyPing()
 {
     auto r = ping.result();
+    if (paPingInterrupted.load (std::memory_order_relaxed)) r.ok = false;
     if (r.ok)
     {
         auto s = recordingSettings;
@@ -8807,6 +8902,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
     {
         if (transport.playing.load (std::memory_order_relaxed))
             stop();
+        performanceOutput.discardBufferedAudio();
         for (int ch = 0; ch < numOutputChannels; ++ch)
             if (outputChannelData[ch] != nullptr)
                 juce::FloatVectorOperations::clear (outputChannelData[ch], numSamples);
@@ -9107,9 +9203,10 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             }
         }
 
-        const auto paOutput = [&] (int slot) -> const float* {
+        const auto paOutput = [&] (int slot) -> float* {
             return slot >= 0 && slot < numOutputChannels ? outputs[(std::size_t) slot] : nullptr;
         };
+        performanceOutput.protect (paOutput (paA), paOutput (paB), n, paA, paB);
         performanceOutput.observe (paOutput (paA), paOutput (paB), n);
 
         for (int ch = 0; ch < numOutputChannels; ++ch)
@@ -9227,6 +9324,14 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                 clickOut[k] = outputChannelData[pingOutputs[k]];
         const auto* in = pingInput >= 0 && pingInput < numInputChannels ? inputChannelData[pingInput] : nullptr;
         ping.process (in, clickOut.data(), 2, numSamples);
+        // A diagnostic must not bypass the PA safety mute/limiter if the
+        // safety state changed after the ping started.
+        if (performanceOutput.isMuted() || performanceOutput.getLimiterActive())
+        {
+            paPingInterrupted.store (true, std::memory_order_relaxed);
+            for (auto* out : clickOut)
+                if (out != nullptr) juce::FloatVectorOperations::clear (out, numSamples);
+        }
     }
 
     // the block is done: the workers sleep until the next one instead of spinning (REA round 116) — unless render-ahead
@@ -9272,11 +9377,13 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     transport.sampleRate.store (device->getCurrentSampleRate());
     performanceOutput.prepare (device->getCurrentSampleRate());
     meters.rollingLog.setSampleRate (device->getCurrentSampleRate()); // (the audio thread isn't running yet: it may allocate)
-    midiSync.deviceStarted (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples(), device->getOutputLatencyInSamples());
+    const auto paDelay = performanceOutput.getLatencySamples();
+    midiSync.deviceStarted (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples(),
+                           juce::jmax (0, device->getOutputLatencyInSamples()) + paDelay);
     abletonLink.deviceStarted (device->getCurrentSampleRate()); // (round 190gl: the Link session's sample clock starts over)
     // what is heard comes out one output buffer + the driver's output latency after it was rendered (round 170d, as
     // the MIDI clock output counts it)
-    outputCompensationMs.store (1000.0 * (device->getCurrentBufferSizeSamples() + juce::jmax (0, device->getOutputLatencyInSamples()))
+    outputCompensationMs.store (1000.0 * (device->getCurrentBufferSizeSamples() + juce::jmax (0, device->getOutputLatencyInSamples()) + paDelay)
                                 / juce::jmax (1.0, device->getCurrentSampleRate()));
     // FL's fixed size buffers: 2 ms, or the device buffer with "Process maximum size buffers" (REA round 134)
     setFixedPluginBlock (device->getCurrentBufferSizeSamples(), device->getCurrentSampleRate());
@@ -9308,7 +9415,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 
 void AudioEngine::audioDeviceStopped()
 {
-    performanceOutput.clearMeters();
+    performanceOutput.stopped();
     hwOutput.active.store (false);
     player.audioDeviceStopped();
     joinDeviceWorkgroup (nullptr);

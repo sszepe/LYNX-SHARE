@@ -38,6 +38,7 @@
 #include "ui/Motion.h"
 #include "ui/GroovePoolComponent.h"
 #include "ui/SessionMixer.h"
+#include "ui/PerformanceOutputPanel.h"
 #include "ui/ExportDialog.h"
 #include "engine/AudioEngine.h"
 #include "ui/I18n.h"
@@ -165,11 +166,12 @@ class ClipGridComponent final : public juce::Component,
                                 private juce::ComponentMovementWatcher
 {
 public:
-    explicit ClipGridComponent (AudioEngine& e) : juce::ComponentMovementWatcher (this), engine (e)
+    explicit ClipGridComponent (AudioEngine& e) : juce::ComponentMovementWatcher (this), engine (e), paStatus (e)
     {
         setWantsKeyboardFocus (true);
         setTitle (tr ("Clip grid"));
         setAccessible (true);
+        addAndMakeVisible (paStatus);
         for (auto* b : { &stopAll, &backToPlaylist, &grooves, &mixerButton })
         {
             addAndMakeVisible (*b);
@@ -223,7 +225,9 @@ public:
     {
         for (auto* c : std::initializer_list<juce::Component*> { &stopAll, &backToPlaylist, &sessionRecord, &grooves, &mixerButton, &globalQuant })
             c->setVisible (buttonRow); // (round 190iv: Live's places instead, unless the row is asked for)
-        auto foot = getLocalBounds().removeFromBottom (footerNow()).withTrimmedRight (0).reduced (4, 3);
+        auto bottom = getLocalBounds();
+        auto foot = bottom.removeFromBottom (buttonRow ? footerHeight : 0).reduced (4, 3);
+        paStatus.setBounds (bottom.removeFromBottom (performanceoutput::StatusStrip::height));
         auto right = foot.removeFromRight (sceneWidthNow() - 8);
         globalQuant.setBounds (right);
         foot.removeFromRight (6);
@@ -1324,6 +1328,7 @@ private:
     std::uint32_t queuedBlink = 0;
 
     AudioEngine& engine;
+    performanceoutput::StatusStrip paStatus;
     juce::TextButton stopAll, backToPlaylist, grooves, mixerButton;
     std::unique_ptr<SessionMixerComponent> mixer;
     RingButton sessionRecord;
@@ -1535,7 +1540,7 @@ public:
         const auto next = trackOfColumn (juce::jlimit (0, shownColumns() - 1, c + step));
         return next >= 0 ? next : t;
     }
-    int footerNow() const noexcept { return buttonRow ? footerHeight : 0; }
+    int footerNow() const noexcept { return performanceoutput::StatusStrip::height + (buttonRow ? footerHeight : 0); }
     // (round 190iv) Stop All Clips in the scene column's status cell while the button row is hidden
     juce::Rectangle<int> stopAllBox() const
     {

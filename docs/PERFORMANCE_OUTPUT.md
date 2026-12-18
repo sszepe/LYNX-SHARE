@@ -1,10 +1,16 @@
-# Performance output (PA)
+# Performance output (PA), V3
 
-Open the clip grid's **Mixer > Performance output...** menu, or the Session
-Mixer **Main Out > Performance output...** chooser. The panel controls the
-live device master, not the contents of the song.
+Open the clip grid's **PA: STEREO / MONO / MONO BASS** status strip,
+**Mixer > Performance output...**, or the Session Mixer's **Main Out >
+Performance output...** chooser. The strip stays visible while in the
+clip grid, including when its ordinary footer is hidden. It shows the
+requested mode, mute, overload and limiter/restart state. The settings
+are device controls, not project effects.
 
-- **Stereo**: unchanged stereo at 0 dB trim (the initial setting).
+## V1 — output modes
+
+- **Stereo**: unchanged normal stereo samples at 0 dB trim, with limiter
+  and mute off (initial, neutral settings).
 - **Dual mono**: both sides carry 0.5 × (left + right). Identical centred
   signals retain their sample amplitude; panned signals are attenuated
   and opposite-polarity signals cancel.
@@ -12,50 +18,139 @@ live device master, not the contents of the song.
   signal narrows bass while preserving Mid and most treble width. Adjust
   the frequency between 40 and 250 Hz (default 120 Hz). This is a gradual
   stereo-width transition, not a brickwall crossover.
-- **Output trim**: -24 to 0 dB. All live DSP changes ramp over about 20 ms.
-- **PA peak**: sample peaks of the selected physical Main Out channel(s)
-  after the output gains and routing, before the existing clipping stage.
-  Overload latches when a sample reaches 0 dBFS. This is not a true-peak
-  meter or a limiter.
+- **Output trim**: -24 to 0 dB. Mode, trim and bass changes ramp over
+  about 20 ms.
 - **Source correlation**: short-term correlation BEFORE any fold-down.
   Negative readings indicate mono compatibility risks; silence or one
   silent channel can make correlation undefined.
-- **Reset to stereo**: stereo, 0 dB trim, 120 Hz bass setting. **Clear
-  overload** clears the overload latch (a new overload can set it again).
 
-## Before a live show
+## V2 — venue profiles
 
-1. Set the interface to have at least its first stereo pair active, and
-   select the actual Main Out hardware target in advance. If the PA
-   needs one physical cable, use its existing single-channel Main Out
-   routing and choose Dual mono. Do not change hardware routes mid-set.
-2. Start with headroom, check the PA peak and listen in dual mono. Fix
-   cancellation in the mix; this feature cannot recover cancelled audio.
-3. For separate headphones, route Cue Out to its own physical pair.
-   Cue and direct hardware insert routes are deliberately not processed.
-   If a cue/direct route shares the PA channels, that contribution is
-   still heard and counted in the PA peak. Check all routes with the
-   actual interface and venue before relying on them.
-4. Keep in mind that with fewer than two graph output channels the
-   processor cannot reconstruct stereo. The panel displays a warning.
+1. Set the desired output mode, trim, bass frequency, limiter request and
+   limiter ceiling.
+2. Enter a venue name and press **Save / update**. This explicitly saves
+   the current settings and marks the profile for next startup. Press
+   Save / update again to keep later edits. No write happens on every
+   slider tick.
+3. Choose a saved venue and press **Load** to apply it and set it as the
+   startup venue. **Delete** removes the selected profile without changing
+   the currently audible settings. **Neutral stereo** clears the startup
+   selection and requests neutral settings without unmuting the PA.
 
-Settings are runtime-only (not saved to the project, no venue profiles
-yet). They survive a device restart within the same engine, but a new
-application/engine instance starts in neutral stereo. Offline audio
-exports and DAWproject exports do not use this device-only processor.
-The panel can be opened from the clip grid; its meters update while
-open. The runtime setting remains active after closing the panel.
+The profiles are in `performance-output-profiles.txt` under LYNX's normal
+settings folder (using `PluginHost::settingsFolder()`, so it follows the
+fork's portable-settings path where supported). They are not stored in
+projects. The file is versioned and replaced via a temporary file; an
+invalid/unsupported file is left intact and profile writes are disabled
+until the file is corrected or moved aside and LYNX is restarted. An
+invalid existing file also starts the PA muted.
 
-## Standalone DSP tests
+The last explicitly saved/loaded profile is automatically restored before
+the device starts. **A restored venue starts with the PA muted.** Release
+the mute deliberately when routing and levels are confirmed. If there is
+no active saved venue, a new instance starts in neutral stereo, with the
+limiter and mute off. Mute is a runtime latch, not part of a profile.
+Loading, saving, deleting or resetting a profile never releases mute.
+
+Profiles contain only PA DSP settings, not physical channel numbers,
+driver/device settings, mixer routes, MIDI mappings or set lists. This
+deliberately avoids silently changing hardware or project routing.
+
+## V3 — safety stage
+
+- **MUTE PA / UNMUTE PA**: controls both selected physical Main Out
+  channels (or the selected single channel). Mute reaches zero in ~5 ms
+  after the audio callback receives the request. Unmute ramps up over
+  ~30 ms. Transport, clip playback and separate hardware cues continue.
+  The latch survives a device restart in the same engine.
+- **PA inter-sample limiter**: optional, linked across the physical PA
+  pair, after routing, shared contributions and global device gains.
+  It estimates inter-sample peaks using 4x, 32-tap windowed-sinc
+  reconstruction, with a conservative positive/negative contribution
+  bound that remains valid during gain changes. A ~5 ms lookahead and
+  ~100 ms release reduce peaks without hard clipping. It has a small
+  additional internal guard margin and may attenuate some waveforms
+  **more** than a mastering limiter.
+- **Ceiling**: -6 to -0.5 estimated dBTP, default -1.0. Enable/disable
+  and ceiling changes take effect at the **next device start**. The PA
+  strip/panel shows a pending restart until the requested configuration
+  is active. Stop playback and reopen the device through Audio Settings
+  (or restart LYNX after saving the profile) before a show. Do not change
+  driver/device or hardware routing while performing.
+- Limiter adds approximately 5 ms to the PA path only when active.
+  Device heard-latency and MIDI synchronisation use this added delay.
+  Separate hardware outputs remain undelayed, so parallel analogue paths
+  can require external time alignment. The limiter does not alter graph
+  plugin-delay compensation or offline exports.
+- **PA peak**: 4x estimated inter-sample peaks on the chosen physical
+  outputs after safety processing, before the existing clipping stage.
+  Overload latches when the estimate reaches 0 dBTP or an invalid
+  sample is detected. **Clear overload** clears the latch. A limiter
+  gain-reduction readout is shown when the limiter is active.
+
+The limiter is a conservative software safety tool, **not an
+ITU-R BS.1770-certified true-peak meter/limiter**, nor a hearing/speaker
+protection guarantee. Its meter is an estimate and different reconstruction
+filters/analogue stages can produce different peaks. It cannot prevent
+overload later in a mixer, amplifier or PA. Use normal venue gain staging,
+a hardware mute and the venue's own loudspeaker protection.
+
+## Routing and scope
+
+The mode/trim stage processes only the graph master before routing.
+The limiter/mute/peak stage follows routing and all device gains, and acts
+on the selected **physical master output(s)**. Any cue/direct contribution
+that shares those physical channels is also limited and muted. Separate
+cue/direct channels bypass both stages. If a separate direct channel is
+connected to the club PA, it is **not** silenced by MUTE PA. Check the
+physical configuration before using it. In an audio callback held silent
+for an export, the delayed PA buffer is discarded. The latency-ping
+diagnostic is disabled while PA mute/limiter is active; a ping interrupted
+by safety controls is not saved as a valid measurement.
+
+At least two graph output channels are required for stereo fold-down.
+For a single physical PA cable, keep the first stereo interface pair
+active, select a single-channel Main Out route, then choose Dual mono.
+For separate headphones, route Cue Out to its own physical pair.
+Keep the master-output target fixed during the show.
+
+Offline audio and DAWproject exports do not use this device-only
+processor. The visible status strip is specific to the clip grid,
+not a new global toolbar/arrangement view. The PA panel labels are
+currently English. Real-time multi-device and hardware integration
+still need testing on the target build.
+
+## Standalone DSP and profile tests
 
 From the repository root:
 
 ```bash
-c++ -std=c++20 -O2 -Wall -Wextra -pedantic -Isrc tests/PerformanceOutputModeTests.cpp -o /tmp/lynx-performance-output-tests
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -Isrc \
+    tests/PerformanceOutputModeTests.cpp -o /tmp/lynx-performance-output-tests
 /tmp/lynx-performance-output-tests
 ```
 
 These tests do not require JUCE. They exercise neutral bypass, mono
-fold-down, smoothing, trim, mono bass at multiple sample rates,
-correlation, peak/overload and one-channel behavior. They do not replace
-a full application build or real multi-channel interface tests.
+fold-down, smoothing, trim, mono bass, source correlation, peak/overload,
+single-channel behavior, profile serialization and invalid-file rejection,
+mute ramps, route changes, restart-pending state, fixed limiter delay,
+linked gain, inter-sample overload and randomized burst stress at 44.1,
+48 and 96 kHz. Representative limiter tests also use an independent
+longer 8x sinc reconstruction. They are not a full application build,
+certification test or a substitute for real interface tests.
+
+### Venue acceptance checklist
+
+- Save, close and reopen LYNX; verify the profile restores and starts
+  muted. Verify a neutral installation starts as normal.
+- Stop playback, switch limiter on/off or change ceiling, reopen the
+  device, and confirm the status reflects the active configuration.
+- Route Main Out to 1/2 and cue to 3/4. Use a moderate test signal;
+  confirm MUTE PA silences 1/2 but not 3/4, and unmute is gradual.
+- Repeat on a single physical output and a non-default stereo pair.
+- Compare stereo, dual mono and mono bass while listening for cancellation.
+- Confirm the Windows portable build's settings folder holds the
+  profile file and that another project does not change the mode.
+- Check recording, MIDI timing, hardware monitoring and export parity
+  on the actual device. Do not use the limiter as a substitute for
+  PA protection or switch device configurations during a performance.

@@ -28,6 +28,7 @@
 #include "core/VisualFx.h"
 #include "core/HardwareOutput.h"
 #include "core/PerformanceOutput.h"
+#include "core/PerformanceOutputProfiles.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -746,6 +747,14 @@ public:
     // --- hardware output targets (REA round 156) ---
     // Device-only output controls; independent of Song and offline rendering.
     performanceoutput::Processor& performanceOutputControls() noexcept { return performanceOutput; }
+    // Venue profiles: message thread only. Return an empty string on success.
+    const performanceoutput::ProfileStore& performanceOutputProfiles() const noexcept { return paProfiles; }
+    juce::String performanceOutputProfileError() const { return paProfileError; }
+    bool canSavePerformanceOutputProfiles() const noexcept { return paProfileStorage && paProfileError.isEmpty(); }
+    juce::String savePerformanceOutputProfile (const std::string& name);
+    juce::String loadPerformanceOutputProfile (const std::string& name);
+    juce::String deletePerformanceOutputProfile (const std::string& name);
+    juce::String resetPerformanceOutputProfile();
     // Names of the open device's output channels (all of them, open or not); empty without a device.
     std::vector<std::string> getOutputChannelNames() const;
     // Whether device output channel `c` is open (gets sound) right now.
@@ -1964,6 +1973,12 @@ private:
     std::atomic<int> masterOutMode { 0 };
     std::vector<float> masterScratch = std::vector<float> (2 * HardwareOutput::capacity, 0.0f);
     performanceoutput::Processor performanceOutput;
+    performanceoutput::ProfileStore paProfiles; // message thread only
+    bool paProfileStorage = false;
+    juce::String paProfileError;
+    void readPerformanceOutputProfiles();
+    juce::String writePerformanceOutputProfiles (performanceoutput::ProfileStore next);
+    std::atomic<bool> paPingInterrupted { false };
     std::pair<int, int> routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // master callback slots
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};
     std::array<int, LiveInput::maxChannels> inputSlot {}; // device input channel -> callback input index (-1: closed)
