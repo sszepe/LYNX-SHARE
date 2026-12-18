@@ -23,6 +23,7 @@
 #include "core/HardwareReturn.h"
 #include "core/MidiGenerateOptions.h"
 #include "core/NoteCurves.h"
+#include "core/PerformanceDashboardState.h"
 #include "core/VideoTrack.h"
 
 namespace lynx
@@ -3125,6 +3126,7 @@ struct Song
     // applied to what the audio device plays only — never in an export, never automated
     float mainVolume = unityFader;
     ProjectInfo info;
+    dashboard::Layout performanceDashboard; // saved project/template control pins; no playback settings
     MasterLookSettings masterLook;
     TrackerSettings tracker; // round 190nw: the tracker editor's view settings (TrackerSettings)
     // Online Sessions (round 168a): the project's lineage (random 128-bit hex, kept by copies and packages), the last

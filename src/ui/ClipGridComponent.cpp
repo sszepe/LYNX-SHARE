@@ -37,6 +37,7 @@
 #include "ui/DetailView.h"
 #include "ui/HintBar.h"
 #include "ui/MapMode.h"
+#include "ui/PerformanceDashboardPanel.h"
 #include "ui/Motion.h"
 #include "ui/GroovePoolComponent.h"
 #include "ui/SessionMixer.h"
@@ -207,6 +208,38 @@ public:
         backToPlaylist.setButtonText (tr ("Back to Playlist"));
         backToPlaylist.setTooltip (tr ("Tracks that launched a clip stay silent in the Playlist until this is pressed"));
         backToPlaylist.onClick = [this] { engine.launcherCommand ({ launcher::Command::Type::backToArrangement }); };
+        addAndMakeVisible (dashboardButton);
+        dashboardButton.setButtonText ("Perform");
+        dashboardButton.setTooltip ("Open the performance dashboard");
+        dashboardButton.onClick = [this] {
+            performanceDashboard = std::make_unique<dashboard::Dashboard> (engine, selectedTrack,
+                [this] { return columnMap().columnTracks; });
+            performanceDashboard->onClose = [this] (int track) {
+                for (auto& c : dashboardHiddenChildren) if (c != nullptr) c->setVisible (true);
+                dashboardHiddenChildren.clear();
+                resized();
+                if (track >= 0)
+                {
+                    selectTrackFromArrangement (track);
+                    revealSelection();
+                }
+                grabKeyboardFocus();
+                repaint();
+            };
+            performanceDashboard->onLaunchScene = [this] { launchScene (selectedScene); };
+            performanceDashboard->sceneNumber = [this] { return selectedScene + 1; };
+            dashboardHiddenChildren.clear();
+            for (int i = 0; i < getNumChildComponents(); ++i)
+                if (auto* child = getChildComponent (i); child->isVisible())
+                {
+                    dashboardHiddenChildren.emplace_back (child);
+                    child->setVisible (false);
+                }
+            performanceDashboard->setAlwaysOnTop (true);
+            addAndMakeVisible (*performanceDashboard);
+            performanceDashboard->setBounds (getLocalBounds());
+        };
+
         addAndMakeVisible (globalQuant);
         globalQuant.setTooltip (tr ("Launch quantisation: when a launched clip starts"));
         int id = 1;
@@ -225,6 +258,8 @@ public:
 
     void resized() override
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible())
+        { performanceDashboard->setBounds (getLocalBounds()); return; }
         for (auto* c : std::initializer_list<juce::Component*> { &stopAll, &backToPlaylist, &sessionRecord, &grooves, &mixerButton, &globalQuant })
             c->setVisible (buttonRow); // (round 190iv: Live's places instead, unless the row is asked for)
         auto bottom = getLocalBounds();
@@ -245,6 +280,9 @@ public:
         mixerButton.setBounds (foot.removeFromLeft (juce::jmin (64, juce::jmax (0, foot.getWidth()))));
         if (groovePool != nullptr && groovePool->isVisible())
             groovePool->setBounds (0, getHeight() - footerNow() - poolHeight(), getWidth(), poolHeight());
+        dashboardButton.setBounds (getWidth() - sceneWidthNow() + 2, 1,
+                                   std::min (66, sceneWidthNow() - 4), std::max (1, (int) headerHeight - 2));
+        if (performanceDashboard != nullptr) performanceDashboard->setBounds (getLocalBounds());
         const auto cells = cellArea();
         mixer->setBounds (0, cells.getBottom() + statusHeight + mapStripNow(), getWidth(), mixerHeight());
         clampScroll();
@@ -1000,6 +1038,7 @@ public:
     // launch button, each track's clip stop button; Stop all clips and Session Record are tagged buttons.
     void mapSpots (std::vector<mapmode::Spot>& out) override
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible()) return;
         const auto cells = cellArea();
         const auto columns = columnCount(), scenes = rowCount();
         for (int t = firstColumn(); t < columns && columnX (t) < cells.getRight(); t = nextShown (t))
@@ -1337,6 +1376,9 @@ private:
     std::unique_ptr<SessionMixerComponent> mixer;
     RingButton sessionRecord;
     juce::ComboBox globalQuant;
+    juce::TextButton dashboardButton;
+    std::unique_ptr<dashboard::Dashboard> performanceDashboard;
+    std::vector<juce::Component::SafePointer<juce::Component>> dashboardHiddenChildren;
     bool buttonRow = true, stopAllDown = false; // (round 190iv)
 public:
     // Round 190kc: Live's Relative Session Mapping Strip, under the status row while a map mode is on [Live manual 34.2.4.1:
@@ -3951,6 +3993,11 @@ private:
     // Only while the grid is on screen (round 190sz: one step of gridFrames)
     void timerCallback()
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible())
+        {
+            stepQueuedScene (juce::jmax (0, juce::jmin (columnCount(), launcher::maxTracks)));
+            return;
+        }
         syncControls();
         syncMixer();
         if (mixer != nullptr)
