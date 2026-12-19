@@ -3683,7 +3683,7 @@ void PlaylistComponent::paintBody (juce::Graphics& g)
                     g.setColour (muted ? colour::textDisabled : flHeaderInk (plate));
                     const auto nameFont = labelFont (type::body, true); // (round 190je: condensed with FL-style labels on)
                     g.setFont (nameFont);
-                    const auto name = custom ? juce::String::fromUTF8 (song.playlistTracks[(std::size_t) t].name.c_str()) : tr ("Track {0}", { juce::String (t + 1) });
+                    const auto name = trackTitle (t);
                     auto nameLeft = (int) left + 6;
                     // round 190rs (G-06, FL 2026 pairs/92b): an instrument track without an icon of its own carries a mark
                     // before its name, as FL's (LYNX's own keyboard glyph)
@@ -3729,15 +3729,14 @@ void PlaylistComponent::paintBody (juce::Graphics& g)
                     g.setFont (font (type::small, groupHead));
                     const auto nameRight = (int) juce::jmin (textRight, plateArea.getRight() - 3.0f);
                     const auto nameBox = juce::Rectangle<int> (textLeft - 1, y, juce::jmax (8, nameRight - textLeft + 1), juce::jmin (trackHeight - 2, liveStripHeight));
-                    textcache::drawText (g, custom ? juce::String::fromUTF8 (song.playlistTracks[(std::size_t) t].name.c_str()) : tr ("Track {0}", { juce::String (t + 1) }),
+                    textcache::drawText (g, trackTitle (t),
                                          nameBox, juce::Justification::centredLeft, false);
                 }
                 else if (! fl)
                 {
                     g.setColour (muted ? colour::textDisabled : (custom ? colour::textPrimary : colour::textSecondary));
                     g.setFont (font (simpleHeaders ? type::body : type::small, groupHead || (simpleHeaders && custom)));
-                    textcache::drawFittedText (g, custom ? juce::String::fromUTF8 (song.playlistTracks[(std::size_t) t].name.c_str())
-                                             : tr ("Track {0}", { juce::String (t + 1) }),
+                    textcache::drawFittedText (g, trackTitle (t),
                                       textLeft, y, juce::jmax (8, (int) textRight - textLeft - 2), nameHeight, juce::Justification::centredLeft,
                                       nameHeight >= 30 ? 2 : 1, 1.0f);
                 }
@@ -11779,9 +11778,7 @@ void PlaylistComponent::deleteTracksAsked (std::vector<int> tracks)
     for (std::size_t i = 0; i < tracks.size(); ++i)
     {
         const auto t = tracks[i];
-        const auto& list = engine.getSong().playlistTracks;
-        names << "\n" << (t < (int) list.size() && ! list[(std::size_t) t].name.empty() ? juce::String::fromUTF8 (list[(std::size_t) t].name.c_str())
-                                                                                        : tr ("Track {0}", { juce::String (t + 1) }));
+        names << "\n" << trackTitle (t);
         if (i == 0 || tracks[i - 1] != t - 1)
         {
             auto j = i;
@@ -11888,7 +11885,7 @@ juce::PopupMenu PlaylistComponent::buildTrackMenu (int track)
     const auto count = numTracks();
     const auto info = track < (int) song.playlistTracks.size() ? song.playlistTracks[(std::size_t) track] : PlaylistTrack {};
     juce::PopupMenu menu;
-    ui::addItemHeader (menu, tr ("Playlist track"), ! info.name.empty() ? juce::String::fromUTF8 (info.name.c_str()) : tr ("Track {0}", { juce::String (track + 1) }),
+    ui::addItemHeader (menu, tr ("Playlist track"), trackTitle (track),
                        info.colour != 0 ? juce::Colour (info.colour) : juce::Colour());
     menu.addItem (theme::mnemonic (tr ("Rename, color and icon..."), 'R'), [this, track] { renameTrack (track); }); // (FL's text, round 190ng)
     // (issue #201, round 190ll: a colour picked here goes to every selected track when this one is among them)
@@ -12647,6 +12644,30 @@ void PlaylistComponent::freezeTrackChannels (std::vector<std::uint64_t> uids)
     }
 }
 
+juce::String PlaylistComponent::trackTitle (int track) const
+{
+    const auto& song = engine.getSong();
+    if (track >= 0 && track < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) track].name.empty())
+        return juce::String::fromUTF8 (song.playlistTracks[(std::size_t) track].name.c_str());
+    if (! instrumentNamesKnown || instrumentNamesStamp != engine.getSongStamp())
+    {
+        instrumentNames.clear();
+        instrumentNamesStamp = engine.getSongStamp();
+        instrumentNamesKnown = true;
+    }
+    if (track >= 0)
+    {
+        if (track >= (int) instrumentNames.size())
+            instrumentNames.resize ((std::size_t) track + 1);
+        auto& cached = instrumentNames[(std::size_t) track];
+        if (! cached)
+            cached = juce::String::fromUTF8 (detailchain::instrumentName (song, track).c_str());
+        if (cached->isNotEmpty())
+            return *cached;
+    }
+    return tr ("Track {0}", { juce::String (track + 1) });
+}
+
 void PlaylistComponent::renameTrack (int track, std::function<void (Song&)> alsoEdit)
 {
     const auto& tracks = engine.getSong().playlistTracks;
@@ -12655,7 +12676,7 @@ void PlaylistComponent::renameTrack (int track, std::function<void (Song&)> also
     const auto oldIcon = track < (int) tracks.size() ? tracks[(std::size_t) track].icon : 0;
     // issue #201 (round 190ll, core/SelectionRename.h): a new colour goes to every selected track (the name to this one)
     // issue #220 (round 190ng): FL's "Rename, color and icon": the icon in the same window, for every selected track too
-    showNameColourIconDialog (tr ("Rename track"), current.isNotEmpty() ? current : tr ("Track {0}", { juce::String (track + 1) }), colour, oldIcon,
+    showNameColourIconDialog (tr ("Rename track"), current.isNotEmpty() ? current : trackTitle (track), colour, oldIcon,
                              [this, track, colour, oldIcon, targets = tracksForMenu (track), alsoEdit] (const juce::String& newName, std::uint32_t newColour, int icon) {
                                  const auto name = newName.trim().toStdString();
                                  const auto together = simpleHeaders && simpletracks::kindOf (engine.getSong(), track).has_value();
@@ -17033,11 +17054,7 @@ ui::Hint PlaylistComponent::hintAt (juce::Point<int> p)
     const auto mods = juce::ModifierKeys::currentModifiers;
     const auto& song = engine.getSong();
     const auto h = hoverAt (p);
-    auto trackName = [&song] (int t) {
-        return t < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) t].name.empty()
-                   ? juce::String::fromUTF8 (song.playlistTracks[(std::size_t) t].name.c_str())
-                   : tr ("Track {0}", { juce::String (t + 1) });
-    };
+    auto trackName = [this] (int t) { return trackTitle (t); };
 
     // issue #207 (round 190lw): the pen's modifier held over a curve
     if (const auto spot = curveSpotAt (p); spot.valid() && penModifier (spot.track >= 0, mods))

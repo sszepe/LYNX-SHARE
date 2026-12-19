@@ -1714,6 +1714,13 @@ private:
     std::vector<ClipKey> clipKeysInOrder() const;
     std::vector<ClipKey> knownClipKeys;
     std::uint64_t knownClipKeysStamp = 0;
+    // A track header's title: the track's own name, else the instrument it plays (core/DetailChain.h instrumentName: a
+    // track whose clips play the Kick channel reads "Kick", not "Track 1"), else "Track N". The instrument names are
+    // worked out again only when the song changed (they read every note of the track's clips).
+    juce::String trackTitle (int track) const;
+    mutable std::vector<std::optional<juce::String>> instrumentNames; // (nullopt: not worked out yet)
+    mutable std::uint64_t instrumentNamesStamp = 0;
+    mutable bool instrumentNamesKnown = false;
     selhistory::History<ClipKey> selectionHistory;
     std::vector<ClipKey> selectionAtPress;
 
