@@ -47,6 +47,8 @@ const char* flName (Kind kind) noexcept
         case Kind::levelScaler: return "VFX Level Scaler";
         case Kind::sequencer: return "VFX Sequencer";
         case Kind::script: return "VFX Script";
+        case Kind::stepArp: return "Step Arpeggiator";
+        case Kind::euclidArp: return "Euclidean Arpeggiator";
     }
     return "VFX";
 }
@@ -746,6 +748,8 @@ std::vector<std::uint8_t> writeEnvelope (const EnvelopeSettings& s)
 
 std::vector<Preset> builtInPresets (Kind kind)
 {
+    if (kind == Kind::stepArp || kind == Kind::euclidArp)
+        return arpPresets (kind);
     std::vector<Preset> out;
     if (kind == Kind::keyMapper)
     {
@@ -1023,6 +1027,8 @@ std::vector<std::uint8_t> defaultState (Kind kind)
         case Kind::envelope: return writeEnvelope (defaultEnvelope());
         case Kind::sequencer: return writeSequencer (defaultSequencer());
         case Kind::script: return writeScript (defaultScript());
+        case Kind::stepArp: return writeStepArp (defaultStepArp());
+        case Kind::euclidArp: return writeEuclidArp (defaultEuclidArp());
     }
     return {};
 }
@@ -2054,6 +2060,8 @@ std::unique_ptr<Processor> makeProcessor (Kind kind, const std::vector<std::uint
             return std::make_unique<Envelope> (parseEnvelope (fl).value_or (defaultEnvelope()));
         case Kind::sequencer: return makeSequencer (fl);
         case Kind::script: return script::makeProcessor (fl);
+        case Kind::stepArp:
+        case Kind::euclidArp: return makeArpeggiator (kind, fl);
         default: break;
     }
     return std::make_unique<ThroughProcessor> (kind);

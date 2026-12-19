@@ -33,11 +33,14 @@ enum class Kind : std::uint8_t
     keyboardSplitter,
     levelScaler,
     sequencer,
-    script
+    script,
+    // LYNX's own note effects (not FL's; their state is LYNX's own format, core/VfxArp.cpp)
+    stepArp,
+    euclidArp
 };
-constexpr int kindCount = 7;
+constexpr int kindCount = 9;
 constexpr std::array<Kind, kindCount> allKinds { Kind::colorMapper, Kind::envelope,    Kind::keyMapper, Kind::keyboardSplitter,
-                                                 Kind::levelScaler, Kind::script, Kind::sequencer };
+                                                 Kind::levelScaler, Kind::script, Kind::sequencer, Kind::stepArp, Kind::euclidArp };
 
 // FL's plugin name ("VFX Key Mapper"), which LYNX shows too
 const char* flName (Kind kind) noexcept;
@@ -339,6 +342,76 @@ std::optional<ScriptSettings> parseScript (const std::vector<std::uint8_t>& fl);
 std::vector<std::uint8_t> writeScript (const ScriptSettings& s);
 
 // ---------------------------------------------------------------------------------------------------------------
+// LYNX's arpeggiators (core/VfxArp.cpp): the held notes play one after the other on the song's grid (free-running
+// from the first note while the song is stopped). The Step Arpeggiator shapes them with a step grid (each step on /
+// off, transposed, its own velocity and gate); the Euclidean Arpeggiator with up to three Euclidean rhythms (steps,
+// pulses, rotation), each walking the notes on its own, so their lengths make polyrhythms. Their state is LYNX's
+// own (a version, then the fields), not FL's.
+
+struct ArpCommon
+{
+    enum Direction { up, down, upDown, downUp, random, asPlayed, chord, directionCount };
+    enum VelocityMode { fromSteps, fromPlayed, velocityModeCount };
+    int rate = 7;          // arpRates index (7 = 1/16)
+    int direction = up;
+    int octaves = 1;       // 1…4
+    int swing = 0;         // 0…100 %: the odd steps start up to half a step late
+    bool latch = false;    // the notes keep playing after the keys are released, until a new chord
+    int velocityMode = fromSteps;
+    bool operator== (const ArpCommon&) const = default;
+};
+constexpr int arpRateCount = 13;
+// A step's length in beats (quarter notes) and its name, for each rate index
+double arpRateBeats (int rate) noexcept;
+const char* arpRateName (int rate) noexcept;
+const char* arpDirectionName (int direction) noexcept;
+
+struct StepArpSettings
+{
+    static constexpr int maxSteps = 32;
+    struct Step
+    {
+        bool on = true;
+        int transpose = 0;  // semitones −24…24
+        int velocity = 100; // MIDI 1…127
+        int gate = 50;      // % of the step 5…200 (above 100 the note overlaps the next one: legato)
+        bool operator== (const Step&) const = default;
+    };
+    ArpCommon common;
+    int steps = 16; // 1…32
+    std::array<Step, maxSteps> step {};
+    bool operator== (const StepArpSettings&) const = default;
+};
+StepArpSettings defaultStepArp();
+std::optional<StepArpSettings> parseStepArp (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeStepArp (const StepArpSettings& s);
+
+struct EuclidArpSettings
+{
+    static constexpr int layerCount = 3, maxSteps = 32;
+    struct Layer
+    {
+        bool on = true;
+        int steps = 8;      // 1…32
+        int pulses = 3;     // 0…steps: the hits, spread as evenly as they can be
+        int rotation = 0;   // 0…steps − 1: the pattern starts this many steps later
+        int transpose = 0;  // semitones −24…24
+        int velocity = 100; // MIDI 1…127
+        int accent = 0;     // MIDI 0…127: the velocity of a hit on the cycle's first step (0 = no accent)
+        int gate = 50;      // % of the step 5…200
+        bool operator== (const Layer&) const = default;
+    };
+    ArpCommon common;
+    std::array<Layer, layerCount> layer {};
+    bool operator== (const EuclidArpSettings&) const = default;
+};
+EuclidArpSettings defaultEuclidArp();
+std::optional<EuclidArpSettings> parseEuclidArp (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeEuclidArp (const EuclidArpSettings& s);
+// Whether step `index` of a Euclidean rhythm is a hit (Bjorklund's spreading; step 0 is a hit without rotation)
+bool euclidHit (int steps, int pulses, int rotation, int index) noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
 // Presets
 
 // LYNX's own presets of a kind (scales, chords… built from music theory, so they exist without FL Studio)
@@ -447,5 +520,7 @@ protected:
 };
 std::unique_ptr<Processor> makeProcessor (Kind kind, const std::vector<std::uint8_t>& flState);
 std::unique_ptr<Processor> makeSequencer (const std::vector<std::uint8_t>& flState); // (VfxSequencer.cpp)
+std::unique_ptr<Processor> makeArpeggiator (Kind kind, const std::vector<std::uint8_t>& state); // (VfxArp.cpp)
+std::vector<Preset> arpPresets (Kind kind); // (VfxArp.cpp)
 } // namespace vfx
 } // namespace lynx
