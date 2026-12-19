@@ -6,6 +6,7 @@
 // the insert it plays through. Header only, no JUCE; nothing here runs unless the Detail View is open.
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 #include "core/MixerOps.h"
@@ -137,6 +138,20 @@ inline Chain forTrack (const Song& song, int track)
     else if (c.inserts.size() == 1)
         c.insert = c.inserts.front();
     return c;
+}
+// The name an unnamed track shows in its header (the Playlist's and the clip grid's titles): the name of the instrument
+// its chain shows, i.e. an instrument track's channel or the one channel its clips play ("Kick" for a column whose
+// Pattern 2 plays the Kick channel, where it said "Track 1"). "" when the track has a name of its own (that one wins),
+// plays no channel or several, or the channel is unnamed: the caller falls back to "Track N". Reads every note of the
+// track's clips (forTrack): a header painted at each frame caches it per song stamp.
+inline std::string instrumentName (const Song& song, int track)
+{
+    if (track < 0)
+        return {};
+    if (track < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) track].name.empty())
+        return {};
+    const auto channel = forTrack (song, track).channel;
+    return channel >= 0 && channel < (int) song.channels.size() ? song.channels[(std::size_t) channel].name : std::string();
 }
 // Puts `fx` into insert `track`'s chain at `position` (0 = first, the chain's size = last), the Device View's drop between
 // two cards. FL's slot places are kept as far as they go: the effect takes a free row between its neighbours; with none

@@ -1270,8 +1270,7 @@ public:
         if (const auto t = headerTrackAt (p); t >= 0)
         {
             hint.text = tr ("Track title: [LMB] selects the track  [RMB] track menu  [Ctrl][R] renames it");
-            hint.value = t < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) t].name.empty()
-                             ? utf8 (song.playlistTracks[(std::size_t) t].name) : tr ("Track {0}", { juce::String (t + 1) });
+            hint.value = trackTitle (song, t);
             hint.hasMenu = true;
             return hint;
         }
@@ -1876,7 +1875,7 @@ public:
         g.fillRect (r.getRight() - 1, r.getY(), 1, r.getHeight());
         g.setColour (c::textPrimary);
         g.setFont (theme::font (theme::type::small));
-        const auto name = info != nullptr && ! info->name.empty() ? utf8 (info->name) : tr ("Track {0}", { juce::String (t + 1) });
+        const auto name = trackTitle (song, t);
         // Freeze (round 190ay): the track's instrument is frozen — the snowflake tag, the name dimmed
         const auto frozen = (&song == &engine.getSong() ? chainFactsOf (t).frozen : frozenChannelOf (song, t)) >= 0; // (round 190vf: cached)
         if (frozen)
@@ -2087,7 +2086,7 @@ public:
         g.fillRect (box);
         g.setColour (ink);
         g.setFont (liveFont());
-        const auto name = info != nullptr && ! info->name.empty() ? utf8 (info->name) : tr ("Track {0}", { juce::String (t + 1) });
+        const auto name = trackTitle (song, t);
         const auto frozen = (&song == &engine.getSong() ? chainFactsOf (t).frozen : frozenChannelOf (song, t)) >= 0; // (round 190vf: cached)
         if (frozen)
             theme::drawFrozenTag (g, juce::Rectangle<float> ((float) box.getRight() - (taken ? 38.0f : 18.0f), (float) box.getCentreY() - 6.5f, 14.0f, 13.0f),
@@ -3833,7 +3832,7 @@ private:
         const auto& tracks = engine.getSong().playlistTracks;
         const auto current = track < (int) tracks.size() ? utf8 (tracks[(std::size_t) track].name) : juce::String();
         auto* window = new juce::AlertWindow (tr ("Rename track"), {}, juce::MessageBoxIconType::NoIcon, this);
-        window->addTextEditor ("name", current.isNotEmpty() ? current : tr ("Track {0}", { juce::String (track + 1) }));
+        window->addTextEditor ("name", current.isNotEmpty() ? current : trackTitle (engine.getSong(), track));
         window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<ClipGridComponent> self (this);
@@ -4243,6 +4242,7 @@ private:
     {
         int frozen = -1;  // frozenChannelOf
         bool off = false; // trackstates::trackDeactivated (unitsOfTrack)
+        juce::String instrument; // detailchain::instrumentName: what an unnamed column is titled
         bool known = false;
     };
     mutable std::vector<ChainFacts> chainFacts;
@@ -4261,9 +4261,19 @@ private:
             const auto& song = engine.getSong();
             f.frozen = frozenChannelOf (song, t);
             f.off = trackstates::trackDeactivated (song, trackstates::unitsOfTrack (song, t));
+            f.instrument = utf8 (detailchain::instrumentName (song, t));
             f.known = true;
         }
         return f;
+    }
+    // A column's title: the track's own name, else the instrument it plays (detailchain::instrumentName: a column whose
+    // clips play the Kick channel reads "Kick", not "Track 1"), else "Track N"
+    juce::String trackTitle (const Song& song, int t) const
+    {
+        if (t >= 0 && t < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) t].name.empty())
+            return utf8 (song.playlistTracks[(std::size_t) t].name);
+        const auto instrument = &song == &engine.getSong() ? chainFactsOf (t).instrument : utf8 (detailchain::instrumentName (song, t));
+        return instrument.isNotEmpty() ? instrument : tr ("Track {0}", { juce::String (t + 1) });
     }
     int monitorIconNow (int t) const
     {
