@@ -11807,6 +11807,26 @@ void PlaylistComponent::moveTracksBy (std::vector<int> tracks, int direction)
     repaint();
 }
 
+// Live's / Bitwig's Group tracks (LYNX's own; menu "Group tracks", Alt+G): a new group track above `tracks`, which move
+// under it, and its own mixer track that their inserts play into (core/ArrangeOps.h › groupTracks). One undo step; the
+// new group track is selected.
+void PlaylistComponent::groupTracksUnderNew (const std::vector<int>& tracks)
+{
+    if (tracks.empty())
+        return;
+    arrange::GroupResult result;
+    const auto name = tr ("Group").toStdString();
+    engine.editSongStructural ([&result, tracks, name] (Song& s) { result = arrange::groupTracks (s, tracks, name); });
+    if (result.header >= 0)
+    {
+        selectedTracks = { result.header };
+        currentTrack = result.header;
+    }
+    refreshTrackLayout();
+    updateScrollBars();
+    repaint();
+}
+
 std::vector<int> PlaylistComponent::tracksForMenu (int track) const
 {
     // the menu's track and, when it is one of them, the other selected tracks
@@ -12109,6 +12129,8 @@ juce::PopupMenu PlaylistComponent::buildTrackMenu (int track)
             else
                 engine.editSong (group);
         });
+        // LYNX's own (Live's and Bitwig's Group tracks): a new group track above the selected tracks, with its own mixer track
+        menu.addItem (tr ("Group tracks") + (shortcutText != nullptr ? shortcutText ("playlist.groupTracks") : juce::String()), [this, tracks = tracksForMenu (track)] { groupTracksUnderNew (tracks); });
         // the same for a group made in another layout; ticked while the group plays through its header's mixer track
         // (round 190jf, B17: offered for every group, a folder's bus "if the user wants"; the innermost folder of the track)
         if (const auto group = arrange::groupOf (song, track); group.valid())
@@ -15412,6 +15434,17 @@ bool PlaylistComponent::runAction (const std::string& id)
             currentTrack = selectedTracks.front();
         else if (currentTrack == first)
             currentTrack = first + (up ? -1 : 1);
+        return true;
+    }
+    // LYNX's own (Live's and Bitwig's Group tracks): the selected tracks, else the current one, under a new group track
+    if (is ("playlist.groupTracks"))
+    {
+        auto tracks = sortedTrackSelection();
+        if (tracks.empty() && currentTrack >= 0)
+            tracks = { currentTrack };
+        if (tracks.empty())
+            return false;
+        groupTracksUnderNew (tracks);
         return true;
     }
     if (is ("playlist.duplicate")) { duplicateSelection (false); return true; }

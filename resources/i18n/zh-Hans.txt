@@ -13593,6 +13593,8 @@ countries: cn sg
 "Select a folder to paste the files into" = "请选择要粘贴文件的文件夹"
 "Move the selected tracks up" = "上移所选轨道"
 "Move the selected tracks down" = "下移所选轨道"
+"Group tracks" = "编组轨道"
+"Group the selected tracks under a new group track" = "将所选轨道编入新的编组轨道"
 "Import audio file..." = "导入音频文件..."
 "Paste files copied in the file manager into the selected folder" = "将在文件管理器中复制的文件粘贴到所选文件夹"
 "Drag a track header" = "拖动轨道标题"

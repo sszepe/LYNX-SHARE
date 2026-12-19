@@ -13593,6 +13593,8 @@ countries: nl be
 "Select a folder to paste the files into" = "Kies een map om de bestanden in te plakken"
 "Move the selected tracks up" = "Geselecteerde tracks omhoog verplaatsen"
 "Move the selected tracks down" = "Geselecteerde tracks omlaag verplaatsen"
+"Group tracks" = "Sporen groeperen"
+"Group the selected tracks under a new group track" = "De geselecteerde sporen onder een nieuw groepsspoor groeperen"
 "Import audio file..." = "Audiobestand importeren..."
 "Paste files copied in the file manager into the selected folder" = "In de bestandsbeheerder gekopieerde bestanden in de geselecteerde map plakken"
 "Drag a track header" = "Een trackkop slepen"

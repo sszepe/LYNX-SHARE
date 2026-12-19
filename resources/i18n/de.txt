@@ -13593,6 +13593,8 @@ countries: de at ch li lu
 "Select a folder to paste the files into" = "Wähle einen Ordner, in den die Dateien eingefügt werden"
 "Move the selected tracks up" = "Ausgewählte Spuren nach oben verschieben"
 "Move the selected tracks down" = "Ausgewählte Spuren nach unten verschieben"
+"Group tracks" = "Spuren gruppieren"
+"Group the selected tracks under a new group track" = "Die ausgewählten Spuren unter einer neuen Gruppenspur gruppieren"
 "Import audio file..." = "Audiodatei importieren..."
 "Paste files copied in the file manager into the selected folder" = "Im Dateimanager kopierte Dateien in den ausgewählten Ordner einfügen"
 "Drag a track header" = "Spurkopf ziehen"

@@ -114,7 +114,10 @@ lanes (optionally up to five stacked at once), ghost notes, and MIDI import and 
 **Playlist.** Pattern, audio, automation and video clips on tracks, several arrangements per project, markers, time
 selection and FL's clip menu (split, chop, merge, reverse, fit to tempo and more). An optional *Sections lane* moves,
 copies and repeats whole song parts; an instrument track can give each clip its own notes (*Clips own their notes*);
-and, as LYNX extras, tracks can be hidden, or deactivated to free CPU and memory.
+and, as LYNX extras, tracks can be hidden, or deactivated to free CPU and memory. **Group tracks:** select tracks and
+press Alt+G (track menu › *Group tracks*) to put them under a new group track with its own mixer track, so one fader,
+mute, solo and effect chain covers the group. Groups nest, fold, and come in from and go out to Ableton Live and DAWproject.
+An existing group gets its bus with *Group plays through its own mixer track*.
 
 </td>
 <td width="50%" valign="top">

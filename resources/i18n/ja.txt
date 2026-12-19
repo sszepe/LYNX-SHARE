@@ -13593,6 +13593,8 @@ countries: jp
 "Select a folder to paste the files into" = "ファイルを貼り付けるフォルダーを選択してください"
 "Move the selected tracks up" = "選択したトラックを上へ移動"
 "Move the selected tracks down" = "選択したトラックを下へ移動"
+"Group tracks" = "トラックをグループ化"
+"Group the selected tracks under a new group track" = "選択したトラックを新しいグループトラックにまとめる"
 "Import audio file..." = "オーディオファイルを読み込む..."
 "Paste files copied in the file manager into the selected folder" = "ファイルマネージャーでコピーしたファイルを選択したフォルダーに貼り付け"
 "Drag a track header" = "トラックヘッダーをドラッグ"

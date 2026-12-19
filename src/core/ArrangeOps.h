@@ -494,6 +494,23 @@ inline int makeGroupBus (Song& song, int track)
     return routed > 0 ? bus : -1;
 }
 
+// Live's / Bitwig's Group tracks (Alt+G in the Playlist; LYNX's own): a new group track named `name` above `tracks`, which
+// are gathered under it (noteedit::groupIntoNewFolder), and, with `bus`, the group's own mixer track that its members
+// play into (makeGroupBus; members without an insert stay as they are, and a group with no member insert stays a plain
+// folder). One edit for the caller's one undo step. Returns the header's index, −1 when `tracks` holds none.
+struct GroupResult
+{
+    int header = -1, bus = -1;
+};
+inline GroupResult groupTracks (Song& song, const std::vector<int>& tracks, const std::string& name = "Group", bool bus = true)
+{
+    GroupResult out;
+    out.header = noteedit::groupIntoNewFolder (song, tracks, name);
+    if (out.header >= 0 && bus)
+        out.bus = makeGroupBus (song, out.header);
+    return out;
+}
+
 // A member leaves its group's bus (ungrouped, or the bus is given up): its insert plays into the Master again.
 inline bool leaveGroupBus (Song& song, int insert, int bus)
 {

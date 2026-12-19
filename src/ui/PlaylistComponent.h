@@ -1353,6 +1353,7 @@ private:
     void colourTracks (const std::vector<int>& tracks, std::uint32_t colour);
     bool isTrackSelected (int track) const;
     std::vector<int> tracksForMenu (int track) const;
+    void groupTracksUnderNew (const std::vector<int>& tracks); // Live's Group tracks (Alt+G)
     bool trackStateMenus() const;                                  // round 190op (P4)
     void paintTrackStateMarks (juce::Graphics& g, juce::Rectangle<int> headers, int rows); // round 190op (P4)
     bool anyHiddenTracks = false; // round 190op (P4): the song holds hidden tracks (updateProjection)
