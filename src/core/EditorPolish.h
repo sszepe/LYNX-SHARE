@@ -76,6 +76,60 @@ inline std::int64_t songBarNumber (std::int64_t origin, std::int64_t bar, std::i
     return (std::int64_t) std::floor ((double) (origin + bar * barTicks) / (double) barTicks) + 1;
 }
 
+// --- Piano Roll: finer ruler positions (LYNX extra, as Live's ruler) ---------------------------------
+// Zoomed in, the ruler numbers the beats ("1.2") and then the sixteenths ("1.2.3") between the bar numbers, as Live
+// counts bars.beats.sixteenths, all from 1.
+
+// The ruler's finest division under a beat: a sixteenth note, or the beat itself when the beat is a sixteenth or
+// shorter (x/16) or no whole number of sixteenths.
+inline std::int64_t rulerSubTicks (Meter meter) noexcept
+{
+    const auto beat = meter.beat();
+    const auto sixteenth = (std::int64_t) ppq / 4;
+    return beat > sixteenth && beat % sixteenth == 0 ? sixteenth : beat;
+}
+
+// The ruler position of `tick` (floored to its sixteenth): bar, beat and sixteenth, each from 1. A tick before 0 counts
+// bars 0, -1, ... as the Playlist does.
+struct RulerPosition
+{
+    std::int64_t bar = 1;
+    int beat = 1, sub = 1;
+};
+inline RulerPosition rulerPosition (std::int64_t tick, Meter meter) noexcept
+{
+    const auto bar = meter.bar(), beat = meter.beat(), sub = rulerSubTicks (meter);
+    const auto barIndex = (std::int64_t) std::floor ((double) tick / (double) bar);
+    const auto inBar = tick - barIndex * bar;
+    return { barIndex + 1, (int) (inBar / beat) + 1, (int) ((inBar % beat) / sub) + 1 };
+}
+
+// "3", "3.2" or "3.2.4": the bar alone on a bar's start, bar.beat on a beat's start, bar.beat.sixteenth otherwise.
+inline std::string rulerLabel (std::int64_t tick, Meter meter)
+{
+    const auto p = rulerPosition (tick, meter);
+    const auto inBar = tick - (p.bar - 1) * meter.bar();
+    auto s = std::to_string (p.bar);
+    if (inBar == 0)
+        return s;
+    s += "." + std::to_string (p.beat);
+    if (p.sub > 1)
+        s += "." + std::to_string (p.sub);
+    return s;
+}
+
+// The step between the ruler's labels at `pixelsPerTick`: the finest of a sixteenth, a beat or a bar whose labels are
+// at least `beatGap` (beats) or `subGap` (sixteenths, the longer label) pixels apart.
+inline std::int64_t rulerLabelStep (double pixelsPerTick, Meter meter, double beatGap = 34.0, double subGap = 44.0) noexcept
+{
+    const auto sub = rulerSubTicks (meter), beat = meter.beat();
+    if (sub < beat && (double) sub * pixelsPerTick >= subGap)
+        return sub;
+    if (beat < meter.bar() && (double) beat * pixelsPerTick >= beatGap)
+        return beat;
+    return meter.bar();
+}
+
 // --- Piano Roll: hollow ghost notes from other clips (R12) -------------------------------------------
 
 // The notes of `channel` that play at the same time as the first Playlist clip of `pattern`, coming from

@@ -13593,6 +13593,8 @@ countries: tw hk mo
 "Select a folder to paste the files into" = "請選擇要貼上檔案的資料夾"
 "Move the selected tracks up" = "上移所選軌道"
 "Move the selected tracks down" = "下移所選軌道"
+"Group tracks" = "編組軌道"
+"Group the selected tracks under a new group track" = "將所選軌道編入新的編組軌道"
 "Import audio file..." = "匯入音訊檔案..."
 "Paste files copied in the file manager into the selected folder" = "將在檔案管理員中複製的檔案貼到所選資料夾"
 "Drag a track header" = "拖曳軌道標題"

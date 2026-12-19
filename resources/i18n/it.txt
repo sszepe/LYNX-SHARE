@@ -13593,6 +13593,8 @@ countries: it ch sm
 "Select a folder to paste the files into" = "Seleziona una cartella in cui incollare i file"
 "Move the selected tracks up" = "Sposta su le tracce selezionate"
 "Move the selected tracks down" = "Sposta giù le tracce selezionate"
+"Group tracks" = "Raggruppa tracce"
+"Group the selected tracks under a new group track" = "Raggruppa le tracce selezionate sotto una nuova traccia di gruppo"
 "Import audio file..." = "Importa file audio..."
 "Paste files copied in the file manager into the selected folder" = "Incolla nella cartella selezionata i file copiati nel gestore file"
 "Drag a track header" = "Trascina l'intestazione di una traccia"

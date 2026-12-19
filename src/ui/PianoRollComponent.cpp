@@ -2376,6 +2376,34 @@ void PianoRollComponent::paint (juce::Graphics& g)
                 textcache::drawText (g, juce::String (number), x + 3, rulerTop, 40, 11, juce::Justification::centredLeft);
         }
 
+        // LYNX extra (as Live's ruler): zoomed in, the beats ("1.2") and then the sixteenths ("1.2.3") get a short tick
+        // and their position between the bar numbers, counted where the bar numbers count (the song's bars with
+        // "Ruler: song bars")
+        if (const auto meter = song.meter(); polish::rulerLabelStep (pixelsPerTick, meter) < bar)
+        {
+            const auto labelStep = polish::rulerLabelStep (pixelsPerTick, meter);
+            const auto origin = songOrigin.value_or (0);
+            const auto first = (std::int64_t) std::floor (scrollTicks / (double) labelStep);
+            const auto last = (std::int64_t) std::ceil (xToTick (grid.getRight()) / (double) labelStep);
+            const auto beat = meter.beat();
+            for (auto i = first; i <= last; ++i)
+            {
+                const auto tick = i * labelStep;
+                if (tick % bar == 0) // (the bar's own number, above)
+                    continue;
+                const auto x = (int) tickToX ((double) tick);
+                const auto onBeat = tick % beat == 0;
+                g.setColour (textSecondary.withAlpha (onBeat ? 0.6f : 0.4f));
+                g.drawVerticalLine (x, (float) rulerTop + (onBeat ? 14.0f : 17.0f), (float) headerHeight);
+                if (polish::rulerPosition (origin + tick, meter).bar > 0)
+                {
+                    g.setColour (textSecondary.withAlpha (onBeat ? 0.85f : 0.65f));
+                    textcache::drawText (g, juce::String (polish::rulerLabel (origin + tick, meter)), x + 3, rulerTop, 60, 11,
+                                         juce::Justification::centredLeft);
+                }
+            }
+        }
+
         // the pattern's time markers (round 168g): a flag and the name in the ruler's lower half, like the Playlist's
         for (const auto& m : currentPattern (song).markers)
         {

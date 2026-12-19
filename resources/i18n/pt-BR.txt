@@ -13763,6 +13763,8 @@ countries: br
 "Select a folder to paste the files into" = "Selecione uma pasta onde colar os arquivos"
 "Move the selected tracks up" = "Mover as faixas selecionadas para cima"
 "Move the selected tracks down" = "Mover as faixas selecionadas para baixo"
+"Group tracks" = "Agrupar faixas"
+"Group the selected tracks under a new group track" = "Agrupar as faixas selecionadas em uma nova faixa de grupo"
 "Import audio file..." = "Importar arquivo de áudio..."
 "Paste files copied in the file manager into the selected folder" = "Colar na pasta selecionada os arquivos copiados no gerenciador de arquivos"
 "Drag a track header" = "Arrastar o cabeçalho de uma faixa"

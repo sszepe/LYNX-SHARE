@@ -79,6 +79,9 @@ juce::String trackTitle (const Song& song, int track)
 {
     if (track >= 0 && track < (int) song.playlistTracks.size() && ! song.playlistTracks[(std::size_t) track].name.empty())
         return utf8 (song.playlistTracks[(std::size_t) track].name);
+    // an unnamed track: the instrument it plays (as the Playlist's and the clip grid's headers), else "Track N"
+    if (const auto instrument = detailchain::instrumentName (song, track); ! instrument.empty())
+        return utf8 (instrument);
     return tr ("Track {0}", { juce::String (track + 1) });
 }
 

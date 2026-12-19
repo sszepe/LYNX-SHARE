@@ -13593,6 +13593,8 @@ countries: id
 "Select a folder to paste the files into" = "Pilih folder tempat menempel berkas"
 "Move the selected tracks up" = "Pindahkan trek terpilih ke atas"
 "Move the selected tracks down" = "Pindahkan trek terpilih ke bawah"
+"Group tracks" = "Kelompokkan trek"
+"Group the selected tracks under a new group track" = "Kelompokkan trek yang dipilih di bawah trek grup baru"
 "Import audio file..." = "Impor berkas audio..."
 "Paste files copied in the file manager into the selected folder" = "Tempel ke folder terpilih berkas yang disalin di pengelola berkas"
 "Drag a track header" = "Seret kepala trek"

@@ -257,3 +257,66 @@ TEST (folders190jf_live_nested_groups_import)
     CHECK ((depths == std::vector<int> { 0, 1, 1, 2 }));
     CHECK (song->playlistTracks[2].collapsed && noteedit::isGroupHeader (*song, 2) && noteedit::isFoldedAway (*song, 3));
 }
+
+TEST (folders_group_tracks_new_header)
+{
+    using namespace lynx;
+    // 0..4 flat; tracks 1 and 3 (not side by side) go under a new group track at 1; 2 moves below the group
+    auto s = folderSong ({ 0, 0, 0, 0, 0 });
+    for (int t = 0; t < 5; ++t)
+    {
+        Clip c;
+        c.track = t;
+        c.start = t * ppq; // (the start tells which track the clip came from)
+        c.length = ppq;
+        s.playlist.push_back (c);
+    }
+    CHECK (noteedit::groupIntoNewFolder (s, { 3, 1 }, "Group") == 1);
+    CHECK (namesOf (s) == "0,Group,1,3,2,4,");
+    CHECK ((depthsOf (s) == std::vector<int> { 0, 0, 1, 1, 0, 0 }));
+    CHECK ((noteedit::groupMembers (s, 1) == std::vector<int> { 2, 3 }));
+    const std::vector<int> trackOfStart { 0, 2, 4, 3, 5 }; // old track k → new track
+    for (const auto& c : s.playlist)
+        CHECK (c.track == trackOfStart[(std::size_t) (c.start / ppq)]);
+    CHECK (noteedit::groupIntoNewFolder (s, {}, "Group") == -1);
+}
+
+TEST (folders_group_tracks_keeps_level_and_folders)
+{
+    using namespace lynx;
+    // 0 header of 1 (header of 2) and 3: grouping 1 (with its folder) and 3 puts a new group at level 1 inside 0
+    auto s = folderSong ({ 0, 1, 2, 1, 0 });
+    CHECK (noteedit::groupIntoNewFolder (s, { 1, 2, 3 }, "G") == 1);
+    CHECK (namesOf (s) == "0,G,1,2,3,4,");
+    CHECK ((depthsOf (s) == std::vector<int> { 0, 1, 2, 3, 2, 0 }));
+    CHECK (noteedit::folderParent (s, 1) == 0 && noteedit::folderParent (s, 2) == 1 && noteedit::folderParent (s, 3) == 2
+           && noteedit::folderParent (s, 4) == 1);
+    // the first track itself can be grouped: the new header becomes track 0
+    auto t = folderSong ({ 0, 0 });
+    CHECK (noteedit::groupIntoNewFolder (t, { 0, 1 }, "G") == 0);
+    CHECK (namesOf (t) == "G,0,1," && (depthsOf (t) == std::vector<int> { 0, 1, 1 }));
+}
+
+TEST (folders_group_tracks_with_bus)
+{
+    using namespace lynx;
+    // two audio tracks on inserts 1 and 2: the new group track gets its own insert, and both play into it
+    auto s = folderSong ({ 0, 0, 0 });
+    s.mixer.resize (4);
+    for (int t = 0; t < 2; ++t)
+    {
+        s.playlistTracks[(std::size_t) t].mode = PlaylistTrackMode::audio;
+        s.playlistTracks[(std::size_t) t].mixerTrack = t + 1;
+    }
+    const auto g = arrange::groupTracks (s, { 0, 1 }, "Drums");
+    CHECK (g.header == 0 && g.bus > 2);
+    CHECK (s.playlistTracks[0].mode == PlaylistTrackMode::audio && s.playlistTracks[0].mixerTrack == g.bus);
+    CHECK (s.mixer[(std::size_t) g.bus].name == "Drums");
+    CHECK (! s.mixer[1].toMaster && s.mixer[1].sends.front().target == g.bus);
+    CHECK (! s.mixer[2].toMaster && s.mixer[2].sends.front().target == g.bus);
+    CHECK (arrange::groupBus (s, 1) == g.bus && arrange::groupBus (s, 2) == g.bus);
+    // tracks without inserts: a plain folder, no bus
+    auto f = folderSong ({ 0, 0 });
+    const auto h = arrange::groupTracks (f, { 1 });
+    CHECK (h.header == 1 && h.bus == -1 && noteedit::isGroupHeader (f, 1));
+}

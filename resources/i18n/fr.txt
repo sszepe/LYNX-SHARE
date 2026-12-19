@@ -13593,6 +13593,8 @@ countries: fr be ch ca lu
 "Select a folder to paste the files into" = "Sélectionnez un dossier où coller les fichiers"
 "Move the selected tracks up" = "Monter les pistes sélectionnées"
 "Move the selected tracks down" = "Descendre les pistes sélectionnées"
+"Group tracks" = "Grouper les pistes"
+"Group the selected tracks under a new group track" = "Grouper les pistes sélectionnées sous une nouvelle piste de groupe"
 "Import audio file..." = "Importer un fichier audio..."
 "Paste files copied in the file manager into the selected folder" = "Coller dans le dossier sélectionné les fichiers copiés dans le gestionnaire de fichiers"
 "Drag a track header" = "Glisser l'en-tête d'une piste"

@@ -1295,6 +1295,76 @@ bool unnestTrack (Song& song, int track)
     return true;
 }
 
+int groupIntoNewFolder (Song& song, std::vector<int> tracks, const std::string& name)
+{
+    std::sort (tracks.begin(), tracks.end());
+    tracks.erase (std::unique (tracks.begin(), tracks.end()), tracks.end());
+    tracks.erase (std::remove_if (tracks.begin(), tracks.end(), [] (int t) { return t < 0; }), tracks.end());
+    if (tracks.empty())
+        return -1;
+    // a selected header brings its whole folder; a track inside a folder already taken is part of that block
+    std::vector<int> roots;
+    int covered = -1;
+    for (const auto t : tracks)
+        if (t > covered)
+        {
+            roots.push_back (t);
+            covered = std::max (t, folderEnd (song, t));
+        }
+    const auto first = roots.front();
+    const auto depth = folderDepth (song, first);
+
+    // the new header takes the first track's place and level (the tracks there and below move down one)
+    insertTrack (song, first);
+    for (auto& r : roots)
+        ++r;
+    struct Block
+    {
+        int from, to, rootDepth;
+    };
+    std::vector<Block> blocks;
+    int n = first + 1;
+    for (const auto r : roots)
+    {
+        const auto end = std::max (r, folderEnd (song, r));
+        blocks.push_back ({ r, end, folderDepth (song, r) });
+        n = std::max (n, end + 1);
+    }
+    n = std::max (n, (int) song.playlistTracks.size());
+    headers (song, n);
+
+    // the new order: what lies above, the header, the gathered blocks, then the rest as it was
+    std::vector<int> order;
+    std::vector<bool> taken ((std::size_t) n, false);
+    std::vector<int> depths; // the members' new levels, in the order they are gathered
+    order.reserve ((std::size_t) n);
+    for (int t = 0; t <= first; ++t)
+    {
+        order.push_back (t);
+        taken[(std::size_t) t] = true;
+    }
+    for (const auto& b : blocks)
+        for (int t = b.from; t <= b.to; ++t)
+        {
+            order.push_back (t);
+            taken[(std::size_t) t] = true;
+            depths.push_back (depth + 1 + folderDepth (song, t) - b.rootDepth);
+        }
+    for (int t = first + 1; t < n; ++t)
+        if (! taken[(std::size_t) t])
+            order.push_back (t);
+
+    reorderTracks (song, order);
+    auto& header = song.playlistTracks[(std::size_t) first];
+    header.name = name;
+    header.collapsed = false;
+    setDepth (song, first, depth);
+    for (std::size_t i = 0; i < depths.size(); ++i)
+        setDepth (song, first + 1 + (int) i, std::max (1, depths[i]));
+    normalizeFolders (song);
+    return first;
+}
+
 // --- round 168g: FL's editor Select / Edit items ------------------------------------------------------------------------
 std::vector<int> selectRandomMore (const Pattern& pattern, const std::vector<int>& channelNotes, std::vector<int> selection, bool more,
                                    std::uint32_t seed)

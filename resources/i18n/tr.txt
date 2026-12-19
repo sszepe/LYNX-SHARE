@@ -13593,6 +13593,8 @@ countries: tr
 "Select a folder to paste the files into" = "Dosyaların yapıştırılacağı bir klasör seçin"
 "Move the selected tracks up" = "Seçili parçaları yukarı taşı"
 "Move the selected tracks down" = "Seçili parçaları aşağı taşı"
+"Group tracks" = "Parçaları grupla"
+"Group the selected tracks under a new group track" = "Seçili parçaları yeni bir grup parçası altında grupla"
 "Import audio file..." = "Ses dosyası içe aktar..."
 "Paste files copied in the file manager into the selected folder" = "Dosya yöneticisinde kopyalanan dosyaları seçili klasöre yapıştır"
 "Drag a track header" = "Bir parça başlığını sürükle"

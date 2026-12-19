@@ -246,3 +246,30 @@ TEST (detail183a_keys_are_free_and_reach_the_detail_view)
     CHECK (map.find ({ tab, shift }, Context::pianoRoll, true) == "view.detailSwitch"); // (the typing piano doesn't take it)
     CHECK (map.find ({ tab }, Context::global, false).empty()); // plain Tab keeps no binding
 }
+
+// A track with no name of its own is titled after the instrument it plays (the Playlist's and the clip grid's headers
+// said "Track 1" over a column whose Pattern 2 plays the Kick channel)
+TEST (detail183a_unnamed_track_takes_its_instrument_name)
+{
+    using namespace lynx;
+    auto s = detail183a::chainSong();
+    s.channels[0].name = "Bass";
+    s.channels[1].name = "Lead";
+    s.channels[2].name = "Kick";
+    s.playlist.push_back (detail183a::clipOn (0, 2)); // one channel in the Playlist: its name
+    launcher::setClip (s, 1, 0, detail183a::clipOn (1, 2)); // one channel in the clip grid: its name too
+    s.playlist.push_back (detail183a::clipOn (2, 4)); // two channels: no single instrument
+    s.playlistTracks[3].mode = PlaylistTrackMode::instrument; // FL's instrument track: its channel, with no clips
+    s.playlistTracks[3].channel = 1;
+    s.playlist.push_back (detail183a::clipOn (4, 3)); // channel 3 has no name
+    CHECK (detailchain::instrumentName (s, 0) == "Kick");
+    CHECK (detailchain::instrumentName (s, 1) == "Kick");
+    CHECK (detailchain::instrumentName (s, 2).empty());
+    CHECK (detailchain::instrumentName (s, 3) == "Lead");
+    CHECK (detailchain::instrumentName (s, 4).empty());
+    CHECK (detailchain::instrumentName (s, 5).empty()); // an empty track
+    CHECK (detailchain::instrumentName (s, -1).empty());
+    CHECK (detailchain::instrumentName (s, 99).empty());
+    s.playlistTracks[0].name = "Drums"; // the track's own name wins: the caller shows it
+    CHECK (detailchain::instrumentName (s, 0).empty());
+}
