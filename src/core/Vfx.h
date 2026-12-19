@@ -838,6 +838,10 @@ public:
     virtual std::uint64_t matrixClipUid() const noexcept { return 0; }
     virtual int matrixActiveScene() const noexcept { return -1; }
     virtual int matrixQueuedScene() const noexcept { return -1; }
+    // Message thread -> audio thread: transient scene launch, no song edit or MIDI injection.
+    // True means the request was posted, not that the scene has already started.
+    virtual bool requestMatrixScene (int /*scene*/) noexcept { return false; }
+    virtual float matrixSceneProgress() const noexcept { return -1.0f; }
     // The state's tag (State::tag; UI thread)
     virtual void setTag (std::uint32_t /*tag*/) {}
 

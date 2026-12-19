@@ -36,6 +36,7 @@
 #include "ui/Theme.h"
 #include "core/LynxDrums.h"
 #include "ui/ToolWindow.h"
+#include "ui/VfxEditors.h"
 #include "ui/WindowOwner.h"
 
 // Layout from Live 12.4's rack (REA_rodada183c §8 [SHOT] live/ref-live-rack-deviceview.png), drawn in LYNX's style:
@@ -61,6 +62,81 @@ constexpr int drumNameWidth = 92, receiveWidth = 40, playWidth = 36, chokeWidth 
 constexpr int volWidth = 52, panWidth = 30, ledWidth = 18, soloWidth = 18;
 
 juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+
+// A focused editor for the native MIDI devices in one Rack chain. The caller
+// owns all model validation and mutation; this pane never holds a Song pointer.
+class NoteFxChainPanel final : public juce::Component, private juce::ListBoxModel
+{
+public:
+    enum class Action { edit, add, save, append, recall, refresh };
+    using Callback = std::function<void (Action, int)>;
+    NoteFxChainPanel (juce::String title, std::vector<juce::String> names, bool canSave, bool canChange, Callback cb)
+        : rows (std::move (names)), callback (std::move (cb))
+    {
+        heading.setText (title, juce::dontSendNotification);
+        heading.setFont (theme::font (theme::type::title, true));
+        addAndMakeVisible (heading);
+        summary.setText (rows.empty() ? tr ("No MIDI effects in this chain")
+                         : tr ("MIDI signal order — select a device to edit"), juce::dontSendNotification);
+        addAndMakeVisible (summary);
+        list.setModel (this);
+        list.setRowHeight (32);
+        addAndMakeVisible (list);
+        const auto setup = [this] (juce::TextButton& b, const char* text, Action action, bool enabled) {
+            b.setButtonText (tr (text)); b.setEnabled (enabled);
+            b.onClick = [this, action] { if (callback) callback (action, list.getSelectedRow()); };
+            addAndMakeVisible (b);
+        };
+        setup (editButton, "Edit", Action::edit, false);
+        setup (addButton, "Add MIDI effect...", Action::add, canChange);
+        setup (saveButton, "Save chain...", Action::save, canSave && canChange);
+        setup (appendButton, "Append chain...", Action::append, canChange);
+        setup (recallButton, "Recall settings...", Action::recall, canSave && canChange);
+        setup (refreshButton, "Refresh", Action::refresh, true);
+        if (! canChange)
+            summary.setText (tr ("Stop playback to change or save the chain"), juce::dontSendNotification);
+        else if (! rows.empty() && ! canSave)
+            summary.setText (tr ("This chain contains devices that cannot be saved as a native Note FX preset"), juce::dontSendNotification);
+        if (! rows.empty()) list.selectRow (0);
+        setSize (540, 410);
+    }
+    ~NoteFxChainPanel() override { list.setModel (nullptr); }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14);
+        heading.setBounds (area.removeFromTop (28));
+        summary.setBounds (area.removeFromTop (30));
+        auto bottom = area.removeFromBottom (36);
+        for (auto* b : { &saveButton, &appendButton, &recallButton })
+            b->setBounds (bottom.removeFromLeft (bottom.getWidth() / (b == &saveButton ? 3 : b == &appendButton ? 2 : 1)).reduced (3));
+        auto actions = area.removeFromBottom (36);
+        editButton.setBounds (actions.removeFromLeft (100).reduced (3));
+        addButton.setBounds (actions.removeFromLeft (190).reduced (3));
+        refreshButton.setBounds (actions.removeFromRight (100).reduced (3));
+        list.setBounds (area.reduced (0, 4));
+    }
+    void paint (juce::Graphics& g) override { g.fillAll (theme::colour::bg2); }
+private:
+    int getNumRows() override { return (int) rows.size(); }
+    void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+    {
+        if (row < 0 || row >= (int) rows.size()) return;
+        g.setColour (selected ? theme::colour::accent.withAlpha (0.25f) : theme::colour::bg4);
+        g.fillRoundedRectangle (juce::Rectangle<float> (2.0f, 2.0f, (float) w - 4.0f, (float) h - 4.0f), 4.0f);
+        g.setColour (theme::colour::textPrimary);
+        g.setFont (theme::font (theme::type::small));
+        g.drawText (juce::String (row + 1) + "   " + rows[(std::size_t) row], 12, 0, w - 24, h, juce::Justification::centredLeft, true);
+    }
+    void selectedRowsChanged (int row) override { editButton.setEnabled (row >= 0 && row < (int) rows.size()); }
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override
+    { if (row >= 0 && row < (int) rows.size() && callback) callback (Action::edit, row); }
+    std::vector<juce::String> rows;
+    Callback callback;
+    juce::Label heading, summary;
+    juce::ListBox list;
+    juce::TextButton editButton, addButton, saveButton, appendButton, recallButton, refreshButton;
+};
+
 
 // Round 190nc (DL-95): Live 12.4's rack in the Device View with the selected chain's devices inline, and its Macro Map
 // overlay, measured in 190my raw/l8.png (Map on, Glue Compressor's Attack picked) and 190mv raw/mm6.png (Map on). Only
@@ -143,6 +219,7 @@ struct RackView::Impl
     juce::String key;
     bool ownHeader = false;
     std::function<void (int)> openNode;
+    std::function<std::shared_ptr<Instrument> (int)> runningNode;
 
     PatcherDoc shown; // what was last painted
     // --- round 190nc (DL-95): the chain's devices inline (Live's look in the Device View) and the Map overlay
@@ -209,6 +286,26 @@ struct RackView::Impl
     Impl (RackView& o, AudioEngine& e, RackLocator l, std::optional<AutomationTarget> a, juce::String k, bool h, std::function<void (int)> open)
         : owner (o), engine (e), locate (std::move (l)), automation (std::move (a)), key (std::move (k)), ownHeader (h), openNode (std::move (open))
     {
+        if (automation)
+        {
+            const auto target = *automation;
+            runningNode = [&e, target] (int n) -> std::shared_ptr<Instrument> {
+                if (n < 0) return {};
+                if (target.kind == AutomationTargetKind::channelParam)
+                {
+                    const auto keep = e.getChannelInstrument (target.index);
+                    auto* graph = patcher::graphOf (keep.get());
+                    return graph && n < graph->nodeCount() ? graph->instrumentAt (n) : nullptr;
+                }
+                if (target.kind == AutomationTargetKind::effectParam)
+                {
+                    const auto keep = e.getEffect (target.index, target.slot);
+                    auto* graph = patcher::graphOf (keep.get());
+                    return graph && n < graph->nodeCount() ? graph->instrumentAt (n) : nullptr;
+                }
+                return {};
+            };
+        }
         for (int m = 0; m < rackMacroCount; ++m)
         {
             ui::ValueSpec spec;
@@ -2823,6 +2920,14 @@ struct RackView::Impl
             menu.addItem (foldedNodes.count (node) > 0 ? tr ("Unfold") : tr ("Fold"), [this, node] { toggleFold (node); });
         menu.addItem (tr ("Edit"), [this, node] { openDevice (node); });
         addMatrixMappings (menu, node);
+        if (notefxchain::canUse (shown, chain) && node >= 0 && node < (int) shown.nodes.size()
+            && shown.nodes[(std::size_t) node].generator && shown.nodes[(std::size_t) node].channel.instrument == InstrumentKind::vfx)
+        {
+            juce::Component::SafePointer<RackView> safe (&owner);
+            menu.addItem (tr ("Open Note FX chain editor..."), [safe, chain] {
+                if (safe != nullptr) safe->impl->showNoteFxChain (chain);
+            });
+        }
         menu.addItem (tr ("Move left"), position > 0, false, [this, chain, position] { edit ([chain, position] (PatcherDoc& d) { rack::moveDevice (d, chain, position, position - 1); }); });
         menu.addItem (tr ("Move right"), true, false, [this, chain, position] { edit ([chain, position] (PatcherDoc& d) { rack::moveDevice (d, chain, position, position + 1); }); });
         menu.addSeparator();
@@ -3051,6 +3156,75 @@ struct RackView::Impl
             });
     }
 
+    void showNoteFxChain (int chain)
+    {
+        refresh();
+        if (! notefxchain::canUse (shown, chain)) return;
+        const auto original = shown;
+        const auto opened = engine.getOpenCount();
+        const auto* r = rack::rackOf (original);
+        std::vector<int> nodes;
+        std::vector<juce::String> labels;
+        for (int n : rack::devices (*r, chain))
+            if (n >= 0 && n < (int) original.nodes.size())
+            {
+                const auto& device = original.nodes[(std::size_t) n];
+                if (device.generator && device.channel.instrument == InstrumentKind::vfx)
+                {
+                    nodes.push_back (n);
+                    labels.push_back (nodeName (n));
+                }
+            }
+        const auto title = tr ("Note FX chain") + " — " + str (r->chains[(std::size_t) chain].name);
+        juce::Component::SafePointer<RackView> safe (&owner);
+        using A = NoteFxChainPanel::Action;
+        auto panel = std::make_unique<NoteFxChainPanel> (title, std::move (labels),
+            notefxchain::capture (original, chain).has_value(), canEditNoteChain(),
+            [safe, chain, opened, original, nodes = std::move (nodes)] (A action, int row) {
+                if (safe == nullptr) return;
+                auto& view = *safe->impl;
+                if (view.engine.getOpenCount() != opened) { view.noteChainError (tr ("The project has changed")); return; }
+                if (action == A::refresh)
+                {
+                    // Reopening this keyed window destroys the old panel; defer it
+                    // until the current button callback has returned.
+                    juce::MessageManager::callAsync ([safe, chain, opened] {
+                        if (safe != nullptr && safe->impl->engine.getOpenCount() == opened)
+                            safe->impl->showNoteFxChain (chain);
+                    });
+                    return;
+                }
+                const auto* current = view.doc (const_cast<Song&> (view.engine.getSong()));
+                bool same = current && *current == original && current->nodes.size() == original.nodes.size();
+                if (same)
+                    for (std::size_t i = 0; i < original.nodes.size(); ++i)
+                        if (current->nodes[i].channel.instance.id != original.nodes[i].channel.instance.id
+                            || current->nodes[i].effect.instance.id != original.nodes[i].effect.instance.id)
+                        { same = false; break; }
+                if (! same)
+                {
+                    view.noteChainError (tr ("The chain has changed. Refresh the Note FX chain editor."));
+                    return;
+                }
+                if (action == A::edit)
+                {
+                    if (row >= 0 && row < (int) nodes.size()) view.openDevice (nodes[(std::size_t) row]);
+                    return;
+                }
+                if (! view.canEditNoteChain())
+                { view.noteChainError (tr ("Stop playback to change or save the chain")); return; }
+                switch (action)
+                {
+                    case A::add: view.showAddMenu (chain); break;
+                    case A::save: view.saveNoteChain (chain); break;
+                    case A::append: view.loadNoteChain (chain, original, opened); break;
+                    case A::recall: view.loadNoteChain (chain, original, opened, true); break;
+                    default: break;
+                }
+            });
+        openToolWindow (std::move (panel), title, key + "-note-fx-chain-" + juce::String (chain), true);
+    }
+
     // the "+" card: what the rack kind takes (Live [MAN] 25.2): audio effects; MIDI effects; or both and one instrument
     void showAddMenu (int chain)
     {
@@ -3102,6 +3276,9 @@ struct RackView::Impl
             menu.addSubMenu (tr ("MIDI effects"), midi);
             if (notefxchain::canUse (shown, chain))
             {
+                menu.addItem (tr ("Open Note FX chain editor..."), [safe, chain] {
+                    if (safe != nullptr) safe->impl->showNoteFxChain (chain);
+                });
                 juce::PopupMenu presets;
                 const auto original = shown;
                 const auto opened = engine.getOpenCount();
@@ -3562,14 +3739,24 @@ struct RackView::Impl
         if (rack::isRack (node.effect) || rack::isRack (node.channel))
         {
             const auto generator = node.generator;
-            RackLocator inner = [outer = locate, n, generator] (Song& song) -> PatcherDoc* {
+            const auto id = generator ? node.channel.instance.id : node.effect.instance.id;
+            const auto opened = engine.getOpenCount();
+            RackLocator inner = [&e = engine, outer = locate, n, generator, id, opened] (Song& song) -> PatcherDoc* {
+                if (e.getOpenCount() != opened) return nullptr;
                 auto* d = outer ? outer (song) : nullptr;
                 if (d == nullptr || n >= (int) d->nodes.size())
                     return nullptr;
                 auto& x = d->nodes[(std::size_t) n];
+                if (x.generator != generator || (generator ? x.channel.instance.id : x.effect.instance.id) != id) return nullptr;
                 return generator ? (rack::isRack (x.channel) ? &x.channel.patcher : nullptr) : (rack::isRack (x.effect) ? &x.effect.patcher : nullptr);
             };
             auto view = std::make_unique<RackView> (engine, inner, std::nullopt, key + "-" + juce::String (n), true, nullptr);
+            if (generator && runningNode)
+                view->impl->runningNode = [parent = runningNode, n] (int child) -> std::shared_ptr<Instrument> {
+                    const auto keep = parent (n);
+                    auto* graph = patcher::graphOf (keep.get());
+                    return graph && child >= 0 && child < graph->nodeCount() ? graph->instrumentAt (child) : nullptr;
+                };
             view->setSize (720, 230);
             if (auto* w = openToolWindow (std::move (view), nodeName (n), key + "-rack-" + juce::String (n)))
                 w->setResizable (true, false);
@@ -3577,6 +3764,25 @@ struct RackView::Impl
         }
         if (openNode)
             openNode (n);
+        else if (node.generator && node.channel.instrument == InstrumentKind::vfx)
+        {
+            // Nested instrument racks have no top-level PatcherWindows callback.
+            // Resolve the native editor against this rack's locator instead.
+            const auto opened = engine.getOpenCount();
+            const auto id = node.channel.instance.id;
+            auto locateVfx = [&e = engine, outer = locate, n, opened, id] (Song& song) -> ChannelDef* {
+                if (e.getOpenCount() != opened) return nullptr;
+                auto* d = outer ? outer (song) : nullptr;
+                if (! d || n < 0 || n >= (int) d->nodes.size()) return nullptr;
+                auto& node = d->nodes[(std::size_t) n];
+                return node.generator && node.channel.instrument == InstrumentKind::vfx && node.channel.instance.id == id
+                    ? &node.channel : nullptr;
+            };
+            auto runtime = [&e = engine, lookup = locateVfx, resolve = runningNode, n] () -> std::shared_ptr<Instrument> {
+                return resolve && lookup (const_cast<Song&> (e.getSong())) ? resolve (n) : nullptr;
+            };
+            openToolWindow (makeVfxEditor (engine, locateVfx, -1, runtime), nodeName (n), key + "-vfx-" + juce::String (n));
+        }
     }
 };
 
