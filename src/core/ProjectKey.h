@@ -16,6 +16,7 @@
 
 #include "core/NoteTools.h"
 #include "core/Song.h"
+#include "core/Vfx.h"
 
 #ifndef TR_NOOP
 #define TR_NOOP(text) text // marks the names for translation (ui/I18n.h defines the same)
@@ -60,6 +61,18 @@ inline const std::vector<int>& intervals (const Key& key)
 {
     static const std::vector<int> none;
     return validFlScale (key.flScale) ? notetools::flReferenceScales()[(std::size_t) key.flScale].intervals : none;
+}
+
+inline vfx::ProjectScale noteFxScale (const Song& song)
+{
+    if (auto key = get (song))
+    {
+        std::uint16_t mask = 0;
+        for (const int interval : intervals (*key))
+            if (interval >= 0 && interval < 12) mask |= (std::uint16_t) (1u << interval);
+        return { key->root, mask };
+    }
+    return {};
 }
 
 // --- loops that follow the key (round 190ds, core/KeyFollow.h) -----------------------------------------------------------

@@ -20,6 +20,7 @@ namespace
 {
 constexpr std::uint32_t stepArpMagic = 0x50525341;   // "ASRP"
 constexpr std::uint32_t euclidArpMagic = 0x50524541; // "AERP"
+constexpr std::uint32_t unifiedArpMagic = 0x5052414c; // "LARP"
 constexpr std::uint32_t arpVersion = 1;
 
 struct Rate
@@ -190,12 +191,118 @@ std::optional<EuclidArpSettings> parseEuclidArp (const std::vector<std::uint8_t>
     return s;
 }
 
+ArpeggiatorSettings defaultArpeggiator()
+{
+    ArpeggiatorSettings s;
+    s.basic.steps = 1;
+    s.basic.common.velocityMode = ArpCommon::fromPlayed;
+    s.pattern = defaultStepArp();
+    s.rhythm = defaultEuclidArp();
+    return s;
+}
+
+void switchArpeggiatorMode (ArpeggiatorSettings& s, ArpeggiatorSettings::Mode mode) noexcept
+{
+    if (mode < ArpeggiatorSettings::standard || mode >= ArpeggiatorSettings::modeCount)
+        return;
+    auto common = [&] () -> ArpCommon& {
+        if (s.mode == ArpeggiatorSettings::step) return s.pattern.common;
+        if (s.mode == ArpeggiatorSettings::euclidean) return s.rhythm.common;
+        return s.basic.common;
+    };
+    const auto current = common();
+    s.mode = mode;
+    common() = current;
+}
+
+std::vector<std::uint8_t> writeArpeggiator (const ArpeggiatorSettings& s)
+{
+    std::vector<std::uint8_t> out;
+    put<std::uint32_t> (out, unifiedArpMagic);
+    put<std::uint32_t> (out, s.enabled ? arpVersion : 2);
+    put<std::int32_t> (out, s.mode);
+    auto basic = s.basic;
+    basic.steps = 1;
+    basic.step[0].on = true;
+    basic.step[0].transpose = 0;
+    for (const auto& bank : { writeStepArp (basic), writeStepArp (s.pattern), writeEuclidArp (s.rhythm) })
+    {
+        put<std::uint32_t> (out, (std::uint32_t) bank.size());
+        out.insert (out.end(), bank.begin(), bank.end());
+    }
+    if (! s.enabled) put<std::int32_t> (out, 0);
+    return out;
+}
+
+std::optional<ArpeggiatorSettings> parseArpeggiator (const std::vector<std::uint8_t>& state)
+{
+    Reader r { state.data(), state.size() };
+    if (r.u32() != unifiedArpMagic) return std::nullopt;
+    const auto version = r.u32();
+    if (version != arpVersion && version != 2) return std::nullopt;
+    const auto mode = r.i32();
+    if (r.failed || mode < 0 || mode >= ArpeggiatorSettings::modeCount)
+        return std::nullopt;
+    auto bank = [&] () -> std::vector<std::uint8_t> {
+        const auto size = r.u32();
+        if (r.failed || size > r.left() || size > 65536)
+        {
+            r.failed = true;
+            return {};
+        }
+        auto bytes = std::vector<std::uint8_t> (r.data + r.pos, r.data + r.pos + size);
+        r.pos += size;
+        return bytes;
+    };
+    const auto basic = parseStepArp (bank());
+    const auto pattern = parseStepArp (bank());
+    const auto rhythm = parseEuclidArp (bank());
+    const auto enabled = version == 2 ? r.i32() : 1;
+    if (r.failed || r.left() != 0 || ! basic || ! pattern || ! rhythm || (enabled != 0 && enabled != 1))
+        return std::nullopt;
+    ArpeggiatorSettings s { (ArpeggiatorSettings::Mode) mode, *basic, *pattern, *rhythm, enabled != 0 };
+    s.basic.steps = 1;
+    s.basic.step[0].on = true;
+    s.basic.step[0].transpose = 0;
+    return s;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Presets
 
 std::vector<Preset> arpPresets (Kind kind)
 {
     std::vector<Preset> out;
+    if (kind == Kind::arpeggiator)
+    {
+        auto add = [&] (const char* name, auto change) {
+            auto s = defaultArpeggiator();
+            change (s.basic);
+            out.push_back ({ "Standard", name, writeArpeggiator (s) });
+        };
+        add ("Default", [] (StepArpSettings&) {});
+        add ("Straight 8ths", [] (StepArpSettings& s) { s.common.rate = 5; s.step[0].gate = 70; });
+        add ("Up / down two octaves", [] (StepArpSettings& s) { s.common.direction = ArpCommon::upDown; s.common.octaves = 2; });
+        add ("Swung 16ths", [] (StepArpSettings& s) { s.common.swing = 55; });
+        for (auto k : { Kind::stepArp, Kind::euclidArp })
+            for (const auto& preset : arpPresets (k))
+            {
+                auto s = defaultArpeggiator();
+                if (k == Kind::stepArp)
+                {
+                    s.mode = ArpeggiatorSettings::step;
+                    s.pattern = *parseStepArp (preset.fl);
+                }
+                else
+                {
+                    s.mode = ArpeggiatorSettings::euclidean;
+                    s.rhythm = *parseEuclidArp (preset.fl);
+                }
+                out.push_back ({ std::string (k == Kind::stepArp ? "Step / " : "Euclidean / ") + preset.folder,
+                                 std::string (k == Kind::stepArp ? "Step: " : "Euclidean: ") + preset.name, writeArpeggiator (s) });
+            }
+        return out;
+    }
     if (kind == Kind::stepArp)
     {
         auto add = [&] (const char* folder, const char* name, auto make) {
@@ -305,8 +412,10 @@ struct Runtime
 {
     ArpCommon common;
     Kind kind = Kind::stepArp;
+    ArpeggiatorSettings::Mode mode = ArpeggiatorSettings::step;
     StepArpSettings step;
     EuclidArpSettings euclid;
+    bool enabled = true;
 };
 
 class Arpeggiator final : public Processor
@@ -314,7 +423,8 @@ class Arpeggiator final : public Processor
 public:
     static constexpr int maxHeld = 32, maxSounding = 128, laneCount = EuclidArpSettings::layerCount;
 
-    Arpeggiator (Kind k, Runtime initial) : which (k), settings (std::move (initial)) {}
+    Arpeggiator (Kind k, Runtime initial) : which (k), settings (std::move (initial)),
+        thru (makeNoteRange (writeNoteRange ({ 0, 127, false, false }))) {}
 
     Kind kind() const noexcept override { return which; }
 
@@ -331,7 +441,27 @@ public:
     {
         Runtime r;
         r.kind = kind;
-        if (kind == Kind::stepArp)
+        if (kind == Kind::arpeggiator)
+        {
+            const auto s = parseArpeggiator (state);
+            if (! s)
+                return std::nullopt;
+            r.mode = s->mode;
+            r.enabled = s->enabled;
+            if (s->mode == ArpeggiatorSettings::euclidean)
+            {
+                r.kind = Kind::euclidArp;
+                r.euclid = s->rhythm;
+                r.common = r.euclid.common;
+            }
+            else
+            {
+                r.kind = Kind::stepArp;
+                r.step = s->mode == ArpeggiatorSettings::standard ? s->basic : s->pattern;
+                r.common = r.step.common;
+            }
+        }
+        else if (kind == Kind::stepArp)
         {
             const auto s = parseStepArp (state);
             if (! s)
@@ -344,26 +474,46 @@ public:
             const auto s = parseEuclidArp (state);
             if (! s)
                 return std::nullopt;
+            r.mode = ArpeggiatorSettings::euclidean;
             r.euclid = *s;
             r.common = s->common;
         }
         return r;
     }
 
-    bool busy() const noexcept override { return heldCount > 0 || soundingCount > 0; }
+    bool busy() const noexcept override
+    { return heldCount > 0 || soundingCount > 0 || thru->busy() || panic.load (std::memory_order_relaxed); }
+    void requestReleaseAll() noexcept override { panic.store (true, std::memory_order_release); }
 
     void releaseAll (EventList& out) noexcept override
     {
         endAll (0, out);
+        thru->releaseAll (out);
         heldCount = 0;
         downCount = 0;
         lastStep = noStep;
+        counter.fill (0);
+        startNow = false;
+        freeBeats = 0.0;
     }
 
     void process (const Event* in, int count, int n, const Transport& t, EventList& out) noexcept override
     {
-        if (settings.take())
+        const auto oldMode = settings.get().mode;
+        const auto wasEnabled = settings.get().enabled;
+        const auto changed = settings.take();
+        const auto modeChanged = changed && oldMode != settings.get().mode;
+        if (panic.exchange (false, std::memory_order_acq_rel) || wasEnabled != settings.get().enabled)
+            releaseAll (out);
+        if (changed)
         {
+            if (modeChanged)
+            {
+                // Finish the old mode's notes and reset the arp order, without losing the held chord.
+                endAll (0, out);
+                counter.fill (0);
+                startNow = false;
+            }
             // latch switched off: the keys no longer held stop
             if (! settings.get().common.latch)
                 dropReleased();
@@ -372,6 +522,18 @@ public:
         const auto sampleRate = t.sampleRate > 0.0 ? t.sampleRate : 44100.0;
         const auto beatsPerSample = std::max (1.0, t.bpm) / 60.0 / sampleRate;
         const auto songBeats = t.ticks / 960.0;
+
+        // Bypass uses the native identity pitch ledger, not raw event pass-through:
+        // overlapping notes, matching offs/expressions and bounded overload stay safe.
+        if (! r.enabled)
+        {
+            if (t.playing != wasPlaying || (t.playing && songBeats < lastPos - 1e-6))
+                thru->releaseAll (out);
+            thru->process (in, count, n, t, out);
+            wasPlaying = t.playing;
+            lastPos = t.playing ? songBeats + n * beatsPerSample : 0.0;
+            return;
+        }
 
         if (! t.playing && wasPlaying) // (the song stopped: what it played ends; a free run starts from the next note)
         {
@@ -398,6 +560,13 @@ public:
         }
 
         const auto stepBeats = arpRateBeats (r.common.rate);
+        if (modeChanged)
+        {
+            // Switch on the next grid boundary (or immediately if already on one).
+            const auto pos = t.playing ? songBeats : freeBeats;
+            const auto g = stepAt (pos, stepBeats, r.common.swing);
+            lastStep = std::abs (pos - stepStart (g, stepBeats, r.common.swing)) < 1e-8 ? noStep : g;
+        }
         int next = 0;
         for (int s = 0; s < n; ++s)
         {
@@ -408,7 +577,7 @@ public:
             {
                 startNow = false;
                 if (heldCount > 0)
-                    trigger (lastStep, s, startAt, stepBeats, r, out);
+                    trigger (lastStep, s, std::max (startAt, pos), stepBeats, r, out);
             }
             if (heldCount > 0)
             {
@@ -467,7 +636,7 @@ private:
     // ---- held notes
     void input (const Event& e, int offset, double pos, double stepBeats, const Runtime& r, EventList& out) noexcept
     {
-        if (e.type == Event::Type::program)
+        if ((e.type == Event::Type::program || e.type == Event::Type::control))
         {
             auto passed = e; // (passed on)
             passed.offset = offset;
@@ -480,10 +649,15 @@ private:
             if (r.common.latch && downCount == 0) // (latch: a new chord replaces the one that was held)
                 heldCount = 0;
             const auto startsAfresh = heldCount == 0;
+            for (int i = 0; i < heldCount; ++i)
+                if (held[(std::size_t) i].input == e.id && held[(std::size_t) i].down)
+                    --downCount;
             remove (e.id);
             if (heldCount < maxHeld)
+            {
                 held[(std::size_t) heldCount++] = { e.id, e.voice, arrivals++, true };
-            ++downCount;
+                ++downCount;
+            }
             if (startsAfresh)
                 for (auto& c : counter)
                     c = 0;
@@ -511,7 +685,9 @@ private:
         }
         else if (e.type == Event::Type::off)
         {
-            downCount = std::max (0, downCount - 1);
+            for (int i = 0; i < heldCount; ++i)
+                if (held[(std::size_t) i].input == e.id && held[(std::size_t) i].down)
+                    --downCount;
             if (r.common.latch)
             {
                 for (int i = 0; i < heldCount; ++i)
@@ -667,8 +843,16 @@ private:
             return;
         // the same key still sounding (a long gate, two layers on one note): it ends first
         for (int i = 0; i < soundingCount; ++i)
-            if (sounding[(std::size_t) i].key == key)
+            if (sounding[(std::size_t) i].key == key && sounding[(std::size_t) i].voice.colour == from.colour)
             {
+                auto& s = sounding[(std::size_t) i];
+                for (int e = out.size() - 1; e >= 0; --e)
+                    if (out[e].type == Event::Type::on && out[e].id == s.id && out[e].offset == offset)
+                    {
+                        // Coincident layers targeting the same note share one note-on and the longer gate.
+                        s.end = std::max (s.end, end);
+                        return;
+                    }
                 endAt (i, offset, out);
                 break;
             }
@@ -723,6 +907,8 @@ private:
 
     Kind which;
     Handoff<Runtime> settings;
+    std::unique_ptr<Processor> thru; // allocated on creation, never in process()
+    std::atomic<bool> panic { false };
     std::array<Held, maxHeld> held {};
     int heldCount = 0, downCount = 0;
     std::uint32_t arrivals = 0;

@@ -49,6 +49,28 @@ const char* flName (Kind kind) noexcept
         case Kind::script: return "VFX Script";
         case Kind::stepArp: return "Step Arpeggiator";
         case Kind::euclidArp: return "Euclidean Arpeggiator";
+        case Kind::arpeggiator: return "Arpeggiator";
+        case Kind::noteRange: return "Note Range";
+        case Kind::noteTranspose: return "Note Transpose";
+        case Kind::scaleQuantizer: return "Scale Quantizer";
+        case Kind::pitchMap: return "Pitch Map";
+        case Kind::noteLength: return "Note Length";
+        case Kind::noteRepeat: return "Note Repeat";
+        case Kind::noteDelay: return "Note Delay";
+        case Kind::humanize: return "Humanize";
+        case Kind::noteChance: return "Note Chance";
+        case Kind::chordGenerator: return "Chord Generator";
+        case Kind::diatonicTranspose: return "Diatonic Transpose";
+        case Kind::noteEcho: return "Note Echo";
+        case Kind::velocityProcessor: return "Velocity Processor";
+        case Kind::voiceLimiter: return "Voice Limiter";
+        case Kind::noteAlternator: return "Note Alternator";
+        case Kind::midiLfo: return "MIDI LFO";
+        case Kind::midiEnvelope: return "MIDI Envelope";
+        case Kind::midiRandom: return "Random Modulation";
+        case Kind::midiSteps: return "Step Modulation";
+        case Kind::midiCcMap: return "MIDI CC Mapper";
+        case Kind::modulationMatrix: return "Modulation Matrix";
     }
     return "VFX";
 }
@@ -748,8 +770,17 @@ std::vector<std::uint8_t> writeEnvelope (const EnvelopeSettings& s)
 
 std::vector<Preset> builtInPresets (Kind kind)
 {
-    if (kind == Kind::stepArp || kind == Kind::euclidArp)
+    if (kind == Kind::stepArp || kind == Kind::euclidArp || kind == Kind::arpeggiator)
         return arpPresets (kind);
+    if (isNativePitchEffect (kind))
+        return nativePitchPresets (kind);
+    if (isNativeTimingEffect (kind))
+        return nativeTimingPresets (kind);
+    if (kind == Kind::modulationMatrix) return nativeMatrixPresets();
+    if (isNativeModulationEffect (kind))
+        return nativeModulationPresets (kind);
+    if (isNativeGenerativeEffect (kind))
+        return nativeGenerativePresets (kind);
     std::vector<Preset> out;
     if (kind == Kind::keyMapper)
     {
@@ -1029,6 +1060,25 @@ std::vector<std::uint8_t> defaultState (Kind kind)
         case Kind::script: return writeScript (defaultScript());
         case Kind::stepArp: return writeStepArp (defaultStepArp());
         case Kind::euclidArp: return writeEuclidArp (defaultEuclidArp());
+        case Kind::arpeggiator: return writeArpeggiator (defaultArpeggiator());
+        case Kind::noteRange: return writeNoteRange ({});
+        case Kind::noteTranspose: return writeNoteTranspose ({});
+        case Kind::scaleQuantizer: return writeScaleQuantizer ({});
+        case Kind::pitchMap: return writePitchMap ({});
+        case Kind::noteLength:
+        case Kind::noteRepeat:
+        case Kind::noteDelay:
+        case Kind::humanize:
+        case Kind::noteChance: return writeNoteTiming (kind, defaultNoteTiming (kind));
+        case Kind::chordGenerator:
+        case Kind::diatonicTranspose:
+        case Kind::noteEcho:
+        case Kind::velocityProcessor:
+        case Kind::voiceLimiter:
+        case Kind::noteAlternator: return writeNoteGenerative (kind, defaultNoteGenerative (kind));
+        case Kind::midiLfo: case Kind::midiEnvelope: case Kind::midiRandom: case Kind::midiSteps: case Kind::midiCcMap:
+            return writeModulation (kind, defaultModulation (kind));
+        case Kind::modulationMatrix: return writeMatrix (defaultMatrix());
     }
     return {};
 }
@@ -2061,7 +2111,26 @@ std::unique_ptr<Processor> makeProcessor (Kind kind, const std::vector<std::uint
         case Kind::sequencer: return makeSequencer (fl);
         case Kind::script: return script::makeProcessor (fl);
         case Kind::stepArp:
-        case Kind::euclidArp: return makeArpeggiator (kind, fl);
+        case Kind::euclidArp:
+        case Kind::arpeggiator: return makeArpeggiator (kind, fl);
+        case Kind::noteRange:
+        case Kind::noteTranspose:
+        case Kind::scaleQuantizer:
+        case Kind::pitchMap: return makePitchProcessor (kind, fl);
+        case Kind::noteLength:
+        case Kind::noteRepeat:
+        case Kind::noteDelay:
+        case Kind::humanize:
+        case Kind::noteChance: return makeTimingProcessor (kind, fl);
+        case Kind::chordGenerator:
+        case Kind::diatonicTranspose:
+        case Kind::noteEcho:
+        case Kind::velocityProcessor:
+        case Kind::voiceLimiter:
+        case Kind::noteAlternator: return makeGenerativeProcessor (kind, fl);
+        case Kind::midiLfo: case Kind::midiEnvelope: case Kind::midiRandom: case Kind::midiSteps: case Kind::midiCcMap:
+            return makeModulationProcessor (kind, fl);
+        case Kind::modulationMatrix: return makeMatrixProcessor (fl);
         default: break;
     }
     return std::make_unique<ThroughProcessor> (kind);

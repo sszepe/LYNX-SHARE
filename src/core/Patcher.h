@@ -90,6 +90,7 @@ public:
     void prepare (double sampleRate) noexcept;
     void reset() noexcept;
     void setSongPosition (double ticks) noexcept;
+    void setNoteFxScale (int root, std::uint16_t mask) noexcept;
     void setPlaying (bool playing) noexcept;
     void setHeldNotes (const NoteMask* channels, int count) noexcept;
     bool followsHeldNotes() const noexcept; // (round 190kz: a node's effect reads them)
@@ -109,8 +110,10 @@ public:
     // The same at a sample of the next block(s) (round 164f): `offset` counts from the next sample process() renders,
     // so the notes the rack sends a mixer-slot Patcher land where they are in the chunk. Audio thread; past the
     // queue's capacity notes are dropped.
-    void queueNoteOnPort (int port, int key, float velocity, int midiChannel, int offset) noexcept;
+    void queueNoteOnPort (int port, int key, float velocity, int midiChannel, int offset, int scaleRoot = -1, std::uint16_t scaleMask = 0, std::uint64_t clipUid = 0) noexcept;
     void queueNoteOffPort (int port, int key, int midiChannel, int offset) noexcept;
+    void queueControlPort (int port, int cc, int midiChannel, float value, int offset) noexcept;
+    void controlChangePort (int port, int cc, int midiChannel, float value) noexcept;
     bool takesMidiPort (int port) const noexcept;
     // a voice property of a note that came in on MIDI port `port` (a Channel Rack VFX's output, round 165c): the
     // instruments on that pin take it (VFX nodes as a property event of that voice)
@@ -133,6 +136,9 @@ public:
     void setNextNoteModulation (float modX, float modY) noexcept;
     void setNextNoteRelease (float velocity) noexcept;
     void setNextNoteColour (int colour) noexcept;
+    void setNextNoteFxScale (int root, std::uint16_t mask) noexcept;
+    void setNextNoteFxClip (std::uint64_t uid) noexcept;
+    void setNextNoteFxIdentity (std::uint32_t id) noexcept { nextNoteFxIdentity = id; }
     bool hasInstruments() const noexcept;
     bool instrumentsIdle() const noexcept;
 
@@ -148,7 +154,7 @@ public:
     // nodes, the sources of control cables, VFX nodes. Playing, exports and every offline render never sleep: what they
     // render is the same to the bit. Audio thread.
     void setStoppedSleep (bool on) noexcept;
-    bool asleep() const noexcept { return sleepOk && wholeAsleep; }
+    bool asleep() const noexcept { return sleepOk && wholeAsleep && instrumentsIdle(); }
 
     // The delay the graph adds (its longest path to "To LYNX SHARE"). If a node's latency moved since the graph planned
     // its compensation (latencyStale), the latency it will have once built again. UI thread (allocates when stale).
@@ -187,6 +193,8 @@ public:
     // it lapses ~2 s after the last call), the graph measures each node's main-output peak and process time and its
     // own whole time; nothing is measured otherwise. The readers run on the UI thread.
     void watch() noexcept { watchLeft.store (96000, std::memory_order_relaxed); }
+    // Latest mapped normalized Matrix control signal applied by the graph; -1 if inactive/stale.
+    float matrixLinkMeter (int docWire, const PatchWire& wire) const noexcept;
     float takeNodePeak (int node) noexcept;                  // the node's highest |sample| since the last call
     std::uint64_t nodeNanoseconds (int node) const noexcept; // its process time while watched, accumulated
     std::uint64_t watchedNanoseconds() const noexcept { return graphNs.load (std::memory_order_relaxed); } // the whole graph's
@@ -242,6 +250,8 @@ private:
     std::vector<MidiTarget> midiTargetsOf (const PatcherDoc& doc, int from, int pin) const;
     std::vector<std::vector<MidiTarget>> pinTargets; // ["From LYNX SHARE" pin: 0 Notes, 1 + port] the instruments it reaches
     void deliver (int pin, bool on, int key, float velocity, int midiChannel) noexcept;
+    void routeControl (const std::vector<MidiTarget>& targets, int cc, int channel, float value,
+                       int offset, bool immediate, bool native) noexcept;
 
     // VFX nodes (round 164b): their processors run at the start of each piece on the voices that reached them, and
     // what they send out plays the instruments on their outputs at the exact sample (the piece is split there)
@@ -250,16 +260,21 @@ private:
     struct TimedNote
     {
         int pin = 0, key = 60, midiChannel = -1, offset = 0;
-        float velocity = 0.0f; // 0 = note off
+        float velocity = 0.0f; // 0 = note off, or normalized CC value
+        bool control = false;
+        int scaleRoot = -1;
+        std::uint16_t scaleMask = 0;
+        std::uint64_t clipUid = 0;
     };
     static constexpr int timedCapacity = 1024;
     std::array<TimedNote, timedCapacity> timed {}; // queued notes, offsets from the next sample rendered
     int timedCount = 0;
-    void queueTimed (int pin, int key, float velocity, int midiChannel, int offset) noexcept;
+    void queueTimed (int pin, int key, float velocity, int midiChannel, int offset, int scaleRoot = -1, std::uint16_t scaleMask = 0, std::uint64_t clipUid = 0) noexcept;
     // hosted plugin nodes whose notes leave on their MIDI output pin (round 164f): what they sent in the last piece
     // plays the nodes cabled to it at the next piece's start
     std::vector<int> midiSources;
-    void routeNote (const std::vector<MidiTarget>& targets, int sourceNode, bool on, int key, float velocity, int midiChannel, int offset) noexcept;
+    void routeNote (const std::vector<MidiTarget>& targets, int sourceNode, bool on, int key, float velocity, int midiChannel, int offset,
+                    int scaleRoot = -1, std::uint16_t scaleMask = 0, std::uint64_t clipUid = 0) noexcept;
     void sortNoteOuts() noexcept;
     std::vector<int> vfxOrder;                // VFX nodes, sources before the nodes they feed
     std::vector<std::unique_ptr<VfxQueue>> vfxQueues; // [node] (null: not a VFX node)
@@ -270,9 +285,14 @@ private:
         float pan = 0.0f, cents = 0.0f, modX = 0.5f, modY = 0.5f, release = 0.5f;
         int colour = 0;
         bool porta = false;
+        int sourceScaleRoot = -1;
+        std::uint16_t sourceScaleMask = 0;
+        std::uint64_t sourceClipUid = 0;
     } nextVoice;
+    std::uint32_t nextNoteFxIdentity = 0;
     double ticks = 0.0;
     bool playing = false;
+    vfx::ProjectScale noteFxScale;
     void runVfx (int n, double bpm) noexcept;
     void routeVfxOutput (int node, const vfx::Event& e) noexcept;
     static constexpr int hostEventCapacity = 512;

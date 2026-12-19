@@ -301,6 +301,11 @@ add_library(lynx_core STATIC
     src/core/Vfx.cpp
     src/core/VfxSequencer.cpp
     src/core/VfxArp.cpp
+    src/core/VfxNoteRange.cpp
+    src/core/VfxTiming.cpp
+    src/core/VfxGenerative.cpp
+    src/core/VfxModulation.cpp
+    src/core/VfxMatrix.cpp
     src/core/ThreeOsc.cpp
     src/core/Plucked.cpp
     src/core/SoundFont.cpp

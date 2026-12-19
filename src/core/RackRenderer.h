@@ -75,6 +75,7 @@ double flAutomationTicksOf (const Song& song) noexcept;
 struct RackState
 {
     Song song;
+    vfx::ProjectScale noteFxScale;
     std::vector<std::shared_ptr<Instrument>> instruments; // one per channel
     std::vector<std::vector<std::shared_ptr<Effect>>> effects; // [mixer track][slot]
     double sampleRate = 44100.0; // rate the new instruments were prepared with
@@ -1372,6 +1373,7 @@ private:
     channelpoly::Mode polyMode (const ChannelDef& c, const Instrument& instrument) const noexcept;
     void clearPolyLayers() noexcept;
     static constexpr int chunkCapacity = 512;               // chunks processed at once
+    PieceValue<vfx::ProjectScale> chunkNoteFxScale { {} };
     PieceValue<double> chunkStartTick { 0.0 }, chunkTps { 1.0 }; // of the chunk being rendered (for the arpeggiator)
     PieceValue<bool> clipEnvTableShown { false };          // round 190gi: the last chunk's song had clip envelopes
     bool clipEnvTableWas = false;

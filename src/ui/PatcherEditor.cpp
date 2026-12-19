@@ -185,8 +185,10 @@ public:
         const auto pins = allPins (*doc);
 
         // cables
+        const auto* meterGraph = patcherView().activity ? runningGraph() : nullptr;
         for (std::size_t w = 0; w < doc->wires.size(); ++w)
-            drawWire (g, *doc, pins, doc->wires[w], (int) w == selectedWire);
+            drawWire (g, *doc, pins, doc->wires[w], (int) w == selectedWire,
+                      meterGraph ? meterGraph->matrixLinkMeter ((int) w, doc->wires[w]) : -1.0f);
         paintActivity (g, *doc, pins); // round 190ld: View › Activity
 
         // nodes
@@ -755,6 +757,7 @@ private:
     // arrows move at 30 Hz only while a cable carries audio, Activity is on and motion is allowed; else 10 Hz.
     std::vector<char> nodeActive;         // [node] its output carried audio in the last tick
     bool hostActive = false;              // "From LYNX SHARE"
+    bool matrixActivityLast = false;
     float activityPhase = 0.0f;           // px along the cables
     std::vector<float> nodeCpu;           // [node] % of real time
     std::vector<int> nodeLatencyTotal;    // [node] its output's latency (samples) along the longest path
@@ -831,10 +834,10 @@ private:
         const auto wasAnimating = std::find (nodeActive.begin(), nodeActive.end(), 1) != nodeActive.end() || hostActive;
         if (g == nullptr || doc == nullptr)
         {
-            if (wasAnimating)
+            if (wasAnimating || matrixActivityLast)
             {
                 nodeActive.clear();
-                hostActive = false;
+                hostActive = false; matrixActivityLast = false;
                 repaint();
             }
             if (getTimerInterval() != 100)
@@ -857,20 +860,29 @@ private:
 
         juce::Rectangle<float> dirty;
         const auto pins = allPins (*doc);
-        bool moving = false;
+        bool moving = false, matrixActivity = false;
         if (v.activity)
             for (const auto& w : doc->wires)
-                if (wireActive (w) || changed)
+            {
+                const bool matrix = w.enabled && w.kind == PatchWire::Kind::control && w.from >= 0
+                    && w.from < (int) doc->nodes.size() && doc->nodes[(std::size_t) w.from].generator
+                    && w.fromPort >= 0 && w.fromPort < vfx::matrixRouteCount
+                    && vfx::kindOf (doc->nodes[(std::size_t) w.from].channel) == vfx::Kind::modulationMatrix;
+                if (wireActive (w) || changed || matrix)
                 {
                     juce::Point<float> a, b;
                     if (wireEnds (*doc, pins, w, a, b))
-                        dirty = dirty.getUnion (curve (toScreen (a), toScreen (b)).getBounds().expanded (8.0f));
+                        dirty = dirty.getUnion (curve (toScreen (a), toScreen (b)).getBounds().expanded (matrix ? 36.0f : 8.0f));
                     moving = moving || wireActive (w);
+                    matrixActivity = matrixActivity || matrix;
                 }
+            }
+        if (matrixActivityLast && ! matrixActivity) repaint(); // clear chips when Activity/graph goes away
+        matrixActivityLast = matrixActivity;
         const auto animate = moving && ui::motion::enabled();
         if (animate)
             activityPhase = std::fmod (activityPhase + 2.2f, 1000.0f);
-        if (! dirty.isEmpty() && (animate || changed))
+        if (! dirty.isEmpty() && (animate || changed || matrixActivity))
             repaint (dirty.getSmallestIntegerContainer());
         const auto wantMs = animate ? 33 : 100;
         if (std::abs (getTimerInterval() - wantMs) > 2)
@@ -1252,8 +1264,11 @@ private:
                  : splitter && o == 2      ? tr ("Mid")
                  : splitter && o == 3      ? tr ("High")
                                            : tr ("Out {0}", { juce::String (o + 1) }));
-        for (int c = 0; c < ports.controlOuts; ++c)
-            add (true, PatchWire::Kind::control, c, tr ("Control {0}", { juce::String (c + 1) }));
+        const bool matrix = node.generator && vfx::kindOf (node.channel) == vfx::Kind::modulationMatrix;
+        const int controls = ports.controlOuts;
+        for (int c = 0; c < controls; ++c)
+            add (true, PatchWire::Kind::control, c, matrix ? tr ("Mod {0}", { juce::String (c + 1) })
+                                                           : tr ("Control {0}", { juce::String (c + 1) }));
         // the activated parameter outputs (round 171b, FL's Outputs › Parameters): the parameter's value goes out
         for (const auto p : patcher::shownParamOutputs (d, n))
             add (true, PatchWire::Kind::control, patchParamOutput (p), parameterLabel (node, n, p));
@@ -1306,10 +1321,12 @@ private:
             rows = std::max (1, d.surfaceOutputs());
         else
         {
-            const auto ports = patcher::nodePorts (d.nodes[(std::size_t) n]);
+            const auto& node = d.nodes[(std::size_t) n];
+            const auto ports = patcher::nodePorts (node);
             const auto midiOuts = midiOutputsShown (d, n);
+            const int controls = ports.controlOuts;
             rows = std::max ({ 1, ports.audioIns + (ports.midiIn ? 1 : 0) + (int) patcher::shownParamInputs (d, n).size(),
-                               ports.audioOuts + ports.controlOuts + midiOuts + (int) patcher::shownParamOutputs (d, n).size() });
+                               ports.audioOuts + controls + midiOuts + (int) patcher::shownParamOutputs (d, n).size() });
         }
         return { at.x, at.y, nodeWidth, headerHeight + (float) rows * pinSpacing + 4.0f };
     }
@@ -1400,7 +1417,7 @@ private:
     }
 
     // --- drawing -----------------------------------------------------------------------------------------------
-    void drawWire (juce::Graphics& g, const PatcherDoc& d, const std::vector<Pin>& pins, const PatchWire& w, bool selected) const
+    void drawWire (juce::Graphics& g, const PatcherDoc& d, const std::vector<Pin>& pins, const PatchWire& w, bool selected, float matrixValue) const
     {
         juce::Point<float> a, b;
         if (! wireEnds (d, pins, w, a, b))
@@ -1422,6 +1439,17 @@ private:
             g.setFont (theme::type::caption);
             const auto mid = (sa + sb) * 0.5f;
             g.drawText (text, juce::Rectangle<float> (mid.x - 60.0f, mid.y - 16.0f, 120.0f, 14.0f), juce::Justification::centred);
+        }
+        if (vfx::matrixOutputValid (matrixValue))
+        {
+            const auto path = curve (sa, sb);
+            const auto at = path.getPointAlongPath (path.getLength() * 0.76f);
+            auto meter = juce::Rectangle<float> (at.x - 24.0f, at.y + 3.0f, 48.0f, 15.0f);
+            g.setColour (col::bg2); g.fillRoundedRectangle (meter, 3.0f);
+            g.setColour (wireColour (PatchWire::Kind::control).withAlpha (0.32f));
+            g.fillRoundedRectangle (meter.withWidth (meter.getWidth() * matrixValue), 3.0f);
+            g.setColour (col::textPrimary); g.setFont (theme::type::caption);
+            g.drawText (juce::String (juce::roundToInt (matrixValue * 100.0f)) + "%", meter, juce::Justification::centred);
         }
     }
 
@@ -1833,7 +1861,7 @@ public:
                                                                } });
 
         // FL's VFX note processors (round 164b): FL files them under Effects / Patcher
-        for (const auto kind : vfx::allKinds)
+        for (const auto kind : vfx::insertableKinds)
             effects[tr ("Patcher")].push_back ({ vfx::flName (kind), true, [addChannel, kind] {
                                                    ChannelDef c;
                                                    vfx::makeChannel (c, kind);
@@ -2136,8 +2164,12 @@ public:
                     audio.push_back (o == 0 ? tr ("Out") : tr ("Out {0}", { juce::String (o + 1) }));
                 for (int o = 0; o < midiOutputsShown (*d, n); ++o)
                     events.push_back (tr ("MIDI out"));
-                for (int c = 0; c < ports.controlOuts; ++c)
-                    controllers.push_back (tr ("Control {0}", { juce::String (c + 1) }));
+                const auto& node = d->nodes[(std::size_t) n];
+                const bool matrix = node.generator && vfx::kindOf (node.channel) == vfx::Kind::modulationMatrix;
+                const int controls = ports.controlOuts;
+                for (int c = 0; c < controls; ++c)
+                    controllers.push_back (matrix ? tr ("Mod {0}", { juce::String (c + 1) })
+                                                  : tr ("Control {0}", { juce::String (c + 1) }));
             }
             if (! audio.empty())
                 m.addSubMenu (tr ("Audio"), fixed (audio));

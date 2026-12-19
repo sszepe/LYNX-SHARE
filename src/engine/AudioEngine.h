@@ -31,6 +31,7 @@
 #include "core/PerformanceOutputProfiles.h"
 #include "core/PerformanceOutputMidi.h"
 #include "core/PerformanceOutputMidiPresets.h"
+#include "engine/PerformanceDashboardMidiInbox.h"
 #include "core/LiveRecordView.h"
 #include "core/Recorder.h"
 #include "core/CaptureAutomation.h"
@@ -791,6 +792,14 @@ public:
     juce::String savePerformanceMidiPreset (const std::string& name, const std::string& input);
     juce::String deletePerformanceMidiPreset (const std::string& name);
     juce::String applyPerformanceMidiPreset (const std::string& input, const performanceoutput::MidiControllerPreset& preset);
+    // Dashboard mapping is visible/armed only, independent of global PA MIDI.
+    dashboard::MidiInbox& dashboardMidiInbox() noexcept { return dashboardMidi; }
+    juce::String dashboardMidiConflict (const dashboard::MidiAddress& address) const;
+    bool dashboardMidiBlocked() const noexcept
+    { return isLearningMidi() || isMultilinkOn() || getMapMode() != remotemap::Mode::off
+          || dashboardPaLearning.load (std::memory_order_acquire); }
+    void setDashboardFeedbackInputs (std::vector<std::string> inputs) { controllerIo.setDashboardFeedbackInputs (std::move (inputs)); }
+    bool sendDashboardFeedback (const dashboard::MidiAddress& address, int value);
 
 
     // Names of the open device's output channels (all of them, open or not); empty without a device.
@@ -2048,6 +2057,8 @@ private:
     void refreshPerformanceMidi (bool force = false);
     bool takePerformanceMidi (const std::string& device, const juce::MidiMessage& message);
     void pumpPerformanceMidi();
+    dashboard::MidiInbox dashboardMidi;
+    std::atomic<bool> dashboardPaLearning { false };
 
     std::pair<int, int> routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // master callback slots
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};

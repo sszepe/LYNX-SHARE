@@ -962,6 +962,30 @@ bool AudioEngine::performanceMidiDeviceAvailable (const std::string& device) con
         }) == 1;
 }
 
+juce::String AudioEngine::dashboardMidiConflict (const dashboard::MidiAddress& a) const
+{
+    if (! a.valid()) return "Invalid or reserved MIDI address";
+    if (! performanceMidiDeviceAvailable (a.device)) return "Input offline, disabled or ambiguous";
+    if (midiPrefs.input (a.device).mpe) return "MPE input reserved for musical expression";
+    if (controllerIo.reservesAddress (a.device, a.note, a.channel, a.number)) return "Reserved by controller profile";
+    for (const auto& b : paMidiBindings.bindings)
+        if (b.address.matches (a.device, a.note, a.channel, a.number)) return "Reserved by PA MIDI";
+    if (a.note && (midiPrefs.songMarkerJumpChannel == a.channel + 1
+                   || (performanceMidiOn.load (std::memory_order_relaxed)
+                       && performanceMidiChannel.load (std::memory_order_relaxed) == a.channel + 1)))
+        return "Reserved by song-marker or Performance Mode";
+    const auto& bits = a.note ? linkedNotes : linkedCcs;
+    if ((bits[(std::size_t) (a.number >> 6)].load (std::memory_order_relaxed) >> (a.number & 63)) & 1u)
+        return "Reserved by project or global MIDI links";
+    return {};
+}
+
+bool AudioEngine::sendDashboardFeedback (const dashboard::MidiAddress& a, int value)
+{
+    if (dashboardMidiBlocked() || dashboardMidiConflict (a).isNotEmpty()) return false;
+    return controllerIo.sendPaFeedback (a.device, a.note, a.channel, a.number, value);
+}
+
 juce::String AudioEngine::writePerformanceMidi (performanceoutput::MidiBindingStore next)
 {
     if (! canEditPerformanceMidi()) return paMidiError.isNotEmpty() ? paMidiError : juce::String ("PA MIDI storage disabled.");
@@ -1055,12 +1079,14 @@ juce::String AudioEngine::beginPerformanceMidiLearn (const std::string& device, 
     if (! canEditPerformanceMidi()) return "PA MIDI settings unavailable.";
     if (transport.playing.load() || isCountingIn()) return "Stop playback before learning PA controls.";
     if (! performanceMidiDeviceAvailable (device)) return "Choose an enabled, uniquely named MIDI input.";
+    dashboardMidi.clear(); // dedicated PA learn takes priority
     PaMidiLearn learn { device, action };
     {
         const juce::SpinLock::ScopedLockType lock (paMidiLock);
         for (auto& r : paMidiRuntime)
             if (r.binding.action == performanceoutput::MidiAction::unmute) r.cancelPress();
         paMidiLearn = std::move (learn);
+        dashboardPaLearning.store (true, std::memory_order_release);
         paMidiInUse.store (true, std::memory_order_release);
     }
     return {};
@@ -1070,6 +1096,7 @@ void AudioEngine::cancelPerformanceMidiLearn()
 {
     const juce::SpinLock::ScopedLockType lock (paMidiLock);
     paMidiLearn.reset();
+    dashboardPaLearning.store (false, std::memory_order_release);
     paMidiInUse.store (! paMidiRuntime.empty(), std::memory_order_release);
 }
 
@@ -3820,6 +3847,20 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
         if (m.isController()) // (still offered to MIDI learn)
             controllerQueue.push ({ m.getControllerNumber(), m.getChannel() - 1, m.getControllerValue(), device.port });
         return;
+    }
+
+    // An explicitly armed dashboard gets only addresses not claimed by PA,
+    // performance mode, note links or controller profiles. MPE is untouched.
+    if (source != nullptr && ! device.mpe && dashboardMidi.active() && ! mapCaptureNotes.load (std::memory_order_relaxed)
+        && (m.isController() || m.isNoteOnOrOff()))
+    {
+        const auto note = m.isNoteOnOrOff();
+        const int number = note ? m.getNoteNumber() : m.getControllerNumber();
+        const auto& bits = note ? linkedNotes : linkedCcs;
+        if (((bits[(std::size_t) (number >> 6)].load (std::memory_order_relaxed) >> (number & 63)) & 1u) == 0
+            && dashboardMidi.take (deviceName, note, m.getChannel() - 1, number,
+                                   note ? (m.isNoteOn() ? (int) m.getVelocity() : 0) : m.getControllerValue()))
+            return;
     }
 
     // issue #108: an MPE controller (the device's MPE setting). Its member channels' pitch bend, CC 74 and pressure
@@ -6818,6 +6859,7 @@ std::optional<MidiLink> AudioEngine::globalLinkOf (const AutomationTarget& targe
 
 void AudioEngine::learnGlobalLink (const AutomationTarget& target)
 {
+    dashboardMidi.clear();
     learning = target;
     learningGlobal = true;
     sendChangeMessage();
@@ -6895,6 +6937,7 @@ bool AudioEngine::editGlobalMappingRow (const remotemap::Row& row, const std::fu
 
 void AudioEngine::setMapMode (remotemap::Mode mode)
 {
+    if (mode != remotemap::Mode::off) dashboardMidi.clear();
     mapMode = mode;
     mapCaptured.reset();
     mapCaptureNotes.store (mode == remotemap::Mode::midi, std::memory_order_relaxed);
@@ -6936,6 +6979,7 @@ void AudioEngine::setMultilink (bool on)
 
 void AudioEngine::multilinkToControllers (bool global)
 {
+    dashboardMidi.clear();
     if (! multilink)
         return;
     multilink->collecting = false;
@@ -6945,6 +6989,7 @@ void AudioEngine::multilinkToControllers (bool global)
 
 void AudioEngine::learnMidiController (const AutomationTarget& target)
 {
+    dashboardMidi.clear();
     learning = target;
     learningGlobal = false;
     sendChangeMessage();
@@ -7322,7 +7367,7 @@ void AudioEngine::updateAutomationRecording (bool active)
         auto output = -1.0f;
         if (a.source.channel >= 0)
         {
-            if (const auto instrument = getChannelInstrument (a.source.channel))
+            if (const auto instrument = getChannelInstrument (a.source.channel); instrument && (! a.source.matrix || instrument->isMatrixController()))
                 output = instrument->controlOutput (a.source.output);
         }
         else if (const auto effect = getEffect (a.source.track, a.source.slot))

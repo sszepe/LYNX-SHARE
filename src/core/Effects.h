@@ -182,6 +182,7 @@ public:
     virtual void setMetersShown (bool /*shown*/) noexcept {}
     // Song position at the start of the block, in ticks (for tempo-synced effects).
     virtual void setSongPosition (double /*ticks*/) noexcept {}
+    virtual void setNoteFxScale (int /*root*/, std::uint16_t /*mask*/) noexcept {}
     // Whether the song is playing during the next process() (effects that follow the host transport, like Newtone).
     virtual void setPlaying (bool /*playing*/) noexcept {}
     // Sidechain input for the next process(): another track's output, or nullptr if that track is

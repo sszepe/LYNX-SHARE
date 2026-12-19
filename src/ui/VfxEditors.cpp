@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <random>
+#include <type_traits>
 
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #include "core/Vfx.h"
+#include "core/NoteFxPerformance.h"
+#include "core/SessionIds.h"
 #include "core/VfxScript.h"
 #include "engine/Text.h"
 #include "ui/I18n.h"
@@ -3516,6 +3519,1629 @@ private:
     std::array<Column, S::layerCount> columns;
 };
 
+// The standard mode is the same scheduler with one always-on, untransposed step.
+class StandardArpBody final : public ArpBody<vfx::StepArpSettings>
+{
+public:
+    using S = vfx::StepArpSettings;
+    StandardArpBody()
+    {
+        velocity = knob (tr ("Velocity"), 1, 127, 100, [this] { return settings.step[0].velocity; },
+                         [] (S& s, int v) { s.step[0].velocity = v; });
+        gate = knob (tr ("Gate"), 5, 200, 50, [this] { return settings.step[0].gate; },
+                     [] (S& s, int v) { s.step[0].gate = v; }, [] (double v) { return juce::String ((int) v) + " %"; });
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override { refreshCommon (fl); }
+    int preferredWidth() const override { return 800; }
+    int preferredHeight() const override { return 110; }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 4);
+        layoutCommon (area.removeFromTop (40));
+        area.removeFromTop (8);
+        auto row = area.removeFromTop (40);
+        velocity->setBounds (row.removeFromLeft (72));
+        row.removeFromLeft (8);
+        gate->setBounds (row.removeFromLeft (72));
+    }
+
+private:
+    void showPlaying (int, int) override {}
+    std::unique_ptr<Knob> velocity, gate;
+};
+
+class UnifiedArpBody final : public Body
+{
+public:
+    using S = vfx::ArpeggiatorSettings;
+    UnifiedArpBody()
+    {
+        enabled.setClickingTogglesState (false);
+        enabled.onClick = [this] {
+            if (edit) edit ([] (std::vector<std::uint8_t>& fl) {
+                if (auto s = vfx::parseArpeggiator (fl)) { s->enabled = ! s->enabled; fl = vfx::writeArpeggiator (*s); }
+            });
+        };
+        addAndMakeVisible (enabled);
+        static const char* names[] = { TR_NOOP ("Standard"), TR_NOOP ("Step"), TR_NOOP ("Euclidean") };
+        for (int i = 0; i < S::modeCount; ++i)
+        {
+            auto& button = modes[(std::size_t) i];
+            button.setButtonText (tr (names[i]));
+            button.setClickingTogglesState (false);
+            button.setWantsKeyboardFocus (false);
+            button.onClick = [this, i] {
+                const auto next = (S::Mode) i;
+                if (next == settings.mode)
+                    return;
+                vfx::switchArpeggiatorMode (settings, next);
+                refresh (vfx::writeArpeggiator (settings));
+                if (edit)
+                    edit ([next] (std::vector<std::uint8_t>& fl) {
+                        auto s = vfx::parseArpeggiator (fl).value_or (vfx::defaultArpeggiator());
+                        vfx::switchArpeggiatorMode (s, next);
+                        fl = vfx::writeArpeggiator (s);
+                    });
+            };
+            addAndMakeVisible (button);
+        }
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        settings = vfx::parseArpeggiator (fl).value_or (vfx::defaultArpeggiator());
+        enabled.setButtonText (settings.enabled ? tr ("Enabled") : tr ("Bypassed"));
+        enabled.setToggleState (settings.enabled, juce::dontSendNotification);
+        for (int i = 0; i < S::modeCount; ++i)
+            modes[(std::size_t) i].setToggleState (i == settings.mode, juce::dontSendNotification);
+        if (! child || displayed != settings.mode)
+        {
+            child.reset();
+            displayed = settings.mode;
+            if (displayed == S::standard)
+                child = std::make_unique<StandardArpBody>();
+            else if (displayed == S::step)
+                child = std::make_unique<StepArpBody>();
+            else
+                child = std::make_unique<EuclidArpBody>();
+            child->running = [this] { return running ? running() : std::shared_ptr<Instrument>(); };
+            const auto bank = displayed;
+            child->edit = [this, bank] (Body::Edit change) {
+                if (edit)
+                    edit ([bank, change] (std::vector<std::uint8_t>& fl) {
+                        auto s = vfx::parseArpeggiator (fl).value_or (vfx::defaultArpeggiator());
+                        if (s.mode != bank)
+                            return;
+                        if (bank == S::euclidean)
+                        {
+                            auto bytes = vfx::writeEuclidArp (s.rhythm);
+                            change (bytes);
+                            s.rhythm = vfx::parseEuclidArp (bytes).value_or (s.rhythm);
+                        }
+                        else
+                        {
+                            auto& target = bank == S::standard ? s.basic : s.pattern;
+                            auto bytes = vfx::writeStepArp (target);
+                            change (bytes);
+                            target = vfx::parseStepArp (bytes).value_or (target);
+                        }
+                        fl = vfx::writeArpeggiator (s);
+                    });
+            };
+            addAndMakeVisible (*child);
+            resized();
+        }
+        child->refresh (displayed == S::euclidean ? vfx::writeEuclidArp (settings.rhythm)
+                                                 : vfx::writeStepArp (displayed == S::standard ? settings.basic : settings.pattern));
+    }
+
+    int preferredWidth() const override { return 940; }
+    int preferredHeight() const override { return 436; }
+    void resized() override
+    {
+        auto area = getLocalBounds();
+        auto row = area.removeFromTop (34).reduced (12, 3);
+        enabled.setBounds (row.removeFromLeft (108)); row.removeFromLeft (6);
+        for (auto& button : modes)
+        {
+            button.setBounds (row.removeFromLeft (110));
+            row.removeFromLeft (6);
+        }
+        if (child)
+            child->setBounds (area.removeFromTop (std::min (area.getHeight(), child->preferredHeight())));
+    }
+private:
+    S settings = vfx::defaultArpeggiator();
+    S::Mode displayed = S::standard;
+    juce::TextButton enabled;
+    std::array<juce::TextButton, S::modeCount> modes;
+    std::unique_ptr<Body> child;
+};
+
+class NoteRangeBody final : public Body
+{
+public:
+    using S = vfx::NoteRangeSettings;
+    NoteRangeBody()
+    {
+        auto keyText = [] (double v) { return keyName ((int) v) + " (" + juce::String ((int) v) + ")"; };
+        low = std::make_unique<Knob> (intSpec (tr ("Lowest note"), 0, 127, 48, keyText),
+                                      [this] { return (double) settings.low; }, [this] (double v) {
+            change ([v = (int) v] (S& s) {
+                s.low = std::min (v, s.fold ? 116 : 127);
+                s.high = std::max (s.high, s.low + (s.fold ? 11 : 0));
+            });
+        });
+        high = std::make_unique<Knob> (intSpec (tr ("Highest note"), 0, 127, 71, keyText),
+                                       [this] { return (double) settings.high; }, [this] (double v) {
+            change ([v = (int) v] (S& s) {
+                s.high = std::max (v, s.fold ? 11 : 0);
+                s.low = std::min (s.low, s.high - (s.fold ? 11 : 0));
+            });
+        });
+        low->box = high->box = true;
+        low->caption = tr ("Lowest note");
+        high->caption = tr ("Highest note");
+        addAndMakeVisible (*low);
+        addAndMakeVisible (*high);
+
+        enabled.onClick = [this] { change ([] (S& s) { s.enabled = ! s.enabled; }); };
+        addAndMakeVisible (enabled);
+        block.setButtonText (tr ("Block notes"));
+        fold.setButtonText (tr ("Fold notes"));
+        one.setButtonText (tr ("1 octave"));
+        two.setButtonText (tr ("2 octaves"));
+        for (auto* b : { &block, &fold, &one, &two })
+        {
+            b->setWantsKeyboardFocus (false);
+            addAndMakeVisible (*b);
+        }
+        block.onClick = [this] { change ([] (S& s) { s.fold = false; }); };
+        fold.onClick = [this] { change ([] (S& s) {
+            s.fold = true;
+            s.low = std::min (s.low, 116);
+            s.high = std::max (s.high, s.low + 11);
+        }); };
+        one.onClick = [this] { octaveRange (1); };
+        two.onClick = [this] { octaveRange (2); };
+        ui::setHint (block, tr ("Block notes outside the range"));
+        ui::setHint (fold, tr ("Fold notes into the range by whole octaves"));
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        settings = vfx::parseNoteRange (fl).value_or (S {});
+        enabled.setButtonText (settings.enabled ? tr ("Enabled") : tr ("Bypassed"));
+        enabled.setToggleState (settings.enabled, juce::dontSendNotification);
+        block.setToggleState (! settings.fold, juce::dontSendNotification);
+        fold.setToggleState (settings.fold, juce::dontSendNotification);
+        one.setToggleState (settings.high - settings.low + 1 == 12, juce::dontSendNotification);
+        two.setToggleState (settings.high - settings.low + 1 == 24, juce::dontSendNotification);
+        low->repaint();
+        high->repaint();
+    }
+
+    int preferredWidth() const override { return 700; }
+    int preferredHeight() const override { return 112; }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14, 8);
+        auto top = area.removeFromTop (28);
+        enabled.setBounds (top.removeFromLeft (108)); top.removeFromLeft (6);
+        for (auto* b : { &block, &fold, &one, &two })
+        {
+            b->setBounds (top.removeFromLeft (108));
+            top.removeFromLeft (6);
+        }
+        area.removeFromTop (8);
+        auto bottom = area.removeFromTop (40);
+        low->setBounds (bottom.removeFromLeft (140));
+        bottom.removeFromLeft (8);
+        high->setBounds (bottom.removeFromLeft (140));
+    }
+
+private:
+    void change (std::function<void (S&)> f)
+    {
+        f (settings);
+        refresh (vfx::writeNoteRange (settings));
+        if (edit)
+            edit ([f] (std::vector<std::uint8_t>& fl) {
+                auto s = vfx::parseNoteRange (fl).value_or (S {});
+                f (s);
+                fl = vfx::writeNoteRange (s);
+            });
+    }
+    void octaveRange (int count)
+    {
+        change ([count] (S& s) {
+            s.low = std::min (s.low, 128 - count * 12);
+            s.high = s.low + count * 12 - 1;
+        });
+    }
+
+    S settings;
+    juce::TextButton enabled, block, fold, one, two;
+    std::unique_ptr<Knob> low, high;
+};
+
+// Native V2 pitch effects use the same editor/state contract as the other VFX.
+// Changes are applied locally first, then to the authoritative project state.
+template <typename S>
+class NativePitchBody : public Body
+{
+public:
+    NativePitchBody()
+    {
+        initButton (enabled, tr ("Enabled"), [this] { change ([] (S& s) { s.enabled = ! s.enabled; }); });
+        ui::setHint (enabled, tr ("Enable or bypass this note effect"));
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        settings = parse (fl).value_or (S {});
+        enabled.setToggleState (settings.enabled, juce::dontSendNotification);
+        enabled.setButtonText (settings.enabled ? tr ("Enabled") : tr ("Bypassed"));
+        refreshControls();
+        repaint();
+    }
+
+protected:
+    virtual void refreshControls() = 0;
+    S settings;
+    juce::TextButton enabled;
+
+    static auto parse (const std::vector<std::uint8_t>& fl)
+    {
+        if constexpr (std::is_same_v<S, vfx::NoteTransposeSettings>)
+            return vfx::parseNoteTranspose (fl);
+        else if constexpr (std::is_same_v<S, vfx::ScaleQuantizerSettings>)
+            return vfx::parseScaleQuantizer (fl);
+        else
+            return vfx::parsePitchMap (fl);
+    }
+    static auto write (const S& s)
+    {
+        if constexpr (std::is_same_v<S, vfx::NoteTransposeSettings>)
+            return vfx::writeNoteTranspose (s);
+        else if constexpr (std::is_same_v<S, vfx::ScaleQuantizerSettings>)
+            return vfx::writeScaleQuantizer (s);
+        else
+            return vfx::writePitchMap (s);
+    }
+
+    void change (std::function<void (S&)> f)
+    {
+        auto updated = settings;
+        f (updated);
+        if (updated == settings)
+            return;
+        refresh (write (updated));
+        if (edit)
+            edit ([f] (std::vector<std::uint8_t>& fl) {
+                auto s = parse (fl).value_or (S {});
+                f (s);
+                fl = write (s);
+            });
+    }
+    void initButton (juce::TextButton& b, const juce::String& name, std::function<void()> action)
+    {
+        b.setButtonText (name);
+        b.setWantsKeyboardFocus (false);
+        b.setClickingTogglesState (false);
+        b.onClick = std::move (action);
+        addAndMakeVisible (b);
+    }
+    void initLabel (juce::Label& l, const juce::String& text)
+    {
+        l.setText (text, juce::dontSendNotification);
+        l.setFont (theme::font (theme::type::small));
+        addAndMakeVisible (l);
+    }
+    template <std::size_t N>
+    static void layoutButtons (juce::Rectangle<int> row, std::array<juce::TextButton, N>& buttons)
+    {
+        for (std::size_t i = 0; i < N; ++i)
+        {
+            auto cell = row.removeFromLeft (row.getWidth() / (int) (N - i));
+            buttons[i].setBounds (cell.reduced (2, 1));
+        }
+    }
+    static juce::String signedText (double value)
+    {
+        const auto v = (int) std::lround (value);
+        return (v > 0 ? "+" : "") + juce::String (v);
+    }
+};
+
+class NoteTransposeBody final : public NativePitchBody<vfx::NoteTransposeSettings>
+{
+public:
+    using S = vfx::NoteTransposeSettings;
+    NoteTransposeBody()
+    {
+        amount = std::make_unique<Knob> (intSpec (tr ("Semitones"), -127, 127, 0, signedText),
+                                         [this] { return (double) settings.semitones; }, [this] (double v) {
+            change ([v = (int) std::lround (v)] (S& s) { s.semitones = std::clamp (v, -127, 127); });
+        });
+        amount->caption = tr ("Semitones");
+        amount->box = true;
+        addAndMakeVisible (*amount);
+        ui::setHint (*amount, tr ("Notes outside MIDI range are blocked"));
+        static constexpr int values[] = { -12, -1, 0, 1, 12 };
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto v = values[i];
+            initButton (steps[(std::size_t) i], v == 0 ? tr ("Reset") : signedText (v), [this, v] {
+                change ([v] (S& s) { s.semitones = v == 0 ? 0 : std::clamp (s.semitones + v, -127, 127); });
+            });
+        }
+        ui::setHint (steps.front(), tr ("Octave down"));
+        ui::setHint (steps.back(), tr ("Octave up"));
+    }
+
+    int preferredWidth() const override { return 700; }
+    int preferredHeight() const override { return 120; }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14, 8);
+        enabled.setBounds (area.removeFromTop (28).removeFromLeft (112));
+        area.removeFromTop (8);
+        auto row = area.removeFromTop (42);
+        amount->setBounds (row.removeFromLeft (138));
+        row.removeFromLeft (10);
+        layoutButtons (row.withSizeKeepingCentre (row.getWidth(), 30), steps);
+    }
+
+private:
+    void refreshControls() override { amount->repaint(); }
+    std::unique_ptr<Knob> amount;
+    std::array<juce::TextButton, 5> steps;
+};
+
+class ScaleQuantizerBody final : public NativePitchBody<vfx::ScaleQuantizerSettings>
+{
+public:
+    using S = vfx::ScaleQuantizerSettings;
+    ScaleQuantizerBody()
+    {
+        initButton (follow, tr ("Follow project key"), [this] { change ([] (S& s) { s.followProjectKey = ! s.followProjectKey; }); });
+        ui::setHint (follow, tr ("Use the project key for new notes; the local scale remains the fallback"));
+        initButton (nearest, tr ("Nearest note"), [this] { change ([] (S& s) { s.block = false; }); });
+        initButton (block, tr ("Block notes"), [this] { change ([] (S& s) { s.block = true; }); });
+        initButton (lower, tr ("Lower on tie"), [this] { change ([] (S& s) { s.preferHigher = false; }); });
+        initButton (higher, tr ("Higher on tie"), [this] { change ([] (S& s) { s.preferHigher = true; }); });
+        ui::setHint (lower, tr ("If two scale notes are equally close, choose the lower one"));
+        ui::setHint (higher, tr ("If two scale notes are equally close, choose the higher one"));
+        initLabel (rootLabel, tr ("Root"));
+        initLabel (notesLabel, tr ("Allowed notes"));
+        initLabel (scalesLabel, tr ("Scales"));
+        for (int i = 0; i < 12; ++i)
+        {
+            initButton (roots[(std::size_t) i], pitchClassName (i), [this, i] { change ([i] (S& s) { s.root = i; }); });
+            initButton (notes[(std::size_t) i], pitchClassName (i), [this, i] {
+                change ([i] (S& s) {
+                    const auto bit = (std::uint16_t) (1u << i);
+                    const auto next = (std::uint16_t) (s.mask ^ bit);
+                    if (next != 0) s.mask = next; // a scale must contain at least one note
+                });
+            });
+        }
+        const auto& choices = vfx::scaleChoices();
+        for (std::size_t i = 0; i < choices.size(); ++i)
+        {
+            const auto& c = choices[i];
+            initButton (scales[i / 4][i % 4], tr (c.name), [this, mask = c.mask] { change ([mask] (S& s) { s.mask = mask; }); });
+        }
+    }
+
+    int preferredWidth() const override { return 900; }
+    int preferredHeight() const override { return 264; }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14, 8);
+        auto top = area.removeFromTop (30);
+        for (auto* b : { &enabled, &nearest, &block, &lower, &higher })
+            b->setBounds (top.removeFromLeft (126).reduced (2, 1));
+        follow.setBounds (top.removeFromLeft (210).reduced (2, 1));
+        area.removeFromTop (8);
+        auto row = area.removeFromTop (30);
+        rootLabel.setBounds (row.removeFromLeft (116));
+        layoutButtons (row, roots);
+        row = area.removeFromTop (30);
+        notesLabel.setBounds (row.removeFromLeft (116));
+        layoutButtons (row, notes);
+        area.removeFromTop (8);
+        for (std::size_t i = 0; i < scales.size(); ++i)
+        {
+            row = area.removeFromTop (30);
+            auto caption = row.removeFromLeft (116);
+            if (i == 0) scalesLabel.setBounds (caption);
+            layoutButtons (row, scales[i]);
+        }
+    }
+
+private:
+    void refreshControls() override
+    {
+        follow.setToggleState (settings.followProjectKey, juce::dontSendNotification);
+        rootLabel.setText (settings.followProjectKey ? tr ("Fallback root") : tr ("Root"), juce::dontSendNotification);
+        notesLabel.setText (settings.followProjectKey ? tr ("Fallback notes") : tr ("Allowed notes"), juce::dontSendNotification);
+        nearest.setToggleState (! settings.block, juce::dontSendNotification);
+        block.setToggleState (settings.block, juce::dontSendNotification);
+        lower.setToggleState (! settings.preferHigher, juce::dontSendNotification);
+        higher.setToggleState (settings.preferHigher, juce::dontSendNotification);
+        lower.setEnabled (! settings.block);
+        higher.setEnabled (! settings.block);
+        for (int i = 0; i < 12; ++i)
+        {
+            roots[(std::size_t) i].setToggleState (i == settings.root, juce::dontSendNotification);
+            const auto bit = (std::uint16_t) (1u << i);
+            auto& note = notes[(std::size_t) i];
+            note.setButtonText (pitchClassName (settings.root + i));
+            note.setToggleState ((settings.mask & bit) != 0, juce::dontSendNotification);
+            note.setEnabled (settings.mask != bit); // cannot remove the final allowed note
+        }
+        const auto& choices = vfx::scaleChoices();
+        for (std::size_t i = 0; i < choices.size(); ++i)
+            scales[i / 4][i % 4].setToggleState (choices[i].mask == settings.mask, juce::dontSendNotification);
+    }
+    juce::TextButton nearest, block, lower, higher, follow;
+    juce::Label rootLabel, notesLabel, scalesLabel;
+    std::array<juce::TextButton, 12> roots, notes;
+    std::array<std::array<juce::TextButton, 4>, 4> scales;
+};
+
+class PitchMapBody final : public NativePitchBody<vfx::PitchMapSettings>
+{
+public:
+    using S = vfx::PitchMapSettings;
+    PitchMapBody()
+    {
+        initButton (reset, tr ("Reset map"), [this] { change ([] (S& s) { s.offsets.fill (0); s.mask = 0x0fff; }); });
+        initButton (allOn, tr ("All notes on"), [this] { change ([] (S& s) { s.mask = 0x0fff; }); });
+        initLabel (rootLabel, tr ("Root"));
+        initLabel (fromLabel, tr ("Input notes"));
+        initLabel (toLabel, tr ("Output / offset"));
+        for (int i = 0; i < 12; ++i)
+        {
+            const auto index = (std::size_t) i;
+            initButton (roots[index], pitchClassName (i), [this, i] { change ([i] (S& s) { s.root = i; }); });
+            initButton (inputs[index], pitchClassName (i), [this, i] {
+                change ([i] (S& s) { s.mask = (std::uint16_t) (s.mask ^ (1u << i)); });
+            });
+            amounts[index] = std::make_unique<Knob> (intSpec (tr ("Semitones"), -24, 24, 0, signedText),
+                                                    [this, index] { return (double) settings.offsets[index]; },
+                                                    [this, index] (double v) {
+                change ([index, v = (int) std::lround (v)] (S& s) { s.offsets[index] = std::clamp (v, -24, 24); });
+            });
+            amounts[index]->box = true;
+            addAndMakeVisible (*amounts[index]);
+            ui::setHint (*amounts[index], tr ("Offset in semitones for this input pitch class"));
+        }
+    }
+
+    int preferredWidth() const override { return 1000; }
+    int preferredHeight() const override { return 182; }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14, 8);
+        auto top = area.removeFromTop (30);
+        for (auto* b : { &enabled, &reset, &allOn })
+            b->setBounds (top.removeFromLeft (132).reduced (2, 1));
+        area.removeFromTop (8);
+        auto row = area.removeFromTop (30);
+        rootLabel.setBounds (row.removeFromLeft (116));
+        layoutButtons (row, roots);
+        area.removeFromTop (6);
+        row = area.removeFromTop (30);
+        fromLabel.setBounds (row.removeFromLeft (116));
+        layoutButtons (row, inputs);
+        row = area.removeFromTop (42);
+        toLabel.setBounds (row.removeFromLeft (116));
+        for (std::size_t i = 0; i < amounts.size(); ++i)
+            amounts[i]->setBounds (row.removeFromLeft (row.getWidth() / (int) (amounts.size() - i)).reduced (2, 1));
+    }
+
+private:
+    void refreshControls() override
+    {
+        for (int i = 0; i < 12; ++i)
+        {
+            const auto index = (std::size_t) i;
+            const auto on = (settings.mask & (1u << i)) != 0;
+            roots[index].setToggleState (i == settings.root, juce::dontSendNotification);
+            inputs[index].setButtonText (pitchClassName (settings.root + i));
+            inputs[index].setToggleState (on, juce::dontSendNotification);
+            amounts[index]->caption = on ? pitchClassName (settings.root + i + settings.offsets[index]) : tr ("Off");
+            amounts[index]->repaint();
+        }
+    }
+    juce::TextButton reset, allOn;
+    juce::Label rootLabel, fromLabel, toLabel;
+    std::array<juce::TextButton, 12> roots, inputs;
+    std::array<std::unique_ptr<Knob>, 12> amounts;
+};
+
+// One direct-control editor for the V3 timing effects. Only the controls
+// relevant to the selected device are constructed and shown.
+class NoteTimingBody final : public Body
+{
+public:
+    using S = vfx::NoteTimingSettings;
+    explicit NoteTimingBody (vfx::Kind kind) : which (kind), settings (vfx::defaultNoteTiming (kind))
+    {
+        initButton (enabled, tr ("Enabled"), [this] { change ([] (S& st) { st.enabled = ! st.enabled; }); });
+        ui::setHint (enabled, tr ("Enable or bypass this note effect"));
+
+        if (timeEffect())
+        {
+            initButton (units[0], tr ("Milliseconds"), [this] { change ([] (S& st) { st.unit = S::milliseconds; }); });
+            initButton (units[1], tr ("Tempo sync"), [this] { change ([] (S& st) { st.unit = S::tempoSync; }); });
+            auto name = which == vfx::Kind::noteLength ? tr ("Note duration") : tr ("Delay time");
+            time = knob (name, 0, 4000, 125, &S::timeMs, msText);
+        }
+        if (which == vfx::Kind::noteLength)
+        {
+            static const char* names[] = { TR_NOOP ("Fixed length"), TR_NOOP ("Maximum length"), TR_NOOP ("Minimum length") };
+            for (int i = 0; i < 3; ++i)
+                initButton (lengthModes[(std::size_t) i], tr (names[i]), [this, i] { change ([i] (S& st) { st.lengthMode = i; }); });
+            ui::setHint (lengthModes[0], tr ("Hold every note for the selected duration"));
+            ui::setHint (lengthModes[1], tr ("End at the key release or the selected maximum duration, whichever comes first"));
+            ui::setHint (lengthModes[2], tr ("Keep each note at least this long, without shortening longer notes"));
+        }
+        if (timeEffect() || which == vfx::Kind::noteRepeat)
+            for (int i = 0; i < vfx::arpRateCount; ++i)
+            {
+                auto& b = divisions[(std::size_t) i];
+                initButton (b, vfx::arpRateName (i), [this, i] { change ([i] (S& st) { st.division = i; }); });
+                ui::setHint (b, tr ("Rate: the length of a step (T: triplet, D: dotted)"));
+            }
+        if (which == vfx::Kind::noteRepeat)
+        {
+            gate = knob (tr ("Gate"), 1, 100, 50, &S::gate, percentText);
+            repeats = knob (tr ("Repeat count"), 0, 32, 0, &S::repeats, [] (double v) {
+                return (int) v == 0 ? tr ("While held") : juce::String ((int) v);
+            });
+            ui::setHint (*repeats, tr ("Total attacks including the first; zero repeats while held"));
+        }
+        if (which == vfx::Kind::humanize)
+        {
+            jitter = knob (tr ("Timing jitter"), 0, 100, 10, &S::jitterMs, msText);
+            velocity = knob (tr ("Velocity jitter"), 0, 100, 10, &S::velocityJitter, percentText);
+            seed = knob (tr ("Seed"), 1, 65535, 1, &S::seed, nullptr);
+            ui::setHint (*jitter, tr ("Random additional note delay; the note duration is preserved"));
+            ui::setHint (*velocity, tr ("Random velocity variation relative to the played velocity"));
+        }
+        if (which == vfx::Kind::noteChance)
+        {
+            probability = knob (tr ("Probability"), 0, 100, 50, &S::probability, percentText);
+            seed = knob (tr ("Seed"), 1, 65535, 1, &S::seed, nullptr);
+            for (std::size_t i = 0; i < chances.size(); ++i)
+            {
+                const auto percent = (int) i * 25;
+                initButton (chances[i], percentText (percent), [this, percent] { change ([percent] (S& st) { st.probability = percent; }); });
+            }
+        }
+        if (seed)
+            ui::setHint (*seed, tr ("Repeatable random sequence; changing the seed changes the pattern"));
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        settings = vfx::parseNoteTiming (which, fl).value_or (vfx::defaultNoteTiming (which));
+        enabled.setToggleState (settings.enabled, juce::dontSendNotification);
+        enabled.setButtonText (settings.enabled ? tr ("Enabled") : tr ("Bypassed"));
+        if (timeEffect())
+            for (int i = 0; i < 2; ++i)
+                units[(std::size_t) i].setToggleState (i == settings.unit, juce::dontSendNotification);
+        if (which == vfx::Kind::noteLength)
+            for (int i = 0; i < 3; ++i)
+                lengthModes[(std::size_t) i].setToggleState (i == settings.lengthMode, juce::dontSendNotification);
+        if (timeEffect() || which == vfx::Kind::noteRepeat)
+            for (int i = 0; i < vfx::arpRateCount; ++i)
+                divisions[(std::size_t) i].setToggleState (i == settings.division, juce::dontSendNotification);
+        if (which == vfx::Kind::noteChance)
+            for (std::size_t i = 0; i < chances.size(); ++i)
+                chances[i].setToggleState ((int) i * 25 == settings.probability, juce::dontSendNotification);
+        for (auto* k : { time.get(), gate.get(), repeats.get(), jitter.get(), velocity.get(), probability.get(), seed.get() })
+            if (k) k->repaint();
+        resized();
+        repaint();
+    }
+
+    int preferredWidth() const override { return which == vfx::Kind::noteLength ? 960 : 780; }
+    int preferredHeight() const override
+    {
+        return timeEffect() || which == vfx::Kind::noteRepeat ? 176 : 120;
+    }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (14, 8);
+        auto top = area.removeFromTop (30);
+        enabled.setBounds (top.removeFromLeft (108).reduced (2, 1));
+        top.removeFromLeft (6);
+        if (which == vfx::Kind::noteLength)
+            for (auto& b : lengthModes)
+                b.setBounds (top.removeFromLeft (132).reduced (2, 1));
+        if (timeEffect())
+            for (auto& b : units)
+                b.setBounds (top.removeFromLeft (132).reduced (2, 1));
+        area.removeFromTop (6);
+
+        const bool sync = which == vfx::Kind::noteRepeat || (timeEffect() && settings.unit == S::tempoSync);
+        if (timeEffect() || which == vfx::Kind::noteRepeat)
+        {
+            for (auto& b : divisions) b.setVisible (sync);
+            if (sync)
+            {
+                auto row = area.removeFromTop (28);
+                for (int i = 0; i < 7; ++i)
+                    divisions[(std::size_t) i].setBounds (row.removeFromLeft (row.getWidth() / (7 - i)).reduced (2, 1));
+                row = area.removeFromTop (28);
+                // The second row uses the same cell width, with one empty cell.
+                const auto width = row.getWidth() / 7;
+                for (int i = 7; i < vfx::arpRateCount; ++i)
+                    divisions[(std::size_t) i].setBounds (row.removeFromLeft (width).reduced (2, 1));
+                area.removeFromTop (6);
+            }
+        }
+        if (time) time->setVisible (! sync);
+        auto values = area.removeFromTop (44);
+        for (auto* k : { time.get(), gate.get(), repeats.get(), jitter.get(), velocity.get(), probability.get(), seed.get() })
+            if (k && k->isVisible())
+                k->setBounds (values.removeFromLeft (150).reduced (3, 0));
+        if (which == vfx::Kind::noteChance)
+        {
+            values = values.withSizeKeepingCentre (values.getWidth(), 30);
+            for (std::size_t i = 0; i < chances.size(); ++i)
+                chances[i].setBounds (values.removeFromLeft (values.getWidth() / (int) (chances.size() - i)).reduced (2, 1));
+        }
+    }
+
+private:
+    bool timeEffect() const noexcept { return which == vfx::Kind::noteLength || which == vfx::Kind::noteDelay; }
+
+    static juce::String msText (double v) { return juce::String ((int) std::lround (v)) + " ms"; }
+    static juce::String percentText (double v) { return juce::String ((int) std::lround (v)) + "%"; }
+
+    void initButton (juce::TextButton& b, const juce::String& name, std::function<void()> action)
+    {
+        b.setButtonText (name);
+        b.setClickingTogglesState (false);
+        b.setWantsKeyboardFocus (false);
+        b.onClick = std::move (action);
+        addAndMakeVisible (b);
+    }
+    std::unique_ptr<Knob> knob (const juce::String& name, int lo, int hi, int def, int S::* field,
+                                std::function<juce::String (double)> text)
+    {
+        auto k = std::make_unique<Knob> (intSpec (name, lo, hi, def, std::move (text)),
+                                         [this, field] { return (double) (settings.*field); },
+                                         [this, field, lo, hi] (double v) {
+            change ([field, n = std::clamp ((int) std::lround (v), lo, hi)] (S& st) { st.*field = n; });
+        });
+        k->caption = name;
+        k->box = true;
+        addAndMakeVisible (*k);
+        return k;
+    }
+    void change (std::function<void (S&)> f)
+    {
+        auto updated = settings;
+        f (updated);
+        if (updated == settings) return;
+        refresh (vfx::writeNoteTiming (which, updated));
+        if (edit)
+            edit ([kind = which, f] (std::vector<std::uint8_t>& fl) {
+                auto s = vfx::parseNoteTiming (kind, fl).value_or (vfx::defaultNoteTiming (kind));
+                f (s);
+                fl = vfx::writeNoteTiming (kind, s);
+            });
+    }
+    const vfx::Kind which;
+    S settings;
+    juce::TextButton enabled;
+    std::array<juce::TextButton, 2> units;
+    std::array<juce::TextButton, 3> lengthModes;
+    std::array<juce::TextButton, vfx::arpRateCount> divisions;
+    std::array<juce::TextButton, 5> chances;
+    std::unique_ptr<Knob> time, gate, repeats, jitter, velocity, probability, seed;
+};
+
+// Dedicated direct-control body shared by the six native V5 devices.
+// Use the exact same descriptors and state mutation path as dashboard pins.
+namespace gen = vfx::performance;
+class GenerativeBody final : public Body
+{
+    struct Cell
+    {
+        gen::Parameter parameter;
+        std::unique_ptr<Knob> knob;
+        std::unique_ptr<juce::TextButton> button;
+    };
+public:
+    explicit GenerativeBody (vfx::Kind kind)
+        : state { kind, 0, vfx::defaultState (kind), 0 }
+    {
+        for (const auto p : gen::parameters (kind))
+        {
+            Cell cell { p, {}, {} };
+            const auto label = parameterName (p);
+            if (p.toggle)
+            {
+                cell.button = std::make_unique<juce::TextButton>();
+                cell.button->setClickingTogglesState (false);
+                cell.button->setWantsKeyboardFocus (false);
+                cell.button->onClick = [this, p] { change (p, current (p) > 0.5f ? 0.0f : 1.0f); };
+                addAndMakeVisible (*cell.button);
+            }
+            else
+            {
+                const auto initial = gen::actual (p, current (p));
+                cell.knob = std::make_unique<Knob> (
+                    intSpec (label, p.lo, p.hi, initial, [p] (double v) {
+                        return parameterText (p, gen::normalized (p, (int) std::lround (v)));
+                    }),
+                    [this, p] { return (double) gen::actual (p, current (p)); },
+                    [this, p] (double v) { change (p, gen::normalized (p, (int) std::lround (v))); });
+                cell.knob->caption = label;
+                cell.knob->box = true;
+                addAndMakeVisible (*cell.knob);
+            }
+            cells.push_back (std::move (cell));
+        }
+        refresh (state.fl);
+    }
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        // Invalid external state does not become an editable arbitrary blob;
+        // the Default preset is available for repairing it.
+        state.fl = fl;
+        const auto harmony = vfx::parseNoteGenerative (state.kind, state.fl);
+        const auto modulation = vfx::isNativeModulationEffect (state.kind) ? vfx::parseModulation (state.kind, state.fl) : std::nullopt;
+        valid = harmony.has_value() || modulation.has_value();
+        const bool chord = state.kind == vfx::Kind::chordGenerator;
+        const bool diatonic = harmony && harmony->diatonicChord;
+        for (auto& cell : cells)
+        {
+            const auto p = cell.parameter;
+            const bool fixedOnly = p.id == gen::chordType;
+            const bool scaleOnly = p.id == gen::chordVoices || p.id == gen::followProjectKey
+                || p.id == gen::root || p.id == gen::scaleChoice || p.id == gen::block;
+            const bool modulationActive = ! modulation || ((p.id != gen::modRate || ! modulation->sync)
+                && (p.id != gen::division || modulation->sync)
+                && (p.id < gen::modStep1 || p.id > gen::modStep16 || p.id - gen::modStep1 < modulation->stepCount));
+            const bool editable = valid && modulationActive && (! chord || ((! fixedOnly || ! diatonic) && (! scaleOnly || diatonic)));
+            if (cell.button)
+            {
+                const bool on = current (p) > 0.5f;
+                cell.button->setToggleState (on, juce::dontSendNotification);
+                cell.button->setButtonText (p.id == gen::enabled ? (on ? tr ("Enabled") : tr ("Bypassed"))
+                    : parameterName (p) + ": " + (on ? tr ("On") : tr ("Off")));
+                cell.button->setEnabled (editable);
+            }
+            if (cell.knob)
+            {
+                cell.knob->setEnabled (editable);
+                cell.knob->repaint();
+            }
+        }
+        repaint();
+    }
+    int preferredWidth() const override { return 800; }
+    int preferredHeight() const override { return 18 + 52 * (((int) cells.size() + 2) / 3); }
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 8);
+        const int width = area.getWidth() / 3;
+        for (std::size_t i = 0; i < cells.size(); ++i)
+        {
+            auto box = juce::Rectangle<int> (area.getX() + (int) (i % 3) * width, area.getY() + (int) (i / 3) * 52,
+                                              width, 48).reduced (4, 2);
+            if (cells[i].knob) cells[i].knob->setBounds (box);
+            if (cells[i].button) cells[i].button->setBounds (box.withSizeKeepingCentre (box.getWidth(), 30));
+        }
+    }
+
+private:
+    static juce::String parameterName (gen::Parameter p)
+    {
+        // Mark the new labels explicitly for the translation extractor.
+        switch (p.id)
+        {
+            case gen::chordType: return tr ("Chord type");
+            case gen::inversion: return tr ("Inversion");
+            case gen::chordSpread: return tr ("Chord spread");
+            case gen::scaleChoice: return tr ("Scale");
+            case gen::degrees: return tr ("Scale degrees");
+            case gen::echoDry: return tr ("Dry note");
+            case gen::echoTaps: return tr ("Echo taps");
+            case gen::echoDecay: return tr ("Echo decay");
+            case gen::echoGate: return tr ("Echo gate");
+            case gen::echoPitchStep: return tr ("Echo pitch step");
+            case gen::velocityGain: return tr ("Velocity gain");
+            case gen::velocityOffset: return tr ("Velocity offset");
+            case gen::velocityMin: return tr ("Minimum velocity");
+            case gen::velocityMax: return tr ("Maximum velocity");
+            case gen::compression: return tr ("Compression");
+            case gen::accentEvery: return tr ("Accent interval");
+            case gen::accentAmount: return tr ("Accent amount");
+            case gen::voiceCount: return tr ("Voice limit");
+            case gen::voicePriority: return tr ("Priority");
+            case gen::alternateMode: return tr ("Alternator mode");
+            case gen::cycleLength: return tr ("Cycle length");
+            case gen::pitchStep: return tr ("Pitch step");
+            case gen::channelStep: return tr ("MIDI channel step");
+            case gen::followProjectKey: return tr ("Follow project key");
+            case gen::diatonicChord: return tr ("Diatonic chord");
+            case gen::chordVoices: return tr ("Chord voices");
+            case gen::timeMs: return tr ("Time (ms)");
+            case gen::division: return tr ("Sync division");
+            default: return tr (p.name);
+        }
+    }
+    static juce::String parameterText (gen::Parameter p, float v)
+    {
+        return tr (gen::format (p, v).c_str());
+    }
+    float current (gen::Parameter p) const
+    {
+        return gen::value (state, p.id).value_or (0.0f);
+    }
+    void change (gen::Parameter p, float value)
+    {
+        auto next = state;
+        if (! valid || ! gen::set (next, p.id, value) || next.fl == state.fl) return;
+        refresh (next.fl);
+        if (edit)
+            edit ([kind = state.kind, id = p.id, value] (std::vector<std::uint8_t>& fl) {
+                vfx::State st { kind, 0, fl, 0 };
+                if (gen::set (st, id, value)) fl = std::move (st.fl);
+            });
+    }
+    vfx::State state;
+    bool valid = true;
+    std::vector<Cell> cells;
+};
+
+// V9's fixed row matrix: all pins remain stable when routes are disabled or edited.
+class MatrixBody final : public Body, private juce::Timer
+{
+    class Meter final : public juce::Component
+    {
+    public:
+        void set (const std::array<float,4>& in, float out)
+        {
+            if (source == in && destination == out) return;
+            source = in; destination = out; repaint();
+        }
+        void paint (juce::Graphics& g) override
+        {
+            auto a = getLocalBounds().reduced (3, 5);
+            auto text = a.removeFromRight (40);
+            const int h = std::max (1, a.getHeight() / 5);
+            for (float v : source)
+                drawBar (g, a.removeFromTop (h).reduced (0, 1), v, theme::colour::textSecondary);
+            drawBar (g, a.reduced (0, 1), destination, theme::colour::accent);
+            g.setColour (theme::colour::textPrimary);
+            g.setFont (theme::font (theme::type::small));
+            g.drawText (vfx::matrixOutputValid (destination) ? juce::String (juce::roundToInt (destination * 100.0f)) + "%" : juce::String ("—"),
+                        text, juce::Justification::centredRight);
+        }
+    private:
+        static void drawBar (juce::Graphics& g, juce::Rectangle<int> r, float value, juce::Colour colour)
+        {
+            g.setColour (theme::colour::bg4);
+            g.fillRoundedRectangle (r.toFloat(), 2.0f);
+            if (vfx::matrixOutputValid (value))
+            {
+                r.setWidth (juce::roundToInt (r.getWidth() * value));
+                g.setColour (colour);
+                g.fillRoundedRectangle (r.toFloat(), 2.0f);
+            }
+        }
+        std::array<float,4> source { -1,-1,-1,-1 };
+        float destination = -1.0f;
+    };
+    class CurveEditor final : public juce::Component
+    {
+    public:
+        std::function<void (std::array<int, 5>)> onCommit;
+        std::function<void (int)> onPoint;
+        void selectPoint (int p) { selected = std::clamp (p, 0, 4); repaint(); }
+        void set (const std::array<int, 5>& next, float input)
+        {
+            if (drag >= 0 && next != original) drag = -1; // preset/route changed
+            if (drag < 0 && points != next) { points = next; repaint(); }
+            if (live != input) { live = input; repaint(); }
+        }
+        void cancel() { drag = -1; repaint(); }
+        void paint (juce::Graphics& g) override
+        {
+            auto r = plot();
+            g.setColour (theme::colour::bg4); g.fillRoundedRectangle (r, 3.0f);
+            g.setColour (theme::colour::textSecondary.withAlpha (0.25f));
+            for (int k = 0; k < 5; ++k)
+            {
+                const float x = r.getX() + r.getWidth() * k / 4.0f, y = r.getY() + r.getHeight() * k / 4.0f;
+                g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+                g.drawHorizontalLine ((int) y, r.getX(), r.getRight());
+            }
+            juce::Path p; p.startNewSubPath (point (0));
+            for (int k = 1; k < 5; ++k) p.lineTo (point (k));
+            g.setColour (theme::colour::accent); g.strokePath (p, juce::PathStrokeType (2.0f));
+            for (int k = 0; k < 5; ++k)
+            {
+                g.setColour (theme::colour::bg4); g.fillEllipse (juce::Rectangle<float> (11, 11).withCentre (point (k)));
+                g.setColour (k == selected ? theme::colour::textPrimary : theme::colour::accent); g.drawEllipse (juce::Rectangle<float> (11, 11).withCentre (point (k)), 1.8f);
+            }
+            if (vfx::matrixOutputValid (live))
+            {
+                const float shaped = vfx::matrixShape (points, live);
+                const juce::Point<float> dot (r.getX() + live * r.getWidth(), r.getBottom() - shaped * r.getHeight());
+                g.setColour (theme::colour::textPrimary); g.fillEllipse (juce::Rectangle<float> (6, 6).withCentre (dot));
+            }
+            g.setColour (theme::colour::textSecondary); g.setFont (theme::font (theme::type::small));
+            for (int k = 0; k < 5; ++k)
+                g.drawText (juce::String (k * 25) + "%", juce::Rectangle<int> ((int) (r.getX() + r.getWidth() * k / 4) - 24, (int) r.getBottom() + 4, 48, 16), juce::Justification::centred);
+            g.drawText ("100", juce::Rectangle<int> (0, (int) r.getY() - 6, 25, 16), juce::Justification::centred);
+            g.drawText ("0", juce::Rectangle<int> (0, (int) r.getBottom() - 8, 25, 16), juce::Justification::centred);
+            if (drag >= 0) g.drawText (juce::String (points[(std::size_t) drag]) + "%", getLocalBounds().removeFromTop (16), juce::Justification::centredRight);
+        }
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (! isEnabled() || ! plot().expanded (8).contains (e.position)) return;
+            const auto r = plot(); if (r.getWidth() < 1.f || r.getHeight() < 1.f) return;
+            drag = std::clamp ((int) std::lround (4 * (e.position.x - r.getX()) / r.getWidth()), 0, 4);
+            selected = drag; if (onPoint) onPoint (selected);
+            original = points; mouseDrag (e);
+        }
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (drag < 0 || ! isEnabled()) return;
+            const auto r = plot();
+            points[(std::size_t) drag] = std::clamp ((int) std::lround (100 * (r.getBottom() - e.position.y) / r.getHeight()), 0, 100);
+            repaint();
+        }
+        void mouseUp (const juce::MouseEvent&) override
+        {
+            if (drag < 0) return;
+            drag = -1;
+            if (isEnabled() && points != original && onCommit) onCommit (points);
+            repaint();
+        }
+    private:
+        juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedLeft (28).withTrimmedRight (26).withTrimmedTop (18).withTrimmedBottom (24); }
+        juce::Point<float> point (int k) const
+        {
+            const auto r = plot();
+            return { r.getX() + r.getWidth() * k / 4, r.getBottom() - r.getHeight() * points[(std::size_t) k] / 100 };
+        }
+        std::array<int, 5> points { 0, 25, 50, 75, 100 }, original = points;
+        float live = -1;
+        int drag = -1, selected = 0;
+    };
+    class RouteDiagram final : public juce::Component
+    {
+    public:
+        std::function<void (int)> onSource;
+        void set (const vfx::MatrixRoute& next, int lane, int slot, const std::array<float, 4>& values, float dst)
+        {
+            if (route == next && row == lane && selected == slot && input == values && output == dst) return;
+            route = next; row = lane; selected = slot; input = values; output = dst; repaint();
+        }
+        void paint (juce::Graphics& g) override
+        {
+            auto whole = getLocalBounds().reduced (3);
+            auto sources = whole.removeFromLeft (168);
+            auto dest = whole.removeFromRight (126).withSizeKeepingCentre (126, 62);
+            const auto hub = whole.getCentre();
+            const auto mode = route.combine == vfx::MatrixCombine::average ? tr ("Average") : route.combine == vfx::MatrixCombine::strongest ? tr ("Strongest") : tr ("Sum");
+            const int height = sources.getHeight() / 4;
+            for (int i = 0; i < vfx::matrixSourceCount; ++i)
+            {
+                const auto source = vfx::matrixSource (route, i);
+                auto box = sources.removeFromTop (height).reduced (1, 2);
+                auto colour = source.enabled ? theme::colour::accent : theme::colour::textDisabled;
+                g.setColour (colour.withAlpha (source.enabled ? 0.8f : 0.25f));
+                juce::Path wire; wire.startNewSubPath ((float) box.getRight(), (float) box.getCentreY());
+                wire.lineTo ((float) hub.x - 26, (float) hub.y); g.strokePath (wire, juce::PathStrokeType (1.3f));
+                g.setColour (theme::colour::bg4); g.fillRoundedRectangle (box.toFloat(), 3.f);
+                if (vfx::matrixOutputValid (input[(std::size_t) i]) && source.enabled)
+                {
+                    g.setColour (colour.withAlpha (.20f));
+                    g.fillRoundedRectangle (box.toFloat().withWidth (box.getWidth() * input[(std::size_t) i]), 3.f);
+                }
+                if (i == selected) { g.setColour (theme::colour::accent); g.drawRoundedRectangle (box.toFloat(), 3.f, 1.3f); }
+                g.setColour (source.enabled ? theme::colour::textPrimary : theme::colour::textSecondary);
+                g.setFont (theme::font (theme::type::small));
+                const auto label = juce::String::charToString ((juce::juce_wchar) ('A' + i)) + "  CC " + juce::String (source.cc)
+                    + (source.enabled ? "  " + (source.channel == 0 ? tr ("Any") : tr ("Ch") + " " + juce::String (source.channel)) : "  " + tr ("Off"));
+                g.drawText (label, box.reduced (6, 0), juce::Justification::centredLeft);
+            }
+            g.setColour (theme::colour::accent); g.drawLine ((float) hub.x + 26, (float) hub.y, (float) dest.getX(), (float) dest.getCentreY(), 1.5f);
+            auto centre = juce::Rectangle<int> (hub.x - 44, hub.y - 14, 88, 28);
+            g.setColour (theme::colour::bg4); g.fillRoundedRectangle (centre.toFloat(), 4.f);
+            g.setColour (theme::colour::textPrimary); g.drawText (mode, centre, juce::Justification::centred);
+            g.setColour (theme::colour::bg4); g.fillRoundedRectangle (dest.toFloat(), 4.f);
+            g.setColour (theme::colour::accent); g.drawRoundedRectangle (dest.toFloat(), 4.f, 1.2f);
+            g.setColour (theme::colour::textPrimary);
+            auto content = dest.reduced (6, 3);
+            g.drawText (tr ("Mod {0}", { juce::String (row + 1) }), content.removeFromTop (18), juce::Justification::centred);
+            g.drawText (vfx::matrixOutputValid (output) ? juce::String (juce::roundToInt (output * 100)) + "%" : juce::String ("—"),
+                        content.removeFromTop (18), juce::Justification::centred);
+            g.setColour (theme::colour::textSecondary);
+            g.drawText (route.sendCc ? "CC " + juce::String (route.outputCc) + " / " + tr ("Ch") + " " + juce::String (route.outputChannel) : tr ("Direct control"),
+                        content, juce::Justification::centred);
+        }
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            auto r = getLocalBounds().reduced (3).removeFromLeft (168);
+            if (isEnabled() && r.contains (e.getPosition()) && onSource && r.getHeight() >= 4)
+                onSource (std::clamp ((e.y - r.getY()) / (r.getHeight() / 4), 0, 3));
+        }
+    private:
+        vfx::MatrixRoute route;
+        int row = 0, selected = 0;
+        std::array<float,4> input { -1,-1,-1,-1 };
+        float output = -1;
+    };
+    struct Row
+    {
+        juce::TextButton enabled, sendCc;
+        juce::Slider sourceCc, base, depth, slew, outputCc;
+        juce::ComboBox sourceChannel, polarity, outputChannel;
+        Meter meter;
+    };
+public:
+    MatrixBody()
+    {
+        enabled.setClickingTogglesState (true);
+        enabled.onClick = [this] { change ([on = enabled.getToggleState()] (auto& s) { s.enabled = on; }); };
+        pass.setClickingTogglesState (true);
+        pass.setButtonText (tr ("Pass matched CC"));
+        pass.onClick = [this] { change ([on = pass.getToggleState()] (auto& s) { s.passSource = on; }); };
+        addAndMakeVisible (enabled); addAndMakeVisible (pass);
+        for (int i = 0; i < vfx::matrixRouteCount; ++i)
+        {
+            auto& r = rows[(std::size_t) i];
+            r.enabled.setButtonText (tr ("Mod {0}", { juce::String (i + 1) }));
+            r.enabled.setClickingTogglesState (true);
+            r.enabled.onClick = [this, i] { rowEdit (i, &vfx::MatrixRoute::enabled, rows[(std::size_t) i].enabled.getToggleState()); };
+            r.sendCc.setButtonText (tr ("Send"));
+            r.sendCc.setClickingTogglesState (true);
+            r.sendCc.onClick = [this, i] { rowEdit (i, &vfx::MatrixRoute::sendCc, rows[(std::size_t) i].sendCc.getToggleState()); };
+            auto slider = [&] (juce::Slider& widget, int vfx::MatrixRoute::* field, int lo, int hi, const char* suffix, const char* hint) {
+                widget.setSliderStyle (juce::Slider::IncDecButtons);
+                widget.setRange (lo, hi, 1);
+                widget.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 44, 24);
+                widget.setTextValueSuffix (suffix);
+                ui::setHint (widget, tr (hint));
+                auto* control = &widget;
+                widget.onValueChange = [this, i, field, control] { rowEdit (i, field, (int) control->getValue()); };
+            };
+            slider (r.sourceCc, &vfx::MatrixRoute::sourceCc, 0, 119, "", "Source CC");
+            slider (r.base, &vfx::MatrixRoute::base, 0, 100, "%", "Base value");
+            slider (r.depth, &vfx::MatrixRoute::depth, -100, 100, "%", "Signed modulation depth");
+            slider (r.slew, &vfx::MatrixRoute::slewMs, 0, 2000, "", "Slew time constant (ms)");
+            slider (r.outputCc, &vfx::MatrixRoute::outputCc, 0, 119, "", "Destination CC");
+            r.sourceChannel.addItem (tr ("Any"), 1);
+            for (int ch = 1; ch <= 16; ++ch)
+            {
+                r.sourceChannel.addItem (juce::String (ch), ch + 1);
+                r.outputChannel.addItem (juce::String (ch), ch);
+            }
+            r.sourceChannel.onChange = [this, i] { rowEdit (i, &vfx::MatrixRoute::sourceChannel, rows[(std::size_t) i].sourceChannel.getSelectedId() - 1); };
+            r.outputChannel.onChange = [this, i] { rowEdit (i, &vfx::MatrixRoute::outputChannel, rows[(std::size_t) i].outputChannel.getSelectedId()); };
+            r.polarity.addItem (tr ("Unipolar"), 1); r.polarity.addItem (tr ("Bipolar"), 2);
+            r.polarity.onChange = [this, i] { rowEdit (i, &vfx::MatrixRoute::bipolar, rows[(std::size_t) i].polarity.getSelectedId() == 2); };
+            for (auto* component : std::initializer_list<juce::Component*> { &r.enabled, &r.sourceCc, &r.sourceChannel, &r.polarity,
+                     &r.base, &r.depth, &r.slew, &r.sendCc, &r.outputCc, &r.outputChannel, &r.meter })
+                addAndMakeVisible (*component);
+            ui::setHint (r.enabled, tr ("Enable this route and its matching Patcher control output"));
+            ui::setHint (r.sendCc, tr ("Also send the row as MIDI CC on the MIDI output"));
+            ui::setHint (r.meter, tr ("Four source levels and modulation output"));
+        }
+        for (int i = 0; i < vfx::matrixRouteCount; ++i)
+            selected.addItem (tr ("Mod {0}", { juce::String (i + 1) }), i + 1);
+        selected.setSelectedId (1, juce::dontSendNotification);
+        for (int i = 0; i < vfx::matrixSourceCount; ++i)
+            sourceSlot.addItem (juce::String::charToString ((juce::juce_wchar) ('A' + i)), i + 1);
+        sourceSlot.setSelectedId (1, juce::dontSendNotification);
+        sourceSlot.onChange = [this] { cancelLearn(); curveEditor.cancel(); refreshAdvanced(); };
+        selected.onChange = [this] { cancelLearn(); curveEditor.cancel(); refreshAdvanced(); };
+        sourceEnabled.setButtonText (tr ("Input on")); sourceEnabled.setClickingTogglesState (true);
+        sourceEnabled.onClick = [this] { sourceEdit ([v = sourceEnabled.getToggleState()] (auto& a) { a.enabled = v; }); };
+        sourceChannel.addItem (tr ("Any"), 1);
+        for (int i = 1; i <= 16; ++i) sourceChannel.addItem (juce::String (i), i + 1);
+        sourceChannel.onChange = [this] { sourceEdit ([v = sourceChannel.getSelectedId() - 1] (auto& a) { a.channel = v; }); };
+        sourcePolarity.addItem (tr ("Unipolar"), 1); sourcePolarity.addItem (tr ("Bipolar"), 2);
+        sourcePolarity.onChange = [this] { sourceEdit ([v = sourcePolarity.getSelectedId() == 2] (auto& a) { a.bipolar = v; }); };
+        auto numeric = [this] (juce::Slider& slider, int minimum, int maximum, const char* suffix, const char* hint) {
+            slider.setSliderStyle (juce::Slider::IncDecButtons); slider.setRange (minimum, maximum, 1);
+            slider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 44, 24);
+            slider.setTextValueSuffix (suffix); ui::setHint (slider, tr (hint)); addAndMakeVisible (slider);
+        };
+        numeric (sourceCc, 0, 119, "", "Input CC");
+        numeric (sourceDepth, -100, 100, "%", "Signed input depth");
+        sourceCc.onValueChange = [this] { sourceEdit ([v = (int) sourceCc.getValue()] (auto& a) { a.cc = v; }); };
+        sourceDepth.onValueChange = [this] { sourceEdit ([v = (int) sourceDepth.getValue()] (auto& a) { a.depth = v; }, true); };
+        combine.addItem (tr ("Sum"), 1); combine.addItem (tr ("Average"), 2); combine.addItem (tr ("Strongest"), 3);
+        combine.onChange = [this] { rowEdit (selectedRow(), &vfx::MatrixRoute::combine, (vfx::MatrixCombine) (combine.getSelectedId() - 1)); };
+        learn.setButtonText (tr ("MIDI Learn")); learn.onClick = [this] { armLearn(); };
+        curveEditor.onCommit = [this] (auto values) { sourceEdit ([values] (auto& a) { a.curve = values; }); };
+        for (int k = 0; k < 5; ++k) curvePoint.addItem (juce::String (k * 25) + "%", k + 1);
+        curvePoint.setSelectedId (1, juce::dontSendNotification);
+        curvePoint.onChange = [this] { updateCurvePoint(); };
+        curveEditor.onPoint = [this] (int k) { curvePoint.setSelectedId (k + 1, juce::dontSendNotification); updateCurvePoint(); };
+        numeric (curveValue, 0, 100, "%", "Selected curve point output");
+        curveValue.onValueChange = [this] { sourceEdit ([k = curveIndex(), v = (int) curveValue.getValue()] (auto& a) { a.curve[(std::size_t) k] = v; }); };
+        ui::setHint (curvePoint, tr ("Curve point input position"));
+        linear.setButtonText (tr ("Linear")); linear.onClick = [this] { sourceEdit ([] (auto& a) { a.curve = { 0, 25, 50, 75, 100 }; }); };
+        ui::setHint (curveEditor, tr ("Drag points vertically; release to apply. Use the point selector and value for exact percentages."));
+        ui::setHint (diagram, tr ("Click an input to edit or learn it"));
+        diagram.onSource = [this] (int i) { sourceSlot.setSelectedId (i + 1, juce::sendNotificationSync); };
+        sceneSlot.onChange = [this] { refreshAdvanced(); };
+        capture.setButtonText (tr ("Capture")); recall.setButtonText (tr ("Recall")); clear.setButtonText (tr ("Clear"));
+        capture.onClick = [this] { change ([i = sceneIndex()] (auto& s) { vfx::captureMatrixScene (s, i); }); };
+        recall.onClick = [this] { change ([i = sceneIndex()] (auto& s) { vfx::recallMatrixScene (s, i); }); };
+        clear.onClick = [this] { change ([i = sceneIndex()] (auto& s) { vfx::clearMatrixScene (s, i); }); };
+        pairA.onChange = [this] { change ([i = pairA.getSelectedId() - 1] (auto& s) { vfx::setMatrixMorphPair (s, i, s.morphB); }); refreshAdvanced(); };
+        pairB.onChange = [this] { change ([i = pairB.getSelectedId() - 1] (auto& s) { vfx::setMatrixMorphPair (s, s.morphA, i); }); refreshAdvanced(); };
+        morphOn.setClickingTogglesState (true);
+        morphOn.onClick = [this] { change ([on = morphOn.getToggleState()] (auto& s) { vfx::setMatrixMorphEnabled (s, on); }); };
+        morphOn.setButtonText (tr ("Morph A/B"));
+        morph.setSliderStyle (juce::Slider::LinearHorizontal); morph.setRange (0, 1000, 1);
+        morph.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 24);
+        morph.textFromValueFunction = [] (double v) { return juce::String (v / 10.0, 1) + "%"; };
+        morph.valueFromTextFunction = [] (const juce::String& v) { return v.getDoubleValue() * 10.0; };
+        morph.onValueChange = [this] { change ([v = (int) morph.getValue()] (auto& s) { s.morphPosition = v; }); };
+        for (auto* component : std::initializer_list<juce::Component*> { &selected, &sourceSlot, &sourceEnabled, &sourceChannel, &sourcePolarity,
+                 &combine, &learn, &curveEditor, &curvePoint, &linear, &diagram, &sceneSlot, &capture, &recall, &clear, &pairA, &pairB, &morphOn, &morph })
+            addAndMakeVisible (*component);
+        performanceOn.setButtonText (tr ("Performance")); performanceOn.setClickingTogglesState (true);
+        performanceOn.onClick = [this] { change ([on = performanceOn.getToggleState()] (auto& s) {
+            if (on) vfx::setMatrixMorphEnabled (s, false);
+            s.performance.enabled = on;
+        }); };
+        triggerPass.setButtonText (tr ("Pass trigger")); triggerPass.setClickingTogglesState (true);
+        triggerPass.onClick = [this] { change ([on = triggerPass.getToggleState()] (auto& s) { s.performance.passTrigger = on; }); };
+        numeric (triggerCc, -1, 119, "", "Scene CC (-1 disables, values 0–7 recall scenes 1–8)");
+        triggerCc.onValueChange = [this] { change ([v = (int) triggerCc.getValue()] (auto& s) { s.performance.sceneCc = v; }); };
+        triggerChannel.addItem (tr ("Any"), 1);
+        for (int i = 1; i <= 16; ++i) triggerChannel.addItem (juce::String (i), i + 1);
+        triggerChannel.onChange = [this] { change ([v = triggerChannel.getSelectedId() - 1] (auto& s) { s.performance.channel = v; }); };
+        numeric (quantize, 0, 15360, "", "Scene quantization (ticks, 960 = quarter note, 0 = immediate)");
+        numeric (fade, 0, 15360, "", "Scene transition duration (ticks, 960 = quarter note, 0 = instant)");
+        quantize.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 24);
+        fade.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 24);
+        quantize.onValueChange = [this] { change ([v = (int) quantize.getValue()] (auto& s) { s.performance.quantizeTicks = v; }); };
+        fade.onValueChange = [this] { change ([v = (int) fade.getValue()] (auto& s) { s.performance.fadeTicks = v; }); };
+        for (int i = 0; i < vfx::matrixClipBindingCount; ++i)
+            bindingSlot.addItem (tr ("Slot {0}", { juce::String (i + 1) }), i + 1);
+        bindingSlot.setSelectedId (1, juce::dontSendNotification);
+        bindingSlot.onChange = [this] { refreshPerformance(); };
+        for (auto* box : { &clipScene, &cueScene })
+        {
+            box->addItem (tr ("Disabled"), 1);
+            for (int i = 0; i < vfx::matrixSceneCount; ++i) box->addItem (tr ("Scene {0}", { juce::String (i + 1) }), i + 2);
+        }
+        clipUidEditor.setInputRestrictions (16, "0123456789abcdefABCDEF");
+        clipUidEditor.setTextToShowWhenEmpty (tr ("16-digit clip UID"), theme::colour::textSecondary);
+        ui::setHint (clipUidEditor, tr ("Stable hexadecimal Playlist clip identity; play a clip and choose Use last clip"));
+        useClip.setButtonText (tr ("Use last clip"));
+        useClip.onClick = [this] {
+            auto device = running ? running() : nullptr;
+            auto* p = device ? device->noteProcessor() : nullptr;
+            if (p && p->kind() == vfx::Kind::modulationMatrix && p->matrixClipUid() != 0)
+                clipUidEditor.setText (juce::String (uids::toHex (p->matrixClipUid())), false);
+        };
+        applyClip.setButtonText (tr ("Apply clip"));
+        applyClip.onClick = [this] {
+            const int i = bindingIndex(), scene = clipScene.getSelectedId() - 2;
+            const auto uid = uids::fromHex (clipUidEditor.getText().toStdString());
+            if (scene >= 0 && uid == 0) { performanceStatus.setText (tr ("A valid clip UID is required"), juce::dontSendNotification); return; }
+            change ([i, scene, uid] (auto& s) { s.performance.clips[(std::size_t) i] = scene < 0 ? vfx::MatrixClipBinding {} : vfx::MatrixClipBinding { uid, scene }; });
+            refreshPerformance();
+        };
+        numeric (cueTick, 0, 2147483647, "", "Absolute song tick (960 per quarter note)");
+        cueTick.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 100, 24);
+        applyCue.setButtonText (tr ("Apply cue"));
+        applyCue.onClick = [this] {
+            const int i = bindingIndex(), scene = cueScene.getSelectedId() - 2, tick = (int) cueTick.getValue();
+            change ([i, scene, tick] (auto& s) { s.performance.cues[(std::size_t) i] = scene < 0 ? vfx::MatrixTimelineCue {} : vfx::MatrixTimelineCue { tick, scene }; });
+            refreshPerformance();
+        };
+        performanceStatus.setJustificationType (juce::Justification::centredRight);
+        for (auto* c : std::initializer_list<juce::Component*> { &performanceOn, &triggerPass, &triggerChannel, &bindingSlot,
+            &clipUidEditor, &clipScene, &useClip, &applyClip, &cueScene, &applyCue, &performanceStatus })
+            addAndMakeVisible (*c);
+        refresh (vfx::writeMatrix (vfx::defaultMatrix()));
+        startTimerHz (30);
+    }
+    ~MatrixBody() override { stopTimer(); }
+    int preferredWidth() const override { return 1080; }
+    int preferredHeight() const override { return 822; }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        const auto parsed = vfx::parseMatrix (fl);
+        if (! parsed || *parsed != settings) { if (learning) cancelLearn(); curveEditor.cancel(); }
+        valid = parsed.has_value(); settings = parsed.value_or (vfx::MatrixSettings {});
+        enabled.setButtonText (settings.enabled ? tr ("Enabled") : tr ("Bypassed"));
+        enabled.setToggleState (settings.enabled, juce::dontSendNotification);
+        pass.setToggleState (settings.passSource, juce::dontSendNotification);
+        enabled.setEnabled (valid); pass.setEnabled (valid);
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            auto& r = rows[i];
+            const auto& s = settings.routes[i];
+            r.enabled.setToggleState (s.enabled, juce::dontSendNotification);
+            r.sendCc.setToggleState (s.sendCc, juce::dontSendNotification);
+            r.sourceCc.setValue (s.sourceCc, juce::dontSendNotification);
+            r.sourceChannel.setSelectedId (s.sourceChannel + 1, juce::dontSendNotification);
+            r.polarity.setSelectedId (s.bipolar ? 2 : 1, juce::dontSendNotification);
+            const auto levels = vfx::matrixLevels (settings, (int) i);
+            r.base.setValue (levels.base, juce::dontSendNotification);
+            r.depth.setValue (levels.depth, juce::dontSendNotification);
+            r.slew.setValue (s.slewMs, juce::dontSendNotification);
+            r.outputCc.setValue (s.outputCc, juce::dontSendNotification);
+            r.outputChannel.setSelectedId (s.outputChannel, juce::dontSendNotification);
+            for (auto* component : std::initializer_list<juce::Component*> { &r.enabled, &r.sourceCc, &r.sourceChannel, &r.polarity,
+                     &r.base, &r.depth, &r.slew, &r.sendCc })
+                component->setEnabled (valid);
+            r.base.setEnabled (valid && ! settings.morphEnabled); r.depth.setEnabled (valid && s.primaryEnabled && ! settings.morphEnabled);
+            r.sourceCc.setEnabled (valid && s.primaryEnabled); r.sourceChannel.setEnabled (valid && s.primaryEnabled); r.polarity.setEnabled (valid && s.primaryEnabled);
+            r.outputCc.setEnabled (valid && s.sendCc); r.outputChannel.setEnabled (valid && s.sendCc);
+            if (! valid || ! settings.enabled || ! s.enabled) r.meter.set ({ -1,-1,-1,-1 }, -1.0f);
+        }
+        refreshAdvanced();
+        refreshPerformance();
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto area = getLocalBounds().reduced (12, 8);
+        area.removeFromTop (36);
+        g.setColour (theme::colour::textSecondary);
+        g.setFont (theme::font (theme::type::small));
+        g.drawText (valid ? tr ("Map Mod 1–8 in Patcher or Rack; enable Send for MIDI CC. Standalone matrices also appear under internal controllers.")
+                          : tr ("Invalid matrix state. Load a preset to restore valid settings."),
+                    area.removeFromTop (24), juce::Justification::centredLeft);
+        auto header = area.removeFromTop (24);
+        const char* labels[] = { "Route", "Input CC", "Input ch.", "Polarity", "Base", "Depth", "Slew (ms)", "MIDI CC",
+                                 "Output CC", "Output ch.", "Live A–D / out" };
+        const auto columns = cells (header);
+        for (std::size_t i = 0; i < columns.size(); ++i)
+            g.drawText (tr (labels[i]), columns[i].reduced (2, 0), juce::Justification::centred);
+        for (int i = 0; i < vfx::matrixRouteCount; ++i)
+        {
+            auto row = area.removeFromTop (38);
+            if (i % 2 == 0)
+            {
+                g.setColour (theme::colour::bg4.withAlpha (0.32f));
+                g.fillRoundedRectangle (row.toFloat().reduced (0, 1), 3.0f);
+            }
+        }
+        area.removeFromTop (4);
+        g.setColour (theme::colour::textSecondary);
+        auto h = area.removeFromTop (22);
+        g.drawText (tr ("Source routing / MIDI learn"), h.removeFromLeft (250), juce::Justification::centredLeft);
+        g.drawText (learnStatus, h, juce::Justification::centredRight);
+        auto header2 = area.removeFromTop (18);
+        for (const auto& pair : std::initializer_list<std::pair<const char*, int>> {
+            { "Route", 84 }, { "Source", 76 }, { "Enable", 102 }, { "CC", 90 }, { "Channel", 88 },
+            { "Polarity", 100 }, { "Depth", 96 }, { "Combine", 120 } })
+            g.drawText (tr (pair.first), header2.removeFromLeft (pair.second).reduced (2, 0), juce::Justification::centredLeft);
+        area.removeFromTop (30);
+        auto plots = area.removeFromTop (26);
+        auto curveHeading = plots.removeFromLeft (480);
+        g.drawText (tr ("Response curve"), curveHeading.removeFromLeft (175), juce::Justification::centredLeft);
+        g.drawText (tr ("Select a source in the routing diagram"), plots, juce::Justification::centredLeft);
+        area.removeFromTop (110);
+        g.drawText (tr ("Scene bank / A–B morph — capture or recall all levels"), area.removeFromTop (22), juce::Justification::centredLeft);
+        area.removeFromTop (30 + 6);
+        g.drawText (tr ("Performance scenes — CC values 0–7 · 960 ticks = quarter note"), area.removeFromTop (22), juce::Justification::centredLeft);
+        auto h2 = area.removeFromTop (18);
+        for (const auto& pair : std::initializer_list<std::pair<const char*, int>> {
+            { "Mode", 116 }, { "Scene CC", 96 }, { "Channel", 92 }, { "Forward", 116 },
+            { "Quantize ticks", 146 }, { "Fade ticks", 146 } })
+            g.drawText (tr (pair.first), h2.removeFromLeft (pair.second).reduced (2, 0), juce::Justification::centredLeft);
+        area.removeFromTop (30);
+        auto h3 = area.removeFromTop (18);
+        for (const auto& pair : std::initializer_list<std::pair<const char*, int>> {
+            { "Binding slot", 96 }, { "Clip UID (hex)", 172 }, { "Clip scene", 112 }, { "", 232 },
+            { "Timeline tick", 150 }, { "Cue scene", 112 } })
+            if (*pair.first) g.drawText (tr (pair.first), h3.removeFromLeft (pair.second).reduced (2, 0), juce::Justification::centredLeft);
+            else h3.removeFromLeft (pair.second);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 8);
+        auto top = area.removeFromTop (36).reduced (2, 3);
+        enabled.setBounds (top.removeFromLeft (108)); top.removeFromLeft (8);
+        pass.setBounds (top.removeFromLeft (150));
+        area.removeFromTop (48);
+        for (auto& r : rows)
+        {
+            const auto c = cells (area.removeFromTop (38));
+            std::array<juce::Component*, 11> widgets { &r.enabled, &r.sourceCc, &r.sourceChannel, &r.polarity, &r.base,
+                &r.depth, &r.slew, &r.sendCc, &r.outputCc, &r.outputChannel, &r.meter };
+            for (std::size_t i = 0; i < widgets.size(); ++i)
+                widgets[i]->setBounds (c[i].reduced (3, 4));
+        }
+        area.removeFromTop (4 + 22 + 18);
+        auto row = area.removeFromTop (30);
+        selected.setBounds (row.removeFromLeft (84).reduced (2, 2));
+        sourceSlot.setBounds (row.removeFromLeft (76).reduced (2, 2));
+        sourceEnabled.setBounds (row.removeFromLeft (102).reduced (2, 2));
+        sourceCc.setBounds (row.removeFromLeft (90).reduced (2, 2));
+        sourceChannel.setBounds (row.removeFromLeft (88).reduced (2, 2));
+        sourcePolarity.setBounds (row.removeFromLeft (100).reduced (2, 2));
+        sourceDepth.setBounds (row.removeFromLeft (96).reduced (2, 2));
+        combine.setBounds (row.removeFromLeft (120).reduced (2, 2));
+        learn.setBounds (row.removeFromLeft (126).reduced (2, 2));
+        auto headings = area.removeFromTop (26).removeFromLeft (466);
+        linear.setBounds (headings.removeFromRight (86).reduced (2, 1));
+        curveValue.setBounds (headings.removeFromRight (94).reduced (2, 1));
+        curvePoint.setBounds (headings.removeFromRight (78).reduced (2, 1));
+        row = area.removeFromTop (110);
+        curveEditor.setBounds (row.removeFromLeft (468).reduced (2, 0));
+        diagram.setBounds (row.reduced (6, 0));
+        area.removeFromTop (22);
+        row = area.removeFromTop (30);
+        sceneSlot.setBounds (row.removeFromLeft (130).reduced (2, 2));
+        capture.setBounds (row.removeFromLeft (100).reduced (2, 2));
+        recall.setBounds (row.removeFromLeft (100).reduced (2, 2));
+        clear.setBounds (row.removeFromLeft (84).reduced (2, 2));
+        pairA.setBounds (row.removeFromLeft (130).reduced (2, 2));
+        pairB.setBounds (row.removeFromLeft (130).reduced (2, 2));
+        morphOn.setBounds (row.removeFromLeft (110).reduced (2, 2));
+        morph.setBounds (row.reduced (4, 2));
+        area.removeFromTop (6 + 22 + 18);
+        row = area.removeFromTop (30);
+        performanceOn.setBounds (row.removeFromLeft (116).reduced (2, 2));
+        triggerCc.setBounds (row.removeFromLeft (96).reduced (2, 2));
+        triggerChannel.setBounds (row.removeFromLeft (92).reduced (2, 2));
+        triggerPass.setBounds (row.removeFromLeft (116).reduced (2, 2));
+        quantize.setBounds (row.removeFromLeft (146).reduced (2, 2));
+        fade.setBounds (row.removeFromLeft (146).reduced (2, 2));
+        performanceStatus.setBounds (row.reduced (4, 2));
+        area.removeFromTop (18);
+        row = area.removeFromTop (30);
+        bindingSlot.setBounds (row.removeFromLeft (96).reduced (2, 2));
+        clipUidEditor.setBounds (row.removeFromLeft (172).reduced (2, 2));
+        clipScene.setBounds (row.removeFromLeft (112).reduced (2, 2));
+        useClip.setBounds (row.removeFromLeft (122).reduced (2, 2));
+        applyClip.setBounds (row.removeFromLeft (110).reduced (2, 2));
+        cueTick.setBounds (row.removeFromLeft (150).reduced (2, 2));
+        cueScene.setBounds (row.removeFromLeft (112).reduced (2, 2));
+        applyCue.setBounds (row.removeFromLeft (110).reduced (2, 2));
+    }
+
+private:
+    int bindingIndex() const { return std::clamp (bindingSlot.getSelectedId() - 1, 0, vfx::matrixClipBindingCount - 1); }
+    void refreshPerformance()
+    {
+        const auto& p = settings.performance;
+        performanceOn.setToggleState (p.enabled, juce::dontSendNotification);
+        triggerPass.setToggleState (p.passTrigger, juce::dontSendNotification);
+        triggerCc.setValue (p.sceneCc, juce::dontSendNotification);
+        triggerChannel.setSelectedId (p.channel + 1, juce::dontSendNotification);
+        quantize.setValue (p.quantizeTicks, juce::dontSendNotification);
+        fade.setValue (p.fadeTicks, juce::dontSendNotification);
+        const auto i = (std::size_t) bindingIndex();
+        const auto& clip = p.clips[i]; const auto& cue = p.cues[i];
+        clipUidEditor.setText (clip.uid ? juce::String (uids::toHex (clip.uid)) : juce::String(), false);
+        clipScene.setSelectedId (clip.scene + 2, juce::dontSendNotification);
+        cueTick.setValue (cue.tick, juce::dontSendNotification);
+        cueScene.setSelectedId (cue.scene + 2, juce::dontSendNotification);
+        for (auto* c : std::initializer_list<juce::Component*> { &performanceOn, &triggerPass, &triggerCc, &triggerChannel, &quantize, &fade,
+            &bindingSlot, &clipUidEditor, &clipScene, &useClip, &applyClip, &cueTick, &cueScene, &applyCue })
+            c->setEnabled (valid);
+    }
+    int selectedRow() const { return std::clamp (selected.getSelectedId() - 1, 0, vfx::matrixRouteCount - 1); }
+    int selectedSource() const { return std::clamp (sourceSlot.getSelectedId() - 1, 0, vfx::matrixSourceCount - 1); }
+    int curveIndex() const { return std::clamp (curvePoint.getSelectedId() - 1, 0, 4); }
+    void updateCurvePoint()
+    {
+        const auto a = vfx::matrixSource (settings.routes[(std::size_t) selectedRow()], selectedSource());
+        const int k = curveIndex(); curveEditor.selectPoint (k);
+        curveValue.setValue (a.curve[(std::size_t) k], juce::dontSendNotification);
+    }
+    int sceneIndex() const { return std::clamp (sceneSlot.getSelectedId() - 1, 0, vfx::matrixSceneCount - 1); }
+    void sourceEdit (std::function<void (vfx::MatrixSource&)> fn, bool depthEdit = false)
+    {
+        const int row = selectedRow(), slot = selectedSource();
+        change ([row, slot, fn = std::move (fn), depthEdit] (auto& s) {
+            if (depthEdit && s.morphEnabled) return;
+            auto& r = s.routes[(std::size_t) row];
+            auto a = vfx::matrixSource (r, slot); fn (a); vfx::setMatrixSource (r, slot, a);
+        });
+    }
+    void refreshAdvanced()
+    {
+        const auto i = selectedRow(), slot = selectedSource();
+        const auto& r = settings.routes[(std::size_t) i];
+        const auto a = vfx::matrixSource (r, slot);
+        sourceEnabled.setToggleState (a.enabled, juce::dontSendNotification);
+        sourceCc.setValue (a.cc, juce::dontSendNotification);
+        sourceChannel.setSelectedId (a.channel + 1, juce::dontSendNotification);
+        sourcePolarity.setSelectedId (a.bipolar ? 2 : 1, juce::dontSendNotification);
+        sourceDepth.setValue (vfx::matrixDepth (vfx::matrixLevels (settings, i), slot), juce::dontSendNotification);
+        combine.setSelectedId ((int) r.combine + 1, juce::dontSendNotification);
+        for (auto* c : std::initializer_list<juce::Component*> { &selected, &sourceSlot, &sourceEnabled, &combine, &learn, &diagram })
+            c->setEnabled (valid);
+        for (auto* c : std::initializer_list<juce::Component*> { &sourceCc, &sourceChannel, &sourcePolarity, &curveEditor, &curvePoint, &curveValue, &linear })
+            c->setEnabled (valid && a.enabled);
+        sourceDepth.setEnabled (valid && a.enabled && ! settings.morphEnabled);
+        curveEditor.set (a.curve, -1.0f); updateCurvePoint();
+        diagram.set (r, i, slot, { -1,-1,-1,-1 }, -1.0f);
+        const int current = sceneIndex();
+        // Update captured labels without notifying callbacks. Empty scenes remain
+        // selectable as capture slots; morph endpoint readiness is checked separately.
+        unsigned capturedMask = 0;
+        for (int k = 0; k < vfx::matrixSceneCount; ++k)
+            if (settings.scenes[(std::size_t) k].captured) capturedMask |= 1u << k;
+        if (sceneSlot.getNumItems() == 0 || capturedMask != sceneMask)
+        {
+            sceneMask = capturedMask;
+            sceneSlot.clear (juce::dontSendNotification); pairA.clear (juce::dontSendNotification); pairB.clear (juce::dontSendNotification);
+            for (int k = 0; k < vfx::matrixSceneCount; ++k)
+            {
+                const auto label = tr ("Scene {0}", { juce::String (k + 1) });
+                const auto mark = settings.scenes[(std::size_t) k].captured ? juce::String (" ✓") : juce::String();
+                sceneSlot.addItem (label + mark, k + 1);
+                pairA.addItem ("A: " + label + mark, k + 1);
+                pairB.addItem ("B: " + label + mark, k + 1);
+            }
+        }
+        sceneSlot.setSelectedId (current + 1, juce::dontSendNotification);
+        pairA.setSelectedId (settings.morphA + 1, juce::dontSendNotification);
+        pairB.setSelectedId (settings.morphB + 1, juce::dontSendNotification);
+        const bool editable = valid && ! settings.morphEnabled;
+        const bool captured = settings.scenes[(std::size_t) current].captured;
+        capture.setEnabled (editable); recall.setEnabled (editable && captured); clear.setEnabled (editable && captured);
+        sceneSlot.setEnabled (valid); pairA.setEnabled (editable); pairB.setEnabled (editable);
+        morphOn.setEnabled (valid && vfx::matrixMorphReady (settings));
+        morphOn.setToggleState (settings.morphEnabled, juce::dontSendNotification);
+        morph.setEnabled (valid && settings.morphEnabled); morph.setValue (settings.morphPosition, juce::dontSendNotification);
+    }
+    void cancelLearn()
+    {
+        learning = false; learnDevice.reset(); learnProcessor = nullptr;
+        learn.setButtonText (tr ("MIDI Learn"));
+        learnStatus = juce::String(); repaint();
+    }
+    void armLearn()
+    {
+        const int slot = selectedSource();
+        const bool cancel = learning && learnSlot == slot;
+        cancelLearn();
+        if (cancel || ! valid) return;
+        auto keep = running ? running() : nullptr;
+        auto* p = keep ? keep->noteProcessor() : nullptr;
+        if (! p || p->kind() != vfx::Kind::modulationMatrix)
+        { learnStatus = tr ("No running matrix"); repaint(); return; }
+        learnDevice = keep; learnProcessor = p; learnBaseline = p->matrixLearnEvent();
+        learnIndex = selectedRow(); learnSlot = slot; learning = true;
+        learn.setButtonText (tr ("Cancel learn"));
+        learnStatus = tr ("Move one MIDI CC routed to this matrix"); repaint();
+    }
+    static std::array<juce::Rectangle<int>, 11> cells (juce::Rectangle<int> r)
+    {
+        // Proportional columns leave room for the four source and output meters.
+        constexpr int widths[] = { 82, 88, 82, 94, 90, 92, 94, 72, 90, 80, 192 };
+        constexpr int sum = 1056;
+        const int w = r.getWidth();
+        std::array<juce::Rectangle<int>, 11> c {};
+        for (std::size_t i = 0; i + 1 < c.size(); ++i)
+            c[i] = r.removeFromLeft (w * widths[i] / sum);
+        c.back() = r;
+        return c;
+    }
+    template <class T>
+    void rowEdit (int index, T vfx::MatrixRoute::* field, T value)
+    {
+        change ([index, field, value] (auto& s) {
+            if constexpr (std::is_same_v<T, int>)
+                if (s.morphEnabled && (field == &vfx::MatrixRoute::base || field == &vfx::MatrixRoute::depth)) return;
+            s.routes[(std::size_t) index].*field = value;
+        });
+    }
+    void change (std::function<void (vfx::MatrixSettings&)> fn)
+    {
+        if (! valid) return;
+        cancelLearn();
+        auto next = settings; fn (next);
+        if (next == settings) return;
+        const auto bytes = vfx::writeMatrix (next);
+        if (! vfx::parseMatrix (bytes)) { performanceStatus.setText (tr ("Invalid or duplicate binding"), juce::dontSendNotification); return; }
+        refresh (bytes);
+        if (edit) edit ([fn = std::move (fn)] (auto& fl) {
+            if (auto s = vfx::parseMatrix (fl))
+            {
+                fn (*s);
+                auto bytes = vfx::writeMatrix (*s);
+                if (vfx::parseMatrix (bytes)) fl = std::move (bytes);
+            }
+        });
+    }
+    void timerCallback() override
+    {
+        const auto keep = running ? running() : nullptr;
+        auto* p = keep ? keep->noteProcessor() : nullptr;
+        if (learning)
+        {
+            if (! isShowing() || learnDevice.lock() != keep || ! p || p != learnProcessor) cancelLearn();
+            else if (const auto event = p->matrixLearnEvent(); event != 0 && event != learnBaseline)
+            {
+                const int cc = (int) (event & 127), ch = (int) ((event >> 7) & 15) + 1;
+                const int row = learnIndex, slot = learnSlot;
+                cancelLearn();
+                change ([row, slot, cc, ch] (auto& s) {
+                    auto& r = s.routes[(std::size_t) row]; auto a = vfx::matrixSource (r, slot);
+                    a.enabled = true; a.cc = cc; a.channel = ch; vfx::setMatrixSource (r, slot, a);
+                });
+                learnStatus = tr ("Learned CC {0}, channel {1}", { juce::String (cc), juce::String (ch) }); repaint();
+            }
+        }
+        const bool active = valid && settings.enabled && settings.performance.enabled && p && p->kind() == vfx::Kind::modulationMatrix;
+        if (active)
+        {
+            const int queued = p->matrixQueuedScene(), scene = p->matrixActiveScene();
+            const auto status = queued >= 0 ? tr ("Queued scene {0}", { juce::String (queued + 1) })
+                : scene >= 0 ? tr ("Target scene {0}", { juce::String (scene + 1) }) : tr ("Ready");
+            // Keep the label useful without overwriting a just-rejected edit each timer tick.
+            if (status != lastPerformanceStatus) { lastPerformanceStatus = status; performanceStatus.setText (status, juce::dontSendNotification); }
+        }
+        else if (lastPerformanceStatus.isNotEmpty())
+        { lastPerformanceStatus = juce::String(); performanceStatus.setText (juce::String(), juce::dontSendNotification); }
+        useClip.setEnabled (valid && p && p->kind() == vfx::Kind::modulationMatrix && p->matrixClipUid() != 0);
+        for (int i = 0; i < vfx::matrixRouteCount; ++i)
+        {
+            const bool show = valid && settings.enabled && settings.routes[(std::size_t) i].enabled
+                           && p != nullptr && p->kind() == vfx::Kind::modulationMatrix;
+            std::array<float,4> in { -1,-1,-1,-1 };
+            if (show) for (int k = 0; k < vfx::matrixSourceCount; ++k) in[(std::size_t) k] = p->matrixSourceInput (i, k);
+            const float out = show ? p->controlOutput (i) : -1.0f;
+            rows[(std::size_t) i].meter.set (in, out);
+            if (i == selectedRow())
+            {
+                const auto slot = selectedSource();
+                const auto& r = settings.routes[(std::size_t) i];
+                curveEditor.set (vfx::matrixSource (r, slot).curve, in[(std::size_t) slot]);
+                diagram.set (r, i, slot, in, out);
+            }
+        }
+    }
+    juce::TextButton enabled, pass, sourceEnabled, learn, linear, capture, recall, clear, morphOn;
+    juce::ComboBox selected, sourceSlot, sourceChannel, sourcePolarity, combine, sceneSlot, pairA, pairB, curvePoint;
+    juce::Slider sourceCc, sourceDepth, morph, curveValue;
+    juce::TextButton performanceOn, triggerPass, useClip, applyClip, applyCue;
+    juce::Slider triggerCc, quantize, fade, cueTick;
+    juce::ComboBox triggerChannel, bindingSlot, clipScene, cueScene;
+    juce::TextEditor clipUidEditor;
+    juce::Label performanceStatus;
+    juce::String lastPerformanceStatus;
+    CurveEditor curveEditor;
+    RouteDiagram diagram;
+    std::weak_ptr<Instrument> learnDevice;
+    vfx::Processor* learnProcessor = nullptr;
+    std::uint64_t learnBaseline = 0;
+    int learnIndex = 0, learnSlot = 0;
+    unsigned sceneMask = 0;
+    bool learning = false;
+    juce::String learnStatus;
+    std::array<Row, vfx::matrixRouteCount> rows;
+    vfx::MatrixSettings settings;
+    bool valid = true;
+};
+
 class PendingBody final : public Body
 {
 public:
@@ -3543,6 +5169,25 @@ std::unique_ptr<Body> makeBody (vfx::Kind kind)
         case vfx::Kind::script: return std::make_unique<ScriptBody>();
         case vfx::Kind::stepArp: return std::make_unique<StepArpBody>();
         case vfx::Kind::euclidArp: return std::make_unique<EuclidArpBody>();
+        case vfx::Kind::arpeggiator: return std::make_unique<UnifiedArpBody>();
+        case vfx::Kind::noteRange: return std::make_unique<NoteRangeBody>();
+        case vfx::Kind::noteTranspose: return std::make_unique<NoteTransposeBody>();
+        case vfx::Kind::scaleQuantizer: return std::make_unique<ScaleQuantizerBody>();
+        case vfx::Kind::pitchMap: return std::make_unique<PitchMapBody>();
+        case vfx::Kind::noteLength:
+        case vfx::Kind::noteRepeat:
+        case vfx::Kind::noteDelay:
+        case vfx::Kind::humanize:
+        case vfx::Kind::noteChance: return std::make_unique<NoteTimingBody> (kind);
+        case vfx::Kind::chordGenerator:
+        case vfx::Kind::diatonicTranspose:
+        case vfx::Kind::noteEcho:
+        case vfx::Kind::velocityProcessor:
+        case vfx::Kind::voiceLimiter:
+        case vfx::Kind::noteAlternator:
+        case vfx::Kind::midiLfo: case vfx::Kind::midiEnvelope: case vfx::Kind::midiRandom:
+        case vfx::Kind::midiSteps: case vfx::Kind::midiCcMap: return std::make_unique<GenerativeBody> (kind);
+        case vfx::Kind::modulationMatrix: return std::make_unique<MatrixBody>();
     }
     return std::make_unique<PendingBody>();
 }
@@ -3560,6 +5205,28 @@ juce::String description (vfx::Kind kind)
         case vfx::Kind::script: return tr ("FL's Python note scripts");
         case vfx::Kind::stepArp: return tr ("Arpeggiates the held notes through a step pattern: each step on or off, transposed, with its own velocity and length");
         case vfx::Kind::euclidArp: return tr ("Arpeggiates the held notes on up to three Euclidean rhythms (steps, pulses, rotation) for polyrhythms");
+        case vfx::Kind::arpeggiator: return tr ("Standard, step and Euclidean arpeggiation");
+        case vfx::Kind::noteRange: return tr ("Block or fold notes into a pitch range");
+        case vfx::Kind::noteTranspose: return tr ("Transpose notes by semitones or octaves");
+        case vfx::Kind::scaleQuantizer: return tr ("Block or quantize notes to a scale");
+        case vfx::Kind::pitchMap: return tr ("Remap each input pitch class independently");
+        case vfx::Kind::noteLength: return tr ("Fix, limit or extend note duration");
+        case vfx::Kind::noteRepeat: return tr ("Retrigger held notes at a tempo-synced rate");
+        case vfx::Kind::noteDelay: return tr ("Delay notes and their releases");
+        case vfx::Kind::humanize: return tr ("Vary note timing and velocity");
+        case vfx::Kind::noteChance: return tr ("Pass notes with a selected probability");
+        case vfx::Kind::chordGenerator: return tr ("Generate chords with inversions and open voicings");
+        case vfx::Kind::diatonicTranspose: return tr ("Transpose by degrees of a selected scale and root");
+        case vfx::Kind::noteEcho: return tr ("Create delayed note taps with decay, gate and pitch steps");
+        case vfx::Kind::velocityProcessor: return tr ("Shape note dynamics with compression, limits and accents");
+        case vfx::Kind::voiceLimiter: return tr ("Limit polyphony and restore held notes according to priority");
+        case vfx::Kind::noteAlternator: return tr ("Cycle attacks through pitches or MIDI channels");
+        case vfx::Kind::midiLfo: return tr ("Generate MIDI CC from a tempo-synced or free-running LFO");
+        case vfx::Kind::midiEnvelope: return tr ("Generate MIDI CC from the held notes' ADSR envelope");
+        case vfx::Kind::midiRandom: return tr ("Generate deterministic random MIDI CC values");
+        case vfx::Kind::midiSteps: return tr ("Sequence up to 16 MIDI CC values");
+        case vfx::Kind::midiCcMap: return tr ("Remap an incoming MIDI CC to another controller and range");
+        case vfx::Kind::modulationMatrix: return tr ("Route MIDI CC to eight independent modulation outputs and MIDI destinations");
     }
     return {};
 }
@@ -3719,6 +5386,8 @@ private:
         std::vector<PresetEntry> out;
         for (auto& p : vfx::builtInPresets (kind))
             out.push_back ({ juce::String::fromUTF8 (p.folder.c_str()), juce::String::fromUTF8 (p.name.c_str()), std::move (p.fl), {} });
+        if (vfx::isNativeNoteEffect (kind))
+            return out;
         const auto roots = findFlStudioRoots();
         if (! roots.data.empty())
         {

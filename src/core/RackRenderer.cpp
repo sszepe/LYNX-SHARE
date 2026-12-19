@@ -1,5 +1,7 @@
 #include "core/Crossfader.h"
 #include "core/RackRenderer.h"
+#include "core/ProjectKey.h"
+#include "core/NoteFxKeyContext.h"
 #include "core/FlCurve.h" // (round 190tk: flat automation segments)
 #include "core/SongWrap.h" // (round 190us: the plugins' transport in an empty song)
 #include "core/NativeData.h"
@@ -1373,6 +1375,7 @@ std::unique_ptr<const RackState> RackState::build (Song songIn,
     patternblocks::expandSong (writable);
     channelloops::expandSong (writable);
     state->song = std::move (writable);
+    state->noteFxScale = projectkey::noteFxScale (state->song);
     const auto tailStarted = std::chrono::steady_clock::now();
 
     // scheduling: notes sorted by start (order among notes on the same tick is preserved). Rollup 0.1.32 step 1: a pattern
@@ -3807,7 +3810,8 @@ void RackRenderer::updateAutomation (const RackState& state, double startTick) n
             if (src.channel < (int) state.instruments.size() && state.instruments[(std::size_t) src.channel] != nullptr)
             {
                 const auto& source = *state.instruments[(std::size_t) src.channel];
-                automationValues[(std::size_t) a] = deferLive ? 0.0f
+                automationValues[(std::size_t) a] = src.matrix && ! source.isMatrixController() ? std::numeric_limits<float>::quiet_NaN()
+                                                    : deferLive ? 0.0f
                                                     : source.controlSent (src.output) ? automation.mapLive (source.controlOutput (src.output))
                                                                                       : std::numeric_limits<float>::quiet_NaN();
             }
@@ -4404,7 +4408,7 @@ void RackRenderer::queueTimedPluginParams (const RackState& state, double startT
 void RackRenderer::deliverToEffects (const RackState& state, const NoteEvent& e) noexcept
 {
     if (e.channel < 0 || (std::size_t) e.channel >= state.effectMidiRoutes.size()
-        || (e.type != NoteEvent::Type::on && e.type != NoteEvent::Type::off && e.type != NoteEvent::Type::voiceProp) || e.port == -2)
+        || (e.type != NoteEvent::Type::on && e.type != NoteEvent::Type::off && e.type != NoteEvent::Type::voiceProp && e.type != NoteEvent::Type::control) || e.port == -2)
         return;
     if (e.type == NoteEvent::Type::on && state.song.channels[(std::size_t) e.channel].muted)
         return;
@@ -4417,6 +4421,18 @@ void RackRenderer::deliverToEffects (const RackState& state, const NoteEvent& e)
             continue;
         if (auto* graph = patcher::graphOf (state.effects[(std::size_t) route.track][(std::size_t) route.slot].get()))
         {
+            if (e.type == NoteEvent::Type::control)
+            {
+                const auto& slot = state.song.mixer[(std::size_t) route.track].effects[(std::size_t) route.slot];
+                if (state.song.slotActive (state.song.mixer[(std::size_t) route.track], slot)
+                    && ! state.song.channels[(std::size_t) e.channel].muted)
+                    {
+                    graph->queueControlPort (route.port, e.key, e.colour & 15, e.velocity, e.sampleOffset);
+                    if (const auto key = (std::size_t) route.track * maxEffectSlots + (std::size_t) route.slot; key < smartDisable.size())
+                        smartDisable[key].silentSamples = 0;
+                }
+                continue;
+            }
             if (e.type == NoteEvent::Type::voiceProp) // (a VFX channel's voice property, round 165c: at once)
             {
                 graph->voicePropertyPort (route.port, e.key, e.prop, e.velocity, e.port >= 0 ? (int) e.colour : route.midiChannel);
@@ -4429,7 +4445,7 @@ void RackRenderer::deliverToEffects (const RackState& state, const NoteEvent& e)
                 continue;
             if (e.type == NoteEvent::Type::on)
             {
-                graph->queueNoteOnPort (route.port, e.key, e.velocity, route.midiChannel, e.sampleOffset);
+                graph->queueNoteOnPort (route.port, e.key, e.velocity, route.midiChannel, e.sampleOffset, e.sourceScaleRoot, e.sourceScaleMask, e.sourceClipUid);
                 // a note wakes a smart-disabled slot: the instruments inside play it (a silent insert is their usual place)
                 if (const auto key = (std::size_t) route.track * maxEffectSlots + (std::size_t) route.slot; key < smartDisable.size())
                     smartDisable[key].silentSamples = 0;
@@ -4437,7 +4453,7 @@ void RackRenderer::deliverToEffects (const RackState& state, const NoteEvent& e)
             else
                 graph->queueNoteOffPort (route.port, e.key, route.midiChannel, e.sampleOffset);
         }
-        else if (e.type != NoteEvent::Type::voiceProp && ! route.portOnly) // round 190ee: Gross Beat, Pitcher
+        else if (e.type != NoteEvent::Type::voiceProp && e.type != NoteEvent::Type::control && ! route.portOnly) // round 190ee: Gross Beat, Pitcher
         {
             const auto& slot = state.song.mixer[(std::size_t) route.track].effects[(std::size_t) route.slot];
             if (! state.song.slotActive (state.song.mixer[(std::size_t) route.track], slot))
@@ -4628,6 +4644,8 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
         // (round 190hq: while the tempo can move, the tempo this chunk plays at; tempo-synced Resample samples follow it)
         state.instruments[(std::size_t) i]->setSongTempo (state.tempoMap || tempoOverride > 0.0 || playSpeed != 1.0 ? bpm : 0.0);
         state.instruments[(std::size_t) i]->setSongPosition (chunkTick);
+        if (c.instrument == InstrumentKind::patcher)
+            state.instruments[(std::size_t) i]->setNoteFxScale (chunkNoteFxScale.get().root, chunkNoteFxScale.get().mask);
     }
 
     auto& instrument = *state.instruments[(std::size_t) i];
@@ -4719,7 +4737,7 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
         int inCount = 0;
 
         for (const auto& e : events)
-            if (e.channel == i && inCount < Arpeggiator::maxEvents)
+            if (e.channel == i && e.type != NoteEvent::Type::control && inCount < Arpeggiator::maxEvents)
                 arp.input[(std::size_t) inCount++] = e;
 
         int outCount = 0;
@@ -4745,7 +4763,7 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
         auto& echo = *state.echoes[(std::size_t) i];
         int inCount = 0;
         for (int k = 0; k < listCount; ++k)
-            if (list[k].channel == i && inCount < channelmisc::NoteEcho::maxEvents)
+            if (list[k].channel == i && list[k].type != NoteEvent::Type::control && inCount < channelmisc::NoteEcho::maxEvents)
                 echo.input[(std::size_t) inCount++] = list[k];
         int outCount = 0;
         echo.process (i, echo.input.data(), inCount, chunkStartTick, chunkTps, n, c.misc.echo, echo.output.data(), echo.outputGains.data(), outCount);
@@ -4759,10 +4777,21 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
     const auto keyShift = c.misc.addToKey && c.instrument != InstrumentKind::sampler ? 60 - c.misc.rootNote : 0;
 
     auto sourceSet = false;
-    for (int index = 0; index < listCount; ++index)
+    // Channel arpeggio / echo replace the note list, but must not remove
+    // unrelated CCs. Merge the original CC stream by sample offset.
+    const bool mergeControls = list != events.begin();
+    int nextNote = 0, nextControl = 0;
+    while (true)
     {
-        auto shifted = list[index];
-        if (keyShift != 0 && shifted.channel == i)
+        if (mergeControls)
+            while (nextControl < events.size() && events[nextControl].type != NoteEvent::Type::control)
+                ++nextControl;
+        const bool hasControl = mergeControls && nextControl < events.size();
+        if (nextNote >= listCount && ! hasControl) break;
+        const bool takeControl = hasControl && (nextNote >= listCount || events[nextControl].sampleOffset <= list[nextNote].sampleOffset);
+        const int index = takeControl ? -1 : nextNote++;
+        auto shifted = takeControl ? events[nextControl++] : list[index];
+        if (keyShift != 0 && shifted.channel == i && shifted.type != NoteEvent::Type::control)
             shifted.key = std::clamp (shifted.key + keyShift, 0, 127);
         const auto& e = shifted;
 
@@ -4770,7 +4799,7 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
         {
             // a note of a MIDI Out channel on this plugin's MIDI input port, with that MIDI Out's MIDI channel
             if (sources == nullptr || ! routed (e.channel)
-                || (e.type != NoteEvent::Type::on && e.type != NoteEvent::Type::off && e.type != NoteEvent::Type::voiceProp))
+                || (e.type != NoteEvent::Type::on && e.type != NoteEvent::Type::off && e.type != NoteEvent::Type::voiceProp && e.type != NoteEvent::Type::control))
                 continue;
             if (e.port == -2) // (a VFX channel's own note: its processor's output goes out instead)
                 continue;
@@ -4786,7 +4815,12 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
                 const auto midiChannel = e.port >= 0 || ((std::size_t) e.channel < state.mapNoteColour.size() && state.mapNoteColour[(std::size_t) e.channel] != 0)
                                              ? (int) (e.colour & 15)
                                              : route.midiChannel;
-                if (e.type == NoteEvent::Type::voiceProp) // (round 165c: outside a Patcher too)
+                if (e.type == NoteEvent::Type::control)
+                {
+                    if (! c.muted && ! state.song.channels[(std::size_t) e.channel].muted)
+                        instrument.controlChangePort (route.port, e.key, midiChannel, e.velocity);
+                }
+                else if (e.type == NoteEvent::Type::voiceProp) // (round 165c: outside a Patcher too)
                     instrument.voicePropertyPort (route.port, e.key, e.prop, e.velocity, midiChannel);
                 else if (e.type == NoteEvent::Type::on)
                 {
@@ -4798,15 +4832,30 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
                             instrument.setNextNoteModulation (e.modX, e.modY);
                             instrument.setNextNoteColour (e.colour);
                         }
+                        instrument.setNextNoteFxScale (e.sourceScaleRoot, e.sourceScaleMask);
+                        instrument.setNextNoteFxClip (e.sourceClipUid);
+                        instrument.setNextNoteId (e.noteId);
                         instrument.noteOnPort (route.port, e.key, e.velocity, midiChannel);
+                        instrument.setNextNoteId (0);
                     }
                 }
                 else
                 {
                     if (e.port >= 0)
                         instrument.setNextNoteRelease (e.release);
+                    instrument.setNextNoteOffId (e.noteId);
                     instrument.noteOffPort (route.port, e.key, midiChannel);
+                    instrument.setNextNoteOffId (0);
                 }
+            }
+            continue;
+        }
+        if (e.type == NoteEvent::Type::control)
+        {
+            if (e.port == -1 && e.key >= 0 && e.key < 128 && ! c.muted)
+            {
+                if (e.sampleOffset > position) renderUntil (e.sampleOffset);
+                instrument.controlChangePort (-1, e.key, e.colour & 15, e.velocity);
             }
             continue;
         }
@@ -4884,6 +4933,8 @@ void RackRenderer::renderChannel (const RackState& state, int i, int n) noexcept
                     instrument.setNextNoteModulation (modX, modY);
                 }
                 instrument.setNextNoteColour (e.colour);
+                instrument.setNextNoteFxScale (e.sourceScaleRoot, e.sourceScaleMask);
+                instrument.setNextNoteFxClip (e.sourceClipUid);
 
                 if (e.clipPitch != 0.0f)
                     instrument.setNextClipPitch (e.clipPitch);
@@ -5570,6 +5621,8 @@ void RackRenderer::runEffects (const RackState& state, int track, int n) noexcep
             const auto& params = firstAutomated < used ? automatedParams : slots[i].params;
 
             effects[i]->setSongPosition (slotTick);
+            if (slots[i].kind == EffectKind::patcher)
+                effects[i]->setNoteFxScale (chunkNoteFxScale.get().root, chunkNoteFxScale.get().mask);
             effects[i]->setPlaying (chunkPlaying);
             effects[i]->setHeldNotes (heldNotes.data(), maxChannels);
             setSidechain (state, slots[i], *effects[i], track, (int) i, n);
@@ -5580,6 +5633,8 @@ void RackRenderer::runEffects (const RackState& state, int track, int n) noexcep
         else
         {
             effects[i]->setSongPosition (slotTick);
+            if (slots[i].kind == EffectKind::patcher)
+                effects[i]->setNoteFxScale (chunkNoteFxScale.get().root, chunkNoteFxScale.get().mask);
             effects[i]->setPlaying (chunkPlaying);
             effects[i]->setHeldNotes (heldNotes.data(), maxChannels);
             setSidechain (state, slots[i], *effects[i], track, (int) i, n);
@@ -5925,7 +5980,16 @@ void RackRenderer::process (const RackState* state,
 
             if (e.type == NoteEvent::Type::control)
             {
-                applyLiveControl (*state, e);
+                if (e.key >= 0 && e.key < 128 && (std::size_t) e.channel < state->vfxPort.size()
+                    && state->vfxPort[(std::size_t) e.channel] >= 0)
+                {
+                    if (liveRoutedCount < (int) liveRouted.size())
+                    {
+                        e.sampleOffset = 0;
+                        liveRouted[(std::size_t) liveRoutedCount++] = e;
+                    }
+                }
+                else applyLiveControl (*state, e);
                 continue;
             }
             // Freeze (round 190ay): a frozen channel plays its rendered audio as a clip. A key played on it (the typing
@@ -6529,7 +6593,7 @@ void RackRenderer::applyLiveControl (const RackState& state, const NoteEvent& e)
         size = 2;
     }
     else if (e.key >= 0 && e.key < 128)
-        m[0] = 0xB0, m[1] = (std::uint8_t) e.key, m[2] = (std::uint8_t) std::clamp (std::lround (value * 127.0f), 0L, 127L);
+        m[0] = (std::uint8_t) (0xB0 | (e.colour & 15)), m[1] = (std::uint8_t) e.key, m[2] = (std::uint8_t) std::clamp (std::lround (value * 127.0f), 0L, 127L);
     else
         return;
 
@@ -6550,7 +6614,7 @@ void RackRenderer::applyLiveControl (const RackState& state, const NoteEvent& e)
             instrument->setChannelPitchNow (channelKnobCents (state, e.channel), c.misc.fineTune + (c.misc.mainPitch ? state.song.masterPitch : 0.0f) + instrument->wheelCents());
         }
     }
-    else if (e.key < 128)
+    else if (e.key < 128 && state.song.channels[(std::size_t) e.channel].instrument != InstrumentKind::patcher)
         instrument->controlChange (e.key, std::clamp (value, 0.0f, 1.0f));
 
     // a MIDI Out channel: the plugins on its port get it on its MIDI channel
@@ -6644,6 +6708,7 @@ void RackRenderer::runVfxChannels (const RackState& state, bool playing, int num
     transport.bpm = chunkTps * sampleRate * 60.0 / (double) ppq; // (the tempo at this chunk)
     transport.ticks = chunkStartTick; // (stopped: the live clock, as the arpeggiator)
     transport.playing = playing;
+    transport.projectScale = chunkNoteFxScale.get();
     for (const auto c : state.vfxChannels)
     {
         if ((std::size_t) c >= state.instruments.size() || state.instruments[(std::size_t) c] == nullptr || foreignChannel (c))
@@ -6659,7 +6724,11 @@ void RackRenderer::runVfxChannels (const RackState& state, bool playing, int num
             auto& e = events.at (k);
             if (e.channel != c || e.port != -1)
                 continue;
-            if (e.type == NoteEvent::Type::on || e.type == NoteEvent::Type::off)
+            if (e.type == NoteEvent::Type::control && e.key >= 0 && e.key < 128)
+            {
+                vfxIn->add (vfx::controlEvent (e.key, e.colour & 15, e.velocity, e.sampleOffset));
+            }
+            else if (e.type == NoteEvent::Type::on || e.type == NoteEvent::Type::off)
             {
                 vfx::Event in;
                 in.type = e.type == NoteEvent::Type::on ? vfx::Event::Type::on : vfx::Event::Type::off;
@@ -6673,10 +6742,21 @@ void RackRenderer::runVfxChannels (const RackState& state, bool playing, int num
                 in.voice.release = e.release;
                 in.voice.colour = e.colour & 15;
                 in.voice.porta = e.porta;
-                in.id = vfx::inputId (e.key, in.voice.colour);
+                in.voice.sourceScaleRoot = e.sourceScaleRoot;
+                in.voice.sourceScaleMask = e.sourceScaleMask;
+                in.voice.sourceClipUid = e.sourceClipUid;
+                in.id = e.noteId != 0 ? (int) (0x40000000u | (e.noteId & 0x3fffffffu)) : vfx::inputId (e.key, in.voice.colour);
                 vfxIn->add (in);
             }
             e.port = -2; // (taken by the processor)
+        }
+        if (! vfx::isNativeNoteEffect (processor->kind()))
+        {
+            int kept = 0;
+            for (int k = 0; k < vfxIn->size(); ++k)
+                if ((*vfxIn)[k].type == vfx::Event::Type::control) vfxOut->add ((*vfxIn)[k]);
+                else (*vfxIn)[kept++] = (*vfxIn)[k];
+            vfxIn->truncate (kept);
         }
         processor->process (vfxIn->size() > 0 ? &(*vfxIn)[0] : nullptr, vfxIn->size(), numSamples, transport, *vfxOut);
         const auto port = state.vfxPort[(std::size_t) c];
@@ -6697,9 +6777,9 @@ void RackRenderer::runVfxChannels (const RackState& state, bool playing, int num
             if (port + o.output >= patchMidiPorts)
                 continue;
             NoteEvent e;
-            e.type = o.type == vfx::Event::Type::on ? NoteEvent::Type::on : o.type == vfx::Event::Type::off ? NoteEvent::Type::off : NoteEvent::Type::voiceProp;
+            e.type = o.type == vfx::Event::Type::control ? NoteEvent::Type::control : o.type == vfx::Event::Type::on ? NoteEvent::Type::on : o.type == vfx::Event::Type::off ? NoteEvent::Type::off : NoteEvent::Type::voiceProp;
             e.prop = (std::uint8_t) o.prop;
-            if (e.type == NoteEvent::Type::voiceProp) // (round 165c: the voice's property over time, on its port too)
+            if (e.type == NoteEvent::Type::voiceProp || e.type == NoteEvent::Type::control) // normalized property or control value
             {
                 e.velocity = o.value;
                 e.channel = c;
@@ -6721,6 +6801,7 @@ void RackRenderer::runVfxChannels (const RackState& state, bool playing, int num
             e.release = o.voice.release;
             e.colour = (std::int8_t) (o.voice.colour & 15);
             e.porta = o.voice.porta;
+            e.sourceScaleRoot = o.voice.sourceScaleRoot; e.sourceScaleMask = o.voice.sourceScaleMask; e.sourceClipUid = o.voice.sourceClipUid;
             e.port = (std::int16_t) (port + o.output);
             events.add (e);
         }
@@ -6809,6 +6890,8 @@ void RackRenderer::chunkPrelude (const RackState& state, bool playing, double st
             run.runsOn = liveInput->linearSong.load (std::memory_order_relaxed) || (! song.loopPlays() && ! songwrap::arranged (song));
         }
         const auto position = hostPositionTick (song, startTick, state.schedule.songLength, run);
+        chunkNoteFxScale = playing && song.mode == PlayMode::song
+            ? notefxkey::timeline (song, (std::int64_t) position) : state.noteFxScale;
         // (issue #356: the position went back since this renderer's playback started, a wrap; HostTimeline::tickLate. Not
         // the timeline's own "playing": another renderer, an export's, may have left it set)
         timeline.passedWrap.store (playing && playedBefore
@@ -6972,7 +7055,7 @@ void RackRenderer::chunkPrelude (const RackState& state, bool playing, double st
             {
                 const auto& p = sent[(std::size_t) k];
                 NoteEvent e;
-                e.type = p.prop >= 0 ? NoteEvent::Type::voiceProp : p.value > 0.0f ? NoteEvent::Type::on : NoteEvent::Type::off;
+                e.type = p.prop == -2 ? NoteEvent::Type::control : p.prop >= 0 ? NoteEvent::Type::voiceProp : p.value > 0.0f ? NoteEvent::Type::on : NoteEvent::Type::off;
                 e.channel = c;
                 e.key = p.key;
                 e.velocity = p.value;
@@ -6982,6 +7065,7 @@ void RackRenderer::chunkPrelude (const RackState& state, bool playing, double st
                 e.modX = p.modX;
                 e.modY = p.modY;
                 e.release = p.release;
+                e.sourceScaleRoot = p.sourceScaleRoot; e.sourceScaleMask = p.sourceScaleMask; e.sourceClipUid = p.sourceClipUid;
                 e.colour = (std::int8_t) (p.channel & 15);
                 e.port = (std::int16_t) p.port;
                 // a standalone MIDI Effect Rack (round 183c): its children play the notes, as a Layer's do
@@ -8064,7 +8148,7 @@ void RackRenderer::writeLiveValue (const RackState& state, int automation, int s
     if (src.channel >= 0)
     {
         const auto& source = *state.instruments[(std::size_t) src.channel];
-        value = source.controlSent (src.output) ? a.mapLive (source.controlOutput (src.output)) : std::numeric_limits<float>::quiet_NaN();
+        value = (! src.matrix || source.isMatrixController()) && source.controlSent (src.output) ? a.mapLive (source.controlOutput (src.output)) : std::numeric_limits<float>::quiet_NaN();
     }
     else
     {
@@ -8243,6 +8327,7 @@ void RackRenderer::carryPieceState (int from, int to) noexcept
     tapActive.carry (from, to);
     channelSilent.carry (from, to);
     chunkStartTick.carry (from, to);
+    chunkNoteFxScale.carry (from, to);
     chunkTps.carry (from, to);
     clipEnvTableShown.carry (from, to);
     liveInputOffset.carry (from, to);
@@ -9074,6 +9159,7 @@ void RackRenderer::adoptGlobals (const RackRenderer& from) noexcept
     compensateTick = from.compensateTick;
     compensateTicksPerSample = from.compensateTicksPerSample;
     chunkStartTick = from.chunkStartTick;
+    chunkNoteFxScale = from.chunkNoteFxScale.get();
     chunkTps = from.chunkTps;
     liveTick = from.liveTick;
     layerTurn = from.layerTurn;

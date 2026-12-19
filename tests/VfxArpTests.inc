@@ -354,3 +354,195 @@ TEST (vfx_euclid_arp_plays_its_rhythms)
     none.run (6000 * 8, chord ({ 60 }));
     CHECK (none.ons().empty());
 }
+
+TEST (vfx_unified_arp_state_modes_and_presets)
+{
+    using namespace lynx::vfx;
+    auto s = defaultArpeggiator();
+    CHECK (s.mode == ArpeggiatorSettings::standard);
+    CHECK (s.basic.steps == 1 && s.basic.step[0].on);
+    s.basic.common.rate = 5;
+    s.basic.common.swing = 47;
+    s.pattern.step[7] = { false, 12, 88, 90 };
+    s.rhythm.layer[1] = { true, 11, 5, 2, 12, 80, 110, 75 };
+    switchArpeggiatorMode (s, ArpeggiatorSettings::step);
+    CHECK (s.pattern.common == s.basic.common);
+    s.pattern.common.octaves = 3;
+    switchArpeggiatorMode (s, ArpeggiatorSettings::euclidean);
+    CHECK (s.rhythm.common == s.pattern.common);
+    switchArpeggiatorMode (s, ArpeggiatorSettings::standard);
+    CHECK (s.basic.common.octaves == 3 && s.basic.common.swing == 47);
+    CHECK (! s.pattern.step[7].on && s.rhythm.layer[1].steps == 11);
+    const auto bytes = writeArpeggiator (s);
+    CHECK (parseArpeggiator (bytes) == s);
+    for (std::size_t n = 0; n < bytes.size(); ++n)
+        CHECK (! parseArpeggiator ({ bytes.begin(), bytes.begin() + (std::ptrdiff_t) n }));
+    auto full = readState (writeState ({ Kind::arpeggiator, 7, bytes, 0 }));
+    CHECK (full && full->kind == Kind::arpeggiator && full->port == 7 && full->fl == bytes);
+    CHECK (kindOfFlName ("Arpeggiator") == Kind::arpeggiator);
+    CHECK (kindOfFlName ("Step Arpeggiator") == Kind::stepArp);
+    CHECK (kindOfFlName ("Euclidean Arpeggiator") == Kind::euclidArp);
+    std::array<int, ArpeggiatorSettings::modeCount> counts {};
+    for (const auto& p : builtInPresets (Kind::arpeggiator))
+    {
+        const auto preset = parseArpeggiator (p.fl);
+        CHECK (preset.has_value());
+        if (preset) ++counts[(std::size_t) preset->mode];
+    }
+    for (const auto n : counts) CHECK (n >= 4);
+}
+
+TEST (vfx_unified_arp_plays_each_mode_and_switches_held_notes)
+{
+    using namespace vfxarp;
+    using namespace lynx::vfx;
+    auto s = defaultArpeggiator();
+    s.basic.step[0].gate = 200;
+    Runner r (Kind::arpeggiator, writeArpeggiator (s));
+    r.run (500, chord ({ 60, 64, 67 }));
+    CHECK ((r.keys() == std::vector<int> { 60 }));
+    CHECK (r.offCount() == 0);
+    switchArpeggiatorMode (s, ArpeggiatorSettings::step);
+    s.pattern.steps = 1;
+    s.pattern.step[0] = { true, 12, 110, 50 };
+    CHECK (r.p->configure (writeArpeggiator (s)));
+    r.run (6500);
+    CHECK (r.offCount() == 1);
+    CHECK ((r.keys() == std::vector<int> { 60, 72 }));
+    switchArpeggiatorMode (s, ArpeggiatorSettings::euclidean);
+    s.rhythm.layer[0] = { true, 2, 2, 0, -12, 100, 0, 50 };
+    s.rhythm.layer[1].on = s.rhythm.layer[2].on = false;
+    CHECK (r.p->configure (writeArpeggiator (s)));
+    r.run (12500);
+    CHECK ((r.keys() == std::vector<int> { 60, 72, 48 }));
+    r.run (20000, { { 13000, off (60) }, { 13000, off (64) }, { 13000, off (67) } });
+    CHECK (r.offCount() == (int) r.ons().size() && ! r.p->busy());
+}
+
+TEST (vfx_unified_arp_coincident_layers_merge_same_colour_only)
+{
+    using namespace vfxarp;
+    using namespace lynx::vfx;
+    auto s = defaultArpeggiator();
+    s.mode = ArpeggiatorSettings::euclidean;
+    s.rhythm.common.direction = ArpCommon::chord;
+    s.rhythm.layer[0] = { true, 1, 1, 0, 0, 100, 0, 25 };
+    s.rhythm.layer[1] = { true, 1, 1, 0, 0, 100, 0, 50 };
+    s.rhythm.layer[2].on = false;
+    Runner r (Kind::arpeggiator, writeArpeggiator (s));
+    r.run (4000, chord ({ 60 }));
+    CHECK (r.ons().size() == 1 && r.offCount() == 1);
+    CHECK (r.outs.back().sample == 3000);
+    auto a = on (60), b = on (60);
+    b.voice.colour = 1;
+    b.id = inputId (60, 1);
+    Runner two (Kind::arpeggiator, writeArpeggiator (s));
+    two.run (4000, { { 0, a }, { 0, b } });
+    CHECK (two.ons().size() == 2 && two.offCount() == 2);
+}
+
+TEST (vfx_note_range_state_and_exhaustive_mapping)
+{
+    using namespace lynx::vfx;
+    using namespace vfxarp;
+    CHECK (parseNoteRange (defaultState (Kind::noteRange)) == NoteRangeSettings {});
+    CHECK ((! parseNoteRange (writeNoteRange ({ 60, 65, true }))));
+    CHECK ((! parseNoteRange (writeNoteRange ({ 71, 60, false }))));
+    CHECK ((! parseNoteRange (writeNoteRange ({ -1, 62, false }))));
+    CHECK (parseNoteRange (writeNoteRange ({ 60, 60, false })).has_value());
+    CHECK (kindOfFlName ("Note Range") == Kind::noteRange);
+    for (const auto& p : builtInPresets (Kind::noteRange))
+        CHECK (parseNoteRange (p.fl).has_value());
+    for (const bool fold : { false, true })
+        for (const int width : { 12, 24 })
+            for (const int low : { 0, 47, 60, 128 - width })
+            {
+                const auto high = low + width - 1;
+                auto p = makeProcessor (Kind::noteRange, writeNoteRange ({ low, high, fold }));
+                Transport t;
+                for (int k = 0; k < 128; ++k)
+                {
+                    const Event events[] { on (k, 0, 0.63f), off (k, 10) };
+                    EventList out;
+                    p->process (events, 2, 32, t, out);
+                    const bool allow = fold || (k >= low && k <= high);
+                    CHECK (out.size() == (allow ? 2 : 0));
+                    if (allow && out.size() == 2)
+                    {
+                        CHECK (out[0].type == Event::Type::on && out[1].type == Event::Type::off);
+                        CHECK (out[0].id == out[1].id && out[0].voice.key == out[1].voice.key);
+                        CHECK (out[0].voice.key >= low && out[0].voice.key <= high);
+                        CHECK ((out[0].voice.key - k) % 12 == 0);
+                        if (k >= low && k <= high) CHECK (out[0].voice.key == k);
+                        CHECK (out[0].voice.velocity == 0.63f);
+                    }
+                    CHECK (! p->busy());
+                }
+            }
+}
+
+TEST (vfx_note_range_collisions_expression_and_settings_change)
+{
+    using namespace lynx::vfx;
+    using namespace vfxarp;
+    auto p = makeProcessor (Kind::noteRange, writeNoteRange ({ 60, 71, true }));
+    Transport t;
+    EventList out;
+    auto send = [&] (const Event& e) { p->process (&e, 1, 16, t, out); };
+    auto a = on (48), b = on (72);
+    a.voice.pan = 0.5f;
+    a.voice.modX = 0.8f;
+    a.voice.cents = 12.5f;
+    send (a);
+    send (b);
+    CHECK (out.size() == 1 && out[0].voice.key == 60);
+    CHECK (out[0].voice.pan == a.voice.pan && out[0].voice.modX == a.voice.modX && out[0].voice.cents == a.voice.cents);
+    const int id = out[0].id;
+    auto prop = b;
+    prop.type = Event::Type::prop;
+    prop.prop = Prop::pitch;
+    prop.value = 25.0f;
+    send (prop);
+    CHECK (out.size() == 1); // non-owner cannot alter the merged voice
+    send (off (48));
+    CHECK (out.size() == 1); // the second folded input is still held
+    send (prop);
+    CHECK (out.size() == 2 && out[1].type == Event::Type::prop && out[1].voice.key == 60 && out[1].id == id);
+    send (off (72));
+    CHECK (out.size() == 3 && out[2].type == Event::Type::off && out[2].id == id);
+    out.clear();
+    send (a);
+    auto c = on (60);
+    c.voice.colour = 2;
+    c.id = inputId (60, 2);
+    send (c);
+    CHECK (out.size() == 2 && out[0].id != out[1].id);
+    CHECK (p->configure (writeNoteRange ({ 64, 75, true })));
+    p->process (nullptr, 0, 16, t, out);
+    CHECK (out.size() == 4 && out[2].type == Event::Type::off && out[3].type == Event::Type::off);
+    send (off (48));
+    c.type = Event::Type::off;
+    send (c);
+    CHECK (out.size() == 4 && ! p->busy()); // retired inputs do not emit a second off
+    out.clear();
+    send (on (48));
+    CHECK (out.size() == 1 && out[0].voice.key == 72);
+    p->releaseAll (out);
+    CHECK (out.size() == 2 && out[1].type == Event::Type::off && ! p->busy());
+    out.clear();
+    send (programEvent (27));
+    CHECK (out.size() == 1 && out[0].type == Event::Type::program && out[0].value == 27);
+}
+
+TEST (vfx_arp_late_short_gate_never_releases_before_attack)
+{
+    using namespace vfxarp;
+    using namespace lynx::vfx;
+    auto s = defaultArpeggiator();
+    s.basic.step[0].gate = 5;
+    Runner r (Kind::arpeggiator, writeArpeggiator (s));
+    r.run (5000, chord ({ 60 }, 1000));
+    CHECK (r.outs.size() == 2);
+    CHECK (r.outs[0].on && ! r.outs[1].on);
+    CHECK (r.outs[0].sample == 1000 && r.outs[1].sample == 1300);
+}

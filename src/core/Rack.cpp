@@ -1,4 +1,5 @@
 #include "core/Rack.h"
+#include "core/Vfx.h"
 
 #include <algorithm>
 #include <cmath>
@@ -156,12 +157,28 @@ void forgetNode (RackDoc& r, int node)
     }
 }
 
+bool matrixWire (const PatcherDoc& doc, const PatchWire& w)
+{
+    return w.kind == PatchWire::Kind::control && w.from >= 0 && w.from < (int) doc.nodes.size()
+        && doc.nodes[(std::size_t) w.from].generator
+        && vfx::kindOf (doc.nodes[(std::size_t) w.from].channel) == vfx::Kind::modulationMatrix;
+}
+bool sameEndpoints (const PatchWire& a, const PatchWire& b) noexcept
+{
+    return a.kind == b.kind && a.from == b.from && a.fromPort == b.fromPort && a.to == b.to && a.toPort == b.toPort;
+}
+
 void eraseNode (PatcherDoc& doc, int node)
 {
     if (node < 0 || node >= (int) doc.nodes.size())
         return;
+    std::erase_if (doc.wires, [&] (const PatchWire& w) { return ! matrixWire (doc, w) || w.from == node || w.to == node; });
+    for (auto& w : doc.wires)
+    {
+        if (w.from > node) --w.from;
+        if (w.to > node) --w.to;
+    }
     doc.nodes.erase (doc.nodes.begin() + node);
-    doc.wires.clear(); // (compile() builds them again)
     if (auto* r = rackOf (doc))
         forgetNode (*r, node);
 }
@@ -260,11 +277,48 @@ bool isChainNode (const RackDoc& rack, int node) noexcept
     return false;
 }
 
+bool validMatrixLink (const PatcherDoc& doc, const PatchWire& w)
+{
+    const auto* r = rackOf (doc);
+    if (! r || ! matrixWire (doc, w) || w.fromPort < 0 || w.fromPort >= vfx::matrixRouteCount
+        || w.to < 0 || w.to >= (int) doc.nodes.size() || w.to == w.from || w.toPort < 0 || w.toPort >= patchParamOutputBase
+        || w.curve.size() > 1024 || w.curve.size() == 1
+        || ! std::all_of (w.curve.begin(), w.curve.end(), [] (float x) { return std::isfinite (x) && x >= 0.0f && x <= 1.0f; }))
+        return false;
+    auto device = [&] (int n) {
+        for (const auto* list : { &r->chains, &r->returns })
+            for (const auto& c : *list)
+                if (std::find (c.nodes.begin(), c.nodes.end(), n) != c.nodes.end()) return true;
+        return false;
+    };
+    if (! device (w.from) || ! device (w.to) || isChainNode (*r, w.to)) return false;
+    const auto& target = doc.nodes[(std::size_t) w.to];
+    // Native note processors receive events, not indexed plug-in parameters.
+    if (target.generator && target.channel.instrument == InstrumentKind::vfx) return false;
+    if ((target.generator && isRack (target.channel)) || (! target.generator && isRack (target.effect)))
+        return w.toPort < rackMacroCount;
+    if (! target.generator && target.effect.kind != EffectKind::plugin && target.effect.kind != EffectKind::patcher
+        && w.toPort >= (int) effectInfo (target.effect.kind).params.size()) return false;
+    return true;
+}
+bool toggleMatrixLink (PatcherDoc& doc, const PatchWire& w)
+{
+    if (! validMatrixLink (doc, w)) return false;
+    if (std::erase_if (doc.wires, [&] (const PatchWire& a) { return sameEndpoints (a, w); }) == 0)
+        doc.wires.push_back (w);
+    compile (doc);
+    return true;
+}
+
 void compile (PatcherDoc& doc)
 {
     auto* r = rackOf (doc);
     if (r == nullptr)
         return;
+    std::vector<PatchWire> matrixLinks;
+    for (const auto& w : doc.wires)
+        if (validMatrixLink (doc, w) && std::none_of (matrixLinks.begin(), matrixLinks.end(), [&] (const PatchWire& a) { return sameEndpoints (a, w); }))
+            matrixLinks.push_back (w);
     doc.wires.clear();
     doc.zones.clear();
     doc.published.clear();
@@ -616,6 +670,7 @@ void compile (PatcherDoc& doc)
             }
             doc.wires.push_back (std::move (w));
         }
+    doc.wires.insert (doc.wires.end(), matrixLinks.begin(), matrixLinks.end());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -673,6 +728,7 @@ int duplicateChain (PatcherDoc& doc, int chain)
     {
         auto node = doc.nodes[(std::size_t) n];
         node.effect.instance = {};
+        node.channel.instance = {};
         const auto now = newNode (doc, std::move (node));
         moved.emplace_back (n, now);
         n = now;
@@ -697,6 +753,15 @@ int duplicateChain (PatcherDoc& doc, int chain)
                     m.mappings.push_back (x);
                 }
         }
+    }
+    const auto originalWireCount = doc.wires.size();
+    for (std::size_t i = 0; i < originalWireCount; ++i)
+    {
+        auto w = doc.wires[i];
+        if (! validMatrixLink (doc, w)) continue;
+        auto remap = [&] (int n) { for (const auto& [from, to] : moved) if (from == n) return to; return -1; };
+        w.from = remap (w.from); w.to = remap (w.to);
+        if (w.from >= 0 && w.to >= 0) doc.wires.push_back (std::move (w));
     }
     r->chains.insert (r->chains.begin() + chain + 1, std::move (copy));
     r->selectedChain = chain + 1;

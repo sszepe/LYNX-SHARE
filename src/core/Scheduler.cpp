@@ -1,4 +1,5 @@
 #include "core/Scheduler.h"
+#include "core/NoteFxKeyContext.h"
 #include "core/ChordLane.h"
 #include "core/NoteRepeat.h"
 #include "core/ClipEnvelope.h"
@@ -266,6 +267,8 @@ void schedulePatternLoop (const Pattern& pattern,
         }
         const auto timing = noteTiming (note, swing, channelOf (channels, note.channel));
         const auto start = timing.start;
+        const auto key = notefxkey::pattern (pattern, start);
+        on.sourceScaleRoot = key.root; on.sourceScaleMask = key.mask;
 
         if (note.slide)
         {
@@ -300,6 +303,8 @@ void schedulePatternLoop (const Pattern& pattern,
             }
             on.lengthTicks = (float) strikeLength;
             auto struck = on;
+            const auto key = notefxkey::pattern (pattern, strikeStart);
+            struck.sourceScaleRoot = key.root; struck.sourceScaleMask = key.mask;
             struck.velocity = noterepeat::strikeVelocity (on.velocity, gain);
             emit ((double) strikeStart, struck);
             if (chase && (double) strikeStart + tps <= position && (double) (strikeStart + strikeLength) > position)
@@ -1014,6 +1019,12 @@ void scheduleClip (const Song& song, const Clip& clip, std::size_t clipIndex, do
             e.modY = note.modY;
             e.release = note.release;
             e.colour = (std::int8_t) (note.colour & 15);
+            const auto keyAt = [&] (std::int64_t at) {
+                return notefxkey::clip (song, clip, pattern, at - clip.start + clip.offset - shift, at);
+            };
+            const auto key = keyAt (on);
+            e.sourceScaleRoot = key.root; e.sourceScaleMask = key.mask;
+            e.sourceClipUid = clip.uid;
             // round 190om: a note's own curves (issue #108, core/NoteCurves.h; an imported module's pitch slides) play in
             // the Playlist's clips too — the note starts where its curves are (where the clip cuts in, for a truncated one)
             // and their moves go to its voices; before, only pattern mode played them. Notes without curves: unchanged.
@@ -1054,6 +1065,8 @@ void scheduleClip (const Song& song, const Clip& clip, std::size_t clipIndex, do
                 }
                 const auto strikeOff = strikeOn + strikeLength;
                 auto s = e;
+                const auto key = keyAt (strikeOn);
+                s.sourceScaleRoot = key.root; s.sourceScaleMask = key.mask;
                 s.lengthTicks = (float) strikeLength;
                 s.velocity = noterepeat::strikeVelocity (e.velocity, gain);
                 emitOccurrences ((double) strikeOn, loop, startTick, endTick, tps, numSamples, s, out, roll);
