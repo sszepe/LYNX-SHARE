@@ -2632,6 +2632,42 @@ void toRelease0133 (juce::var& root, Losses& lost)
     if (returns > 0)
         lost.push_back ({ TR_NOOP ("{0} MIDI Out channel(s) lose their audio return: the hardware synth still plays, but is no longer heard through the channel"),
                           juce::String (returns), true });
+    // modulation chains: a modulator's Speed / Wave / Amount knobs ("speed", "morph", "amount") and the routes and
+    // automation clips that move a modulator's knobs ("modulatorParam" targets). 0.1.33 plays every modulator at its own
+    // rate, shape and full level, and moves nothing in a chain
+    juce::StringArray chained;
+    int chainClips = 0;
+    for (const auto* key : { "modulators", "modulators190ox" })
+        if (auto* mods = arrayOf (root[key]))
+            for (auto& m : *mods)
+                if (auto* mo = objectOf (m))
+                {
+                    auto changed = false;
+                    for (const auto* knob : { "speed", "morph", "amount" })
+                        changed = drop (*mo, knob) || changed;
+                    if (auto* routes = arrayOf (mo->getProperty ("routes")))
+                        for (int i = routes->size(); --i >= 0;)
+                            if ((*routes)[i].size() >= 1 && (*routes)[i][0].toString() == "modulatorParam")
+                            {
+                                routes->remove (i);
+                                changed = true;
+                            }
+                    if (changed)
+                        addOnce (chained, mo->getProperty ("name").toString());
+                }
+    if (auto* automations = arrayOf (root["automations"]))
+        for (auto& a : *automations)
+            if (auto* ao = objectOf (a))
+                if (const auto t = ao->getProperty ("target"); t.isArray() && t.size() >= 1 && t[0].toString() == "modulatorParam")
+                {
+                    ao->setProperty ("target", juce::Array<juce::var> { "none", 0, 0, 0 });
+                    ++chainClips;
+                }
+    if (! chained.isEmpty())
+        lost.push_back ({ TR_NOOP ("Modulation chains are not in this release: these modulators play at their own rate, shape and full level, and move no other modulator: {0}"),
+                          listOf (chained), true });
+    if (chainClips > 0)
+        lost.push_back ({ TR_NOOP ("{0} automation clip(s) of a modulator's knob stay as unlinked clips"), juce::String (chainClips), true });
 }
 
 // --- 0.1.33 → 0.1.32 ------------------------------------------------------------------------------------------------------

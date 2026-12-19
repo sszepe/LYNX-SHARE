@@ -1966,8 +1966,22 @@ enum class AutomationTargetKind : std::uint8_t
     // Live's crossfader (round 190kc, the Main track's CrossFade): 0..1 = left..right (Song::crossfader -1..1)
     crossfader,
     // index = modulator (Song::modulators): a Macro modulator's knob (round 190ox; LYNX's own). 0..1 = its value
-    modulatorMacro
+    modulatorMacro,
+    // index = modulator, param = modparam:: (modulation chains; LYNX's own): one of a modulator's own knobs (its speed,
+    // wave, phase, amount), so a modulator or an automation clip can move it. 0..1 = the knob's travel
+    modulatorParam
 };
+
+// Modulation chains: the knobs of a modulator that another modulator (or an automation clip) can move
+// (AutomationTarget::param of AutomationTargetKind::modulatorParam)
+namespace modparam
+{
+constexpr int speed = 0, wave = 1, phase = 2, amount = 3;
+constexpr int count = 4;
+constexpr bool valid (int param) noexcept { return param >= 0 && param < count; }
+// Speed: 0..1 = ×1/16 .. ×16 of the modulator's rate (0.5 = ×1, ±4 octaves)
+constexpr double speedOctaves = 4.0;
+} // namespace modparam
 
 namespace leveladjust
 {
@@ -2332,12 +2346,32 @@ struct Modulator
     float glide = 0.0f;          // steps: 0..1 of a step spent sliding to the next value
     float smooth = 0.0f;         // random: 0 = stepped (sample and hold) … 1 = smooth curve
     float macro = 0.0f;          // macro: the knob's value, 0..1
+
+    // --- modulation chains (LYNX's own; every field keeps its default on a modulator made before, which plays as it did).
+    // Each can be moved by another modulator or an automation clip (AutomationTargetKind::modulatorParam):
+    float speed = 0.5f;          // the rate's multiplier: 0..1 = ×1/16 .. ×16 (0.5 = ×1); LFO, steps, random
+    float morph = 0.0f;          // LFO: 0..1 of the way from `shape` to the next shape (the Wave knob = (shape + morph) / 6)
+    float amount = 1.0f;         // the output's level, 0..1 (every kind)
     bool operator== (const Modulator&) const = default;
+
+    // The speed's multiplier of the rate (×1/16 .. ×16) for a Speed knob at `v` (0..1)
+    static double speedFactor (float v) noexcept;
+    // The Wave knob's position, 0..1 over the seven shapes
+    float wavePosition() const noexcept { return std::clamp (((float) shape + morph) / 6.0f, 0.0f, 1.0f); }
+    // A modulator's knob as 0..1 (modparam::), what an automation clip or a chained modulator moves; −1 = not this kind's
+    float paramValue (int param) const noexcept;
+    void setParamValue (int param, float v) noexcept;
+    // Whether `param` is a knob of this modulator's kind (speed: LFO, steps, random; wave, phase: LFO; amount: every kind)
+    bool hasParam (int param) const noexcept;
+    // The LFO's output with chained knobs: the start phase at `phaseAt`, the Wave knob at `waveAt` (0..1 over the shapes,
+    // two neighbouring shapes crossfaded between them); `output` is this with the modulator's own values
+    float outputWith (double cycles, float phaseAt, float waveAt) const noexcept;
 
     // The output at `cycles` (cycles since the song start, or since the modulator started when free).
     float output (double cycles) const noexcept;
     // Round 190ox: the step sequencer's and the random source's output at `stepsIn` steps (a step = `beats` / 1 / hz).
     float stepOutput (double stepsIn) const noexcept;
+    float stepOutput (double stepsIn, float phaseAt) const noexcept; // (modulation chains: a moved phase)
     // Whether its output follows the song position alone (LFO, steps, random synced; macro): an export can bake it.
     bool deterministic() const noexcept;
     // A new modulator of `kind` with that kind's defaults ("Steps 1": 8 steps of 1/16…).
@@ -2347,6 +2381,10 @@ struct Modulator
     // A hosted plugin's (or a Patcher's published) parameter: its base lives in ModRoute::base.
     static bool isHostedTarget (const Song& song, const AutomationTarget& target) noexcept;
 };
+
+// Modulation chains: the order the modulators run in — one whose routes move another modulator's knobs comes before it (the
+// list order otherwise; the members of a loop keep theirs, each reading the other's last value)
+std::vector<int> modulatorOrder (const Song& song);
 
 namespace modenv
 {

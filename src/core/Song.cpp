@@ -1494,6 +1494,8 @@ float Song::targetValue (const AutomationTarget& t) const noexcept
             return t.index >= 0 && t.index < (int) modulators.size() && modulators[(std::size_t) t.index].kind == ModKind::macro
                        ? modulators[(std::size_t) t.index].macro
                        : -1.0f;
+        case AutomationTargetKind::modulatorParam: // (modulation chains: a modulator's own knob)
+            return t.index >= 0 && t.index < (int) modulators.size() ? modulators[(std::size_t) t.index].paramValue (t.param) : -1.0f;
         case AutomationTargetKind::vcaLevel:
             return t.index >= 0 && t.index < (int) vcas.size() ? vcas[(std::size_t) t.index].level : -1.0f;
         case AutomationTargetKind::none: break;
@@ -1508,7 +1510,7 @@ void Song::removeModulator (int index)
         return;
     modulators.erase (modulators.begin() + index);
     forEachTarget ([index] (AutomationTarget& t) {
-        if (t.kind != AutomationTargetKind::modulatorMacro)
+        if (t.kind != AutomationTargetKind::modulatorMacro && t.kind != AutomationTargetKind::modulatorParam)
             return;
         if (t.index == index)
             t = AutomationTarget {};
@@ -1551,6 +1553,11 @@ bool Song::setTargetValue (const AutomationTarget& t, float v) noexcept
             if (t.index < 0 || t.index >= (int) modulators.size() || modulators[(std::size_t) t.index].kind != ModKind::macro)
                 return false;
             modulators[(std::size_t) t.index].macro = v;
+            return true;
+        case AutomationTargetKind::modulatorParam: // (modulation chains)
+            if (t.index < 0 || t.index >= (int) modulators.size() || ! modulators[(std::size_t) t.index].hasParam (t.param))
+                return false;
+            modulators[(std::size_t) t.index].setParamValue (t.param, v);
             return true;
         case AutomationTargetKind::vcaLevel:
             if (t.index < 0 || t.index >= (int) vcas.size())
@@ -1969,34 +1976,157 @@ float modNoise (std::uint32_t seed, std::int64_t step) noexcept
 }
 } // namespace
 
-float Modulator::output (double cycles) const noexcept
+namespace
 {
-    const auto c = cycles + (double) phase;
-    const auto whole = std::floor (c);
-    const auto f = (float) (c - whole); // 0..1 within the cycle
-    float y = 0.0f;
+// one shape's value (−1..1) at `f` (0..1 within cycle `whole`)
+float shapeValue (ModShape shape, float f, double whole, std::uint32_t seed) noexcept
+{
     switch (shape)
     {
-        case ModShape::sine: y = std::sin (f * 6.28318530718f); break;
-        case ModShape::triangle: y = f < 0.25f ? f * 4.0f : (f < 0.75f ? 2.0f - f * 4.0f : f * 4.0f - 4.0f); break;
-        case ModShape::sawUp: y = f * 2.0f - 1.0f; break;
-        case ModShape::sawDown: y = 1.0f - f * 2.0f; break;
-        case ModShape::square: y = f < 0.5f ? 1.0f : -1.0f; break;
-        case ModShape::random: y = modNoise (seed, (std::int64_t) whole); break;
+        case ModShape::sine: return std::sin (f * 6.28318530718f);
+        case ModShape::triangle: return f < 0.25f ? f * 4.0f : (f < 0.75f ? 2.0f - f * 4.0f : f * 4.0f - 4.0f);
+        case ModShape::sawUp: return f * 2.0f - 1.0f;
+        case ModShape::sawDown: return 1.0f - f * 2.0f;
+        case ModShape::square: return f < 0.5f ? 1.0f : -1.0f;
+        case ModShape::random: return modNoise (seed, (std::int64_t) whole);
         case ModShape::smoothRandom:
         {
             const auto a = modNoise (seed, (std::int64_t) whole), b = modNoise (seed, (std::int64_t) whole + 1);
             const auto s = f * f * (3.0f - 2.0f * f);
-            y = a + (b - a) * s;
-            break;
+            return a + (b - a) * s;
         }
     }
+    return 0.0f;
+}
+} // namespace
+
+float Modulator::output (double cycles) const noexcept
+{
+    if (morph > 0.0f)
+        return outputWith (cycles, phase, wavePosition());
+    const auto c = cycles + (double) phase;
+    const auto whole = std::floor (c);
+    const auto f = (float) (c - whole); // 0..1 within the cycle
+    const auto y = shapeValue (shape, f, whole, seed);
     return unipolar ? (y + 1.0f) * 0.5f : y;
+}
+
+float Modulator::outputWith (double cycles, float phaseAt, float waveAt) const noexcept
+{
+    const auto c = cycles + (double) phaseAt;
+    const auto whole = std::floor (c);
+    const auto f = (float) (c - whole);
+    constexpr int last = (int) ModShape::smoothRandom;
+    const auto at = std::clamp (waveAt, 0.0f, 1.0f) * (float) last;
+    const auto lower = std::min ((int) std::floor (at), last);
+    const auto blend = at - (float) lower;
+    auto y = shapeValue ((ModShape) lower, f, whole, seed);
+    if (blend > 0.0f && lower < last)
+        y += (shapeValue ((ModShape) (lower + 1), f, whole, seed) - y) * blend;
+    return unipolar ? (y + 1.0f) * 0.5f : y;
+}
+
+double Modulator::speedFactor (float v) noexcept
+{
+    return std::exp2 (((double) std::clamp (v, 0.0f, 1.0f) - 0.5) * 2.0 * modparam::speedOctaves);
+}
+
+std::vector<int> modulatorOrder (const Song& song)
+{
+    const auto n = (int) song.modulators.size();
+    std::vector<int> order;
+    order.reserve ((std::size_t) n);
+    std::vector<int> waiting ((std::size_t) n, 0); // the modulators that move each one, not yet placed
+    std::vector<std::vector<int>> moves ((std::size_t) n);
+    for (int a = 0; a < n; ++a)
+        for (const auto& r : song.modulators[(std::size_t) a].routes)
+            if (r.depth != 0.0f && r.target.kind == AutomationTargetKind::modulatorParam && r.target.index >= 0 && r.target.index < n
+                && r.target.index != a)
+            {
+                auto& list = moves[(std::size_t) a];
+                if (std::find (list.begin(), list.end(), r.target.index) == list.end())
+                {
+                    list.push_back (r.target.index);
+                    ++waiting[(std::size_t) r.target.index];
+                }
+            }
+    std::vector<char> placed ((std::size_t) n, 0);
+    while ((int) order.size() < n)
+    {
+        // the lowest ready index first (the list order wherever nothing chains); in a loop nothing is ready: its lowest
+        // member goes first, reading the others' last value
+        auto next = -1;
+        for (int m = 0; m < n && next < 0; ++m)
+            if (placed[(std::size_t) m] == 0 && waiting[(std::size_t) m] == 0)
+                next = m;
+        for (int m = 0; m < n && next < 0; ++m)
+            if (placed[(std::size_t) m] == 0)
+                next = m;
+        placed[(std::size_t) next] = 1;
+        order.push_back (next);
+        for (const auto b : moves[(std::size_t) next])
+            --waiting[(std::size_t) b];
+    }
+    return order;
+}
+
+bool Modulator::hasParam (int param) const noexcept
+{
+    const auto rated = kind == ModKind::lfo || kind == ModKind::steps || kind == ModKind::random;
+    switch (param)
+    {
+        case modparam::speed: return rated;
+        case modparam::wave:
+        case modparam::phase: return kind == ModKind::lfo;
+        case modparam::amount: return true;
+        default: break;
+    }
+    return false;
+}
+
+float Modulator::paramValue (int param) const noexcept
+{
+    if (! hasParam (param))
+        return -1.0f;
+    switch (param)
+    {
+        case modparam::speed: return std::clamp (speed, 0.0f, 1.0f);
+        case modparam::wave: return wavePosition();
+        case modparam::phase: return std::clamp (phase, 0.0f, 1.0f);
+        case modparam::amount: return std::clamp (amount, 0.0f, 1.0f);
+        default: break;
+    }
+    return -1.0f;
+}
+
+void Modulator::setParamValue (int param, float v) noexcept
+{
+    v = std::clamp (v, 0.0f, 1.0f);
+    switch (param)
+    {
+        case modparam::speed: speed = v; break;
+        case modparam::wave:
+        {
+            const auto at = v * 6.0f;
+            const auto whole = std::min (6, (int) std::floor (at));
+            shape = (ModShape) whole;
+            morph = whole < 6 ? at - (float) whole : 0.0f;
+            break;
+        }
+        case modparam::phase: phase = v; break;
+        case modparam::amount: amount = v; break;
+        default: break;
+    }
 }
 
 float Modulator::stepOutput (double stepsIn) const noexcept
 {
-    const auto c = stepsIn + (double) phase;
+    return stepOutput (stepsIn, phase);
+}
+
+float Modulator::stepOutput (double stepsIn, float phaseAt) const noexcept
+{
+    const auto c = stepsIn + (double) phaseAt;
     const auto whole = std::floor (c);
     const auto f = (float) (c - whole); // 0..1 within the step
     float y = 0.0f;
@@ -2155,9 +2285,13 @@ bool Modulator::isHostedTarget (const Song& song, const AutomationTarget& t) noe
 bool Modulator::canModulate (const Song& song, const AutomationTarget& t) noexcept
 {
     // round 190ox: a hosted plugin's parameters too (the base is kept host-side, ModRoute::base); not their MIDI
-    // controls (a CC per block), not a missing plugin's stand-in, not a macro (a modulator does not drive another)
+    // controls (a CC per block), not a missing plugin's stand-in, not a Macro's knob (a Macro is a plain knob: a chain
+    // moves the modulator it feeds, through the Amount knob). Modulation chains: another modulator's own knobs (speed,
+    // wave, phase, amount), each modulator's output feeding the next one
     if (t.kind == AutomationTargetKind::modulatorMacro)
         return false;
+    if (t.kind == AutomationTargetKind::modulatorParam)
+        return t.index >= 0 && t.index < (int) song.modulators.size() && song.modulators[(std::size_t) t.index].hasParam (t.param);
     if (isHostedTarget (song, t))
     {
         if (t.param < 0 || midictl::isMidiParam (t.param))

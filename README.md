@@ -339,7 +339,9 @@ filter types, eight macros, drawn LFOs, chaos sources and a rack of effects.
   into automation afterwards.
 - **Modulators:** an LFO, an envelope follower, an ADSR envelope, steps, a random source, a macro, keytrack or
   velocity can move any knob around its own value, also on third-party plugins; drag a modulator onto a knob or use
-  *Modulate with* in the knob's menu, and a ring on the knob shows the movement.
+  *Modulate with* in the knob's menu, and a ring on the knob shows the movement. **Modulation chains:** a modulator's
+  own Speed, Wave, Phase and Amount knobs are targets too, so one LFO can speed up, morph or fade another, which moves
+  the sound or the next LFO in the chain.
 - **MIDI controllers:** link any parameter, or use the profiles for common controllers (Mackie Control, Launchkey,
   APC Key 25, KeyLab Essential, nanoKONTROL2, Behringer BCR2000 and BCF2000, and the Launchpad X and Mini MK3 as clip launchers with pads in each clip's colour). MPE controllers play each note with its own bend, timbre and pressure.
 

@@ -150,6 +150,8 @@ bool assign (int modulator, const AutomationTarget& target)
     const auto& song = currentEngine->getSong();
     if (modulator < 0 || modulator >= (int) song.modulators.size() || ! Modulator::canModulate (song, target))
         return false;
+    if (target.kind == AutomationTargetKind::modulatorParam && target.index == modulator)
+        return false; // (modulation chains: a modulator's own knobs are turned, not modulated by itself)
     const auto& routes = song.modulators[(std::size_t) modulator].routes;
     if (std::any_of (routes.begin(), routes.end(), [&] (const ModRoute& r) { return r.target == target; }))
         return false;
@@ -168,6 +170,8 @@ bool beginDepthDrag (const AutomationTarget& target)
     const auto m = armed();
     if (m < 0 || currentEngine == nullptr || ! Modulator::canModulate (currentEngine->getSong(), target))
         return false;
+    if (target.kind == AutomationTargetKind::modulatorParam && target.index == m)
+        return false; // (the armed modulator's own knobs turn as usual)
     drag = {};
     drag.active = true;
     drag.target = target;

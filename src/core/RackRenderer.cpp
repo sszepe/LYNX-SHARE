@@ -2432,6 +2432,15 @@ void RackState::buildAutomationTables()
                 else
                     used = false;
                 break;
+            case AutomationTargetKind::modulatorParam: // (modulation chains: a modulator's knob, read by updateModulators)
+                if (t.index >= 0 && t.index < (int) modFeeds.size() && song.modulators[(std::size_t) t.index].hasParam (t.param))
+                {
+                    modFeeds[(std::size_t) t.index].paramSlot[(std::size_t) t.param] = a;
+                    modFeeds[(std::size_t) t.index].chained = true;
+                }
+                else
+                    used = false;
+                break;
             case AutomationTargetKind::vcaLevel:
                 if (t.index >= 0 && t.index < (int) song.vcas.size())
                     vcaLevelAuto[(std::size_t) t.index] = a;
@@ -2678,6 +2687,10 @@ void RackState::buildAutomationTables()
                         found = p.automation;
                 return found;
             }
+            case AutomationTargetKind::modulatorParam: // (modulation chains: an earlier route or an automation of the knob)
+                return t.index >= 0 && t.index < (int) modFeeds.size() && modparam::valid (t.param)
+                           ? modFeeds[(std::size_t) t.index].paramSlot[(std::size_t) t.param]
+                           : -1;
             case AutomationTargetKind::tempo:
             case AutomationTargetKind::crossfader:
             case AutomationTargetKind::modulatorMacro:
@@ -2694,7 +2707,9 @@ void RackState::buildAutomationTables()
                 found = p.automation;
         return found;
     };
-    for (int m = 0; m < (int) song.modulators.size(); ++m)
+    // modulation chains: a modulator that moves another one's knobs comes first, so the one it moves reads this block's
+    // value (a loop reads the last block's)
+    for (const auto m : modulatorOrder (song))
         for (const auto& route : song.modulators[(std::size_t) m].routes)
         {
             if (slot >= maxAutomations || route.depth == 0.0f || ! Modulator::canModulate (song, route.target))
@@ -2720,6 +2735,25 @@ void RackState::buildAutomationTables()
             modRoutes.push_back ({ slot, source, base, m, route.depth, hosted });
             bind (slot++, route.target);
         }
+    // Build transitive dependencies off the audio thread. RenderAhead computes
+    // partitions in its realtime callback and must not allocate a traversal queue.
+    for (std::size_t root = 0; root < modFeeds.size(); ++root)
+    {
+        auto& targets = modFeeds[root].chainTargets;
+        std::vector<int> chain { (int) root };
+        for (std::size_t c = 0; c < chain.size(); ++c)
+            for (const auto& route : song.modulators[(std::size_t) chain[c]].routes)
+            {
+                if (route.depth == 0.0f || ! Modulator::canModulate (song, route.target)) continue;
+                if (route.target.kind == AutomationTargetKind::modulatorParam)
+                {
+                    if (std::find (chain.begin(), chain.end(), route.target.index) == chain.end())
+                        chain.push_back (route.target.index);
+                }
+                else if (std::find (targets.begin(), targets.end(), route.target) == targets.end())
+                    targets.push_back (route.target);
+            }
+    }
     // round 190ox: what feeds each routed modulator (resolved here, so the audio thread only reads)
     for (const auto& r : modRoutes)
     {
@@ -4143,9 +4177,48 @@ void RackRenderer::updateModulators (const RackState& state, double tick, int nu
         if (r.modulator != lastMod) // (a modulator's routes are next to each other: its output once)
         {
             lastMod = r.modulator;
-            const auto cycles = m.sync ? beats / std::max (1.0e-3, m.beats) : modSeconds * std::max (0.0, m.hz);
+            // modulation chains: a knob moved by an earlier modulator (or an automation) reads its slot, else its own value
+            const auto* feed = (std::size_t) r.modulator < state.modFeeds.size() ? &state.modFeeds[(std::size_t) r.modulator] : nullptr;
+            const auto chained = feed != nullptr && feed->chained;
+            const auto knob = [&] (int p, float own) {
+                const auto slot = feed != nullptr ? feed->paramSlot[(std::size_t) p] : -1;
+                const auto v = slot >= 0 ? automationValues[(std::size_t) slot] : std::numeric_limits<float>::quiet_NaN();
+                return std::isnan (v) ? own : std::clamp (v, 0.0f, 1.0f);
+            };
+            auto cycles = m.sync ? beats / std::max (1.0e-3, m.beats) : modSeconds * std::max (0.0, m.hz);
+            if (chained && feed->paramSlot[(std::size_t) modparam::speed] >= 0 && r.modulator < maxStatefulModulators)
+            {
+                // a moved speed: the modulator's own clock, summed at the speed of each block (the wave stays continuous)
+                const auto factor = Modulator::speedFactor (knob (modparam::speed, m.speed));
+                auto& clock = modClocks[(std::size_t) r.modulator];
+                if (! clock.primed)
+                {
+                    clock.cycles = cycles * factor;
+                    clock.primed = true;
+                }
+                else if (m.sync)
+                {
+                    auto step = beats - clock.lastBeats;
+                    if (step < 0.0 || step > 8.0)
+                        step = clock.lastStep; // (a loop or a seek: the clock goes on at the last block's pace)
+                    clock.lastStep = step;
+                    clock.cycles += step / std::max (1.0e-3, m.beats) * factor;
+                }
+                else
+                    clock.cycles += clock.lastSeconds * std::max (0.0, m.hz) * factor;
+                clock.lastBeats = beats;
+                clock.lastSeconds = seconds;
+                cycles = clock.cycles;
+            }
+            else
+            {
+                if (r.modulator < maxStatefulModulators) modClocks[(std::size_t) r.modulator] = {};
+                if (m.speed != 0.5f)
+                    cycles *= Modulator::speedFactor (m.speed); // (a set speed: still on the song's clock)
+            }
             if (m.kind == ModKind::lfo)
-                value = m.output (cycles); // (stage 1's modulators exactly as before)
+                value = chained ? m.outputWith (cycles, knob (modparam::phase, m.phase), knob (modparam::wave, m.wavePosition()))
+                                : m.output (cycles); // (stage 1's modulators exactly as before)
             else
             {
                 auto* st = r.modulator < maxStatefulModulators ? &modStates[(std::size_t) r.modulator] : nullptr;
@@ -4196,6 +4269,8 @@ void RackRenderer::updateModulators (const RackState& state, double tick, int nu
                 }
                 value = y;
             }
+            if (chained || m.amount != 1.0f) // (modulation chains: the Amount knob)
+                value *= knob (modparam::amount, m.amount);
         }
         const auto source = r.source >= 0 ? automationValues[(std::size_t) r.source] : std::numeric_limits<float>::quiet_NaN();
         const auto base = std::isnan (source) ? r.base : source;
@@ -9156,6 +9231,7 @@ void RackRenderer::adoptGlobals (const RackRenderer& from) noexcept
     keepReleasedOnPlay.store (from.keepReleasedOnPlay.load (std::memory_order_relaxed), std::memory_order_relaxed);
     releaseWasPlaying = from.releaseWasPlaying;
     modSeconds = from.modSeconds;
+    modClocks = from.modClocks; // (modulation chains: a moved speed's clock goes on where it was)
     compensateTick = from.compensateTick;
     compensateTicksPerSample = from.compensateTicksPerSample;
     chunkStartTick = from.chunkStartTick;

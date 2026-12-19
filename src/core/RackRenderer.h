@@ -147,6 +147,13 @@ struct RackState
     struct ModFeed
     {
         int track = -1, channel = -1, macroSlot = -1;
+        // Modulation chains: per knob of the modulator (modparam::), the slot that moves it (a chained modulator's route or
+        // an automation; −1: its own value), and whether any of them is moved
+        std::array<int, modparam::count> paramSlot { -1, -1, -1, -1 };
+        bool chained = false;
+        // Precomputed on the state-building thread for RenderAhead's realtime
+        // partitioner: all reachable non-modulator destinations, including cycles.
+        std::vector<AutomationTarget> chainTargets;
     };
     std::vector<ModFeed> modFeeds;
     std::vector<char> followedTracks; // per insert: a follower reads its level (empty: none)
@@ -1178,6 +1185,14 @@ private:
     // inserts' last peak, and per channel the notes struck so far with the last one's key and velocity
     static constexpr int maxStatefulModulators = 256;
     std::array<modenv::State, maxStatefulModulators> modStates {};
+    // Modulation chains: a modulator whose speed is moved runs on its own clock (cycles summed block by block at the moved
+    // speed, so the wave stays continuous); `lastStep` = the last block's beats, used over a jump (a loop, a seek)
+    struct ModClock
+    {
+        double cycles = 0.0, lastBeats = 0.0, lastStep = 0.0, lastSeconds = 0.0;
+        bool primed = false;
+    };
+    std::array<ModClock, maxStatefulModulators> modClocks {};
     std::array<float, maxMixerTracks> followPeak {};        // [insert]
     std::array<std::uint32_t, maxChannels> notesStruck {};
     std::array<std::uint8_t, maxChannels> lastNoteKey {};

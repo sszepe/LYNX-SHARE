@@ -81,12 +81,46 @@ Result bakeForFl (Song& song)
     if (song.modulators.empty())
         return result;
     const auto end = std::max<std::int64_t> (ppq * 4, song.songLength());
-    const auto modulators = song.modulators;
+    auto modulators = song.modulators;
     song.modulators.clear(); // (from here on the targets play their own values; macro targets are unlinked below)
     song.forEachTarget ([] (AutomationTarget& t) {
-        if (t.kind == AutomationTargetKind::modulatorMacro)
+        if (t.kind == AutomationTargetKind::modulatorMacro || t.kind == AutomationTargetKind::modulatorParam)
             t = AutomationTarget {};
     });
+
+    // modulation chains (LYNX's own): FL's automation clips cannot move one another, so a chain's link is lost (each
+    // modulator is baked with its own knobs); a set speed and amount are folded into the rate and the depth, a wave
+    // between two shapes plays the first of them
+    static const char* const knobNames[] = { "speed", "wave", "phase", "amount" };
+    for (auto& m : modulators)
+    {
+        for (auto& r : m.routes)
+            if (r.target.kind == AutomationTargetKind::modulatorParam && r.depth != 0.0f)
+            {
+                const auto moved = r.target.index >= 0 && r.target.index < (int) modulators.size() ? modulators[(std::size_t) r.target.index].name : std::string ("?");
+                result.lost.push_back (describe (m) + ": FL has no modulation chains; it no longer moves the " + knobNames[(std::size_t) std::clamp (r.target.param, 0, 3)]
+                                       + " of '" + moved + "' (that modulator plays with its own value)");
+                r.depth = 0.0f;
+            }
+        if (m.speed != 0.5f)
+        {
+            const auto factor = Modulator::speedFactor (m.speed);
+            m.beats /= factor;
+            m.hz *= factor;
+            m.speed = 0.5f;
+        }
+        if (m.amount != 1.0f)
+        {
+            for (auto& r : m.routes)
+                r.depth *= std::clamp (m.amount, 0.0f, 1.0f);
+            m.amount = 1.0f;
+        }
+        if (m.morph > 0.0f)
+        {
+            result.notes.push_back (describe (m) + ": FL's LFO has one shape; it plays the first of the two its Wave knob blends");
+            m.morph = 0.0f;
+        }
+    }
 
     for (const auto& m : modulators)
         for (const auto& r : m.routes)

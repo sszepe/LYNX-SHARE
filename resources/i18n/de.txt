@@ -14362,3 +14362,8 @@ countries: de at ch li lu
 "Scale-locked pulse" = "Tonleitergebundener Puls"
 "Scale-locked variation" = "Tonleitergebundene Variation"
 "Use the project key for new notes; the local scale remains the fallback" = "Projekttonart für neue Noten verwenden; die lokale Tonleiter bleibt als Ersatz erhalten"
+"Speed: a multiplier of the rate (x1 in the middle, x1/16 to x16). Another modulator on it speeds this one up and slows it down" = "Tempo: ein Multiplikator der Rate (x1 in der Mitte, x1/16 bis x16). Ein anderer Modulator darauf beschleunigt und bremst diesen"
+"Wave: sweeps through the shapes, blending each into the next. Another modulator on it morphs the waveform" = "Welle: fährt durch die Formen und blendet jede in die nächste über. Ein anderer Modulator darauf morpht die Wellenform"
+"Amount: the modulator's output level, on every target at once" = "Menge: der Ausgangspegel des Modulators, auf allen Zielen zugleich"
+"Modulation chains are not in this release: these modulators play at their own rate, shape and full level, and move no other modulator: {0}" = "Modulationsketten gibt es in dieser Version nicht: Diese Modulatoren laufen mit eigener Rate, Form und vollem Pegel und bewegen keinen anderen Modulator: {0}"
+"{0} automation clip(s) of a modulator's knob stay as unlinked clips" = "{0} Automationsclip(s) eines Modulator-Reglers bleiben als unverknüpfte Clips"

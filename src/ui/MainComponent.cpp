@@ -761,6 +761,7 @@ MainComponent::MainComponent (AudioEngine& e, bool restoreUserSettings)
                     openChannelSettings (engine, t.index);
                 break;
             case AutomationTargetKind::modulatorMacro:
+            case AutomationTargetKind::modulatorParam:
                 openModulators (engine);
                 break;
             default: break;

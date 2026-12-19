@@ -17838,6 +17838,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Curves190bwTests.inc"
 #include "Mod177bTests.inc"
 #include "Mod190oxTests.inc" // round 190ox: modulators stage 2
+#include "ModChainTests.inc" // modulation chains (a modulator moving another one's knobs)
 #include "UiFont179aTests.inc"
 #include "Multilink177bTests.inc"
 #include "Issue97Tests.inc"

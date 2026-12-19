@@ -1456,6 +1456,7 @@ const char* targetKindName (AutomationTargetKind k)
         case AutomationTargetKind::channelAdjust: return "channelAdjust";
         case AutomationTargetKind::crossfader: return "crossfader";
         case AutomationTargetKind::modulatorMacro: return "modulatorMacro"; // (round 190ox)
+        case AutomationTargetKind::modulatorParam: return "modulatorParam"; // (modulation chains)
         case AutomationTargetKind::none: break;
     }
     return "none";
@@ -1467,7 +1468,7 @@ AutomationTargetKind targetKindFromName (const juce::String& name)
                     AutomationTargetKind::mixerVolume, AutomationTargetKind::mixerPan, AutomationTargetKind::effectParam,
                     AutomationTargetKind::tempo, AutomationTargetKind::effectMix, AutomationTargetKind::mixerSend,
                     AutomationTargetKind::vcaLevel, AutomationTargetKind::channelAdjust, AutomationTargetKind::crossfader,
-                    AutomationTargetKind::modulatorMacro })
+                    AutomationTargetKind::modulatorMacro, AutomationTargetKind::modulatorParam })
         if (name == targetKindName (k))
             return k;
 
@@ -3568,6 +3569,14 @@ juce::String toJson (const Song& song, bool stampVersion)
                 routes.add (route);
             }
             o->setProperty ("routes", routes);
+            // modulation chains: the knobs other modulators can move, written when off their defaults (older releases
+            // ignore them: a route to "modulatorParam" reads as no target there)
+            if (m.speed != 0.5f)
+                o->setProperty ("speed", (double) m.speed);
+            if (m.morph != 0.0f)
+                o->setProperty ("morph", (double) m.morph);
+            if (m.amount != 1.0f)
+                o->setProperty ("amount", (double) m.amount);
             if (mixed)
                 o->setProperty ("at", i);
             if (m.host.kind != AutomationTargetKind::none)
@@ -5047,6 +5056,9 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
                                 m.routes.push_back (route);
                             }
                     m.host = targetOf (v["host"]);
+                    m.speed = juce::jlimit (0.0f, 1.0f, (float) (double) v.getProperty ("speed", 0.5)); // (modulation chains)
+                    m.morph = m.shape == ModShape::smoothRandom ? 0.0f : juce::jlimit (0.0f, 1.0f, (float) (double) v.getProperty ("morph", 0.0));
+                    m.amount = juce::jlimit (0.0f, 1.0f, (float) (double) v.getProperty ("amount", 1.0));
                     if (stage2)
                     {
                         const auto kind = (int) v.getProperty ("kind", 0);

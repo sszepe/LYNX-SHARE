@@ -207,3 +207,8 @@
 "Scale-locked pulse"
 "Scale-locked variation"
 "Use the project key for new notes; the local scale remains the fallback"
+"Speed: a multiplier of the rate (x1 in the middle, x1/16 to x16). Another modulator on it speeds this one up and slows it down"
+"Wave: sweeps through the shapes, blending each into the next. Another modulator on it morphs the waveform"
+"Amount: the modulator's output level, on every target at once"
+"Modulation chains are not in this release: these modulators play at their own rate, shape and full level, and move no other modulator: {0}"
+"{0} automation clip(s) of a modulator's knob stay as unlinked clips"

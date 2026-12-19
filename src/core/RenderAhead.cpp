@@ -445,6 +445,11 @@ bool RenderAhead::computePartition (const RackState& state, const Block& block, 
         int units[2] {};
         for (int k = 0, n = unitOf (automation.target, units); k < n; ++k)
             unite (source, units[k]);
+        if ((automation.target.kind == AutomationTargetKind::modulatorParam || automation.target.kind == AutomationTargetKind::modulatorMacro)
+            && automation.target.index >= 0 && automation.target.index < (int) state.modFeeds.size())
+            for (const auto& target : state.modFeeds[(std::size_t) automation.target.index].chainTargets)
+                for (int k = 0, n = unitOf (target, units); k < n; ++k)
+                    unite (source, units[k]);
         for (const auto& route : state.modRoutes) // (a modulator riding on that controller's value)
             if (route.source == a && route.slot >= 0 && (std::size_t) route.slot < song.automations.size())
                 for (int k = 0, n = unitOf (song.automations[(std::size_t) route.slot].target, units); k < n; ++k)
@@ -462,9 +467,10 @@ bool RenderAhead::computePartition (const RackState& state, const Block& block, 
         if (source < 0)
             continue;
         int units[2] {};
-        const auto& mod = song.modulators[(std::size_t) route.modulator];
-        for (const auto& r : mod.routes)
-            for (int k = 0, n = unitOf (r.target, units); k < n; ++k)
+        // The immutable state precomputes this closure (including cycles), so
+        // partitioning in the audio callback needs no heap allocations.
+        for (const auto& target : feed.chainTargets)
+            for (int k = 0, n = unitOf (target, units); k < n; ++k)
                 unite (source, units[k]);
     }
 

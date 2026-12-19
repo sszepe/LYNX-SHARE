@@ -1593,6 +1593,13 @@ juce::String describeAutomationTarget (AudioEngine& engine, const AutomationTarg
         case AutomationTargetKind::modulatorMacro: // (round 190ox: a Macro modulator's knob)
             return tr ("Modulator") + " - "
                    + (t.index >= 0 && t.index < (int) song.modulators.size() ? nameOf (song.modulators[(std::size_t) t.index].name) : tr ("Macro"));
+        case AutomationTargetKind::modulatorParam: // (modulation chains: a modulator's own knob)
+        {
+            const juce::String knobs[] = { tr ("Speed"), tr ("Wave"), tr ("Phase"), tr ("Amount") };
+            return tr ("Modulator") + " - "
+                   + (t.index >= 0 && t.index < (int) song.modulators.size() ? nameOf (song.modulators[(std::size_t) t.index].name) : juce::String ("?"))
+                   + " - " + (modparam::valid (t.param) ? knobs[t.param] : juce::String ("?"));
+        }
         case AutomationTargetKind::vcaLevel: // (round 177a)
             return t.index >= 0 && t.index < (int) song.vcas.size() ? nameOf (song.vcas[(std::size_t) t.index].name) + " - " + tr ("VCA level")
                                                                    : tr ("VCA level");
@@ -1870,6 +1877,7 @@ AutomationTarget hostFor (const AutomationTarget& t)
         case AutomationTargetKind::vcaLevel:
         case AutomationTargetKind::crossfader:
         case AutomationTargetKind::modulatorMacro:
+        case AutomationTargetKind::modulatorParam:
         case AutomationTargetKind::none: break;
     }
     return {};
@@ -2015,7 +2023,7 @@ public:
 
         for (int s = 0; s < (int) std::size (modShapeNames); ++s)
             shape.addItem (tr (modShapeNames[s]), s + 1);
-        shape.onChange = [this] { edit ([v = shape.getSelectedId() - 1] (Modulator& m) { m.shape = (ModShape) juce::jlimit (0, 6, v); }); };
+        shape.onChange = [this] { edit ([v = shape.getSelectedId() - 1] (Modulator& m) { m.shape = (ModShape) juce::jlimit (0, 6, v); m.morph = 0.0f; }); };
         shape.setTooltip (tr ("Shape"));
         addChildComponent (shape);
         sync.setButtonText (tr ("Sync"));
@@ -2073,10 +2081,45 @@ public:
         ui::ValueSpec phaseSpec;
         phaseSpec.name = tr ("Phase");
         phaseSpec.minimum = 0.0;
-        phaseSpec.maximum = 359.0;
+        phaseSpec.maximum = 360.0; // (the travel is the knob's 0..1 a chained modulator moves)
         phaseSpec.interval = 1.0;
-        phaseSpec.toText = [] (double v) { return juce::String ((int) v) + juce::String::fromUTF8 ("\xc2\xb0"); };
+        phaseSpec.toText = [] (double v) { return juce::String ((int) v % 360) + juce::String::fromUTF8 ("\xc2\xb0"); };
+        phaseSpec.target = AutomationTarget { AutomationTargetKind::modulatorParam, index, 0, modparam::phase };
         phase = knob (phaseSpec, [] (const Modulator& m) { return m.phase * 360.0; }, [] (Modulator& m, double v) { m.phase = (float) (v / 360.0); });
+
+        // modulation chains: Speed (×1/16 .. ×16 of the rate), Wave (a sweep through the shapes) and Amount (the output's
+        // level). Each is a target: drag another modulator's grip onto it, or right-click > Modulate with
+        ui::ValueSpec speedSpec;
+        speedSpec.name = tr ("Speed");
+        speedSpec.minimum = 0.0;
+        speedSpec.maximum = 1.0;
+        speedSpec.defaultValue = 0.5;
+        speedSpec.toText = [] (double v) {
+            const auto f = Modulator::speedFactor ((float) v);
+            return juce::String::fromUTF8 ("\xc3\x97") + juce::String (f, f < 1.0 ? 2 : (f < 10.0 ? 2 : 1));
+        };
+        speedSpec.target = AutomationTarget { AutomationTargetKind::modulatorParam, index, 0, modparam::speed };
+        speed = knob (speedSpec, [] (const Modulator& m) { return (double) m.speed; }, [] (Modulator& m, double v) { m.speed = (float) v; });
+        speed->setHelpText (tr ("Speed: a multiplier of the rate (x1 in the middle, x1/16 to x16). Another modulator on it speeds this one up and slows it down"));
+        ui::ValueSpec waveSpec;
+        waveSpec.name = tr ("Wave");
+        waveSpec.minimum = 0.0;
+        waveSpec.maximum = 6.0;
+        waveSpec.defaultValue = 0.0;
+        waveSpec.toText = [] (double v) {
+            const auto whole = juce::jlimit (0, 6, (int) std::floor (v));
+            const auto blend = juce::roundToInt ((v - whole) * 100.0);
+            return blend > 0 && whole < 6 ? tr (modShapeNames[whole]) + " " + juce::String (blend) + "%" : tr (modShapeNames[whole]);
+        };
+        waveSpec.target = AutomationTarget { AutomationTargetKind::modulatorParam, index, 0, modparam::wave };
+        wave = knob (waveSpec, [] (const Modulator& m) { return m.wavePosition() * 6.0; },
+                     [] (Modulator& m, double v) { m.setParamValue (modparam::wave, (float) (v / 6.0)); });
+        wave->setHelpText (tr ("Wave: sweeps through the shapes, blending each into the next. Another modulator on it morphs the waveform"));
+        auto amountSpec = pctSpec (tr ("Amount"), 100.0);
+        amountSpec.interval = 0.0;
+        amountSpec.target = AutomationTarget { AutomationTargetKind::modulatorParam, index, 0, modparam::amount };
+        amount = knob (amountSpec, [] (const Modulator& m) { return m.amount * 100.0; }, [] (Modulator& m, double v) { m.amount = (float) (v / 100.0); });
+        amount->setHelpText (tr ("Amount: the modulator's output level, on every target at once"));
         attack = knob (msSpec (tr ("Attack"), 2000.0, 10.0), [] (const Modulator& m) { return (double) m.attack; }, [] (Modulator& m, double v) { m.attack = (float) v; });
         decay = knob (msSpec (tr ("Decay"), 5000.0, 300.0), [] (const Modulator& m) { return (double) m.decay; }, [] (Modulator& m, double v) { m.decay = (float) v; });
         sustain = knob (pctSpec (tr ("Sustain"), 60.0), [] (const Modulator& m) { return m.sustain * 100.0; }, [] (Modulator& m, double v) { m.sustain = (float) (v / 100.0); });
@@ -2160,6 +2203,9 @@ public:
         rate.setVisible (rated && m->sync);
         hz->setVisible (rated && ! m->sync);
         phase->setVisible (k == ModKind::lfo);
+        speed->setVisible (rated);
+        wave->setVisible (k == ModKind::lfo);
+        amount->setVisible (true);
         stepCount.setVisible (k == ModKind::steps);
         glide->setVisible (k == ModKind::steps);
         smooth->setVisible (k == ModKind::random);
@@ -2248,6 +2294,8 @@ public:
         if (rate.isVisible())
             box (rate, 80);
         dial (*hz);
+        dial (*speed);
+        dial (*wave);
         dial (*phase);
         dial (*attack);
         dial (*decay);
@@ -2257,6 +2305,7 @@ public:
         dial (*glide);
         dial (*smooth);
         dial (*macro);
+        dial (*amount);
         box (unipolar, 44);
         scope = row.reduced (0, 4);
 
@@ -2475,6 +2524,7 @@ private:
     juce::TextButton name, sync, unipolar, remove, assign;
     juce::ComboBox shape, rate, host, source, stepCount;
     std::unique_ptr<ctlui::Knob> hz, phase, attack, decay, sustain, release, gain, glide, smooth, macro;
+    std::unique_ptr<ctlui::Knob> speed, wave, amount; // (modulation chains: with `phase`, the knobs another modulator can move)
     std::vector<std::unique_ptr<ctlui::Knob>> routeKnobs, routeBases;
     std::vector<std::unique_ptr<juce::TextButton>> routeRemove;
     juce::Rectangle<int> scope, kindArea;
@@ -2655,6 +2705,8 @@ void addModulationItems (juce::PopupMenu& menu, AudioEngine& engine, const Autom
     juce::PopupMenu sub;
     for (int m = 0; m < (int) song.modulators.size(); ++m)
     {
+        if (target.kind == AutomationTargetKind::modulatorParam && target.index == m)
+            continue; // (modulation chains: not a modulator's own knob)
         const auto& mod = song.modulators[(std::size_t) m];
         const auto route = std::find_if (mod.routes.begin(), mod.routes.end(), [&] (const ModRoute& r) { return r.target == target; });
         const auto routed = route != mod.routes.end();

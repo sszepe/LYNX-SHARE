@@ -14593,3 +14593,8 @@ countries: br
 "Scale-locked pulse" = "Pulso preso à escala"
 "Scale-locked variation" = "Variação presa à escala"
 "Use the project key for new notes; the local scale remains the fallback" = "Usa a tonalidade do projeto para novas notas; a escala local permanece como alternativa"
+"Speed: a multiplier of the rate (x1 in the middle, x1/16 to x16). Another modulator on it speeds this one up and slows it down" = "Velocidade: um multiplicador da taxa (x1 no meio, de x1/16 a x16). Outro modulador nela acelera e desacelera este"
+"Wave: sweeps through the shapes, blending each into the next. Another modulator on it morphs the waveform" = "Onda: percorre as formas, misturando cada uma na seguinte. Outro modulador nela transforma a forma de onda"
+"Amount: the modulator's output level, on every target at once" = "Quantidade: o nível de saída do modulador, em todos os destinos de uma vez"
+"Modulation chains are not in this release: these modulators play at their own rate, shape and full level, and move no other modulator: {0}" = "Cadeias de modulação não existem nesta versão: estes moduladores tocam na própria taxa, forma e nível total, e não movem outro modulador: {0}"
+"{0} automation clip(s) of a modulator's knob stay as unlinked clips" = "{0} clipe(s) de automação de um botão de modulador ficam como clipes sem vínculo"
