@@ -17888,6 +17888,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Presets190tnTests.inc" // round 190tn (issue #363): LYNX's own banks for FL's native effects
 #include "ScaleSnap190anTests.inc"
 #include "KeyChangesTests.inc" // LYNX extra: Snap to scale follows the key markers; the Piano roll can follow the Playlist's
+#include "RulerPositionsTests.inc" // LYNX extra: beat and sixteenth positions on the Piano roll ruler
 #include "TruePeak190amTests.inc"
 #include "Loudness190amTests.inc"
 #include "UsedOnly190amTests.inc"
