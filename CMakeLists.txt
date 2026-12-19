@@ -300,6 +300,7 @@ add_library(lynx_core STATIC
     src/core/Rack.cpp
     src/core/Vfx.cpp
     src/core/VfxSequencer.cpp
+    src/core/VfxArp.cpp
     src/core/ThreeOsc.cpp
     src/core/Plucked.cpp
     src/core/SoundFont.cpp

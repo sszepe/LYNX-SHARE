@@ -2963,6 +2963,559 @@ private:
 };
 
 // A kind LYNX does not edit yet: says so (its notes pass through)
+// ---------------------------------------------------------------------------------------------------------------
+// LYNX's arpeggiators (core/VfxArp.cpp): the controls both share on top (rate, direction, octaves, swing, velocity,
+// latch), then the Step Arpeggiator's step grid or the Euclidean Arpeggiator's three rhythm rings. The step that
+// plays lights up while an editor is open.
+
+template <typename S>
+class ArpBody : public Body, private juce::Timer
+{
+public:
+    ArpBody()
+    {
+        for (int r = 0; r < vfx::arpRateCount; ++r)
+            rate.addItem (vfx::arpRateName (r), r + 1);
+        rate.onChange = [this] { change ([v = rate.getSelectedId() - 1] (S& s) { s.common.rate = std::max (0, v); }); };
+        ui::setHint (rate, tr ("Rate: the length of a step (T: triplet, D: dotted)"));
+        static const char* directions[] = { TR_NOOP ("Up"), TR_NOOP ("Down"), TR_NOOP ("Up / down"), TR_NOOP ("Down / up"),
+                                            TR_NOOP ("Random"), TR_NOOP ("As played"), TR_NOOP ("Chord") };
+        static_assert (std::size (directions) == vfx::ArpCommon::directionCount);
+        for (int d = 0; d < vfx::ArpCommon::directionCount; ++d)
+            direction.addItem (tr (directions[d]), d + 1);
+        direction.onChange = [this] { change ([v = direction.getSelectedId() - 1] (S& s) { s.common.direction = std::max (0, v); }); };
+        ui::setHint (direction, tr ("Direction: the order the held notes play in (Chord: all of them on each step)"));
+        velocityMode.addItem (tr ("Velocity: steps"), 1);
+        velocityMode.addItem (tr ("Velocity: played"), 2);
+        velocityMode.onChange = [this] { change ([v = velocityMode.getSelectedId() - 1] (S& s) { s.common.velocityMode = std::max (0, v); }); };
+        ui::setHint (velocityMode, tr ("The notes' velocity: the steps' own, or the velocity the keys were played with"));
+        latch.setButtonText (tr ("Latch"));
+        latch.onClick = [this] { change ([on = latch.getToggleState()] (S& s) { s.common.latch = on; }); };
+        ui::setHint (latch, tr ("Latch: the notes keep playing after the keys are released, until a new chord"));
+        for (juce::Component* c : { (juce::Component*) &rate, (juce::Component*) &direction, (juce::Component*) &velocityMode, (juce::Component*) &latch })
+            addAndMakeVisible (c);
+        octaves = knob (tr ("Octaves"), 1, 4, 1, [this] { return settings.common.octaves; }, [] (S& s, int v) { s.common.octaves = v; });
+        swing = knob (tr ("Swing"), 0, 100, 0, [this] { return settings.common.swing; }, [] (S& s, int v) { s.common.swing = v; },
+                      [] (double v) { return juce::String ((int) v) + " %"; });
+        startTimerHz (30);
+    }
+
+    ~ArpBody() override { watch (false); }
+
+protected:
+    static std::optional<S> parse (const std::vector<std::uint8_t>& fl)
+    {
+        if constexpr (std::is_same_v<S, vfx::StepArpSettings>)
+            return vfx::parseStepArp (fl);
+        else
+            return vfx::parseEuclidArp (fl);
+    }
+    static S fallback()
+    {
+        if constexpr (std::is_same_v<S, vfx::StepArpSettings>)
+            return vfx::defaultStepArp();
+        else
+            return vfx::defaultEuclidArp();
+    }
+    static std::vector<std::uint8_t> write (const S& s)
+    {
+        if constexpr (std::is_same_v<S, vfx::StepArpSettings>)
+            return vfx::writeStepArp (s);
+        else
+            return vfx::writeEuclidArp (s);
+    }
+    // the steps playing, from the processor (item kind = layer, in = step)
+    virtual void showPlaying (int layer, int step) = 0;
+
+    void refreshCommon (const std::vector<std::uint8_t>& fl)
+    {
+        settings = parse (fl).value_or (fallback());
+        rate.setSelectedId (settings.common.rate + 1, juce::dontSendNotification);
+        direction.setSelectedId (settings.common.direction + 1, juce::dontSendNotification);
+        velocityMode.setSelectedId (settings.common.velocityMode + 1, juce::dontSendNotification);
+        latch.setToggleState (settings.common.latch, juce::dontSendNotification);
+        for (auto* k : knobs)
+            k->repaint();
+    }
+
+    // the shared controls in one row
+    void layoutCommon (juce::Rectangle<int> row)
+    {
+        rate.setBounds (row.removeFromLeft (80).withSizeKeepingCentre (80, 24));
+        row.removeFromLeft (6);
+        direction.setBounds (row.removeFromLeft (120).withSizeKeepingCentre (120, 24));
+        row.removeFromLeft (6);
+        octaves->setBounds (row.removeFromLeft (64));
+        row.removeFromLeft (6);
+        swing->setBounds (row.removeFromLeft (64));
+        row.removeFromLeft (6);
+        velocityMode.setBounds (row.removeFromLeft (150).withSizeKeepingCentre (150, 24));
+        row.removeFromLeft (8);
+        latch.setBounds (row.removeFromLeft (80).withSizeKeepingCentre (80, 24));
+    }
+
+    void change (std::function<void (S&)> f)
+    {
+        f (settings); // (shown at once; the song's copy follows)
+        repaint();
+        if (edit)
+            edit ([f] (std::vector<std::uint8_t>& fl) {
+                auto s = parse (fl).value_or (fallback());
+                f (s);
+                fl = write (s);
+            });
+    }
+
+    std::unique_ptr<Knob> knob (const juce::String& name, int lo, int hi, int def, std::function<int()> get, std::function<void (S&, int)> set,
+                                std::function<juce::String (double)> text = nullptr)
+    {
+        auto k = std::make_unique<Knob> (intSpec (name, lo, hi, def, std::move (text)), [get] { return (double) get(); },
+                                         [this, set] (double v) { change ([set, v = (int) std::lround (v)] (S& s) { set (s, v); }); });
+        k->caption = name;
+        k->box = true;
+        addAndMakeVisible (*k);
+        knobs.push_back (k.get());
+        return k;
+    }
+
+    S settings = fallback();
+
+private:
+
+    void watch (bool on)
+    {
+        std::shared_ptr<Instrument> keep;
+        if (auto* m = monitor (keep))
+            m->watching = on;
+    }
+
+    void timerCallback() override
+    {
+        std::shared_ptr<Instrument> keep;
+        auto* m = isShowing() ? monitor (keep) : nullptr;
+        if (m == nullptr)
+            return;
+        m->watching = true;
+        vfx::Monitor::Item items[64];
+        for (int n; (n = m->pop (items, 64)) > 0;)
+            for (int k = 0; k < n; ++k)
+                showPlaying (items[k].kind, (int) items[k].in);
+    }
+
+    juce::ComboBox rate, direction, velocityMode;
+    juce::ToggleButton latch;
+    std::unique_ptr<Knob> octaves, swing;
+    std::vector<Knob*> knobs;
+};
+
+class StepArpBody final : public ArpBody<vfx::StepArpSettings>
+{
+public:
+    using S = vfx::StepArpSettings;
+
+    StepArpBody()
+    {
+        steps = knob (tr ("Steps"), 1, S::maxSteps, 16, [this] { return settings.steps; }, [] (S& s, int v) { s.steps = v; });
+        grid.owner = this;
+        addAndMakeVisible (grid);
+        randomize.setButtonText (tr ("Random"));
+        reset.setButtonText (tr ("Reset"));
+        for (auto* b : { &shiftLeft, &shiftRight, &randomize, &reset })
+        {
+            b->setWantsKeyboardFocus (false);
+            addAndMakeVisible (b);
+        }
+        shiftLeft.onClick = [this] { rotate (1); };
+        shiftRight.onClick = [this] { rotate (-1); };
+        ui::setHint (shiftLeft, tr ("Shift the pattern one step earlier"));
+        ui::setHint (shiftRight, tr ("Shift the pattern one step later"));
+        randomize.onClick = [this] {
+            auto& random = juce::Random::getSystemRandom();
+            change ([seed = random.nextInt64()] (S& s) {
+                juce::Random r (seed);
+                for (int i = 0; i < s.steps; ++i)
+                {
+                    auto& st = s.step[(std::size_t) i];
+                    st.on = i == 0 || r.nextFloat() < 0.75f;
+                    st.velocity = 60 + r.nextInt (60);
+                    st.transpose = r.nextFloat() < 0.2f ? (r.nextBool() ? 12 : 7) : 0;
+                    st.gate = 25 + r.nextInt (70);
+                }
+            });
+        };
+        ui::setHint (randomize, tr ("A random pattern: steps, velocities, transpositions and gates"));
+        reset.onClick = [this] { change ([] (S& s) { s.step = vfx::defaultStepArp().step; }); };
+        ui::setHint (reset, tr ("Every step back to on, untransposed, half a step long"));
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        refreshCommon (fl);
+        grid.repaint();
+    }
+
+    int preferredWidth() const override { return 860; }
+    int preferredHeight() const override { return 330; }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 4);
+        auto top = area.removeFromTop (40);
+        reset.setBounds (top.removeFromRight (60).withSizeKeepingCentre (60, 24));
+        top.removeFromRight (4);
+        randomize.setBounds (top.removeFromRight (70).withSizeKeepingCentre (70, 24));
+        top.removeFromRight (4);
+        shiftRight.setBounds (top.removeFromRight (28).withSizeKeepingCentre (28, 24));
+        shiftLeft.setBounds (top.removeFromRight (28).withSizeKeepingCentre (28, 24));
+        top.removeFromRight (8);
+        steps->setBounds (top.removeFromRight (64));
+        layoutCommon (top);
+        area.removeFromTop (8);
+        grid.setBounds (area);
+    }
+
+private:
+    void showPlaying (int, int step) override
+    {
+        if (grid.playing != step)
+        {
+            grid.playing = step;
+            grid.repaint();
+        }
+    }
+
+    void rotate (int by)
+    {
+        change ([by] (S& s) {
+            const auto n = std::clamp (s.steps, 1, S::maxSteps);
+            std::rotate (s.step.begin(), s.step.begin() + ((by % n) + n) % n, s.step.begin() + n);
+        });
+    }
+
+    // The steps across, four lanes down: on / off, velocity, transpose, gate. Click or drag to set (a drag paints
+    // along the steps); right-click a step resets that lane's value.
+    struct Grid final : public juce::Component
+    {
+        enum Lane { onOff, velocity, transpose, gate, laneCount };
+        static constexpr int labelWidth = 76;
+        StepArpBody* owner = nullptr;
+        int playing = -1;
+        int dragLane = -1, lastStep = -1;
+        bool paintOn = true;
+
+        juce::Rectangle<float> laneArea (int lane) const
+        {
+            const float heights[] = { 22.0f, 1.0f, 1.0f, 1.0f };
+            const auto flexible = (float) getHeight() - heights[0] - 3 * 6.0f;
+            auto y = 0.0f;
+            for (int l = 0; l < lane; ++l)
+                y += (l == 0 ? heights[0] : flexible / 3.0f) + 6.0f;
+            return { (float) labelWidth, y, (float) getWidth() - labelWidth, lane == 0 ? heights[0] : flexible / 3.0f };
+        }
+        int steps() const { return std::clamp (owner->settings.steps, 1, S::maxSteps); }
+        float stepWidth() const { return ((float) getWidth() - labelWidth) / (float) S::maxSteps; }
+        int stepAt (int x) const { return std::clamp ((int) ((float) (x - labelWidth) / stepWidth()), 0, S::maxSteps - 1); }
+        int laneAt (int y) const
+        {
+            for (int l = 0; l < laneCount; ++l)
+                if ((float) y < laneArea (l).getBottom() + 3.0f)
+                    return l;
+            return laneCount - 1;
+        }
+        static int lo (int lane) { return lane == velocity ? 1 : lane == transpose ? -24 : 5; }
+        static int hi (int lane) { return lane == velocity ? 127 : lane == transpose ? 24 : 200; }
+        static int value (const S::Step& st, int lane) { return lane == velocity ? st.velocity : lane == transpose ? st.transpose : st.gate; }
+
+        void paint (juce::Graphics& g) override
+        {
+            static const char* names[] = { TR_NOOP ("Step"), TR_NOOP ("Velocity"), TR_NOOP ("Transpose"), TR_NOOP ("Gate") };
+            const auto& s = owner->settings;
+            const auto w = stepWidth();
+            g.setFont (theme::font (theme::type::caption));
+            for (int lane = 0; lane < laneCount; ++lane)
+            {
+                const auto area = laneArea (lane);
+                g.setColour (theme::colour::textSecondary);
+                g.drawText (tr (names[lane]), juce::Rectangle<float> (0.0f, area.getY(), labelWidth - 8.0f, area.getHeight()), juce::Justification::centredRight);
+                for (int i = 0; i < S::maxSteps; ++i)
+                {
+                    const auto& st = s.step[(std::size_t) i];
+                    const auto used = i < steps();
+                    const auto alpha = used ? 1.0f : 0.25f;
+                    const auto column = juce::Rectangle<float> (area.getX() + i * w, area.getY(), w, area.getHeight()).reduced (1.0f, 0.0f);
+                    g.setColour ((i / 4 % 2 == 0 ? theme::colour::bg4 : theme::colour::bg3).withMultipliedAlpha (alpha));
+                    g.fillRect (column);
+                    if (i == playing && used)
+                    {
+                        g.setColour (theme::colour::accent.withAlpha (0.25f));
+                        g.fillRect (column);
+                    }
+                    const auto colour = (st.on ? theme::colour::accent : theme::colour::textSecondary).withMultipliedAlpha (alpha * (st.on ? 1.0f : 0.4f));
+                    if (lane == onOff)
+                    {
+                        g.setColour (colour);
+                        if (st.on)
+                            g.fillRoundedRectangle (column.reduced (2.0f, 3.0f), 2.0f);
+                        else
+                            g.drawRoundedRectangle (column.reduced (2.0f, 3.0f), 2.0f, 1.0f);
+                        continue;
+                    }
+                    const auto v = value (st, lane);
+                    const auto zeroValue = lane == transpose ? 0 : lo (lane);
+                    auto yOf = [&] (int x) { return area.getY() + area.getHeight() * (float) (hi (lane) - x) / (float) (hi (lane) - lo (lane)); };
+                    const auto y = yOf (v), zero = yOf (zeroValue);
+                    auto bar = juce::Rectangle<float>::leftTopRightBottom (column.getX() + 1.0f, std::min (y, zero), column.getRight() - 1.0f, std::max (y, zero));
+                    g.setColour (colour);
+                    g.fillRect (bar.getHeight() < 2.0f ? bar.withHeight (2.0f).withY (zero - 1.0f) : bar);
+                    if (lane == gate && v > 100) // (legato: past the step)
+                    {
+                        g.setColour (theme::colour::textPrimary.withMultipliedAlpha (alpha));
+                        g.drawHorizontalLine ((int) yOf (100), column.getX(), column.getRight());
+                    }
+                    if (lane == transpose && v != 0 && w >= 18.0f)
+                    {
+                        g.setColour (theme::colour::textPrimary.withMultipliedAlpha (alpha));
+                        g.drawText ((v > 0 ? "+" : "") + juce::String (v), column.withHeight (14.0f).withY (v > 0 ? zero - 14.0f : zero),
+                                    juce::Justification::centred);
+                    }
+                }
+            }
+        }
+
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            dragLane = laneAt (e.y);
+            lastStep = -1;
+            if (dragLane == onOff)
+                paintOn = ! owner->settings.step[(std::size_t) stepAt (e.x)].on;
+            mouseDrag (e);
+        }
+
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            const auto step = stepAt (e.x);
+            const auto lane = dragLane;
+            if (lane == onOff)
+            {
+                if (step == lastStep)
+                    return;
+                lastStep = step;
+                owner->change ([step, on = paintOn] (S& s) { s.step[(std::size_t) step].on = on; });
+                return;
+            }
+            int v;
+            if (e.mods.isPopupMenu())
+                v = lane == velocity ? 100 : lane == transpose ? 0 : 50;
+            else
+            {
+                const auto area = laneArea (lane);
+                const auto t = juce::jlimit (0.0f, 1.0f, (area.getBottom() - (float) e.y) / area.getHeight());
+                v = juce::roundToInt (lo (lane) + t * (hi (lane) - lo (lane)));
+            }
+            if (value (owner->settings.step[(std::size_t) step], lane) == v)
+                return;
+            owner->change ([step, lane, v] (S& s) {
+                auto& st = s.step[(std::size_t) step];
+                (lane == velocity ? st.velocity : lane == transpose ? st.transpose : st.gate) = v;
+            });
+        }
+    };
+
+    std::unique_ptr<Knob> steps;
+    Grid grid;
+    juce::TextButton shiftLeft { "<<" }, shiftRight { ">>" }, randomize, reset;
+};
+
+class EuclidArpBody final : public ArpBody<vfx::EuclidArpSettings>
+{
+public:
+    using S = vfx::EuclidArpSettings;
+
+    EuclidArpBody()
+    {
+        for (int l = 0; l < S::layerCount; ++l)
+        {
+            auto& c = columns[(std::size_t) l];
+            c.on.setButtonText (tr ("Rhythm {0}", { juce::String (l + 1) }));
+            c.on.onClick = [this, l] { change ([l, on = columns[(std::size_t) l].on.getToggleState()] (S& s) { s.layer[(std::size_t) l].on = on; }); };
+            ui::setHint (c.on, tr ("Plays this rhythm; each one walks the held notes on its own"));
+            addAndMakeVisible (c.on);
+            c.ring.owner = this;
+            c.ring.layer = l;
+            addAndMakeVisible (c.ring);
+            auto layer = [this, l] () -> const S::Layer& { return settings.layer[(std::size_t) l]; };
+            auto signedText = [] (double v) { return v > 0 ? "+" + juce::String ((int) v) : juce::String ((int) v); };
+            auto percent = [] (double v) { return juce::String ((int) v) + " %"; };
+            c.steps = knob (tr ("Steps"), 1, S::maxSteps, 8, [layer] { return layer().steps; }, [l] (S& s, int v) {
+                auto& x = s.layer[(std::size_t) l];
+                x.steps = v;
+                x.pulses = std::min (x.pulses, v);
+                x.rotation = std::min (x.rotation, v - 1);
+            });
+            c.pulses = knob (tr ("Pulses"), 0, S::maxSteps, 3, [layer] { return layer().pulses; },
+                             [l] (S& s, int v) { s.layer[(std::size_t) l].pulses = std::min (v, s.layer[(std::size_t) l].steps); });
+            c.rotation = knob (tr ("Rotate"), 0, S::maxSteps - 1, 0, [layer] { return layer().rotation; },
+                               [l] (S& s, int v) { s.layer[(std::size_t) l].rotation = v % std::max (1, s.layer[(std::size_t) l].steps); });
+            c.transpose = knob (tr ("Transpose"), -24, 24, 0, [layer] { return layer().transpose; },
+                                [l] (S& s, int v) { s.layer[(std::size_t) l].transpose = v; }, signedText);
+            c.velocity = knob (tr ("Velocity"), 1, 127, 100, [layer] { return layer().velocity; }, [l] (S& s, int v) { s.layer[(std::size_t) l].velocity = v; });
+            c.accent = knob (tr ("Accent"), 0, 127, 0, [layer] { return layer().accent; }, [l] (S& s, int v) { s.layer[(std::size_t) l].accent = v; },
+                             [] (double v) { return v <= 0 ? tr ("Off") : juce::String ((int) v); });
+            c.gate = knob (tr ("Gate"), 5, 200, 50, [layer] { return layer().gate; }, [l] (S& s, int v) { s.layer[(std::size_t) l].gate = v; }, percent);
+            ui::setHint (*c.pulses, tr ("Pulses: the hits, spread over the steps as evenly as they can be"));
+            ui::setHint (*c.rotation, tr ("Rotate: the pattern starts this many steps later"));
+            ui::setHint (*c.accent, tr ("Accent: the velocity of a hit on the rhythm's first step (Off: none)"));
+        }
+    }
+
+    void refresh (const std::vector<std::uint8_t>& fl) override
+    {
+        refreshCommon (fl);
+        for (int l = 0; l < S::layerCount; ++l)
+        {
+            columns[(std::size_t) l].on.setToggleState (settings.layer[(std::size_t) l].on, juce::dontSendNotification);
+            columns[(std::size_t) l].ring.repaint();
+        }
+    }
+
+    int preferredWidth() const override { return 780; }
+    int preferredHeight() const override { return 400; }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 4);
+        layoutCommon (area.removeFromTop (40));
+        area.removeFromTop (8);
+        const auto w = area.getWidth() / S::layerCount;
+        for (int l = 0; l < S::layerCount; ++l)
+        {
+            auto& c = columns[(std::size_t) l];
+            auto col = area.removeFromLeft (w).reduced (6, 0);
+            c.on.setBounds (col.removeFromTop (24));
+            auto knobs = col.removeFromBottom (2 * 40 + 4);
+            c.ring.setBounds (col.reduced (0, 4));
+            const auto kw = knobs.getWidth() / 4;
+            auto row1 = knobs.removeFromTop (40);
+            knobs.removeFromTop (4);
+            auto row2 = knobs;
+            for (auto* k : { c.steps.get(), c.pulses.get(), c.rotation.get(), c.transpose.get() })
+                k->setBounds (row1.removeFromLeft (kw).reduced (2, 0));
+            for (auto* k : { c.velocity.get(), c.accent.get(), c.gate.get() })
+                k->setBounds (row2.removeFromLeft (kw).reduced (2, 0));
+        }
+    }
+
+private:
+    void showPlaying (int layer, int step) override
+    {
+        if (layer < 0 || layer >= S::layerCount)
+            return;
+        auto& ring = columns[(std::size_t) layer].ring;
+        if (ring.playing != step)
+        {
+            ring.playing = step;
+            ring.repaint();
+        }
+    }
+
+    // A rhythm as a ring of steps (the first at the top, clockwise), its hits filled; a click on a step makes the
+    // rhythm start there (its rotation)
+    struct Ring final : public juce::Component
+    {
+        EuclidArpBody* owner = nullptr;
+        int layer = 0, playing = -1;
+
+        void paint (juce::Graphics& g) override
+        {
+            const auto& x = owner->settings.layer[(std::size_t) layer];
+            const auto n = std::clamp (x.steps, 1, S::maxSteps);
+            const auto box = getLocalBounds().toFloat();
+            const auto radius = std::min (box.getWidth(), box.getHeight()) * 0.5f - 10.0f;
+            const auto centre = box.getCentre();
+            const auto alpha = x.on ? 1.0f : 0.35f;
+            g.setColour (theme::colour::bg4.withMultipliedAlpha (alpha));
+            g.drawEllipse (juce::Rectangle<float> (radius * 2.0f, radius * 2.0f).withCentre (centre), 1.5f);
+            const auto dot = juce::jlimit (4.0f, 9.0f, radius * 3.0f / (float) n);
+            // the hits joined: the rhythm's polygon
+            juce::Path shape;
+            bool first = true;
+            for (int i = 0; i < n; ++i)
+                if (vfx::euclidHit (n, x.pulses, x.rotation, i))
+                {
+                    const auto p = at (centre, radius, i, n);
+                    if (first)
+                        shape.startNewSubPath (p);
+                    else
+                        shape.lineTo (p);
+                    first = false;
+                }
+            if (! first)
+            {
+                shape.closeSubPath();
+                g.setColour (theme::colour::accent.withAlpha (0.15f * alpha));
+                g.fillPath (shape);
+                g.setColour (theme::colour::accent.withAlpha (0.5f * alpha));
+                g.strokePath (shape, juce::PathStrokeType (1.0f));
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                const auto p = at (centre, radius, i, n);
+                const auto hit = vfx::euclidHit (n, x.pulses, x.rotation, i);
+                const auto r = juce::Rectangle<float> (dot * 2.0f, dot * 2.0f).withCentre (p);
+                if (i == playing && x.on)
+                {
+                    g.setColour (theme::colour::textPrimary);
+                    g.fillEllipse (r.expanded (3.0f));
+                }
+                g.setColour ((hit ? (i == 0 && x.accent > 0 ? theme::colour::textPrimary : theme::colour::accent) : theme::colour::bg3).withMultipliedAlpha (alpha));
+                g.fillEllipse (r);
+                g.setColour (theme::colour::border.withMultipliedAlpha (alpha));
+                g.drawEllipse (r, 1.0f);
+            }
+            g.setColour (theme::colour::textPrimary.withMultipliedAlpha (alpha));
+            g.setFont (theme::font (theme::type::title, true));
+            g.drawText (juce::String (x.pulses) + " / " + juce::String (n), juce::Rectangle<float> (radius, 24.0f).withCentre (centre),
+                        juce::Justification::centred);
+        }
+
+        static juce::Point<float> at (juce::Point<float> centre, float radius, int i, int n)
+        {
+            const auto angle = juce::MathConstants<float>::twoPi * (float) i / (float) n;
+            return centre + juce::Point<float> (std::sin (angle), -std::cos (angle)) * radius;
+        }
+
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            const auto& x = owner->settings.layer[(std::size_t) layer];
+            const auto n = std::clamp (x.steps, 1, S::maxSteps);
+            const auto box = getLocalBounds().toFloat();
+            const auto radius = std::min (box.getWidth(), box.getHeight()) * 0.5f - 10.0f;
+            int best = -1;
+            float distance = 1e9f;
+            for (int i = 0; i < n; ++i)
+                if (const auto d = at (box.getCentre(), radius, i, n).getDistanceFrom (e.position); d < distance)
+                    distance = d, best = i;
+            if (best < 0 || distance > 16.0f)
+                return;
+            // the rhythm starts at the clicked step: the rotation that puts the pattern's first hit there
+            const auto l = layer;
+            owner->change ([l, best] (S& s) {
+                auto& y = s.layer[(std::size_t) l];
+                const auto steps = std::max (1, y.steps);
+                y.rotation = (steps - best % steps) % steps;
+            });
+        }
+    };
+
+    struct Column
+    {
+        juce::ToggleButton on;
+        Ring ring;
+        std::unique_ptr<Knob> steps, pulses, rotation, transpose, velocity, accent, gate;
+    };
+    std::array<Column, S::layerCount> columns;
+};
+
 class PendingBody final : public Body
 {
 public:
@@ -2988,6 +3541,8 @@ std::unique_ptr<Body> makeBody (vfx::Kind kind)
         case vfx::Kind::envelope: return std::make_unique<EnvelopeBody>();
         case vfx::Kind::sequencer: return std::make_unique<SequencerBody>();
         case vfx::Kind::script: return std::make_unique<ScriptBody>();
+        case vfx::Kind::stepArp: return std::make_unique<StepArpBody>();
+        case vfx::Kind::euclidArp: return std::make_unique<EuclidArpBody>();
     }
     return std::make_unique<PendingBody>();
 }
@@ -3003,6 +3558,8 @@ juce::String description (vfx::Kind kind)
         case vfx::Kind::levelScaler: return tr ("Reshapes the notes' velocity, release, fine pitch, pan and Mod X / Y");
         case vfx::Kind::sequencer: return tr ("Plays step patterns and arpeggios from the held notes");
         case vfx::Kind::script: return tr ("FL's Python note scripts");
+        case vfx::Kind::stepArp: return tr ("Arpeggiates the held notes through a step pattern: each step on or off, transposed, with its own velocity and length");
+        case vfx::Kind::euclidArp: return tr ("Arpeggiates the held notes on up to three Euclidean rhythms (steps, pulses, rotation) for polyrhythms");
     }
     return {};
 }
