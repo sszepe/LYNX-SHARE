@@ -582,7 +582,7 @@ private:
                 continue;
             }
             if (live != automations.end() && live->source.track == o.track && live->source.slot == o.slot && live->source.output == o.output
-                && live->source.channel == o.channel)
+                && live->source.channel == o.channel && live->source.matrix == o.matrix)
             {
                 internalNow = i + 1;
                 recordNow = live->recordLive;

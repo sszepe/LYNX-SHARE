@@ -33,11 +33,66 @@ enum class Kind : std::uint8_t
     keyboardSplitter,
     levelScaler,
     sequencer,
-    script
+    script,
+    // LYNX's own note effects (not FL's; their state is LYNX's own format, core/VfxArp.cpp)
+    stepArp,
+    euclidArp,
+    arpeggiator,
+    noteRange,
+    noteTranspose,
+    scaleQuantizer,
+    pitchMap,
+    noteLength,
+    noteRepeat,
+    noteDelay,
+    humanize,
+    noteChance,
+    chordGenerator,
+    diatonicTranspose,
+    noteEcho,
+    velocityProcessor,
+    voiceLimiter,
+    noteAlternator,
+    midiLfo, midiEnvelope, midiRandom, midiSteps, midiCcMap, modulationMatrix
 };
-constexpr int kindCount = 7;
+constexpr int kindCount = 31;
 constexpr std::array<Kind, kindCount> allKinds { Kind::colorMapper, Kind::envelope,    Kind::keyMapper, Kind::keyboardSplitter,
-                                                 Kind::levelScaler, Kind::script, Kind::sequencer };
+                                                 Kind::levelScaler, Kind::script, Kind::sequencer, Kind::stepArp, Kind::euclidArp, Kind::arpeggiator, Kind::noteRange,
+                                                 Kind::noteTranspose, Kind::scaleQuantizer, Kind::pitchMap,
+                                                 Kind::noteLength, Kind::noteRepeat, Kind::noteDelay, Kind::humanize, Kind::noteChance,
+                                                 Kind::chordGenerator, Kind::diatonicTranspose, Kind::noteEcho,
+                                                 Kind::velocityProcessor, Kind::voiceLimiter, Kind::noteAlternator,
+                                                 Kind::midiLfo, Kind::midiEnvelope, Kind::midiRandom, Kind::midiSteps, Kind::midiCcMap, Kind::modulationMatrix };
+// Legacy standalone devices remain loadable, but new inserts use the unified device.
+constexpr std::array<Kind, 29> insertableKinds { Kind::colorMapper, Kind::envelope, Kind::keyMapper, Kind::keyboardSplitter,
+                                                Kind::levelScaler, Kind::script, Kind::sequencer, Kind::arpeggiator, Kind::noteRange,
+                                                Kind::noteTranspose, Kind::scaleQuantizer, Kind::pitchMap,
+                                                Kind::noteLength, Kind::noteRepeat, Kind::noteDelay, Kind::humanize, Kind::noteChance,
+                                                 Kind::chordGenerator, Kind::diatonicTranspose, Kind::noteEcho,
+                                                 Kind::velocityProcessor, Kind::voiceLimiter, Kind::noteAlternator,
+                                                 Kind::midiLfo, Kind::midiEnvelope, Kind::midiRandom, Kind::midiSteps, Kind::midiCcMap, Kind::modulationMatrix };
+
+constexpr bool isNativePitchEffect (Kind k) noexcept
+{
+    return k == Kind::noteRange || k == Kind::noteTranspose || k == Kind::scaleQuantizer || k == Kind::pitchMap;
+}
+constexpr bool isNativeTimingEffect (Kind k) noexcept
+{
+    return k == Kind::noteLength || k == Kind::noteRepeat || k == Kind::noteDelay || k == Kind::humanize || k == Kind::noteChance;
+}
+constexpr bool isNativeGenerativeEffect (Kind k) noexcept
+{
+    return k == Kind::chordGenerator || k == Kind::diatonicTranspose || k == Kind::noteEcho
+        || k == Kind::velocityProcessor || k == Kind::voiceLimiter || k == Kind::noteAlternator;
+}
+constexpr bool isNativeModulationEffect (Kind k) noexcept
+{
+    return k == Kind::midiLfo || k == Kind::midiEnvelope || k == Kind::midiRandom || k == Kind::midiSteps || k == Kind::midiCcMap;
+}
+constexpr bool isNativeNoteEffect (Kind k) noexcept
+{
+    return k == Kind::modulationMatrix || isNativeModulationEffect (k) || isNativeGenerativeEffect (k) || isNativeTimingEffect (k) || isNativePitchEffect (k) || k == Kind::arpeggiator || k == Kind::stepArp || k == Kind::euclidArp;
+}
 
 // FL's plugin name ("VFX Key Mapper"), which LYNX shows too
 const char* flName (Kind kind) noexcept;
@@ -57,6 +112,9 @@ struct Voice
     float release = 0.5f;    // release velocity 0..1
     int colour = 0;          // note colour group 0…15 (= MIDI channel)
     bool porta = false;
+    int sourceScaleRoot = -1; // -1: inherit transport; otherwise use this source's scale mask
+    std::uint16_t sourceScaleMask = 0;
+    std::uint64_t sourceClipUid = 0; // stable Playlist clip identity; 0 = live/pattern input
 };
 
 // A voice property a processor changes while the voice sounds (VFX Envelope)
@@ -73,7 +131,7 @@ struct Event
 {
     // program (round 165c): an incoming MIDI program change, `value` = the program number 0…127 (FL's engines take
     // it as the plugin's preset / program selection)
-    enum class Type : std::uint8_t { on, off, prop, program };
+    enum class Type : std::uint8_t { on, off, prop, program, control }; // control: voice.key = CC, voice.colour = MIDI channel, value = 0..1
     Type type = Type::on;
     int offset = 0; // sample within the block
     int output = 0; // output port 0… (inputs: 0)
@@ -87,6 +145,13 @@ struct Event
 int inputId (int key, int colour) noexcept;
 // A program change event (round 165c)
 Event programEvent (int program, int offset = 0) noexcept;
+inline Event controlEvent (int cc, int channel, float value, int offset = 0) noexcept
+{
+    Event e;
+    e.type = Event::Type::control; e.voice.key = cc; e.voice.colour = channel;
+    e.value = value; e.offset = offset;
+    return e;
+}
 
 // Fixed-capacity event list (never allocates on the audio thread; extra events are dropped)
 class EventList
@@ -104,11 +169,26 @@ public:
     const Event& operator[] (int i) const noexcept { return events[(std::size_t) i]; }
     void sortByOffset() noexcept; // stable
     void removeFirst (int n) noexcept;
+    void truncate (int n) noexcept { if (n >= 0 && n < count) count = n; }
 
 private:
     std::array<Event, capacity> events {};
     int count = 0;
 };
+
+// Absolute project key root and relative 12-bit scale mask; zero mask means no key.
+struct ProjectScale
+{
+    int root = 0;
+    std::uint16_t mask = 0;
+    constexpr bool valid() const noexcept { return root >= 0 && root < 12 && mask != 0 && mask <= 0x0fff; }
+    bool operator== (const ProjectScale&) const = default;
+};
+
+inline ProjectScale scaleForVoice (const Voice& voice, ProjectScale transport) noexcept
+{
+    return voice.sourceScaleRoot >= 0 ? ProjectScale { voice.sourceScaleRoot, voice.sourceScaleMask } : transport;
+}
 
 struct Transport
 {
@@ -116,6 +196,7 @@ struct Transport
     double bpm = 140.0;
     double ticks = 0.0; // song position (LYNX ticks, 960 per quarter) at the block's start
     bool playing = false;
+    ProjectScale projectScale;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -339,6 +420,310 @@ std::optional<ScriptSettings> parseScript (const std::vector<std::uint8_t>& fl);
 std::vector<std::uint8_t> writeScript (const ScriptSettings& s);
 
 // ---------------------------------------------------------------------------------------------------------------
+// LYNX's arpeggiators (core/VfxArp.cpp): the held notes play one after the other on the song's grid (free-running
+// from the first note while the song is stopped). The Step Arpeggiator shapes them with a step grid (each step on /
+// off, transposed, its own velocity and gate); the Euclidean Arpeggiator with up to three Euclidean rhythms (steps,
+// pulses, rotation), each walking the notes on its own, so their lengths make polyrhythms. Their state is LYNX's
+// own (a version, then the fields), not FL's.
+
+struct ArpCommon
+{
+    enum Direction { up, down, upDown, downUp, random, asPlayed, chord, directionCount };
+    enum VelocityMode { fromSteps, fromPlayed, velocityModeCount };
+    int rate = 7;          // arpRates index (7 = 1/16)
+    int direction = up;
+    int octaves = 1;       // 1…4
+    int swing = 0;         // 0…100 %: the odd steps start up to half a step late
+    bool latch = false;    // the notes keep playing after the keys are released, until a new chord
+    int velocityMode = fromSteps;
+    bool operator== (const ArpCommon&) const = default;
+};
+constexpr int arpRateCount = 13;
+// A step's length in beats (quarter notes) and its name, for each rate index
+double arpRateBeats (int rate) noexcept;
+const char* arpRateName (int rate) noexcept;
+const char* arpDirectionName (int direction) noexcept;
+
+struct StepArpSettings
+{
+    static constexpr int maxSteps = 32;
+    struct Step
+    {
+        bool on = true;
+        int transpose = 0;  // semitones −24…24
+        int velocity = 100; // MIDI 1…127
+        int gate = 50;      // % of the step 5…200 (above 100 the note overlaps the next one: legato)
+        bool operator== (const Step&) const = default;
+    };
+    ArpCommon common;
+    int steps = 16; // 1…32
+    std::array<Step, maxSteps> step {};
+    bool operator== (const StepArpSettings&) const = default;
+};
+StepArpSettings defaultStepArp();
+std::optional<StepArpSettings> parseStepArp (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeStepArp (const StepArpSettings& s);
+
+struct EuclidArpSettings
+{
+    static constexpr int layerCount = 3, maxSteps = 32;
+    struct Layer
+    {
+        bool on = true;
+        int steps = 8;      // 1…32
+        int pulses = 3;     // 0…steps: the hits, spread as evenly as they can be
+        int rotation = 0;   // 0…steps − 1: the pattern starts this many steps later
+        int transpose = 0;  // semitones −24…24
+        int velocity = 100; // MIDI 1…127
+        int accent = 0;     // MIDI 0…127: the velocity of a hit on the cycle's first step (0 = no accent)
+        int gate = 50;      // % of the step 5…200
+        bool operator== (const Layer&) const = default;
+    };
+    ArpCommon common;
+    std::array<Layer, layerCount> layer {};
+    bool operator== (const EuclidArpSettings&) const = default;
+};
+EuclidArpSettings defaultEuclidArp();
+std::optional<EuclidArpSettings> parseEuclidArp (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeEuclidArp (const EuclidArpSettings& s);
+// A single native arp, with three mode-specific settings banks. The standard bank is a one-step,
+// always-on, untransposed pattern. The common performance controls carry over on mode switches.
+struct ArpeggiatorSettings
+{
+    enum Mode { standard, step, euclidean, modeCount };
+    Mode mode = standard;
+    StepArpSettings basic;
+    StepArpSettings pattern;
+    EuclidArpSettings rhythm;
+    bool enabled = true; // unified device bypass; legacy states default to enabled
+    bool operator== (const ArpeggiatorSettings&) const = default;
+};
+ArpeggiatorSettings defaultArpeggiator();
+std::optional<ArpeggiatorSettings> parseArpeggiator (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeArpeggiator (const ArpeggiatorSettings& s);
+void switchArpeggiatorMode (ArpeggiatorSettings& s, ArpeggiatorSettings::Mode mode) noexcept;
+
+// A native pitch range limiter; fold preserves octave-equivalent pitches.
+struct NoteRangeSettings
+{
+    int low = 48, high = 71; // inclusive, C3–B4
+    bool fold = true;
+    bool enabled = true;
+    bool operator== (const NoteRangeSettings&) const = default;
+};
+std::optional<NoteRangeSettings> parseNoteRange (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeNoteRange (const NoteRangeSettings& s);
+
+// V2 pitch effects: chromatic note transposition, scale filtering/quantization,
+// and a 12-pitch-class mapping. Each device owns its independent native state.
+struct NoteTransposeSettings
+{
+    int semitones = 0; // -127...127, out-of-MIDI-range notes are blocked
+    bool enabled = true;
+    bool operator== (const NoteTransposeSettings&) const = default;
+};
+struct ScaleQuantizerSettings
+{
+    int root = 0;
+    std::uint16_t mask = 0x0fff; // bit 0 is the root; at least one enabled pitch
+    bool block = false;
+    bool preferHigher = false;
+    bool enabled = true;
+    bool followProjectKey = false; // V7: use the transport key; retain local fallback
+    bool operator== (const ScaleQuantizerSettings&) const = default;
+};
+struct PitchMapSettings
+{
+    int root = 0;
+    std::array<int, 12> offsets {}; // relative semitone change for each input pitch class
+    std::uint16_t mask = 0x0fff; // disabled input pitch classes are blocked
+    bool enabled = true;
+    bool operator== (const PitchMapSettings&) const = default;
+};
+
+std::optional<NoteTransposeSettings> parseNoteTranspose (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeNoteTranspose (const NoteTransposeSettings& s);
+std::optional<ScaleQuantizerSettings> parseScaleQuantizer (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeScaleQuantizer (const ScaleQuantizerSettings& s);
+std::optional<PitchMapSettings> parsePitchMap (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writePitchMap (const PitchMapSettings& s);
+
+// One shared set of scale masks for the preset menu and the direct editor buttons.
+struct ScaleChoice
+{
+    const char* name;
+    std::uint16_t mask;
+};
+const std::array<ScaleChoice, 16>& scaleChoices() noexcept;
+
+// V3 timing and articulation devices. One versioned state format, with the
+// device kind encoded, and a shared scheduler. Only relevant fields are used.
+struct NoteTimingSettings
+{
+    enum Unit { milliseconds, tempoSync };
+    enum LengthMode { fixed, maximum, minimum };
+    bool enabled = true;
+    int unit = milliseconds;
+    int timeMs = 125; // duration or delay
+    int division = 7; // same rate table as Arpeggiator (1/16)
+    int lengthMode = maximum;
+    int gate = 50; // repeat gate, percent
+    int repeats = 0; // 0: while held; otherwise total number of attacks
+    int probability = 50; // chance per input attack
+    int jitterMs = 10; // humanize: positive time displacement
+    int velocityJitter = 10; // +/- percent of played velocity
+    int seed = 1;
+    bool operator== (const NoteTimingSettings&) const = default;
+};
+NoteTimingSettings defaultNoteTiming (Kind kind) noexcept;
+std::optional<NoteTimingSettings> parseNoteTiming (Kind kind, const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeNoteTiming (Kind kind, const NoteTimingSettings& s);
+
+// V5 harmonization, dynamics and generative effects. Values are independently
+// stored per device; note effect kind and exact state version are serialized.
+struct NoteGenerativeSettings
+{
+    enum Chord { major, minor, sus2, sus4, diminished, augmented, major7, minor7,
+                 dominant7, diminished7, power, octave, chordCount };
+    enum Priority { newest, oldest, highest, lowest, priorityCount };
+    enum AlternateMode { pitchCycle, channelCycle, alternateModeCount };
+    bool enabled = true;
+    int chord = major, inversion = 0, spread = 0;
+    int root = 0, scale = 1, degrees = 2;
+    bool blockOutside = false;
+    // V6: manual root/scale are retained as fallback if the project has no key.
+    bool followProjectKey = false, diatonicChord = false;
+    int chordVoices = 3; // stack thirds: 2, 3 or 4 voices
+    bool echoSync = true, echoDry = true;
+    int echoTimeMs = 250, echoDivision = 7, echoTaps = 3, echoDecay = 60, echoGate = 50, echoPitchStep = 0;
+    int velocityGain = 100, velocityOffset = 0, velocityMin = 1, velocityMax = 127, compression = 0;
+    int accentEvery = 4, accentAmount = 0;
+    int voiceCount = 1, priority = newest;
+    int alternateMode = pitchCycle, cycleLength = 2, pitchStep = 12, channelStep = 1;
+    bool operator== (const NoteGenerativeSettings&) const = default;
+};
+const char* generativeChordName (int chord) noexcept;
+const char* generativePriorityName (int priority) noexcept;
+const char* generativeAlternateModeName (int mode) noexcept;
+NoteGenerativeSettings defaultNoteGenerative (Kind kind) noexcept;
+std::optional<NoteGenerativeSettings> parseNoteGenerative (Kind kind, const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeNoteGenerative (Kind kind, const NoteGenerativeSettings& s);
+// Clamp/map a note within an explicit scale and shift by degrees; -1 = blocked.
+int diatonicKey (int key, const NoteGenerativeSettings& s, ProjectScale project = {}) noexcept;
+ProjectScale effectiveScale (const NoteGenerativeSettings& s, ProjectScale project = {}) noexcept;
+
+// V8: shared bounded settings for channel-wide MIDI modulation.
+struct ModulationSettings
+{
+    enum Wave { sine, triangle, saw, square };
+    bool enabled = true, sync = true, passSource = false;
+    int cc = 74, channel = 0, sourceCc = 1;
+    int division = 3, rateMilliHz = 1000, wave = sine;
+    int minimum = 0, maximum = 127, seed = 1, stepCount = 8;
+    int attackMs = 30, decayMs = 150, sustain = 80, releaseMs = 250;
+    std::array<int, 16> steps { 0, 100, 25, 80, 10, 110, 40, 65, 0, 100, 25, 80, 10, 110, 40, 65 };
+    bool operator== (const ModulationSettings&) const = default;
+};
+ModulationSettings defaultModulation (Kind kind) noexcept;
+std::optional<ModulationSettings> parseModulation (Kind kind, const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeModulation (Kind kind, const ModulationSettings& s);
+
+// V9: fixed matrix routes. Every enabled row has a normalized Patcher
+// control output; optionally it also emits a MIDI CC on the note output.
+inline constexpr int matrixRouteCount = 8, matrixSourceCount = 4, matrixSceneCount = 8;
+enum class MatrixCombine : int { sum, average, strongest };
+struct MatrixSource
+{
+    bool enabled = false, bipolar = false;
+    int cc = 3, channel = 0, depth = 25;
+    std::array<int, 5> curve { 0, 25, 50, 75, 100 };
+    bool operator== (const MatrixSource&) const = default;
+};
+struct MatrixRoute
+{
+    bool enabled = false, bipolar = false, sendCc = false;
+    int sourceCc = 1, sourceChannel = 0; // 0 = any, 1..16 = selected input channel
+    int outputCc = 74, outputChannel = 1; // 1..16
+    int base = 0, depth = 100, slewMs = 0; // %, signed %, one-pole time constant in ms
+    bool secondEnabled = false, secondBipolar = false;
+    int secondCc = 2, secondChannel = 0, secondDepth = 50;
+    std::array<int, 5> curve { 0, 25, 50, 75, 100 }, secondCurve { 0, 25, 50, 75, 100 };
+    std::array<MatrixSource, 2> extra { MatrixSource {}, MatrixSource { false, false, 4 } };
+    MatrixCombine combine = MatrixCombine::sum;
+    bool primaryEnabled = true; // v1/v2 implicitly enabled
+    bool operator== (const MatrixRoute&) const = default;
+};
+struct MatrixLevels
+{
+    int base = 0, depth = 100, secondDepth = 50;
+    std::array<int, 2> extraDepth { 25, 25 };
+    bool operator== (const MatrixLevels&) const = default;
+};
+struct MatrixScene
+{
+    bool captured = false;
+    std::array<MatrixLevels, matrixRouteCount> levels {};
+    bool operator== (const MatrixScene&) const = default;
+};
+// V12: opt-in real-time scene recalls. MIDI CC values 0..7 select the eight
+// scenes. Clip bindings use the project's stable 64-bit Playlist clip UID.
+// Timeline cues are absolute song ticks, independent of the quantization grid.
+inline constexpr int matrixCueCount = 8, matrixClipBindingCount = 8;
+struct MatrixClipBinding
+{
+    std::uint64_t uid = 0;
+    int scene = -1; // -1 = disabled
+    bool operator== (const MatrixClipBinding&) const = default;
+};
+struct MatrixTimelineCue
+{
+    int tick = 0, scene = -1; // -1 = disabled
+    bool operator== (const MatrixTimelineCue&) const = default;
+};
+struct MatrixPerformance
+{
+    bool enabled = false, passTrigger = false;
+    int sceneCc = -1, channel = 0; // -1 = no MIDI scene CC, 0 channel = any
+    int quantizeTicks = 0, fadeTicks = 960; // 960 ticks per quarter note
+    std::array<MatrixClipBinding, matrixClipBindingCount> clips {};
+    std::array<MatrixTimelineCue, matrixCueCount> cues {};
+    bool operator== (const MatrixPerformance&) const = default;
+};
+struct MatrixSettings
+{
+    bool enabled = true, passSource = true;
+    std::array<MatrixRoute, matrixRouteCount> routes {};
+    std::array<MatrixScene, matrixSceneCount> scenes {};
+    bool morphEnabled = false;
+    int morphPosition = 0; // 0..1000
+    int morphA = 0, morphB = 1;
+    MatrixPerformance performance;
+    bool operator== (const MatrixSettings&) const = default;
+};
+MatrixSettings defaultMatrix() noexcept;
+std::optional<MatrixSettings> parseMatrix (const std::vector<std::uint8_t>& state);
+std::vector<std::uint8_t> writeMatrix (const MatrixSettings& s);
+// Returns a normalized, bounded destination; -1 is "no valid source".
+float matrixValue (const MatrixRoute& route, float source) noexcept;
+float matrixShape (const std::array<int, 5>& curve, float source) noexcept;
+MatrixLevels matrixLevels (const MatrixSettings& s, int row) noexcept;
+MatrixSource matrixSource (const MatrixRoute& route, int slot) noexcept;
+bool setMatrixSource (MatrixRoute& route, int slot, const MatrixSource& source) noexcept;
+int matrixDepth (const MatrixLevels& levels, int slot) noexcept;
+float matrixCombinedValue (const MatrixSettings& s, int row, const std::array<float, matrixSourceCount>& inputs) noexcept;
+float matrixCombinedValue (const MatrixSettings& s, int row, float primary, float secondary) noexcept;
+bool recallMatrixScene (MatrixSettings& s, int scene) noexcept;
+bool clearMatrixScene (MatrixSettings& s, int scene) noexcept;
+bool setMatrixMorphPair (MatrixSettings& s, int a, int b) noexcept;
+bool matrixMorphReady (const MatrixSettings& s) noexcept;
+bool captureMatrixScene (MatrixSettings& s, int scene) noexcept;
+bool setMatrixMorphEnabled (MatrixSettings& s, bool enable) noexcept;
+inline bool matrixOutputValid (float v) noexcept { return v >= 0.0f && v <= 1.0f; }
+
+// Whether step `index` of a Euclidean rhythm is a hit (Bjorklund's spreading; step 0 is a hit without rotation)
+bool euclidHit (int steps, int pulses, int rotation, int index) noexcept;
+
+// ---------------------------------------------------------------------------------------------------------------
 // Presets
 
 // LYNX's own presets of a kind (scales, chords… built from music theory, so they exist without FL Studio)
@@ -423,6 +808,10 @@ public:
     virtual void prepare (double sampleRate) noexcept { rate = sampleRate; }
     // the held voices end (each sent out as an "off")
     virtual void releaseAll (EventList& out) noexcept = 0;
+    // Instrument panic/individual channel flush: let a scheduling processor
+    // release its voices into the next routed block, even if the host remains
+    // playing. Other VFX keep their existing lifecycle contract.
+    virtual void requestReleaseAll() noexcept {}
     // One block of n samples: the input events (sorted by offset) in, the output events out (any order).
     virtual void process (const Event* in, int count, int n, const Transport& transport, EventList& out) noexcept = 0;
     // It holds voices or plays on its own (a sequencer): the host keeps running it while no note arrives
@@ -438,6 +827,17 @@ public:
     Monitor& monitor() noexcept { return live; }
     // Control outputs (VFX Script's output controllers, round 165d). Audio thread.
     virtual float controlOutput (int /*output*/) const noexcept { return 0.0f; }
+    // A read-only live matrix source meter; -1 means no source received.
+    virtual float matrixInput (int /*row*/) const noexcept { return -1.0f; }
+    virtual float matrixSecondaryInput (int /*row*/) const noexcept { return -1.0f; }
+    virtual float matrixSourceInput (int row, int slot) const noexcept
+    { return slot == 0 ? matrixInput (row) : slot == 1 ? matrixSecondaryInput (row) : -1.0f; }
+    // Monotonic event token: upper bits sequence, low 11 bits channel/CC.
+    virtual std::uint64_t matrixLearnEvent() const noexcept { return 0; }
+    // Read-only performance monitoring. Scene numbers are zero-based, -1 none.
+    virtual std::uint64_t matrixClipUid() const noexcept { return 0; }
+    virtual int matrixActiveScene() const noexcept { return -1; }
+    virtual int matrixQueuedScene() const noexcept { return -1; }
     // The state's tag (State::tag; UI thread)
     virtual void setTag (std::uint32_t /*tag*/) {}
 
@@ -447,5 +847,19 @@ protected:
 };
 std::unique_ptr<Processor> makeProcessor (Kind kind, const std::vector<std::uint8_t>& flState);
 std::unique_ptr<Processor> makeSequencer (const std::vector<std::uint8_t>& flState); // (VfxSequencer.cpp)
+std::unique_ptr<Processor> makeArpeggiator (Kind kind, const std::vector<std::uint8_t>& state); // (VfxArp.cpp)
+std::vector<Preset> arpPresets (Kind kind); // (VfxArp.cpp)
+std::unique_ptr<Processor> makeNoteRange (const std::vector<std::uint8_t>& state); // (VfxNoteRange.cpp)
+std::vector<Preset> noteRangePresets();
+std::unique_ptr<Processor> makePitchProcessor (Kind kind, const std::vector<std::uint8_t>& state);
+std::vector<Preset> nativePitchPresets (Kind kind);
+std::unique_ptr<Processor> makeTimingProcessor (Kind kind, const std::vector<std::uint8_t>& state); // VfxTiming.cpp
+std::vector<Preset> nativeTimingPresets (Kind kind);
+std::unique_ptr<Processor> makeGenerativeProcessor (Kind kind, const std::vector<std::uint8_t>& state); // VfxGenerative.cpp
+std::vector<Preset> nativeGenerativePresets (Kind kind);
+std::unique_ptr<Processor> makeModulationProcessor (Kind kind, const std::vector<std::uint8_t>& state);
+std::vector<Preset> nativeModulationPresets (Kind kind);
+std::unique_ptr<Processor> makeMatrixProcessor (const std::vector<std::uint8_t>& state);
+std::vector<Preset> nativeMatrixPresets();
 } // namespace vfx
 } // namespace lynx

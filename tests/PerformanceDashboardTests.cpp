@@ -19,7 +19,7 @@ int main()
     auto encoded = layout.toText();
     Layout restored;
     assert (restored.fromText (encoded) && restored == layout);
-    assert (! restored.fromText ("LYNX-DASHBOARD 2\n"));
+    assert (! restored.fromText ("LYNX-DASHBOARD 3\n"));
     assert (! restored.fromText ("LYNX-DASHBOARD 1\n1 Bass \"Device\" 2 \"Cutoff\"\n"));
     assert (! restored.fromText ("LYNX-DASHBOARD 1\n1 \"Bass\" \"Device\" 65536 \"Cutoff\"\n"));
     assert (! restored.fromText (encoded + "0 \"Bass\" \"1:0::Filter\" 0 \"Mix\"\n"));
@@ -30,6 +30,31 @@ int main()
         assert (restored.add ({ Kind::effectParam, "Bass", "3", n, "Filter" }));
     assert (restored.pins().size() == Layout::maxPins);
     assert (! restored.add ({ Kind::effectParam, "Bass", "3", 99, "Freq" }));
+    // V2 pins are appended, not renumbered. Old-only layouts keep V1 encoding.
+    assert (encoded.starts_with ("LYNX-DASHBOARD 1\n"));
+    Layout mixed;
+    const Pin vol { Kind::mixerVolume, "Bass", "Mixer", 0, "Volume" };
+    const Pin pan { Kind::mixerPan, "Bass", "Mixer", 0, "Pan" };
+    const Pin fx { Kind::effectEnabled, "Bass", "1:0::Filter", 0, "Enabled" };
+    const Pin arp { Kind::arpEnabled, "Keys", "3:synth", 0, "Arp" };
+    assert (mixed.add (a) && mixed.add (vol) && mixed.add (pan) && mixed.add (fx) && mixed.add (arp));
+    assert (! mixed.add ({ Kind::mixerPan, "Bass", "wrong", 0, "Pan" }));
+    assert (! mixed.add ({ Kind::mixerVolume, "Bass", "Mixer", 1, "Volume" }));
+    assert (! mixed.add ({ Kind::effectEnabled, "Bass", "1", 0, "Mix" }));
+    assert (! mixed.add ({ Kind::arpEnabled, "Keys", "3", 1, "Arp" }));
+    assert (isSwitch (Kind::effectEnabled) && isSwitch (Kind::arpEnabled) && ! isSwitch (Kind::mixerPan));
+    assert (! mixed.move (a, -1) && ! mixed.move (arp, 1) && ! mixed.move (b, 1) && ! mixed.move (a, 2));
+    assert (mixed.move (arp, -1) && mixed.pins()[3] == arp);
+    assert (mixed.move (vol, -1) && mixed.pins()[0] == vol);
+    Layout v2;
+    const auto mixedText = mixed.toText();
+    assert (mixedText.starts_with ("LYNX-DASHBOARD 2\n"));
+    assert (v2.fromText (mixedText) && v2 == mixed);
+    assert (! v2.fromText ("LYNX-DASHBOARD 1\n" + mixedText.substr (std::string ("LYNX-DASHBOARD 2\n").size())));
+    assert (! v2.fromText ("LYNX-DASHBOARD 2\n7 \"Bass\" \"Mixer\" 0 \"Pan\"\n"));
+    assert (v2 == mixed);
+    assert (v2.remove (vol) && v2.remove (pan) && v2.remove (fx) && v2.remove (arp));
+    assert (v2.toText().starts_with ("LYNX-DASHBOARD 1\n"));
     // Named selectors follow a reorder, disable on deletion or ambiguity,
     // and never choose the first of multiple equal names.
     std::vector<std::string> names { "Drums", "Bass", "Keys" };

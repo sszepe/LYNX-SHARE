@@ -87,6 +87,9 @@ bool isRack (const ChannelDef& channel) noexcept;
 // Builds the cables, Surface, published parameters, note zones and node places from the RackDoc (a plain Patcher is
 // left untouched). Called after every edit; cheap.
 void compile (PatcherDoc& doc);
+// User-authored Matrix lanes survive regeneration of rack MIDI/audio/macro wiring.
+bool validMatrixLink (const PatcherDoc& doc, const PatchWire& w);
+bool toggleMatrixLink (PatcherDoc& doc, const PatchWire& w);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Chains and devices (each recompiles)

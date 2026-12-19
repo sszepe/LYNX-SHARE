@@ -125,6 +125,8 @@ struct ControllerOutput
     // round 190rt (issue #310): an automation clip (index into Song::automations) — FL lists every clip under
     // "Automation clips" in "Link to controller"'s Internal controller list
     int automation = -1;
+    bool matrix = false;
+    std::uint64_t matrixInstance = 0; // menu lifetime guard, not persisted
 };
 std::vector<ControllerOutput> controllerOutputs (const Song& song);
 // Drives `target` live from that output (replaces the target's previous controller link). An automation clip output

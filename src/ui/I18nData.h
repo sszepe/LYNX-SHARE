@@ -32,7 +32,7 @@ struct Table
 namespace lynx::i18n::data
 {
 inline constexpr Table tables[] = {
-    { "de", t_de, 410586, 1236067 },
+    { "de", t_de, 413738, 1245085 },
     { "es", t_es, 402635, 1250368 },
     { "fr", t_fr, 407707, 1271521 },
     { "id", t_id, 376557, 1174733 },
@@ -41,7 +41,7 @@ inline constexpr Table tables[] = {
     { "ko", t_ko, 419723, 1276146 },
     { "nl", t_nl, 393060, 1215606 },
     { "pl", t_pl, 410589, 1217045 },
-    { "pt-BR", t_pt_BR, 404540, 1241723 },
+    { "pt-BR", t_pt_BR, 407676, 1250909 },
     { "ru", t_ru, 466009, 1615817 },
     { "tr", t_tr, 400412, 1218138 },
     { "zh-Hans", t_zh_Hans, 413638, 1142924 },

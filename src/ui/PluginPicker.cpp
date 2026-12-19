@@ -165,7 +165,7 @@ public:
             members.push_back (std::move (all));
         }
         if (onBuiltIn) // FL's VFX note effects, built in (round 164b)
-            for (const auto kind : vfx::allKinds)
+            for (const auto kind : vfx::insertableKinds)
             {
                 entries.push_back ({ builtInPrefix + std::to_string ((int) kind), vfx::flName (kind), "LYNX SHARE", "Built-in", "Note effect", true });
                 members.push_back ({ entries.back() });

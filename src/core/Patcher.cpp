@@ -155,6 +155,7 @@ NodePorts nodePorts (const PatchNode& node)
             p.audioOuts = 0;
             p.midiOut = true;
             p.midiOuts = vfx::outputCount (*kind);
+            if (*kind == vfx::Kind::modulationMatrix) p.controlOuts = vfx::matrixRouteCount;
             if (*kind == vfx::Kind::script) // its output controllers (round 165d)
                 if (const auto state = vfx::readState (node.channel.pluginState))
                     if (const auto settings = vfx::parseScript (state->fl))
@@ -304,6 +305,8 @@ struct Graph::ControlWire
     std::vector<float> curve;
     int docIndex = 0;
     float sent = std::numeric_limits<float>::quiet_NaN(); // the value last given to a plugin / instrument target
+    // Allocated only for Matrix lanes when the graph is built, never while rendering.
+    std::unique_ptr<std::atomic<float>> matrixMeter;
 };
 
 struct Graph::VfxQueue
@@ -511,6 +514,9 @@ Graph::Graph (const PatcherDoc& doc, double sampleRate, const Factories& factori
             c.docIndex = (int) w;
             if (! nodes[(std::size_t) c.to]->plugin && ! nodes[(std::size_t) c.to]->generator && c.param >= maxEffectParams)
                 continue;
+            if (c.from >= 0 && c.fromParam < 0 && doc.nodes[(std::size_t) c.from].generator
+                && vfx::kindOf (doc.nodes[(std::size_t) c.from].channel) == vfx::Kind::modulationMatrix)
+                c.matrixMeter = std::make_unique<std::atomic<float>> (-1.0f);
             controls.push_back (std::move (c));
         }
     }
@@ -873,6 +879,8 @@ void Graph::prepare (double sampleRate) noexcept
 
 void Graph::reset() noexcept
 {
+    for (auto& c : controls)
+        if (c.matrixMeter) c.matrixMeter->store (-1.0f, std::memory_order_relaxed);
     for (auto& n : nodes)
     {
         if (n->effect != nullptr)
@@ -900,6 +908,13 @@ void Graph::setSongPosition (double position) noexcept
             if (h.effect != nullptr)
                 h.effect->setSongPosition (position);
     }
+}
+
+void Graph::setNoteFxScale (int root, std::uint16_t mask) noexcept
+{
+    noteFxScale = { root, mask };
+    for (auto* g : nestedGraphs)
+        g->setNoteFxScale (root, mask);
 }
 
 void Graph::setPlaying (bool on) noexcept
@@ -1122,9 +1137,12 @@ void Graph::deliver (int pin, bool on, int key, float velocityIn, int midiChanne
                 e.voice.modY = nextVoice.modY;
                 e.voice.release = nextVoice.release;
                 e.voice.porta = nextVoice.porta;
+                e.voice.sourceScaleRoot = nextVoice.sourceScaleRoot;
+                e.voice.sourceScaleMask = nextVoice.sourceScaleMask;
+                e.voice.sourceClipUid = nextVoice.sourceClipUid;
                 const auto channel = t.midiChannel >= 0 ? t.midiChannel : midiChannel;
                 e.voice.colour = channel >= 0 ? (channel & 15) : nextVoice.colour;
-                e.id = vfx::inputId (k, e.voice.colour);
+                e.id = nextNoteFxIdentity != 0 ? (int) (0x40000000u | (nextNoteFxIdentity & 0x3fffffffu)) : vfx::inputId (k, e.voice.colour);
                 q->in.add (e);
             }
             return;
@@ -1139,10 +1157,13 @@ void Graph::deliver (int pin, bool on, int key, float velocityIn, int midiChanne
                 if (gain != 1.0f && ! i->setNextNoteGain (gain))
                     v = std::max (1.0e-6f, v * gain);
             }
+            if (on) { i->setNextNoteFxScale (nextVoice.sourceScaleRoot, nextVoice.sourceScaleMask); i->setNextNoteFxClip (nextVoice.sourceClipUid); }
+            if (on) i->setNextNoteId (nextNoteFxIdentity); else i->setNextNoteOffId (nextNoteFxIdentity);
             if (channel < 0)
                 on ? i->noteOn (k, v) : i->noteOff (k);
             else
                 on ? i->noteOnMidi (k, v, channel) : i->noteOffMidi (k, channel);
+            if (on) i->setNextNoteId (0); else i->setNextNoteOffId (0);
         }
     });
     if (! on)
@@ -1163,19 +1184,19 @@ void Graph::noteOffPort (int port, int key, int midiChannel) noexcept
         deliver (patchMidiPortPin (port), false, key, 0.0f, midiChannel);
 }
 
-void Graph::queueTimed (int pin, int key, float velocity, int midiChannel, int offset) noexcept
+void Graph::queueTimed (int pin, int key, float velocity, int midiChannel, int offset, int scaleRoot, std::uint16_t scaleMask, std::uint64_t clipUid) noexcept
 {
     wholeAsleep = false; // (round 190ts: something comes in: awake, idle() says so at once)
     quietSamples = 0;
     if (pin < 0 || pin >= (int) pinTargets.size() || pinTargets[(std::size_t) pin].empty() || timedCount >= timedCapacity)
         return;
-    timed[(std::size_t) timedCount++] = { pin, key, midiChannel, std::max (0, offset), velocity };
+    timed[(std::size_t) timedCount++] = { pin, key, midiChannel, std::max (0, offset), velocity, false, scaleRoot, scaleMask, clipUid };
 }
 
-void Graph::queueNoteOnPort (int port, int key, float velocity, int midiChannel, int offset) noexcept
+void Graph::queueNoteOnPort (int port, int key, float velocity, int midiChannel, int offset, int scaleRoot, std::uint16_t scaleMask, std::uint64_t clipUid) noexcept
 {
     if (port >= 0 && port < patchMidiPorts)
-        queueTimed (patchMidiPortPin (port), key, std::max (velocity, 1.0e-6f), midiChannel, offset);
+        queueTimed (patchMidiPortPin (port), key, std::max (velocity, 1.0e-6f), midiChannel, offset, scaleRoot, scaleMask, clipUid);
 }
 
 void Graph::queueNoteOffPort (int port, int key, int midiChannel, int offset) noexcept
@@ -1184,7 +1205,8 @@ void Graph::queueNoteOffPort (int port, int key, int midiChannel, int offset) no
         queueTimed (patchMidiPortPin (port), key, 0.0f, midiChannel, offset);
 }
 
-void Graph::routeNote (const std::vector<MidiTarget>& targets, int sourceNode, bool on, int key, float velocityIn, int midiChannel, int offset) noexcept
+void Graph::routeNote (const std::vector<MidiTarget>& targets, int sourceNode, bool on, int key, float velocityIn, int midiChannel, int offset,
+                       int scaleRoot, std::uint16_t scaleMask, std::uint64_t clipUid) noexcept
 {
     forLayeredTargets (targets, on ? 1 : 0, key, [&] (const MidiTarget& t, int k, float gain, float pan, float cents, bool) {
         auto velocity = velocityIn;
@@ -1199,6 +1221,7 @@ void Graph::routeNote (const std::vector<MidiTarget>& targets, int sourceNode, b
         e.voice.pan = pan;
         e.voice.cents = cents;
         e.voice.colour = channel >= 0 ? (channel & 15) : 0;
+        e.voice.sourceScaleRoot = scaleRoot; e.voice.sourceScaleMask = scaleMask; e.voice.sourceClipUid = clipUid;
         e.id = vfx::inputId (k, e.voice.colour);
         if (sourceNode >= 0)
             e.id += (sourceNode + 1) * (1 << 20); // (ids of different sources never meet)
@@ -1227,10 +1250,60 @@ void Graph::forNoteTargets (F&& f) noexcept
     });
 }
 
+void Graph::routeControl (const std::vector<MidiTarget>& targets, int cc, int channel, float value,
+                          int offset, bool immediate, bool native) noexcept
+{
+    if (cc < 0 || cc > 127 || ! std::isfinite (value)) return;
+    value = std::clamp (value, 0.0f, 1.0f);
+    forLayeredTargets (targets, 2, cc, [&] (const MidiTarget& t, int, float, float, float, bool) {
+        const auto ch = t.midiChannel >= 0 ? t.midiChannel & 15 : channel & 15;
+        if (t.vfx)
+        {
+            if (auto& q = vfxQueues[(std::size_t) t.node])
+                q->in.add (vfx::controlEvent (cc, ch, value, offset));
+        }
+        else if (auto& instrument = nodes[(std::size_t) t.node]->instrument)
+        {
+            if (! immediate)
+            {
+                if (noteOuts.size() < noteOuts.capacity())
+                    noteOuts.push_back ({ t.node, ch, vfx::controlEvent (cc, ch, value, offset), 1.0f });
+            }
+            else if (native)
+                instrument->controlChangePort (-1, cc, ch, value);
+            else
+            {
+                const std::uint8_t m[3] { (std::uint8_t) (0xb0 | ch), (std::uint8_t) cc, (std::uint8_t) std::lround (value * 127.0f) };
+                instrument->midiMessage (m, 3);
+            }
+        }
+    });
+}
+void Graph::controlChangePort (int port, int cc, int channel, float value) noexcept
+{
+    wholeAsleep = false; quietSamples = 0;
+    if (port >= patchMidiPorts) return;
+    const auto pin = port < 0 ? 0 : patchMidiPortPin (port);
+    if (pin >= 0 && pin < (int) pinTargets.size())
+        routeControl (pinTargets[(std::size_t) pin], cc, channel, value, 0, true, true);
+}
+void Graph::queueControlPort (int port, int cc, int channel, float value, int offset) noexcept
+{
+    wholeAsleep = false; quietSamples = 0;
+    if (port < 0 || port >= patchMidiPorts || cc < 0 || cc > 127 || ! std::isfinite (value) || timedCount >= timedCapacity) return;
+    const auto pin = patchMidiPortPin (port);
+    if (pin < 0 || pin >= (int) pinTargets.size() || pinTargets[(std::size_t) pin].empty()) return;
+    timed[(std::size_t) timedCount++] = { pin, cc, channel, std::max (0, offset), value, true };
+}
 void Graph::midiMessage (const std::uint8_t* bytes, int size) noexcept
 {
     wholeAsleep = false; // (round 190ts: something comes in: awake, idle() says so at once)
     quietSamples = 0;
+    if (size >= 3 && bytes != nullptr && (bytes[0] & 0xf0) == 0xb0 && ! pinTargets.empty())
+    {
+        routeControl (pinTargets[0], bytes[1] & 127, bytes[0] & 15, (bytes[2] & 127) / 127.0f, 0, true, true);
+        return;
+    }
     forNoteTargets ([&] (Instrument& i) { i.midiMessage (bytes, size); });
 }
 void Graph::pitchBend (float semitones) noexcept
@@ -1311,6 +1384,8 @@ bool Graph::takesMidiPort (int port) const noexcept
 
 void Graph::allNotesOff() noexcept
 {
+    for (auto& c : controls)
+        if (c.matrixMeter) c.matrixMeter->store (-1.0f, std::memory_order_relaxed);
     timedCount = 0;
     // the VFX nodes' voices end (their instruments stop below anyway); their queues empty
     for (const auto i : vfxOrder)
@@ -1356,6 +1431,8 @@ void Graph::setNextNoteModulation (float modX, float modY) noexcept
 
 void Graph::setNextNoteRelease (float velocity) noexcept { nextVoice.release = velocity; }
 void Graph::setNextNoteColour (int colour) noexcept { nextVoice.colour = colour & 15; }
+void Graph::setNextNoteFxScale (int root, std::uint16_t mask) noexcept { nextVoice.sourceScaleRoot = root; nextVoice.sourceScaleMask = mask; }
+void Graph::setNextNoteFxClip (std::uint64_t uid) noexcept { nextVoice.sourceClipUid = uid; }
 
 void Graph::setNextNoteExpression (float pan, float cents, bool porta) noexcept
 {
@@ -1447,6 +1524,24 @@ void raisePeak (std::atomic<float>& a, float p) noexcept
 }
 } // namespace
 
+float Graph::matrixLinkMeter (int docWire, const PatchWire& wire) const noexcept
+{
+    if (! wire.enabled || wire.kind != PatchWire::Kind::control || docWire < 0) return -1.0f;
+    // Controls are appended in document order. Refuse mismatched edges when an
+    // editor shows a newer topology than the running graph.
+    const auto it = std::lower_bound (controls.begin(), controls.end(), docWire,
+        [] (const ControlWire& c, int index) { return c.docIndex < index; });
+    if (it == controls.end() || it->docIndex != docWire || ! it->matrixMeter || it->from != wire.from
+        || it->output != wire.fromPort || it->to != wire.to || it->param != wire.toPort || it->curve != wire.curve)
+        return -1.0f;
+    const auto& source = *nodes[(std::size_t) it->from];
+    // The source may have released/bypassed its held value just after the
+    // last graph piece. Hide a stale meter even if the graph can now sleep.
+    if (! source.instrument || ! source.vfx || source.vfx->kind() != vfx::Kind::modulationMatrix
+        || ! vfx::matrixOutputValid (source.instrument->controlOutput (it->output))) return -1.0f;
+    return it->matrixMeter->load (std::memory_order_relaxed);
+}
+
 float Graph::takeNodePeak (int node) noexcept
 {
     return node >= 0 && node < (int) nodes.size() ? nodes[(std::size_t) node]->peak.exchange (0.0f, std::memory_order_relaxed) : 0.0f;
@@ -1518,9 +1613,26 @@ void Graph::processPiece (const float* inL, const float* inR, const float* scL, 
             raw = source.effect != nullptr && ! source.generator ? source.effect->controlOutput (c.output)
                   : source.instrument != nullptr                 ? source.instrument->controlOutput (c.output)
                                                                  : 0.0f;
+            // Matrix outputs are deliberately inactive before receiving a source
+            // and after bypass/panic. Do not clamp an inactive sentinel to zero
+            // and unexpectedly move a linked instrument/effect parameter.
+            if (c.matrixMeter && (! source.vfx || source.vfx->kind() != vfx::Kind::modulationMatrix
+                                  || ! vfx::matrixOutputValid (raw)))
+            {
+                c.sent = std::numeric_limits<float>::quiet_NaN();
+                c.matrixMeter->store (-1.0f, std::memory_order_relaxed);
+                continue;
+            }
         }
         const auto v = mapControl (c.curve, raw);
         auto& target = *nodes[(std::size_t) c.to];
+        if (c.matrixMeter)
+        {
+            const bool available = target.generator ? target.instrument != nullptr : target.effect != nullptr;
+            const bool validSignal = available && vfx::matrixOutputValid (v);
+            c.matrixMeter->store (validSignal ? v : -1.0f, std::memory_order_relaxed);
+            if (! validSignal) continue;
+        }
         // a plugin / instrument target gets the value when it changes (round 171b): a hosted plugin is not called
         // with the same value every block, and a change made in its own window stays until the source moves
         if (target.generator || target.plugin)
@@ -1549,7 +1661,10 @@ void Graph::processPiece (const float* inL, const float* inR, const float* scL, 
         {
             auto t = timed[(std::size_t) k];
             if (t.offset < n)
-                routeNote (pinTargets[(std::size_t) t.pin], -1, t.velocity > 0.0f, t.key, t.velocity, t.midiChannel, t.offset);
+            {
+                if (t.control) routeControl (pinTargets[(std::size_t) t.pin], t.key, t.midiChannel, t.velocity, t.offset, false, true);
+                else routeNote (pinTargets[(std::size_t) t.pin], -1, t.velocity > 0.0f, t.key, t.velocity, t.midiChannel, t.offset, t.scaleRoot, t.scaleMask, t.clipUid);
+            }
             else
             {
                 t.offset -= n;
@@ -1619,12 +1734,25 @@ void Graph::runVfx (int n, double bpm) noexcept
     t.bpm = bpm;
     t.ticks = ticks;
     t.playing = playing;
+    t.projectScale = noteFxScale;
     for (const auto i : vfxOrder)
     {
         auto& q = *vfxQueues[(std::size_t) i];
         q.in.sortByOffset();
         q.out.clear();
-        nodes[(std::size_t) i]->vfx->process (&q.in[0], q.in.size(), n, t, q.out);
+        auto& processor = *nodes[(std::size_t) i]->vfx;
+        // Legacy imported processors do not understand CC; pass them down
+        // their first output instead of treating a controller as a note.
+        if (! vfx::isNativeNoteEffect (processor.kind()))
+        {
+            int kept = 0;
+            for (int k = 0; k < q.in.size(); ++k)
+                if (q.in[k].type == vfx::Event::Type::control)
+                    routeVfxOutput (i, q.in[k]);
+                else q.in[kept++] = q.in[k];
+            q.in.truncate (kept);
+        }
+        processor.process (&q.in[0], q.in.size(), n, t, q.out);
         q.in.clear();
         for (int k = 0; k < q.out.size(); ++k)
             routeVfxOutput (i, q.out[k]);
@@ -1660,18 +1788,21 @@ void Graph::routeVfxOutput (int node, const vfx::Event& e) noexcept
                 h.port = port;
                 h.key = e.voice.key;
                 h.channel = e.voice.colour & 15;
-                h.prop = e.type == vfx::Event::Type::prop ? (int) e.prop : -1;
-                h.value = e.type == vfx::Event::Type::prop ? e.value : e.type == vfx::Event::Type::on ? std::max (1.0e-6f, e.voice.velocity) : 0.0f;
+                h.prop = e.type == vfx::Event::Type::control ? -2 : e.type == vfx::Event::Type::prop ? (int) e.prop : -1;
+                h.value = (e.type == vfx::Event::Type::prop || e.type == vfx::Event::Type::control) ? e.value : e.type == vfx::Event::Type::on ? std::max (1.0e-6f, e.voice.velocity) : 0.0f;
                 h.pan = e.voice.pan;
                 h.cents = e.voice.cents;
                 h.modX = e.voice.modX;
                 h.modY = e.voice.modY;
                 h.release = e.voice.release;
+                h.sourceScaleRoot = e.voice.sourceScaleRoot;
+                h.sourceScaleMask = e.voice.sourceScaleMask;
+                h.sourceClipUid = e.voice.sourceClipUid;
             }
     const auto type = e.type == vfx::Event::Type::on ? 1 : e.type == vfx::Event::Type::off ? 0 : 2;
     forLayeredTargets (targets[(std::size_t) e.output], type, e.voice.key, [&] (const MidiTarget& t, int k, float gain, float pan, float cents, bool viaLayer) {
         auto ev = e;
-        ev.voice.key = k;
+        if (e.type != vfx::Event::Type::control) ev.voice.key = k;
         if (viaLayer) // a Layer's child (round 165c)
         {
             ev.voice.pan = std::clamp (ev.voice.pan + pan, -1.0f, 1.0f);
@@ -1710,6 +1841,8 @@ void Graph::playNoteOut (const NoteOut& o) noexcept
             i->setNextNoteExpression (v.pan, v.cents, v.porta);
             i->setNextNoteModulation (v.modX, v.modY);
             i->setNextNoteColour (v.colour);
+            i->setNextNoteFxScale (v.sourceScaleRoot, v.sourceScaleMask);
+            i->setNextNoteFxClip (v.sourceClipUid);
             {
                 auto velocity = v.velocity;
                 if (o.gain != 1.0f && ! i->setNextNoteGain (o.gain)) // (a Layer's level, round 165c)
@@ -1729,6 +1862,9 @@ void Graph::playNoteOut (const NoteOut& o) noexcept
             break;
         case vfx::Event::Type::prop:
             i->voiceProperty (v.key, (int) e.prop, e.value);
+            break;
+        case vfx::Event::Type::control:
+            i->controlChangePort (-1, v.key, channel, e.value);
             break;
         case vfx::Event::Type::program: // (a VFX Sequencer passing a program change on, round 165c)
         {
@@ -1934,6 +2070,7 @@ public:
     }
     void setParameter (int index, float value) noexcept override { graph.setPublished (index, value); }
     void setSongPosition (double ticks) noexcept override { graph.setSongPosition (ticks); }
+    void setNoteFxScale (int root, std::uint16_t mask) noexcept override { graph.setNoteFxScale (root, mask); }
     void setPlaying (bool playing) noexcept override { graph.setPlaying (playing); }
     void setStoppedSleep (bool on) noexcept override { graph.setStoppedSleep (on); } // (round 190ts)
     void setSidechain (const float* l, const float* r) noexcept override
@@ -1976,17 +2113,18 @@ public:
     }
 
     void prepare (double sampleRate) noexcept override { graph.prepare (sampleRate); }
-    void noteOn (int key, float velocity) noexcept override { graph.noteOn (key, velocity); }
-    void noteOff (int key) noexcept override { graph.noteOff (key); }
+    void noteOn (int key, float velocity) noexcept override { graph.setNextNoteFxIdentity (startingNoteId()); graph.noteOn (key, velocity); graph.setNextNoteFxIdentity (0); }
+    void noteOff (int key) noexcept override { graph.setNextNoteFxIdentity (endingNoteId()); graph.noteOff (key); graph.setNextNoteFxIdentity (0); }
     void allNotesOff() noexcept override { graph.allNotesOff(); }
     void cut() noexcept override { graph.cut(); }
     void midiMessage (const std::uint8_t* bytes, int size) noexcept override { graph.midiMessage (bytes, size); }
     void pitchBend (float semitones) noexcept override { graph.pitchBend (semitones); }
     void controlChange (int cc, float value) noexcept override { graph.controlChange (cc, value); }
-    void noteOnMidi (int key, float velocity, int midiChannel) noexcept override { graph.noteOnMidi (key, velocity, midiChannel); }
-    void noteOffMidi (int key, int midiChannel) noexcept override { graph.noteOffMidi (key, midiChannel); }
-    void noteOnPort (int port, int key, float velocity, int midiChannel) noexcept override { graph.noteOnPort (port, key, velocity, midiChannel); }
-    void noteOffPort (int port, int key, int midiChannel) noexcept override { graph.noteOffPort (port, key, midiChannel); }
+    void controlChangePort (int port, int cc, int channel, float value) noexcept override { graph.controlChangePort (port, cc, channel, value); }
+    void noteOnMidi (int key, float velocity, int midiChannel) noexcept override { graph.setNextNoteFxIdentity (startingNoteId()); graph.noteOnMidi (key, velocity, midiChannel); graph.setNextNoteFxIdentity (0); }
+    void noteOffMidi (int key, int midiChannel) noexcept override { graph.setNextNoteFxIdentity (endingNoteId()); graph.noteOffMidi (key, midiChannel); graph.setNextNoteFxIdentity (0); }
+    void noteOnPort (int port, int key, float velocity, int midiChannel) noexcept override { graph.setNextNoteFxIdentity (startingNoteId()); graph.noteOnPort (port, key, velocity, midiChannel); graph.setNextNoteFxIdentity (0); }
+    void noteOffPort (int port, int key, int midiChannel) noexcept override { graph.setNextNoteFxIdentity (endingNoteId()); graph.noteOffPort (port, key, midiChannel); graph.setNextNoteFxIdentity (0); }
     void voicePropertyPort (int port, int key, int prop, float value, int midiChannel) noexcept override
     {
         graph.voicePropertyPort (port, key, prop, value, midiChannel);
@@ -1999,7 +2137,10 @@ public:
     void setNextNoteModulation (float modX, float modY) noexcept override { graph.setNextNoteModulation (modX, modY); }
     void setNextNoteRelease (float velocity) noexcept override { graph.setNextNoteRelease (velocity); }
     void setNextNoteColour (int colour) noexcept override { graph.setNextNoteColour (colour); }
+    void setNextNoteFxScale (int root, std::uint16_t mask) noexcept override { graph.setNextNoteFxScale (root, mask); }
+    void setNextNoteFxClip (std::uint64_t uid) noexcept override { graph.setNextNoteFxClip (uid); }
     void setSongPosition (double ticks) noexcept override { graph.setSongPosition (ticks); }
+    void setNoteFxScale (int root, std::uint16_t mask) noexcept override { graph.setNoteFxScale (root, mask); }
     void setParameter (int index, float value) noexcept override { graph.setPublished (index, value); }
     int latencySamples() const noexcept override { return graph.latencySamples(); }
     // (round 190ts: or its graph sleeps while stopped, Graph::setStoppedSleep)
@@ -2378,6 +2519,16 @@ bool connect (PatcherDoc& doc, const PatchWire& wire)
         return false;
     if (wire.kind == PatchWire::Kind::control && ((wire.from < 0 && wire.from != patchSurface) || wire.to < 0))
         return false;
+    if (wire.kind == PatchWire::Kind::control && wire.from >= 0 && ! isPatchParamOutput (wire.fromPort))
+    {
+        const auto& source = doc.nodes[(std::size_t) wire.from];
+        if (source.generator && vfx::kindOf (source.channel) == vfx::Kind::modulationMatrix)
+        {
+            if (wire.fromPort < 0 || wire.fromPort >= vfx::matrixRouteCount || wire.toPort < 0
+                || wire.from == wire.to || (! doc.rack.empty() && ! rack::validMatrixLink (doc, wire)))
+                return false;
+        }
+    }
     if (wire.to >= 0 && doc.nodes[(std::size_t) wire.to].generator && wire.kind == PatchWire::Kind::audio)
         return false;
     for (const auto& w : doc.wires)

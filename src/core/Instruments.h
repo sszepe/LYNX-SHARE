@@ -97,6 +97,16 @@ public:
     // A controller (CC 0…127, `value` 0..1) played live into a native instrument (the mod wheel is CC 1). Ignored by
     // engines without MIDI controllers; hosted plugins get the raw message (midiMessage).
     virtual void controlChange (int /*cc*/, float /*value*/) noexcept {}
+    // A CC routed on a MIDI port uses both the hosted/raw and native paths.
+    virtual void controlChangePort (int /*port*/, int cc, int channel, float value) noexcept
+    {
+        if (cc < 0 || cc > 127 || ! std::isfinite (value)) return;
+        value = value < 0 ? 0 : value > 1 ? 1 : value;
+        const std::uint8_t bytes[3] { (std::uint8_t) (0xb0 | (channel & 15)), (std::uint8_t) cc,
+                                      (std::uint8_t) std::lround (value * 127.0f) };
+        midiMessage (bytes, 3);
+        controlChange (cc, value);
+    }
     // UI thread, before the instrument reaches the audio thread: a sampler whose sample is stretched keeping its pitch
     // allocates its per-voice pitch shifters (keys transpose it without changing its length, like FL's Stretch modes).
     virtual void prepareKeyShift (double /*sampleRate*/) {}
@@ -192,11 +202,13 @@ public:
     // changes, so before the first one the target keeps its own value (an Envelope Controller before its first note:
     // REA_rodada162e, "sent only when it changes"). The rack then leaves the target alone (an automation value of NaN).
     virtual bool controlSent (int /*output*/) const noexcept { return true; }
+    virtual bool isMatrixController() const noexcept { return false; }
     // the program the instrument plays when a note can select it (Transistor Bass's sequencer: the note's key), −1
     // otherwise; the editor follows it as FL's does (round 169g2)
     virtual int selectedProgram() const noexcept { return -1; }
     // Song position (ticks) at the start of the block, for the global LFOs. Audio thread.
     virtual void setSongPosition (double /*ticks*/) noexcept {}
+    virtual void setNoteFxScale (int /*root*/, std::uint16_t /*mask*/) noexcept {}
     // The tempo (BPM) of the block about to render while the tempo can move (tempo automation, tempo markers; round
     // 190hq), 0 when it is the project's own. Audio thread, before setSongPosition.
     virtual void setSongTempo (double /*bpm*/) noexcept {}
@@ -271,6 +283,8 @@ public:
     // The next note's colour group (0…15, FL's note colours; called right before noteOn): a Patcher passes it to its
     // VFX nodes (VFX Color Mapper, VFX Envelope). Ignored by the others.
     virtual void setNextNoteColour (int /*colour*/) noexcept {}
+    virtual void setNextNoteFxScale (int /*root*/, std::uint16_t /*mask*/) noexcept {}
+    virtual void setNextNoteFxClip (std::uint64_t /*uid*/) noexcept {}
     // A property of the sounding voices of `key` changes while they sound (VFX Envelope, round 164b): `prop` is a
     // vfx::Prop (0 velocity 0..1 — the voice's volume relative to its note-on velocity is value / velocity at
     // note-on —, 1 pitch in cents from the key, 2 pan −1..1, 3 Mod X, 4 Mod Y). Ignored if unsupported.
@@ -290,9 +304,12 @@ public:
     struct PortEvent
     {
         int port = 0, key = 60, channel = 0;
-        int prop = -1;        // ≥ 0: a voice property (vfx::Prop) with `value`; −1: a note on (value = velocity > 0) or off
+        int prop = -1;        // ≥ 0: voice property; −1: note on/off; −2: CC (key = controller, value = 0..1)
         float value = 0.0f;
         float pan = 0.0f, cents = 0.0f, modX = 0.5f, modY = 0.5f, release = 0.5f;
+        int sourceScaleRoot = -1;
+        std::uint16_t sourceScaleMask = 0;
+        std::uint64_t sourceClipUid = 0;
     };
     virtual int takePortEvents (PortEvent* /*out*/, int /*max*/) noexcept { return 0; }
 

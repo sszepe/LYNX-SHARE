@@ -71,7 +71,11 @@ void ControllerIo::configure (const prefs::MidiPrefs& prefs, const std::vector<s
         const auto it = ports.find (input);
         return it != ports.end() && it->second.device != nullptr;
     });
-    if (sameDevices && sameOutputs && samePaOutputs)
+    const auto sameDashboardOutputs = ! openOutputs || std::all_of (dashboardFeedbackInputs.begin(), dashboardFeedbackInputs.end(), [this] (const std::string& input) {
+        const auto it = ports.find (input);
+        return it != ports.end() && it->second.device != nullptr;
+    });
+    if (sameDevices && sameOutputs && samePaOutputs && sameDashboardOutputs)
         return; // (called every two seconds with the device list: nothing changed)
     wanted = std::move (devices);
     wantOutputs = openOutputs;
@@ -85,6 +89,9 @@ void ControllerIo::apply (bool devicesChanged)
 
     // One output port per input, shared by ordinary controller and PA feedback.
     auto outputInputs = paFeedbackInputs;
+    for (const auto& input : dashboardFeedbackInputs)
+        if (std::find (outputInputs.begin(), outputInputs.end(), input) == outputInputs.end())
+            outputInputs.push_back (input);
     for (const auto& d : wanted)
         if (std::find (outputInputs.begin(), outputInputs.end(), d.input) == outputInputs.end())
             outputInputs.push_back (d.input);
@@ -168,6 +175,15 @@ void ControllerIo::setPaFeedbackInputs (std::vector<std::string> inputs)
     inputs.erase (std::unique (inputs.begin(), inputs.end()), inputs.end());
     if (inputs == paFeedbackInputs) return;
     paFeedbackInputs = std::move (inputs);
+    apply (false);
+}
+
+void ControllerIo::setDashboardFeedbackInputs (std::vector<std::string> inputs)
+{
+    std::sort (inputs.begin(), inputs.end());
+    inputs.erase (std::unique (inputs.begin(), inputs.end()), inputs.end());
+    if (inputs == dashboardFeedbackInputs) return;
+    dashboardFeedbackInputs = std::move (inputs);
     apply (false);
 }
 

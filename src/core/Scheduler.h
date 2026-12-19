@@ -24,7 +24,7 @@ struct NoteEvent
     enum class Type : std::uint8_t { on, off, slide, choke, control, voiceProp }; // slide: glides the sounding notes to `key`; choke: cut group
     // voiceProp (round 165c): a VFX's voice property changing while its note sounds (on a port: `port`, `colour`),
     // `key` the note's key, `prop` the vfx::Prop, `velocity` the value
-    // control (live MIDI input only, round 162): `key` = CC number 0…127, controlPitchBend or controlPressure;
+    // control (live MIDI input or generated MIDI CC): `key` = CC number 0…127, controlPitchBend or controlPressure;
     // `velocity` = the value, 0..1 (the pitch wheel: -1..1, 0 = centre)
     // controlProgram (round 165c): a program change, `velocity` = program / 127
     static constexpr int controlPitchBend = 128, controlPressure = 129, controlProgram = 130;
@@ -86,6 +86,10 @@ struct NoteEvent
     // the note's end, so of two overlapping notes of one key on one channel the first "off" ends only its own voice
     // (FL 2026 [EXEC: /R renders, round 190ej]); the instruments that keep voices by note use it (Instrument::setNextNoteId).
     std::uint32_t noteId = 0;
+    // V8 Note FX: source harmony stays with the attack through routing.
+    int sourceScaleRoot = -1;
+    std::uint16_t sourceScaleMask = 0;
+    std::uint64_t sourceClipUid = 0;
 };
 
 // Fixed-capacity buffer. Events beyond capacity are dropped

@@ -3119,7 +3119,7 @@ juce::String toJson (const Song& song, bool stampVersion)
     root->setProperty ("warpLaw190ik", true); // round 190ik: channels without laws of their own use PitchAware Beats and the new engines
     root->setProperty ("clipNotes190lq", true); // round 190lq: audio clip channels without "clipNoteLegacy" play notes on FL's law
     root->setProperty ("bpm", song.bpm);
-    if (! song.performanceDashboard.pins().empty())
+    if (! song.performanceDashboard.empty())
         root->setProperty ("performanceDashboard", str (song.performanceDashboard.toText()));
     root->setProperty ("beatsPerBar", song.beatsPerBar);
     if (song.beatUnit != 4) // (round 190fg: the meter's denominator; older files read n/4)
@@ -3488,7 +3488,9 @@ juce::String toJson (const Song& song, bool stampVersion)
             o->setProperty ("tempoMarkers", true);
         if (a.isLive())
         {
-            o->setProperty ("source", juce::Array<juce::var> { a.source.track, a.source.slot, a.source.output, a.source.channel });
+            juce::Array<juce::var> source { a.source.track, a.source.slot, a.source.output, a.source.channel };
+            if (a.source.matrix) source.add (true);
+            o->setProperty ("source", source);
             juce::Array<juce::var> curve;
             for (auto v : a.curve)
                 curve.add (projectNumber (v, 10000.0f));
@@ -4572,7 +4574,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
                                                        savedPointMode (pt) });
 
             if (const auto& source = a["source"]; source.isArray() && source.size() >= 3)
-                automation.source = { (int) source[0], (int) source[1], (int) source[2], source.size() >= 4 ? (int) source[3] : -1 };
+                automation.source = { (int) source[0], (int) source[1], (int) source[2], source.size() >= 4 ? (int) source[3] : -1, source.size() >= 5 && (bool) source[4] };
             automation.recordLive = (bool) a["recordLive"];
             automation.colour = (std::uint32_t) (juce::int64) a.getProperty ("colour", 0);
             automation.rackSlot = juce::jmax (-1, (int) a.getProperty ("rackSlot", -1)); // (round 190oo, PAT-7)

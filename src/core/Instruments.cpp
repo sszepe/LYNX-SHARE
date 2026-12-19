@@ -4596,7 +4596,11 @@ public:
     }
     void noteOn (int, float) noexcept override {}
     void noteOff (int) noexcept override {}
-    void allNotesOff() noexcept override {}
+    void allNotesOff() noexcept override
+    {
+        if (processor != nullptr)
+            processor->requestReleaseAll();
+    }
     void render (float*, float*, int, float, float) noexcept override {}
     bool idle() const noexcept override { return true; }
     vfx::Processor* noteProcessor() noexcept override { return processor.get(); }
@@ -4635,7 +4639,12 @@ public:
         lastState = state->fl;
     }
     // a VFX Script's output controllers (round 165d; its controls come in through setParameter above)
-    float controlOutput (int output) const noexcept override { return processor != nullptr ? processor->controlOutput (output) : 0.0f; }
+    float controlOutput (int output) const noexcept override { return processor != nullptr ? processor->controlOutput (output) : -1.0f; }
+    bool isMatrixController() const noexcept override { return processor && processor->kind() == vfx::Kind::modulationMatrix; }
+    bool controlSent (int output) const noexcept override
+    {
+        return processor && (! isMatrixController() || vfx::matrixOutputValid (processor->controlOutput (output)));
+    }
 
 private:
     std::unique_ptr<vfx::Processor> processor;

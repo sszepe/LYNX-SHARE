@@ -19,6 +19,7 @@
 #include <map>
 
 #include "core/Effects.h"
+#include "core/Vfx.h"
 #include "core/ControlSurface.h"
 #include "core/VoltageController.h"
 #include "core/XyController.h"
@@ -2699,6 +2700,12 @@ std::vector<ControllerOutput> controllerOutputs (const Song& song)
                 out.push_back ({ -1, 0, k, c, nameOf (ch.name) + " - " + nameOf (surface::outputName (ch.patcher.surface, k)) });
             continue;
         }
+        if (vfx::kindOf (ch) == vfx::Kind::modulationMatrix)
+        {
+            for (int k = 0; k < vfx::matrixRouteCount; ++k)
+                out.push_back ({ -1, 0, k, c, nameOf (ch.name) + " - " + tr ("Mod {0}", { juce::String (k + 1) }), -1, true, ch.instance.id });
+            continue;
+        }
         if (ch.instrument != InstrumentKind::controller)
             continue;
         const auto name = nameOf (ch.name);
@@ -2769,6 +2776,10 @@ void linkToController (AudioEngine& engine, const AutomationTarget& target, cons
     }
     const auto name = describeAutomationTarget (engine, target).toStdString() + " <- " + source.label.toStdString();
     engine.editSong ([&] (Song& s) {
+        if (source.matrix && (source.channel < 0 || source.channel >= (int) s.channels.size()
+            || s.channels[(std::size_t) source.channel].instance.id != source.matrixInstance
+            || vfx::kindOf (s.channels[(std::size_t) source.channel]) != vfx::Kind::modulationMatrix
+            || source.output < 0 || source.output >= vfx::matrixRouteCount)) return;
         // one controller per target (FL's Link dialog replaces the old link)
         for (int i = (int) s.automations.size() - 1; i >= 0; --i)
             if (s.automations[(std::size_t) i].isLive() && s.automations[(std::size_t) i].target == target)
@@ -2780,6 +2791,7 @@ void linkToController (AudioEngine& engine, const AutomationTarget& target, cons
         a.source.slot = source.slot;
         a.source.output = source.output;
         a.source.channel = source.channel;
+        a.source.matrix = source.matrix;
         s.automations.push_back (std::move (a));
     });
 }
@@ -2804,7 +2816,7 @@ void addControllerLinkItems (juce::PopupMenu& menu, AudioEngine& engine, const A
             continue;
         }
         const auto ticked = current != song.automations.end() && current->source.track == o.track && current->source.slot == o.slot
-                            && current->source.output == o.output && current->source.channel == o.channel;
+                            && current->source.output == o.output && current->source.channel == o.channel && current->source.matrix == o.matrix;
         sub.addItem (o.label, true, ticked, [&engine, target, o] { linkToController (engine, target, o); });
     }
     if (outputs.empty())

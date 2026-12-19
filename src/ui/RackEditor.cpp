@@ -15,6 +15,7 @@
 #include "core/NoteNames.h"
 #include "core/Patcher.h"
 #include "core/Rack.h"
+#include "core/NoteFxChain.h"
 #include "core/Details190mr.h"
 #include "core/Vfx.h"
 #include "engine/PluginHost.h"
@@ -2740,12 +2741,88 @@ struct RackView::Impl
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
     }
 
+    void addMatrixMappings (juce::PopupMenu& menu, int source)
+    {
+        if (source < 0 || source >= (int) shown.nodes.size()) return;
+        const auto& src = shown.nodes[(std::size_t) source];
+        if (! src.generator || vfx::kindOf (src.channel) != vfx::Kind::modulationMatrix) return;
+        const auto* r = rack();
+        if (! r) return;
+        const auto sourceId = src.channel.instance.id;
+        juce::PopupMenu lanes;
+        for (int lane = 0; lane < vfx::matrixRouteCount; ++lane)
+        {
+            juce::PopupMenu destinations;
+            for (const auto* group : { &r->chains, &r->returns })
+                for (const auto& chain : *group)
+                    for (int n : chain.nodes)
+                    {
+                        if (n < 0 || n >= (int) shown.nodes.size() || n == source) continue;
+                        const auto& target = shown.nodes[(std::size_t) n];
+                        if (target.generator && target.channel.instrument == InstrumentKind::vfx) continue;
+                        std::vector<std::pair<int, juce::String>> params;
+                        if (rack::isRack (target.effect) || rack::isRack (target.channel))
+                            for (int k = 0; k < rackMacroCount; ++k) params.emplace_back (k, parameterName (target, k, {}));
+                        else if (! target.generator && target.effect.kind != EffectKind::plugin && target.effect.kind != EffectKind::patcher)
+                            for (int k = 0; k < (int) effectInfo (target.effect.kind).params.size(); ++k)
+                                params.emplace_back (k, parameterName (target, k, {}));
+                        else if (automation)
+                        {
+                            auto* graph = automation->kind == AutomationTargetKind::channelParam
+                                ? patcher::graphOf (engine.getChannelInstrument (automation->index).get())
+                                : patcher::graphOf (engine.getEffect (automation->index, automation->slot).get());
+                            juce::AudioPluginInstance* plugin = nullptr;
+                            if (graph && n < graph->nodeCount())
+                            {
+                                if (auto* fx = dynamic_cast<PluginEffect*> (graph->effectAt (n).get()); fx && ! fx->hasCrashed()) plugin = &fx->getInstance();
+                                if (auto* in = dynamic_cast<PluginInstrument*> (graph->instrumentAt (n).get()); in && ! in->hasCrashed()) plugin = &in->getInstance();
+                            }
+                            if (plugin)
+                                for (int k = 0; k < std::min (256, plugin->getParameters().size()); ++k)
+                                    params.emplace_back (k, plugin->getParameters()[k]->getName (60));
+                        }
+                        // A disconnected/offline plug-in must still expose its existing mappings for removal.
+                        for (const auto& w : shown.wires)
+                            if (w.kind == PatchWire::Kind::control && w.from == source && w.fromPort == lane && w.to == n
+                                && std::none_of (params.begin(), params.end(), [&] (const auto& p) { return p.first == w.toPort; }))
+                                params.emplace_back (w.toPort, tr ("Parameter {0}", { juce::String (w.toPort + 1) }));
+                        const auto targetId = target.generator ? target.channel.instance.id : target.effect.instance.id;
+                        juce::PopupMenu sub;
+                        for (const auto& [param, name] : params)
+                        {
+                            PatchWire w; w.kind = PatchWire::Kind::control; w.from = source; w.fromPort = lane; w.to = n; w.toPort = param;
+                            if (! rack::validMatrixLink (shown, w)) continue;
+                            const bool mapped = std::any_of (shown.wires.begin(), shown.wires.end(), [&] (const PatchWire& a) {
+                                return a.kind == w.kind && a.from == w.from && a.fromPort == w.fromPort && a.to == w.to && a.toPort == w.toPort;
+                            });
+                            sub.addItem (name, true, mapped, [this, w, sourceId, targetId, mapped] {
+                                edit ([w, sourceId, targetId, mapped] (PatcherDoc& d) {
+                                    if (! rack::validMatrixLink (d, w)) return;
+                                    const auto& t = d.nodes[(std::size_t) w.to];
+                                    if (d.nodes[(std::size_t) w.from].channel.instance.id != sourceId
+                                        || (t.generator ? t.channel.instance.id : t.effect.instance.id) != targetId) return;
+                                    const bool now = std::any_of (d.wires.begin(), d.wires.end(), [&] (const PatchWire& a) {
+                                        return a.kind == w.kind && a.from == w.from && a.fromPort == w.fromPort && a.to == w.to && a.toPort == w.toPort;
+                                    });
+                                    if (now == mapped) rack::toggleMatrixLink (d, w);
+                                });
+                            });
+                        }
+                        if (sub.getNumItems() > 0) destinations.addSubMenu (str (chain.name) + " / " + nodeName (n), sub);
+                    }
+            if (destinations.getNumItems() > 0)
+                lanes.addSubMenu (tr ("Mod {0}", { juce::String (lane + 1) }), destinations);
+        }
+        if (lanes.getNumItems() > 0) menu.addSubMenu (tr ("Map modulation output"), lanes);
+    }
+
     void showDeviceMenu (int chain, int position, int node)
     {
         juce::PopupMenu menu;
         if (inlineShown()) // round 190nc: an inline device folds as the Device View's devices do
             menu.addItem (foldedNodes.count (node) > 0 ? tr ("Unfold") : tr ("Fold"), [this, node] { toggleFold (node); });
         menu.addItem (tr ("Edit"), [this, node] { openDevice (node); });
+        addMatrixMappings (menu, node);
         menu.addItem (tr ("Move left"), position > 0, false, [this, chain, position] { edit ([chain, position] (PatcherDoc& d) { rack::moveDevice (d, chain, position, position - 1); }); });
         menu.addItem (tr ("Move right"), true, false, [this, chain, position] { edit ([chain, position] (PatcherDoc& d) { rack::moveDevice (d, chain, position, position + 1); }); });
         menu.addSeparator();
@@ -2888,6 +2965,92 @@ struct RackView::Impl
         return r.drum ? tr ("Drum Rack") : r.kind == RackDoc::Kind::instrument ? tr ("Instrument Rack") : r.kind == RackDoc::Kind::midiEffect ? tr ("MIDI Effect Rack") : tr ("Audio Effect Rack");
     }
 
+    bool canEditNoteChain() const
+    {
+        return ! engine.getTransport().playing.load() && ! engine.getTransport().recording.load()
+            && ! engine.isSessionRecording() && ! engine.isCountingIn() && ! engine.isBouncing();
+    }
+    void noteChainError (const juce::String& text)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Note FX chain"), text);
+    }
+    void applyNoteChain (int chain, const notefxchain::Chain& preset, const PatcherDoc& original, std::uint64_t opened,
+                         bool recall = false)
+    {
+        const auto* current = doc (const_cast<Song&> (engine.getSong()));
+        bool same = current && *current == original && current->nodes.size() == original.nodes.size();
+        if (same)
+            for (std::size_t i = 0; i < original.nodes.size(); ++i)
+                if (current->nodes[i].channel.instance.id != original.nodes[i].channel.instance.id
+                    || current->nodes[i].effect.instance.id != original.nodes[i].effect.instance.id)
+                { same = false; break; }
+        if (! canEditNoteChain() || engine.getOpenCount() != opened || ! same)
+        {
+            noteChainError (tr ("Stop playback and reopen the Note FX chain menu."));
+            return;
+        }
+        auto next = *current;
+        if (! (recall ? notefxchain::recall (next, chain, preset) : notefxchain::append (next, chain, preset)))
+        {
+            noteChainError (recall ? tr ("Preset MIDI effects must match the existing chain in kind and order.")
+                                   : tr ("The Note FX chain could not be inserted."));
+            return;
+        }
+        if (next != *current)
+            edit ([next = std::move (next)] (PatcherDoc& d) { d = next; });
+    }
+    void saveNoteChain (int chain)
+    {
+        const auto* current = doc (const_cast<Song&> (engine.getSong()));
+        const auto captured = current ? notefxchain::capture (*current, chain) : std::nullopt;
+        if (! canEditNoteChain() || ! captured)
+        {
+            noteChainError (tr ("Select a chain containing only supported native MIDI effects."));
+            return;
+        }
+        const auto bytes = notefxchain::write (*captured);
+        const auto folder = platform::settingsFile ("Presets").getChildFile ("Note FX");
+        folder.createDirectory();
+        chooser = lynx::ui::makeFileChooser (tr ("Save Note FX chain..."), folder.getChildFile ("Performance.lynxnotechain"), "*.lynxnotechain");
+        juce::Component::SafePointer<RackView> safe (&owner);
+        lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+            [safe, bytes] (const juce::FileChooser& fc) {
+                if (safe == nullptr) return;
+                auto file = fc.getResult();
+                if (file == juce::File()) return;
+                if (! file.hasFileExtension ("lynxnotechain")) file = file.withFileExtension ("lynxnotechain");
+                if (! safewrite::replaceWithData (file, bytes.data(), bytes.size()))
+                    safe->impl->noteChainError (tr ("The Note FX chain could not be saved."));
+            });
+    }
+    void loadNoteChain (int chain, PatcherDoc original, std::uint64_t opened, bool recall = false)
+    {
+        if (! canEditNoteChain()) return;
+        const auto folder = platform::settingsFile ("Presets").getChildFile ("Note FX");
+        chooser = lynx::ui::makeFileChooser (tr ("Load Note FX chain..."), folder, "*.lynxnotechain");
+        juce::Component::SafePointer<RackView> safe (&owner);
+        lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe, chain, original = std::move (original), opened, recall] (const juce::FileChooser& fc) {
+                if (safe == nullptr) return;
+                const auto f = fc.getResult();
+                if (f == juce::File()) return;
+                juce::MemoryBlock data;
+                if (! f.existsAsFile() || f.getSize() <= 0 || f.getSize() > (juce::int64) notefxchain::maxTextBytes
+                    || ! f.loadFileAsData (data))
+                {
+                    safe->impl->noteChainError (tr ("The Note FX chain is invalid or unreadable."));
+                    return;
+                }
+                const auto preset = notefxchain::read (std::string_view (static_cast<const char*> (data.getData()), data.getSize()));
+                if (! preset)
+                {
+                    safe->impl->noteChainError (tr ("The Note FX chain is invalid or unreadable."));
+                    return;
+                }
+                safe->impl->applyNoteChain (chain, *preset, original, opened, recall);
+            });
+    }
+
     // the "+" card: what the rack kind takes (Live [MAN] 25.2): audio effects; MIDI effects; or both and one instrument
     void showAddMenu (int chain)
     {
@@ -2929,7 +3092,7 @@ struct RackView::Impl
         if (r->kind != RackDoc::Kind::audioEffect && ! returnSlot)
         {
             juce::PopupMenu midi;
-            for (const auto kind : vfx::allKinds)
+            for (const auto kind : vfx::insertableKinds)
                 midi.addItem (vfx::flName (kind), [this, chain, kind] {
                     PatchNode n;
                     n.generator = true;
@@ -2937,6 +3100,38 @@ struct RackView::Impl
                     addDevice (chain, n);
                 });
             menu.addSubMenu (tr ("MIDI effects"), midi);
+            if (notefxchain::canUse (shown, chain))
+            {
+                juce::PopupMenu presets;
+                const auto original = shown;
+                const auto opened = engine.getOpenCount();
+                juce::PopupMenu recall;
+                for (const auto& preset : notefxchain::builtIns())
+                {
+                    presets.addItem (tr (preset.name), canEditNoteChain(), false,
+                        [safe, chain, original, opened, devices = preset.devices] {
+                            if (safe != nullptr) safe->impl->applyNoteChain (chain, devices, original, opened);
+                        });
+                    if (notefxchain::compatible (shown, chain, preset.devices))
+                        recall.addItem (tr (preset.name), canEditNoteChain(), false,
+                            [safe, chain, original, opened, devices = preset.devices] {
+                                if (safe != nullptr) safe->impl->applyNoteChain (chain, devices, original, opened, true);
+                            });
+                }
+                recall.addItem (tr ("Apply settings from chain file..."),
+                    canEditNoteChain() && notefxchain::capture (shown, chain).has_value(), false,
+                    [safe, chain, original, opened] {
+                        if (safe != nullptr) safe->impl->loadNoteChain (chain, original, opened, true);
+                    });
+                presets.addSubMenu (tr ("Recall settings (same devices)"), recall);
+                presets.addSeparator();
+                presets.addItem (tr ("Append Note FX chain..."), canEditNoteChain(), false, [safe, chain, original, opened] {
+                    if (safe != nullptr) safe->impl->loadNoteChain (chain, original, opened);
+                });
+                presets.addItem (tr ("Save Note FX chain..."), canEditNoteChain() && notefxchain::capture (shown, chain).has_value(), false,
+                    [safe, chain] { if (safe != nullptr) safe->impl->saveNoteChain (chain); });
+                menu.addSubMenu (tr ("Note FX chain presets"), presets);
+            }
         }
         if (r->kind == RackDoc::Kind::instrument && ! returnSlot)
         {

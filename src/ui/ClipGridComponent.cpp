@@ -226,8 +226,23 @@ public:
                 grabKeyboardFocus();
                 repaint();
             };
-            performanceDashboard->onLaunchScene = [this] { launchScene (selectedScene); };
+            performanceDashboard->onLaunchScene = [this] {
+                const auto n = (int) gridOf()->scenes.size();
+                if (n > 0) launchScene (juce::jlimit (0, n - 1, selectedScene));
+            };
             performanceDashboard->sceneNumber = [this] { return selectedScene + 1; };
+            performanceDashboard->onSelectScene = [this] (int delta) {
+                const auto n = (int) gridOf()->scenes.size();
+                if (n <= 0) return;
+                clearRange();
+                sceneSelected = true; titleSelected = false; selectedField = 0;
+                selectedScene = juce::jlimit (0, n - 1, juce::jlimit (0, n - 1, selectedScene) + delta);
+            };
+            performanceDashboard->onProjectRebound = [this] {
+                clearRange(); sceneSelected = titleSelected = false; selectedField = 0;
+                selectedScene = 0;
+                queuedScene = -1;
+            };
             dashboardHiddenChildren.clear();
             for (int i = 0; i < getNumChildComponents(); ++i)
                 if (auto* child = getChildComponent (i); child->isVisible())

@@ -105,7 +105,7 @@ std::vector<Entry> entries (AudioEngine& engine, bool withUnavailable)
     }
 
     // FL's VFX note processors (round 164b): channels with no sound, they play other channels / Patcher nodes
-    for (const auto kind : vfx::allKinds)
+    for (const auto kind : vfx::insertableKinds)
         add (vfx::flName (kind), vfx::flName (kind), juce::String ("built-in"), 2, 1, InstrumentKind::vfx, [kind] {
             ChannelDef c;
             vfx::makeChannel (c, kind);

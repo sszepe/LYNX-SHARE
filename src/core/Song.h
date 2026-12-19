@@ -2208,6 +2208,7 @@ struct Automation
     {
         int track = -1, slot = 0, output = 0;
         int channel = -1; // instead of an effect: this channel's "controller" instrument
+        bool matrix = false; // V10: refuse a different instrument type at this source index
         bool operator== (const LiveSource&) const = default;
     } source;
     std::vector<float> curve;
