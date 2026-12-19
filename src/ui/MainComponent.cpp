@@ -115,6 +115,7 @@
 #include "ui/ProjectPickerView.h"
 #include "ui/PatcherEditor.h"
 #include "ui/ToolWindow.h"
+#include "ui/SetListPanel.h"
 #include "ui/RackEditor.h"
 #include "ui/ShotShowing.h"
 #include "ui/HelixEditor.h"
@@ -1183,6 +1184,17 @@ MainComponent::MainComponent (AudioEngine& e, bool restoreUserSettings)
     engine.selectedMixerTrackForLinks = [this] { return mixer.getSelectedTrack(); };
     // round 190ef: the MIDI mappings of slots, scenes and transport switches act here; the transport is mappable
     engine.onRemoteFire = [this] (const remotemap::Fire& f) { fireRemote (f); };
+    // set list of projects: the next project ready in the background, the song's end, Program Change
+    setList = std::make_unique<SetListRunner> (engine);
+    engine.onSongEnd = [this] { setListSongEnded(); };
+    engine.onSongProgram = [this] (int program) {
+        if (! setList->isOpen() || ! projectset::usesProjects (setList->list().navigation) || ! setList->list().programChange)
+            return false;
+        if (program >= 0 && program < (int) setList->list().entries.size())
+            openSetListEntry (program, engine.getTransport().playing.load());
+        // When project PC is enabled, an out-of-range program must not unexpectedly launch a scene.
+        return true;
+    };
     mapmode::tag (playButton, remotemap::Target::of (RemoteAction::play));
     mapmode::tag (stopButton, remotemap::Target::of (RemoteAction::stop));
     mapmode::tag (recordButton, remotemap::Target::of (RemoteAction::record));
@@ -1460,6 +1472,9 @@ MainComponent::~MainComponent()
     if (ui::keytext::liveMap() == &keyMap)
         ui::keytext::setKeyMap (nullptr);
     flStudioChanged = nullptr;
+    engine.onSongEnd = nullptr; // (set list of projects)
+    engine.onSongProgram = nullptr;
+    setList.reset();
     NotesPanel::openFor = nullptr; // (round 190tj)
     ui::removeNoticeHost (this); // (round 190qx)
     howto::onWindowShown = nullptr;
@@ -3519,6 +3534,10 @@ bool MainComponent::runAction (const std::string& id)
     }
     else if (is ("pattern.next")) selectPattern (stepPattern (engine.getSong(), 1));
     else if (is ("pattern.previous")) selectPattern (stepPattern (engine.getSong(), -1));
+    else if (is ("song.next")) stepSetSong (1); // (set list: the clip grid's songs, then the set list's projects)
+    else if (is ("song.previous")) stepSetSong (-1);
+    else if (is ("song.restart")) stepSetSong (0);
+    else if (is ("setlist.show")) showSetListWindow();
     else if (is ("pattern.nextEmpty")) nextEmptyPattern();
     else if (is ("pattern.firstEmpty")) { engine.editSong ([] (Song& s) { gotoFirstEmptyPattern (s); }); showRenamePattern (engine.getSong().currentPattern); }
     else if (is ("pattern.nextEmptyNoName")) engine.editSong ([] (Song& s) { gotoNextEmptyPattern (s); });
@@ -4429,6 +4448,8 @@ void MainComponent::loadUiSettings()
             mixerops::newTrackSlots() = juce::jlimit (1, maxEffectSlots, line.fromFirstOccurrenceOf ("=", false, false).trim().getIntValue());
         else if (key == "prPreviewPlaying") // issue #183: the Piano roll's "Preview notes while playing" (off)
             PianoRollComponent::previewWhilePlaying = on;
+        else if (key == "prFollowPlaylistKeys") // LYNX extra: the Piano roll's "Follow the Playlist's key markers" (off)
+            PianoRollComponent::followPlaylistKeys = on;
         else if (key == "limitEditors") // FL's LimitEditors (round 189o; on unless saved off)
             editorlimit::enabled() = on;
         else if (key == "sampleAccurateAutomation") // round 190jg (core/Instruments.h; on unless saved off)
@@ -4939,6 +4960,7 @@ void MainComponent::saveUiSettings()
                                       + "\naltMeterScale=" + juce::String (meterscale::alternate() ? 1 : 0)
                                       + "\nnewTrackSlots=" + juce::String (mixerops::newTrackSlots())
                                       + "\nprPreviewPlaying=" + juce::String (PianoRollComponent::previewWhilePlaying ? 1 : 0)
+                                      + "\nprFollowPlaylistKeys=" + juce::String (PianoRollComponent::followPlaylistKeys ? 1 : 0)
                                       + "\nlimitEditors=" + juce::String (editorlimit::enabled() ? 1 : 0)
                                       + "\nsampleAccurateAutomation=" + juce::String (sampleAccurateAutomation() ? 1 : 0)
                                       + "\ndetachNewPlugins=" + juce::String (engine.detachesNewPlugins() ? 1 : 0)
@@ -6731,7 +6753,7 @@ void MainComponent::addPanelMenuItems (Panel panel, juce::PopupMenu& menu)
             action (menu, "pianoRoll.quantizeHalf", tr ("Quantize starts 50% (halfway to the grid)"));
             action (menu, "pianoRoll.follow", tr ("Follow the playhead (auto scrolling)"), true, EditorGlobals::get().isFollowing (true));
             menu.addSubMenu (tr ("Zoom"), zoomMenu ("pianoRoll."));
-            menu.addItem (tr ("Snap notes to the scale") + shortcutText ("pianoRoll.scaleSnap"), pianoRoll.hasScale(), pianoRoll.isScaleSnapOn(),
+            menu.addItem (tr ("Snap notes to the scale") + shortcutText ("pianoRoll.scaleSnap"), pianoRoll.canSnapToScale(), pianoRoll.isScaleSnapOn(),
                           [this] { pianoRoll.setScaleSnap (! pianoRoll.isScaleSnapOn()); });
             break;
         }
@@ -9610,6 +9632,22 @@ void MainComponent::timerCallback()
         resized();
     }
     const uitrace::Scope trace ("MainComponent timer", false);
+    // set list of projects: told which project is open (whichever way it was opened), and a project the set list opened
+    // the usual way plays once it is there
+    if (currentFile != setListSeenProject)
+    {
+        if (playWhenOpened != juce::File() && currentFile != playWhenOpened)
+            playWhenOpened = juce::File();
+        setListSeenProject = currentFile;
+        setList->projectOpened (currentFile);
+    }
+    if (playWhenOpened != juce::File() && ! projectLoadRunning())
+    {
+        const auto shouldPlay = currentFile == playWhenOpened && setList->isOpen() && setList->entryOf (currentFile) >= 0;
+        playWhenOpened = juce::File();
+        if (shouldPlay)
+            playOpenedSetSong();
+    }
     smartTipTick(); // (round 190ok, D1)
     engine.getMeters().expirePower (juce::Time::getMillisecondCounter()); // (round 190lr: the RMS sums stop with their reader)
     engine.getMeters().expireCorrelation (juce::Time::getMillisecondCounter()); // (round 190qh: the correlation sums too)
@@ -11511,6 +11549,13 @@ void MainComponent::openLynxProject (const juce::File& file, bool withoutPlugins
         ui::showCouldNotOpen (file, error);
         return;
     }
+    adoptLynxProject (file, std::move (*song), savedBy, layout, withoutPlugins);
+}
+
+void MainComponent::adoptLynxProject (const juce::File& file, Song&& readSong, const juce::String& savedBy, const ProjectFile::WindowLayout& layout,
+                                      bool withoutPlugins)
+{
+    auto song = std::make_optional (std::move (readSong));
     withoutPlugins = withoutPlugins || std::exchange (nextOpenWithoutPlugins, false);
     // issue #235 (round 190ns): with "Link Playlist tracks to mixer tracks" on, a linked track and insert show one colour
     if (const auto matched = autolink::matchLinkedColours (*song); matched > 0)
@@ -11615,6 +11660,189 @@ juce::Component* MainComponent::guideAnchor (howto::Window w)
         case howto::Window::settings: c = findToolWindow ("settings"); break;
     }
     return c != nullptr && c->isShowing() ? c : nullptr;
+}
+
+// --- set list of projects ------------------------------------------------------------------------------------------
+
+void MainComponent::playOpenedSetSong()
+{
+    // a project whose clip grid has songs starts at its first song; any other plays its arrangement from the start
+    if (engine.getSong().clipGrid && ! engine.getSong().clipGrid->songs.empty())
+        engine.launchSong (0);
+    else
+    {
+        engine.rewind();
+        engine.play();
+    }
+}
+
+void MainComponent::openSetListEntry (int entry, bool play)
+{
+    if (! setList->isOpen() || entry < 0 || entry >= (int) setList->list().entries.size()
+        || projectLoadRunning() || engine.isBouncing() || engine.getTransport().recording.load() || engine.isCountingIn())
+        return;
+    const auto file = setList->projectFile (entry);
+    if (! file.existsAsFile())
+    {
+        ui::showCouldNotOpen (file, tr ("The file is not there"));
+        return;
+    }
+    const juce::Component::SafePointer<MainComponent> safe (this);
+    const auto sourceOpenCount = engine.getOpenCount();
+    const auto go = [safe, entry, file, play, sourceOpenCount] {
+        if (safe == nullptr)
+            return;
+        auto& self = *safe;
+        if (! self.setList->isOpen() || self.setList->projectFile (entry) != file
+            || self.engine.getOpenCount() != sourceOpenCount || projectLoadRunning())
+            return; // a delayed save/confirmation must never open a different entry
+        self.playWhenOpened = juce::File();
+        if (auto ready = self.setList->take (entry))
+        {
+            // read, its samples decoded and its plugins created ahead: only the rack is built now
+            const loadtrace::Scope timing ("set_list_switch");
+            self.adoptLynxProject (file, std::move (ready->song), ready->savedBy, ready->layout, false);
+            self.engine.getPluginHost().clearPreloaded(); // (what the rack did not take)
+            ready->decoded.clear();
+            self.setListSeenProject = self.currentFile;
+            self.setList->projectOpened (self.currentFile);
+            if (play)
+                self.playOpenedSetSong();
+            return;
+        }
+        if (play)
+            self.playWhenOpened = file;
+        self.openFile (file);
+    };
+    if (! engine.isModified())
+        return go();
+    switch (setList->list().changes)
+    {
+        case projectset::Changes::discard: go(); break;
+        case projectset::Changes::save:
+            if (currentFile.hasFileExtension ("lynx") && currentFile.existsAsFile())
+            {
+                save (false, go);
+                break;
+            }
+            confirmDiscard (go); // (a project never saved as .lynx: asked, as usual)
+            break;
+        case projectset::Changes::ask: confirmDiscard (go); break;
+    }
+}
+
+void MainComponent::stepSetSong (int delta)
+{
+    if (! setList->isOpen() || setList->list().navigation == projectset::Navigation::scenes)
+    {
+        engine.stepSong (delta); // preserve the original clip-grid behavior exactly
+        return;
+    }
+    const auto& song = engine.getSong();
+    const auto* runtime = engine.launcherState();
+    const auto lastScene = runtime != nullptr ? runtime->lastScene.load() : -1;
+    const auto step = projectset::step (song.clipGrid ? &*song.clipGrid : nullptr, lastScene, setList->isOpen() ? &setList->list() : nullptr,
+                                        setList->current(), delta);
+    switch (step.kind)
+    {
+        case projectset::Step::Kind::gridSong: engine.launchSong (step.index); break;
+        case projectset::Step::Kind::project:
+            if (step.index == setList->current()) // (the current project again: from its start)
+                playOpenedSetSong();
+            else
+                openSetListEntry (step.index, engine.getTransport().playing.load());
+            break;
+        case projectset::Step::Kind::none: break;
+    }
+}
+
+void MainComponent::setListSongEnded()
+{
+    const auto entry = setList->current();
+    if (! setList->isOpen() || ! projectset::usesProjects (setList->list().navigation)
+        || entry < 0 || entry >= (int) setList->list().entries.size()
+        || setList->projectFile (entry) != currentFile || ! engine.getTransport().playing.load()
+        || engine.getTransport().recording.load() || engine.isBouncing() || projectLoadRunning()
+        || (engine.getSong().clipGrid && ! engine.getSong().clipGrid->songs.empty()))
+        return;
+    engine.stop(); // don't run on while an unsaved-changes confirmation or load is pending
+    const auto& e = setList->list().entries[(std::size_t) entry];
+    if (e.end == projectset::EntryEnd::next && entry + 1 < (int) setList->list().entries.size())
+        openSetListEntry (entry + 1, true);
+
+}
+
+bool MainComponent::canReplaceSetList()
+{
+    if (! setList->changed())
+        return true;
+    juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon, tr ("Unsaved set list"),
+        tr ("Save the set list before closing or replacing it."));
+    return false;
+}
+
+void MainComponent::newSetList()
+{
+    if (! canReplaceSetList())
+        return;
+    setList->openNew();
+    playWhenOpened = juce::File();
+    setListSeenProject = currentFile;
+    showSetListWindow();
+}
+
+void MainComponent::chooseSetListToOpen()
+{
+    if (! canReplaceSetList())
+        return;
+    fileChooser = ui::makeFileChooser (tr ("Open set list"), setList->file().getParentDirectory(), "*.lynxset");
+    const juce::Component::SafePointer<MainComponent> safe (this);
+    ui::launchChooser (fileChooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [safe] (const juce::FileChooser& fc) {
+        if (safe == nullptr || fc.getResult() == juce::File() || ! safe->canReplaceSetList())
+            return;
+        juce::String error;
+        if (! safe->setList->load (fc.getResult(), error))
+        {
+            ui::showCouldNotOpen (fc.getResult(), error);
+            return;
+        }
+        safe->playWhenOpened = juce::File();
+        safe->setListSeenProject = safe->currentFile;
+        safe->showSetListWindow();
+    });
+}
+
+void MainComponent::saveSetList (bool askForFile)
+{
+    if (! setList->isOpen())
+        return;
+    if (! askForFile && setList->file() != juce::File())
+    {
+        juce::String error;
+        if (! setList->save (setList->file(), error))
+            ui::showCouldNotOpen (setList->file(), error);
+        return;
+    }
+    const auto start = setList->file() != juce::File() ? setList->file()
+                                                       : (currentFile != juce::File() ? currentFile.getParentDirectory() : juce::File())
+                                                             .getChildFile ((setList->list().name.empty() ? std::string ("Set list") : setList->list().name) + ".lynxset");
+    fileChooser = ui::makeFileChooser (tr ("Save set list"), start, "*.lynxset");
+    const juce::Component::SafePointer<MainComponent> safe (this);
+    ui::launchChooser (fileChooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [safe] (const juce::FileChooser& fc) {
+        if (safe == nullptr || fc.getResult() == juce::File())
+            return;
+        juce::String error;
+        const auto target = fc.getResult().withFileExtension ("lynxset");
+        if (! safe->setList->save (target, error))
+            ui::showCouldNotOpen (target, error);
+    });
+}
+
+void MainComponent::showSetListWindow()
+{
+    if (! setList->isOpen())
+        setList->openNew();
+    openToolWindow (std::make_unique<SetListPanel> (*this), tr ("Set list"), "setlist", true);
 }
 
 void MainComponent::openSettings (int page)
@@ -13251,6 +13479,17 @@ juce::PopupMenu MainComponent::buildBarMenu (int barIndex, const juce::String&)
         }
         // issue #252 (round 190oq, LYNX extra): the recent projects and templates on one page
         menu.addItem (tr ("Start page..."), [this] { showStartPage(); });
+        {
+            // set list of projects (core/SetListFile.h): the projects of a gig in order, the next one ready ahead
+            juce::PopupMenu sets;
+            sets.addItem (tr ("Show set list..."), [this] { showSetListWindow(); });
+            sets.addItem (tr ("New set list"), [this] { newSetList(); });
+            sets.addItem (tr ("Open set list..."), [this] { chooseSetListToOpen(); });
+            sets.addItem (tr ("Save set list"), setList->isOpen(), false, [this] { saveSetList (false); });
+            sets.addItem (tr ("Save set list as..."), setList->isOpen(), false, [this] { saveSetList (true); });
+            sets.addItem (tr ("Close set list"), setList->isOpen(), false, [this] { if (canReplaceSetList()) { playWhenOpened = juce::File(); setList->close(); } });
+            menu.addSubMenu (tr ("Set list"), sets);
+        }
         if (engine.pluginsOff())
             menu.addItem (tr ("Switch plugins back on..."), [this] { showPluginsOff(); });
         menu.addSeparator();

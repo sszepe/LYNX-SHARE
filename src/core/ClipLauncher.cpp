@@ -1,6 +1,7 @@
 #include "core/ClipLauncher.h"
 #include "core/RemoteMap.h"
 #include "core/Groove.h"
+#include "core/SetList.h"
 
 #include <algorithm>
 #include <cmath>
@@ -242,23 +243,38 @@ FollowOutcome sceneFollowTarget (const ClipGrid& grid, int scene, FollowKind kin
     const auto n = (int) grid.scenes.size();
     if (n <= 0 || scene < 0 || scene >= n)
         return outcome;
+    // set list: the scenes of the song `scene` is in (the whole grid when it is in none); Next after the song's last
+    // scene does what the song's end action says
+    const auto range = setlist::sceneRange (grid, scene);
+    const auto first = range.first, last = range.last, count = last - first + 1;
     switch (kind)
     {
         case FollowKind::none: return outcome;
         case FollowKind::stop: outcome.stops = true; return outcome;
         case FollowKind::playAgain: outcome.scene = scene; return outcome;
-        case FollowKind::previous: outcome.scene = (scene + n - 1) % n; return outcome;
-        case FollowKind::next: outcome.scene = (scene + 1) % n; return outcome;
-        case FollowKind::first: outcome.scene = 0; return outcome;
-        case FollowKind::last: outcome.scene = n - 1; return outcome;
-        case FollowKind::any: outcome.scene = (int) (random % (std::uint32_t) n); return outcome;
+        case FollowKind::previous: outcome.scene = scene > first ? scene - 1 : last; return outcome;
+        case FollowKind::next:
+            if (scene < last)
+                outcome.scene = scene + 1;
+            else if (range.song >= 0)
+            {
+                const auto end = setlist::followEnd (grid, range.song);
+                outcome.stops = end.stops;
+                outcome.scene = end.scene;
+            }
+            else
+                outcome.scene = first;
+            return outcome;
+        case FollowKind::first: outcome.scene = first; return outcome;
+        case FollowKind::last: outcome.scene = last; return outcome;
+        case FollowKind::any: outcome.scene = first + (int) (random % (std::uint32_t) count); return outcome;
         case FollowKind::other:
         {
-            if (n == 1)
+            if (count == 1)
                 outcome.scene = scene;
             else
             {
-                auto pick = (int) (random % (std::uint32_t) (n - 1));
+                auto pick = first + (int) (random % (std::uint32_t) (count - 1));
                 outcome.scene = pick >= scene ? pick + 1 : pick;
             }
             return outcome;
@@ -304,6 +320,7 @@ int insertScene (Song& song, int at)
             if (auto& s = grid.slots[(std::size_t) c.gridSlot]; s.scene >= at)
                 ++s.scene;
     remotemap::scenesInserted (song, at); // (round 190ef: a mapping belongs to its slot / scene and moves with it)
+    setlist::scenesInserted (grid, at);    // (set list: a scene inserted inside a song joins it)
     return at;
 }
 
@@ -324,6 +341,7 @@ bool removeScene (Song& song, int scene)
             if (auto& s = grid.slots[(std::size_t) c.gridSlot]; s.scene > scene)
                 --s.scene;
     remotemap::sceneRemoved (song, scene); // (round 190ef)
+    setlist::sceneRemoved (grid, scene);
     return true;
 }
 
@@ -772,6 +790,7 @@ void Player::launchScene (const Song& song, const ClipGrid& grid, const GridInde
                 stopTrack (song, grid, active[(std::size_t) i], now);
         }
     followLaunch = byFollow;
+    lastScene = scene; // (set list: the song that plays is the one of the scene launched last)
     for (const auto& clip : grid.clips)
         if (clip.gridSlot >= 0 && clip.gridSlot < (int) grid.slots.size() && grid.slots[(std::size_t) clip.gridSlot].scene == scene
             && clip.track >= 0 && clip.track < maxTracks)
@@ -1096,6 +1115,7 @@ void Player::process (const Song& song, const ClipGrid& grid, const GridIndex& i
     if (runtime != nullptr)
     {
         runtime->anyPlaying.store (any, std::memory_order_relaxed);
+        runtime->lastScene.store (lastScene, std::memory_order_relaxed);
         for (int i = 0; i < numTakeovers; ++i)
             runtime->tracks[(std::size_t) takeovers[(std::size_t) i].track].taken.store (true, std::memory_order_relaxed);
         if (backTracks.any())

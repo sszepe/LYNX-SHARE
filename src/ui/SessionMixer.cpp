@@ -1,5 +1,6 @@
 #include "ui/TextCache.h"
 #include "ui/SessionMixer.h"
+#include "ui/PerformanceOutputPanel.h"
 #include "ui/PaintAB.h"
 #include "ui/ReusedPaths.h" // round 190vf
 
@@ -568,6 +569,11 @@ void SessionMixerComponent::addViewItems (juce::PopupMenu& menu)
                 parent->resized();
         };
     };
+    menu.addItem ("Performance output...", [safe = juce::Component::SafePointer<SessionMixerComponent> (this)] {
+        if (safe != nullptr)
+            performanceoutput::showPanel (safe->engine, *safe);
+    });
+    menu.addSeparator();
     menu.addItem (tr ("Show the mixer"), true, view.shown, set (&SessionMixerView::shown, ! view.shown));
     menu.addSectionHeader (tr ("Mixer controls"));
     menu.addItem (tr ("In/Out"), view.shown, view.io, set (&SessionMixerView::io, ! view.io));
@@ -2062,6 +2068,14 @@ juce::PopupMenu SessionMixerComponent::deviceOutputMenu (bool cue)
     }
     if (menu.getNumItems() == 0)
         menu.addItem (tr ("No audio device"), false, false, nullptr);
+    if (! cue)
+    {
+        menu.addSeparator();
+        menu.addItem ("Performance output...", [safe = juce::Component::SafePointer<SessionMixerComponent> (this)] {
+            if (safe != nullptr)
+                performanceoutput::showPanel (safe->engine, *safe);
+        });
+    }
     return menu;
 }
 

@@ -161,9 +161,19 @@ inline int countActive (const Song& song)
     return n;
 }
 
+// The song's hardware instruments (MIDI Out channels with an audio return, core/HardwareReturn.h) that play: in an
+// export (no device playing) their synth is not heard, as the hardware inserts' return
+inline int countInstruments (const Song& song)
+{
+    return (int) std::count_if (song.channels.begin(), song.channels.end(), [] (const ChannelDef& c) {
+        return c.instrument == InstrumentKind::midiOut && c.hwReturn.returns() && ! c.deactivated;
+    });
+}
+
+// (and a hardware instrument: its return reads the device inputs too)
 inline bool returnsFromInput (const Song& song)
 {
-    auto any = false;
+    auto any = countInstruments (song) > 0;
     forEachHardwareInsert (song, [&any] (const EffectSlot& fx, bool) { any = any || channelOf (fx.params[input]) >= 0; });
     return any;
 }

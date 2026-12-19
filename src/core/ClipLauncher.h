@@ -77,7 +77,8 @@ struct FollowOutcome
 };
 FollowOutcome followTarget (const ClipGrid& grid, int track, int scene, FollowKind kind, int jump, std::uint32_t random) noexcept;
 // Round 190lr (DL-14): what a scene's follow action leads to from scene `scene` among the grid's scenes (Live: the
-// scenes play the part of a column's clips; Next after the last scene is the first, as in a clip group).
+// scenes play the part of a column's clips; Next after the last scene is the first, as in a clip group). Set list
+// (core/SetList.h): inside a song, the song's scenes only, and Next after its last scene follows the song's end action.
 FollowOutcome sceneFollowTarget (const ClipGrid& grid, int scene, FollowKind kind, int jump, std::uint32_t random) noexcept;
 // Whether scene `scene` has a follow action that will act (its own switch and the grid's "Enable Follow Actions")
 bool sceneFollows (const ClipGrid& grid, int scene) noexcept;
@@ -193,6 +194,9 @@ public:
     // test access (round 190lr): the scene whose follow action waits, and when it acts on the clock (−1 / infinity: none)
     int sceneFollowScene() const noexcept { return followScene; }
     double sceneFollowTime() const noexcept { return followSceneAt; }
+    // the scene launched last, by hand or by a follow action (−1 = none yet); stays after a stop (set list: the song
+    // the next / previous song commands step from)
+    int lastLaunchedScene() const noexcept { return lastScene; }
 
 private:
     static constexpr double never = std::numeric_limits<double>::infinity();
@@ -261,6 +265,7 @@ private:
     void sceneFollow (const Song& song, const ClipGrid& grid, const GridIndex& index, double at) noexcept;
     int followScene = -1;
     double followSceneAt = never;
+    int lastScene = -1;
     bool followLaunch = false;
     std::uint32_t rng = 0x9E3779B9u;
     double lastEnd = 0.0;
@@ -291,6 +296,7 @@ public:
     };
     std::array<TrackView, maxTracks> tracks;
     std::atomic<bool> anyPlaying { false };
+    std::atomic<int> lastScene { -1 }; // audio → UI: Player::lastLaunchedScene (set list: the song that plays)
     std::atomic<bool> running { false }; // the clock runs (the song plays): set by playBlock, cleared when the transport stops
 
     // UI → audio: record the passes; audio → UI: the passes that ended

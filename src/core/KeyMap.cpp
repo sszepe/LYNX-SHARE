@@ -143,6 +143,12 @@ std::vector<Action> makeActions()
         { "pattern.insert", TR_NOOP ("Insert an empty pattern before the current one"), Context::global, { chord (insert, ctrl | shift) } },
         // (round 190ri: Alt+C was a second key; in FL it is the Playlist's Slice tool while the typing keyboard is on, findToolWithAlt)
         { "pattern.clone", TR_NOOP ("Clone the current pattern"), Context::global, { chord ('C', ctrl | shift) } },
+
+        // set list (core/SetList.h): the clip grid's songs; no default key (Settings › Keys, the palette, controllers)
+        { "song.next", TR_NOOP ("Launch the next song of the set list"), Context::global, {} },
+        { "song.previous", TR_NOOP ("Launch the previous song of the set list"), Context::global, {} },
+        { "song.restart", TR_NOOP ("Launch the current song of the set list again"), Context::global, {} },
+        { "setlist.show", TR_NOOP ("Show the set list of projects"), Context::global, {} },
         { "pattern.delete", TR_NOOP ("Delete the current pattern"), Context::global, { chord (del, ctrl | shift) } },
         { "pattern.moveUp", TR_NOOP ("Move the current pattern up"), Context::global, { chord (up, ctrl | shift) } },
         { "pattern.moveDown", TR_NOOP ("Move the current pattern down"), Context::global, { chord (down, ctrl | shift) } },
@@ -552,6 +558,9 @@ std::vector<Action> makeActions()
         // check, docs/analise/REA_rodada190tp.md); FL's Channel rack moves channels with the same keys
         { "playlist.moveTrackUp", TR_NOOP ("Move the selected tracks up"), Context::playlist, { chord (up, alt) } },
         { "playlist.moveTrackDown", TR_NOOP ("Move the selected tracks down"), Context::playlist, { chord (down, alt) } },
+        // LYNX's own (Live's and Bitwig's Group tracks): the selected tracks under a new group track with its own mixer track.
+        // Live's Ctrl+G is FL's Merge pattern clips here, so Alt+G, as the Channel rack's Group selected
+        { "playlist.groupTracks", TR_NOOP ("Group the selected tracks under a new group track"), Context::playlist, { chord ('G', alt) } },
         { "playlist.arrowUp", TR_NOOP ("Up arrow: scroll up a track (FL)"), Context::playlist, { chord (up) } }, // (round 190tb)
         { "playlist.arrowDown", TR_NOOP ("Down arrow: scroll down a track (FL)"), Context::playlist, { chord (down) } },
         // round 190ag (issue #147): FL's editor KeyDown (FUN_00e52360) sends Left / Right with Alt held, with or without

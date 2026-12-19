@@ -266,6 +266,11 @@ int moveFolder (Song& song, int track, int before, int depth);
 int maxFolderDepthAt (const Song& song, int before, int track); // the deepest `moveFolder` allows there
 bool nestTrack (Song& song, int track);   // one level deeper (with its folder), under the track above
 bool unnestTrack (Song& song, int track); // out of its folder: below the folder, one level up
+// Live's / Bitwig's Group tracks (LYNX's own): a new folder header named `name` is inserted at the first of `tracks`, at
+// its level, and every track of `tracks` (a header with its folder) is gathered under it in order, one level deeper; the
+// tracks between them that were not chosen move below the new folder. The clips follow. Returns the header's index, −1
+// when `tracks` holds none.
+int groupIntoNewFolder (Song& song, std::vector<int> tracks, const std::string& name);
 
 // --- Piano roll note template and Alt+wheel (round 166e, FL 2026 measured in docs/analise/REA_rodada166e.md) --------
 // FL: clicking a note (or Alt+wheel-editing the nearest one) makes its properties the ones new notes get. Velocity and

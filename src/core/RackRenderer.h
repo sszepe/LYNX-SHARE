@@ -937,6 +937,9 @@ public:
     {
         std::int32_t sample = 0; // in the last process() block
         std::uint8_t port = 0, size = 0, source = 0; // source: Instrument::HardwareMidi::source
+        // sent when rendered, not when the block's audio is heard (Instrument::hardwareMidiEarly: a hardware instrument,
+        // whose return comes back that much later and is compensated)
+        bool early = false;
         std::array<std::uint8_t, 3> bytes {};
     };
     void setHardwareMidiPorts (const std::array<std::uint64_t, 4>& ports) noexcept;
@@ -1440,7 +1443,7 @@ private:
     std::array<char, maxChannels> hwMidiOn {}; // [channel] its capture was on in the last chunk
     void hardwareMidiBeforeChunk (const RackState& state) noexcept;
     void hardwareMidiAfterChunk (const RackState& state, int n) noexcept;
-    void addHardwareMidi (int sample, int port, const std::uint8_t* bytes, int size, int source) noexcept;
+    void addHardwareMidi (int sample, int port, const std::uint8_t* bytes, int size, int source, bool early = false) noexcept;
     // the plugins' own notes (round 190ks)
     std::array<std::atomic<std::uint64_t>, ownNoteWords> ownWanted {};
     std::atomic<bool> ownWantedAny { false };

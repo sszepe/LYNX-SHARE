@@ -200,6 +200,140 @@ source = KeyLab Essential mk3 User Manual (Arturia), chapters on the DAW mode an
 match = *KL Essential*MCU*, *KeyLab Essential*MCU*
 group = keylab-essential
 )lynxctl" },
+    { "behringer-bcf2000", R"lynxctl(# Behringer B-Control Fader BCF2000 in its normal (CC) mode, factory preset 1. docs/CONTROLLERS.md explains the format.
+# For its Mackie Control emulation, choose "Behringer BCF2000 (Mackie Control mode)" instead.
+#
+# Sources:
+#  - "B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000" user manual (Behringer): 8 motor faders, 8 push encoders
+#    in 4 groups (chosen by the GROUP buttons on the unit, which send nothing), 2 button rows and a box of 4 buttons;
+#    the faders move and the LEDs light to a value the unit receives on the control's own message. Factory preset 1
+#    "contains all CC-commands from CC1 to CC 94 on MIDI channel 1".
+#  - the numbers per control follow the B-Control factory layout the BCR2000 shares (Mixxx's BCR2000 mapping,
+#    https://github.com/mixxxdj/mixxx): push encoders CC 1-32 (group 1 = 1-8 ... group 4 = 25-32), their push
+#    buttons CC 33-64, button rows CC 65-72 and 73-80; the faders take the first encoder row's CC 81-88.
+#  - [ASSUMED] the button box (bottom right) sends CC 89-92: the manual's "CC1 to CC 94" leaves 89-94 for the 4
+#    buttons and the 2 foot pedal inputs. Check on a unit.
+#  - the buttons' factory mode is "Toggle On": a press sends 127, the next press 0. "button=latch" below takes every
+#    message as a press. If you set the buttons to momentary ("Toggle Off"), change it to "button=momentary".
+#
+# None of this was tried on a unit yet. Check on hardware: the port names below, and that preset 1 still has its
+# factory settings (load preset 1 or do a factory reset). The encoder push buttons (CC 33-64) are left free: link
+# them by hand (right-click a control > Link to controller).
+
+[device]
+name = Behringer BCF2000
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer)
+source = Mixxx's BCR2000 mapping (the shared B-Control factory layout), https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Behringer-BCR2000-preset-scripts.js
+match = *BCF2000*
+strips = 8
+
+[input]
+# motor faders: mixer volume (LYNX moves them, so no soft takeover)
+cc 81-88 ch 1 = mixer.volume pickup=off
+
+# the push encoders, by group: 1 = pan, 2 and 3 = the selected channel's instrument (parameters 1-16),
+# 4 = Channel Rack volume
+cc 1-8 ch 1 = mixer.pan
+cc 9-24 ch 1 = plugin.param
+cc 25-32 ch 1 = channel.volume
+
+# button rows: mute and solo of the 8 mixer tracks
+cc 65-72 ch 1 = mixer.mute button=latch
+cc 73-80 ch 1 = mixer.solo button=latch
+
+# button box (bottom right)
+cc 89 ch 1 = mixer.bank.left button=latch
+cc 90 ch 1 = mixer.bank.right button=latch
+cc 91 ch 1 = transport.play button=latch
+cc 92 ch 1 = transport.stop button=latch
+
+[feedback]
+mixer.volume = cc 81-88 ch 1
+mixer.pan = cc 1-8 ch 1
+plugin.param = cc 9-24 ch 1
+channel.volume = cc 25-32 ch 1
+mixer.mute = cc 65-72 ch 1
+mixer.solo = cc 73-80 ch 1
+transport.play = cc 91 ch 1
+)lynxctl" },
+    { "behringer-bcf2000-mcu", R"lynxctl(# Behringer B-Control Fader BCF2000 in its Mackie Control (Logic Control) emulation. docs/CONTROLLERS.md explains the
+# format.
+#
+# Sources:
+#  - the BCF2000's emulation modes (firmware 1.06 or later): besides its own B-Control mode the unit can emulate
+#    Mackie Control (for Cubase / Nuendo and for Sonar), Logic Control and HUI. Start it in one of the Mackie Control
+#    or Logic Control modes as the manual's "emulation modes" section says (not the HUI one). Ardour's manual uses the
+#    same mode and lists the global settings (USB mode U-1, device ID 1):
+#    https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/
+#  - in this mode the unit sends the Mackie Control messages, so this profile is the plain Mackie Control map
+#    (resources/controllers/mackie-control.lynxctl): motor faders as pitch bend, encoders as V-Pots with LED rings,
+#    the button rows as the strips' switches. The BCF2000 has no Mackie text display (only its preset number), so display messages do nothing.
+#
+# Not detected automatically: the port name is the same as in the normal CC mode. Choose this type by hand in
+# Settings > MIDI after starting the unit in its Mackie Control mode.
+
+[device]
+extends = mackie-control
+name = Behringer BCF2000 (Mackie Control mode)
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer), emulation modes
+source = Ardour manual, "Behringer Devices in Mackie/Logic Control Mode", https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/
+)lynxctl" },
+    { "behringer-bcr2000", R"lynxctl(# Behringer B-Control Rotary BCR2000 in its normal (CC) mode, factory preset 1. docs/CONTROLLERS.md explains the format.
+#
+# Sources:
+#  - "B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000" user manual (Behringer): 32 presets; the push encoders in 4
+#    groups (chosen by the GROUP buttons on the unit, which send nothing), 2 button rows, 3 rows of encoders and a box
+#    of 4 buttons; every LED (encoder rings, buttons) shows a value the unit receives on the control's own message.
+#  - the factory preset 1's numbers, all control changes on MIDI channel 1, as Mixxx's BCR2000 mapping uses them
+#    ("Behringer-BCR2000-preset-scripts.js", https://github.com/mixxxdj/mixxx, "works out-of-the-box for the factory
+#    settings of controller preset 1"): push encoders CC 1-32 (group 1 = 1-8 ... group 4 = 25-32), their push
+#    buttons CC 33-64, button rows CC 65-72 and 73-80, encoder rows CC 81-88, 89-96 and 97-104, button box
+#    CC 105-108.
+#  - the buttons' factory mode is "Toggle On": a press sends 127, the next press 0. "button=latch" below takes
+#    every message as a press, so mute / solo toggle on every press. If you set the buttons to momentary
+#    ("Toggle Off") in the unit's edit mode, change "button=latch" to "button=momentary".
+#
+# None of this was tried on a unit yet. Check on hardware: the port names below, and that preset 1 still has its
+# factory settings (a unit that was edited may send other numbers: load preset 1 or do a factory reset).
+# The encoder push buttons (CC 33-64) are left free: link them by hand (right-click a control > Link to controller).
+
+[device]
+name = Behringer BCR2000
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer)
+source = Mixxx's BCR2000 mapping, factory preset 1 numbers, https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Behringer-BCR2000-preset-scripts.js
+match = *BCR2000*
+strips = 8
+
+[input]
+# the three encoder rows at the bottom: mixer volume, mixer pan, Channel Rack volume
+cc 81-88 ch 1 = mixer.volume
+cc 89-96 ch 1 = mixer.pan
+cc 97-104 ch 1 = channel.volume
+
+# the push encoders, all four groups: the selected channel's instrument, parameters 1-32
+cc 1-32 ch 1 = plugin.param
+
+# button rows: mute and solo of the 8 mixer tracks
+cc 65-72 ch 1 = mixer.mute button=latch
+cc 73-80 ch 1 = mixer.solo button=latch
+
+# button box (bottom right): mixer bank, and which channel's instrument the push encoders show
+cc 105 ch 1 = mixer.bank.left button=latch
+cc 106 ch 1 = mixer.bank.right button=latch
+cc 107 ch 1 = channel.previous button=latch
+cc 108 ch 1 = channel.next button=latch
+
+[feedback]
+mixer.volume = cc 81-88 ch 1
+mixer.pan = cc 89-96 ch 1
+channel.volume = cc 97-104 ch 1
+plugin.param = cc 1-32 ch 1
+mixer.mute = cc 65-72 ch 1
+mixer.solo = cc 73-80 ch 1
+)lynxctl" },
     { "korg-nanokontrol2", R"lynxctl(# Korg nanoKONTROL2 in one of its Mackie Control modes. docs/CONTROLLERS.md explains the format.
 #
 # Sources (maker documents only): "nanoKONTROL2 Owner's Manual" and "nanoKONTROL2 MIDI Implementation" (Korg),
@@ -314,6 +448,224 @@ width = 16
 cells = 1
 row 1 = channel.selected.name
 row 2 = layer.name
+)lynxctl" },
+    { "novation-launchpad-mini-mk3", R"lynxctl(# Novation Launchpad Mini MK3 in Programmer mode, as a clip launcher with full-colour pads (round 190xl). docs/CONTROLLERS.md
+# explains the format.
+#
+# Source (maker document only): "Launchpad Mini [MK3] Programmer's Reference Manual (Novation / Focusrite)",
+# https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf
+#  - SysEx header F0 00 20 29 02 0D; Programmer / Live mode: F0 00 20 29 02 0D 0E <1 / 0> F7.
+#  - Programmer mode runs on the device's MIDI interface ("LPMiniMK3 MIDI", the second interface on Windows), not on its
+#    DAW interface.
+#  - LED colour: F0 00 20 29 02 0D 03 03 <LED index> <red> <green> <blue> F7, each colour 0-127 (lighting type 3,
+#    RGB); the LED index is the pad's note or the button's controller number. A note or a controller on channel 1 lights
+#    a palette colour (static).
+#  - Programmer mode layout: the 8 x 8 pads are notes 11-18 (bottom row) up to 81-88 (top row); the right-hand column
+#    is CC 89 (top) down to CC 19; the top row is CC 91-98 (up, down, left, right, then Session, Drums,
+#    Keys, User). The manual gives these numbers in its layout figure, read from it by position: check on a
+#    device.
+#  - palette indices used below for the buttons: 0 off, 1 dark grey, 3 white, 5 red, 21 green (the manual's palette
+#    table; check on a device).
+#
+# What the controller does:
+#  - the 8 x 8 pads are the 8 x 8 slots of the clip grid inside the session ring (the red box in the Clip-launch layout).
+#    A pad shows its clip's colour: dim when the clip is stopped, pulsing on the beat while it plays, blinking while a
+#    launch waits for its quantisation point; red while a slot records. A pad of an empty slot is dark and stops its track
+#    (its stop button), or records on an armed track, as a click on the slot does.
+#  - the right-hand column launches the 8 scenes of the ring (lit in the scene's colour while the scene holds clips).
+#  - the arrows move the ring by one track or one scene (lit while it can move that way).
+#  - Session: back to launching clips. User: Stop mode: while it is lit, a pad stops its track (any pad of the
+#    column) and the pads keep showing the clips. Keys: stop all clips. Drums: play / pause the song.
+#
+# The right-hand column's labels (Stop Solo Mute ...) and the top row's mode buttons are the device's own modes outside
+# Programmer mode; LYNX gives them the jobs above. Leaving LYNX (or choosing another type) puts the device back in
+# Live mode.
+
+[device]
+name = Novation Launchpad Mini MK3 (clip launching)
+maker = Novation
+source = Launchpad Mini [MK3] Programmer's Reference Manual (Novation / Focusrite), https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf
+match = *Launchpad Mini MK3*LPMiniMK3 MI*, MIDIIN2 (LPMiniMK3 MIDI*
+exclude = *DAW*
+grid = 8x8
+rgb = F0 00 20 29 02 0D 03 03 {num} {r} {g} {b} F7
+layers = Clips, Stop
+
+[init]
+send = F0 00 20 29 02 0D 0E 01 F7
+
+[exit]
+send = F0 00 20 29 02 0D 0E 00 F7
+
+[input]
+note 81-88 ch 1 = clip.launch 1 row=1 layer=Clips
+note 71-78 ch 1 = clip.launch 1 row=2 layer=Clips
+note 61-68 ch 1 = clip.launch 1 row=3 layer=Clips
+note 51-58 ch 1 = clip.launch 1 row=4 layer=Clips
+note 41-48 ch 1 = clip.launch 1 row=5 layer=Clips
+note 31-38 ch 1 = clip.launch 1 row=6 layer=Clips
+note 21-28 ch 1 = clip.launch 1 row=7 layer=Clips
+note 11-18 ch 1 = clip.launch 1 row=8 layer=Clips
+note 81-88 ch 1 = track.stop 1 layer=Stop
+note 71-78 ch 1 = track.stop 1 layer=Stop
+note 61-68 ch 1 = track.stop 1 layer=Stop
+note 51-58 ch 1 = track.stop 1 layer=Stop
+note 41-48 ch 1 = track.stop 1 layer=Stop
+note 31-38 ch 1 = track.stop 1 layer=Stop
+note 21-28 ch 1 = track.stop 1 layer=Stop
+note 11-18 ch 1 = track.stop 1 layer=Stop
+cc 89 ch 1 = scene.launch 1
+cc 79 ch 1 = scene.launch 2
+cc 69 ch 1 = scene.launch 3
+cc 59 ch 1 = scene.launch 4
+cc 49 ch 1 = scene.launch 5
+cc 39 ch 1 = scene.launch 6
+cc 29 ch 1 = scene.launch 7
+cc 19 ch 1 = scene.launch 8
+cc 91 ch 1 = ring.up
+cc 92 ch 1 = ring.down
+cc 93 ch 1 = ring.left
+cc 94 ch 1 = ring.right
+cc 95 ch 1 = layer Clips
+cc 96 ch 1 = transport.play
+cc 97 ch 1 = clips.stop
+cc 98 ch 1 = layer Stop
+cc 99 ch 1 = ignore
+
+[feedback]
+clip.state 1 = note 81-88 ch 1 row=1 rgb=on
+clip.state 1 = note 71-78 ch 1 row=2 rgb=on
+clip.state 1 = note 61-68 ch 1 row=3 rgb=on
+clip.state 1 = note 51-58 ch 1 row=4 rgb=on
+clip.state 1 = note 41-48 ch 1 row=5 rgb=on
+clip.state 1 = note 31-38 ch 1 row=6 rgb=on
+clip.state 1 = note 21-28 ch 1 row=7 rgb=on
+clip.state 1 = note 11-18 ch 1 row=8 rgb=on
+scene.state 1 = cc 89 ch 1 rgb=on
+scene.state 2 = cc 79 ch 1 rgb=on
+scene.state 3 = cc 69 ch 1 rgb=on
+scene.state 4 = cc 59 ch 1 rgb=on
+scene.state 5 = cc 49 ch 1 rgb=on
+scene.state 6 = cc 39 ch 1 rgb=on
+scene.state 7 = cc 29 ch 1 rgb=on
+scene.state 8 = cc 19 ch 1 rgb=on
+ring.up = cc 91 ch 1 on=3 off=0
+ring.down = cc 92 ch 1 on=3 off=0
+ring.left = cc 93 ch 1 on=3 off=0
+ring.right = cc 94 ch 1 on=3 off=0
+layer Clips = cc 95 ch 1 on=21 off=1
+transport.play = cc 96 ch 1 on=21 off=1
+clips.stop = cc 97 ch 1 on=5 off=1
+layer Stop = cc 98 ch 1 on=5 off=1
+)lynxctl" },
+    { "novation-launchpad-x", R"lynxctl(# Novation Launchpad X in Programmer mode, as a clip launcher with full-colour pads (round 190xl). docs/CONTROLLERS.md
+# explains the format.
+#
+# Source (maker document only): "Launchpad X Programmer's Reference Manual (Novation / Focusrite)",
+# https://fael-downloads-prod.focusrite.com/customer/test/s3fs-public/downloads/Launchpad%20X%20-%20Programmers%20Reference%20Manual.pdf
+#  - SysEx header F0 00 20 29 02 0C; Programmer / Live mode: F0 00 20 29 02 0C 0E <1 / 0> F7.
+#  - Programmer mode runs on the device's MIDI interface ("LPX MIDI", the second interface on Windows), not on its
+#    DAW interface.
+#  - LED colour: F0 00 20 29 02 0C 03 03 <LED index> <red> <green> <blue> F7, each colour 0-127 (lighting type 3,
+#    RGB); the LED index is the pad's note or the button's controller number. A note or a controller on channel 1 lights
+#    a palette colour (static).
+#  - Programmer mode layout: the 8 x 8 pads are notes 11-18 (bottom row) up to 81-88 (top row); the right-hand column
+#    is CC 89 (top) down to CC 19; the top row is CC 91-98 (up, down, left, right, then Session, Note,
+#    Custom, Capture MIDI). The manual gives these numbers in its layout figure, read from it by position: check on a
+#    device.
+#  - palette indices used below for the buttons: 0 off, 1 dark grey, 3 white, 5 red, 21 green (the manual's palette
+#    table; check on a device).
+#
+# What the controller does:
+#  - the 8 x 8 pads are the 8 x 8 slots of the clip grid inside the session ring (the red box in the Clip-launch layout).
+#    A pad shows its clip's colour: dim when the clip is stopped, pulsing on the beat while it plays, blinking while a
+#    launch waits for its quantisation point; red while a slot records. A pad of an empty slot is dark and stops its track
+#    (its stop button), or records on an armed track, as a click on the slot does.
+#  - the right-hand column launches the 8 scenes of the ring (lit in the scene's colour while the scene holds clips).
+#  - the arrows move the ring by one track or one scene (lit while it can move that way).
+#  - Session: back to launching clips. Capture MIDI: Stop mode: while it is lit, a pad stops its track (any pad of the
+#    column) and the pads keep showing the clips. Custom: stop all clips. Note: play / pause the song.
+#
+# The right-hand column's labels (Record Arm ...) and the top row's mode buttons are the device's own modes outside
+# Programmer mode; LYNX gives them the jobs above. Leaving LYNX (or choosing another type) puts the device back in
+# Live mode.
+
+[device]
+name = Novation Launchpad X (clip launching)
+maker = Novation
+source = Launchpad X Programmer's Reference Manual (Novation / Focusrite), https://fael-downloads-prod.focusrite.com/customer/test/s3fs-public/downloads/Launchpad%20X%20-%20Programmers%20Reference%20Manual.pdf
+match = *Launchpad X*LPX MI*, MIDIIN2 (LPX MIDI*
+exclude = *DAW*
+grid = 8x8
+rgb = F0 00 20 29 02 0C 03 03 {num} {r} {g} {b} F7
+layers = Clips, Stop
+
+[init]
+send = F0 00 20 29 02 0C 0E 01 F7
+
+[exit]
+send = F0 00 20 29 02 0C 0E 00 F7
+
+[input]
+note 81-88 ch 1 = clip.launch 1 row=1 layer=Clips
+note 71-78 ch 1 = clip.launch 1 row=2 layer=Clips
+note 61-68 ch 1 = clip.launch 1 row=3 layer=Clips
+note 51-58 ch 1 = clip.launch 1 row=4 layer=Clips
+note 41-48 ch 1 = clip.launch 1 row=5 layer=Clips
+note 31-38 ch 1 = clip.launch 1 row=6 layer=Clips
+note 21-28 ch 1 = clip.launch 1 row=7 layer=Clips
+note 11-18 ch 1 = clip.launch 1 row=8 layer=Clips
+note 81-88 ch 1 = track.stop 1 layer=Stop
+note 71-78 ch 1 = track.stop 1 layer=Stop
+note 61-68 ch 1 = track.stop 1 layer=Stop
+note 51-58 ch 1 = track.stop 1 layer=Stop
+note 41-48 ch 1 = track.stop 1 layer=Stop
+note 31-38 ch 1 = track.stop 1 layer=Stop
+note 21-28 ch 1 = track.stop 1 layer=Stop
+note 11-18 ch 1 = track.stop 1 layer=Stop
+cc 89 ch 1 = scene.launch 1
+cc 79 ch 1 = scene.launch 2
+cc 69 ch 1 = scene.launch 3
+cc 59 ch 1 = scene.launch 4
+cc 49 ch 1 = scene.launch 5
+cc 39 ch 1 = scene.launch 6
+cc 29 ch 1 = scene.launch 7
+cc 19 ch 1 = scene.launch 8
+cc 91 ch 1 = ring.up
+cc 92 ch 1 = ring.down
+cc 93 ch 1 = ring.left
+cc 94 ch 1 = ring.right
+cc 95 ch 1 = layer Clips
+cc 96 ch 1 = transport.play
+cc 97 ch 1 = clips.stop
+cc 98 ch 1 = layer Stop
+cc 99 ch 1 = ignore
+
+[feedback]
+clip.state 1 = note 81-88 ch 1 row=1 rgb=on
+clip.state 1 = note 71-78 ch 1 row=2 rgb=on
+clip.state 1 = note 61-68 ch 1 row=3 rgb=on
+clip.state 1 = note 51-58 ch 1 row=4 rgb=on
+clip.state 1 = note 41-48 ch 1 row=5 rgb=on
+clip.state 1 = note 31-38 ch 1 row=6 rgb=on
+clip.state 1 = note 21-28 ch 1 row=7 rgb=on
+clip.state 1 = note 11-18 ch 1 row=8 rgb=on
+scene.state 1 = cc 89 ch 1 rgb=on
+scene.state 2 = cc 79 ch 1 rgb=on
+scene.state 3 = cc 69 ch 1 rgb=on
+scene.state 4 = cc 59 ch 1 rgb=on
+scene.state 5 = cc 49 ch 1 rgb=on
+scene.state 6 = cc 39 ch 1 rgb=on
+scene.state 7 = cc 29 ch 1 rgb=on
+scene.state 8 = cc 19 ch 1 rgb=on
+ring.up = cc 91 ch 1 on=3 off=0
+ring.down = cc 92 ch 1 on=3 off=0
+ring.left = cc 93 ch 1 on=3 off=0
+ring.right = cc 94 ch 1 on=3 off=0
+layer Clips = cc 95 ch 1 on=21 off=1
+transport.play = cc 96 ch 1 on=21 off=1
+clips.stop = cc 97 ch 1 on=5 off=1
+layer Stop = cc 98 ch 1 on=5 off=1
 )lynxctl" },
     { nullptr, nullptr },
 };

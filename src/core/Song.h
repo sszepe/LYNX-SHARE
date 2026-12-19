@@ -20,8 +20,10 @@
 #include "core/Adr.h"
 #include "core/AraLink.h"
 #include "core/CowVector.h" // round 190sp: the undo history shares the big containers
+#include "core/HardwareReturn.h"
 #include "core/MidiGenerateOptions.h"
 #include "core/NoteCurves.h"
+#include "core/PerformanceDashboardState.h"
 #include "core/VideoTrack.h"
 
 namespace lynx
@@ -1163,6 +1165,9 @@ struct ChannelDef
     // 1 chord tones (each note moves to the nearest note of the chord under it), 2 bass (to the chord's bass / root).
     // The pattern keeps its notes; only what plays moves. Saved as the channel's "followChords" when not 0.
     std::uint8_t followChords = 0;
+    // A MIDI Out channel's audio return (core/HardwareReturn.h: Bitwig's "HW Instrument"; a LYNX extra): the hardware
+    // synth's sound back from device inputs, latency-compensated. Saved as the channel's "hwReturn" when on or set.
+    HardwareReturn hwReturn;
     InstanceTag instance; // runtime identity of the channel (never saved)
 
     bool hasKeyRegion() const noexcept { return keyLow > 0 || keyHigh < 127; }
@@ -2908,6 +2913,23 @@ struct ClipGridScene
     bool operator== (const ClipGridScene&) const = default;
 };
 
+// Set list (LYNX extra, core/SetList.h): a song of the clip grid is a run of scenes [firstScene, firstScene + sceneCount).
+// Scene follow actions stay inside the song they start from (Next after its last scene, Previous before its first, First,
+// Last, Any and Other count only its scenes; Jump still goes to any scene); `end` says what Next does after the song's
+// last scene. Scenes outside every song behave as before. Saved in .lynx ("songs") only when there are some.
+enum class SongEnd : std::uint8_t { loop, stop, nextSong, jumpSong };
+
+struct ClipGridSong
+{
+    std::string name;
+    std::uint32_t colour = 0; // 0xFFRRGGBB, 0 = none
+    int firstScene = 0;
+    int sceneCount = 1;
+    SongEnd end = SongEnd::loop; // loop: back to the song's first scene, as one grid of scenes does
+    int jumpSong = 0;            // end == jumpSong: the song (index in ClipGrid::songs) whose first scene comes next
+    bool operator== (const ClipGridSong&) const = default;
+};
+
 // The Session mixer under the clip grid (round 190dr): Live's View > Mixer (the set's MixerInSession) and View > Mixer
 // Controls > In/Out, Sends, Volume, Track Options (SessionIO, SessionSends, SessionVolume, SessionTrackOptions). The
 // defaults are those of Live's default set. View only: the strips show and edit the mixer inserts the tracks play
@@ -2946,6 +2968,9 @@ struct ClipGrid
     bool backOnStop = false; // "Give tracks back to the Playlist when the transport stops" (off: they stay taken until asked)
     SessionMixerView mixerView; // round 190dr: the Session mixer's sections
     SessionCue cue;             // round 190nc (DL-110): the Main strip's Solo/Cue switch, Cue Out and Cue Volume
+    // Set list (core/SetList.h): the songs, in set order, sorted by firstScene and never overlapping
+    std::vector<ClipGridSong> songs;
+    bool songsByProgram = false; // an incoming MIDI Program Change n launches song n (0 = the first)
     bool operator== (const ClipGrid&) const = default;
 };
 
@@ -3101,6 +3126,7 @@ struct Song
     // applied to what the audio device plays only — never in an export, never automated
     float mainVolume = unityFader;
     ProjectInfo info;
+    dashboard::Layout performanceDashboard; // saved project/template control pins; no playback settings
     MasterLookSettings masterLook;
     TrackerSettings tracker; // round 190nw: the tracker editor's view settings (TrackerSettings)
     // Online Sessions (round 168a): the project's lineage (random 128-bit hex, kept by copies and packages), the last

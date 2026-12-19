@@ -13593,6 +13593,8 @@ countries: pl
 "Select a folder to paste the files into" = "Wybierz folder, do którego wkleić pliki"
 "Move the selected tracks up" = "Przesuń zaznaczone ścieżki w górę"
 "Move the selected tracks down" = "Przesuń zaznaczone ścieżki w dół"
+"Group tracks" = "Grupuj ścieżki"
+"Group the selected tracks under a new group track" = "Zgrupuj zaznaczone ścieżki pod nową ścieżką grupy"
 "Import audio file..." = "Importuj plik audio..."
 "Paste files copied in the file manager into the selected folder" = "Wklej do zaznaczonego folderu pliki skopiowane w menedżerze plików"
 "Drag a track header" = "Przeciągnij nagłówek ścieżki"

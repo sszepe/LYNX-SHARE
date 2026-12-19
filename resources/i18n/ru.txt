@@ -13593,6 +13593,8 @@ countries: ru by kz
 "Select a folder to paste the files into" = "Выберите папку, куда вставить файлы"
 "Move the selected tracks up" = "Переместить выбранные дорожки вверх"
 "Move the selected tracks down" = "Переместить выбранные дорожки вниз"
+"Group tracks" = "Сгруппировать дорожки"
+"Group the selected tracks under a new group track" = "Сгруппировать выбранные дорожки в новую групповую дорожку"
 "Import audio file..." = "Импорт аудиофайла..."
 "Paste files copied in the file manager into the selected folder" = "Вставить в выбранную папку файлы, скопированные в файловом менеджере"
 "Drag a track header" = "Перетащить заголовок дорожки"

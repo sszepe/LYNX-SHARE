@@ -34,12 +34,18 @@ public:
     const controller::Library& library() const noexcept { return profiles; }
     // The input devices now and their settings. `openOutputs`: open the ports for the feedback (the app; not tests).
     void configure (const prefs::MidiPrefs& prefs, const std::vector<std::string>& inputNames, bool openOutputs);
+    // PA reservations do not override any profile input/feedback, even on an inactive layer.
+    bool reservesAddress (const std::string& input, bool note, int channel, int number) const;
+    void setPaFeedbackInputs (std::vector<std::string> inputs);
+    bool sendPaFeedback (const std::string& input, bool note, int channel, int number, int value);
     // The MIDI device list changed (round 190gh, hot-plug): a feedback port whose device is no longer listed under its
     // identifier is closed and looked for again by name.
     void devicesChanged() { apply (false); }
     // The profile a device runs (null: a generic controller), and the output port its feedback goes to ("" = none).
     std::shared_ptr<const controller::Profile> profileOf (const std::string& input) const;
     std::string outputOf (const std::string& input) const;
+    // Round 190xl: the session rings of the grid controllers (the clip grid draws them).
+    std::vector<sessionring::Ring> rings() const { return hub.rings(); }
     // Each timer tick: the queued messages into the sessions, then what changed back to the devices. `learning`:
     // a MIDI learn was waiting this tick, so controller moves made the link and are not also run by the profile.
     void pump (bool learning);
@@ -79,6 +85,7 @@ private:
     controller::Hub hub;
     std::vector<controller::Hub::Device> wanted; // the devices with a profile, in the list's order
     bool wantOutputs = false;
+    std::vector<std::string> paFeedbackInputs;
     std::map<std::string, Port> ports;           // input name -> its output port
 
     juce::SpinLock claimLock;                    // guards `claimed` and `generation` (message thread writes, MIDI thread reads)

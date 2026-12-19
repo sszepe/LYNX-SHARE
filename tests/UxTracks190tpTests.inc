@@ -83,6 +83,8 @@ TEST (uxtracks190tp_keys)
     // Alt+Up / Alt+Down move the selected Playlist tracks; FL's keys around them stay
     CHECK (map.find (chord (up, alt), Context::playlist, false) == "playlist.moveTrackUp");
     CHECK (map.find (chord (down, alt), Context::playlist, false) == "playlist.moveTrackDown");
+    CHECK (map.find (chord ('G', alt), Context::playlist, false) == "playlist.groupTracks"); // (Group tracks)
+    CHECK (map.find (chord ('G', ctrl), Context::playlist, false) == "playlist.mergePatternClips");
     CHECK (map.find (chord (up, shift), Context::playlist, false) == "playlist.shiftUp");
     CHECK (map.find (chord (up, alt), Context::channelRack, false) == "rack.moveUp");
     CHECK (map.find (chord ('V', ctrl), Context::playlist, false) == "playlist.paste");

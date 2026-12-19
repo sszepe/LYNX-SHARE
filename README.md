@@ -114,7 +114,10 @@ lanes (optionally up to five stacked at once), ghost notes, and MIDI import and 
 **Playlist.** Pattern, audio, automation and video clips on tracks, several arrangements per project, markers, time
 selection and FL's clip menu (split, chop, merge, reverse, fit to tempo and more). An optional *Sections lane* moves,
 copies and repeats whole song parts; an instrument track can give each clip its own notes (*Clips own their notes*);
-and, as LYNX extras, tracks can be hidden, or deactivated to free CPU and memory.
+and, as LYNX extras, tracks can be hidden, or deactivated to free CPU and memory. **Group tracks:** select tracks and
+press Alt+G (track menu › *Group tracks*) to put them under a new group track with its own mixer track, so one fader,
+mute, solo and effect chain covers the group. Groups nest, fold, and come in from and go out to Ableton Live and DAWproject.
+An existing group gets its bus with *Group plays through its own mixer track*.
 
 </td>
 <td width="50%" valign="top">
@@ -151,6 +154,24 @@ also a Drum Rack, Draw Mode, MIDI / Key Map Modes, Live's Freeze Track and Bounc
 Link** to play in sync with Live and other Link apps. Live sets bring their Session clips and scenes straight into the
 grid, with their MIDI clip envelopes, and *Create Follow Action Chain* (Ctrl+Shift+Enter) links the selected clips as Live
 does. The Pattern layout stays the default, and nothing is taken away from it.
+
+**Set list.** Group the grid's scenes into songs (a scene's menu › *Set list* › *New song from this scene*). Scene
+follow actions stay inside their song, and each song says what happens after its last scene: loop the song, stop, go to
+the next song or jump to a chosen one. So a whole set can play hands-free, or song by song from a foot switch:
+*Launch next / previous song* are keyboard actions (Settings › Keys) and controller-profile actions (`song.next`,
+`song.previous`, `song.restart`), and with *MIDI Program Change launches a song* on, Program Change 0 (program 1 on
+many devices) starts the first song, 1 the second, and so on. Songs are saved in the `.lynx` project; other formats leave them out.
+
+**Set list of projects.** *File › Set list* keeps the projects of a gig in order in a `.lynxset` file (plain text,
+relative paths, so it moves with the projects). While one project plays, the next `.lynx` is read in the background,
+its samples decoded and its third-party plugins created one at a time, so opening it takes a moment instead of a full
+load (other formats open the usual way). A project of the set does not loop at its end: it waits there, or opens the
+next project and plays it (arrangements without clip-grid song groups; a live scene set follows its own end actions).
+*Song navigation* in the set-list window chooses Projects only (default), Scenes only, or Scenes then projects.
+Scenes only leaves the original scene song behavior in place without project auto-advance.
+With *MIDI Program Change opens a project* on in a project mode, Program Change 0 opens the first. Unsaved
+changes are asked about, saved or discarded, as the set list says. Preloading plugins keeps the next project's plugins
+in memory beside the current ones; plugin preloading is off by default and can be enabled explicitly.
 
 ### The Simple layout, in the style of BandLab and FL Studio Mobile
 
@@ -320,13 +341,15 @@ filter types, eight macros, drawn LFOs, chaos sources and a rack of effects.
   velocity can move any knob around its own value, also on third-party plugins; drag a modulator onto a knob or use
   *Modulate with* in the knob's menu, and a ring on the knob shows the movement.
 - **MIDI controllers:** link any parameter, or use the profiles for common controllers (Mackie Control, Launchkey,
-  APC Key 25, KeyLab Essential, nanoKONTROL2). MPE controllers play each note with its own bend, timbre and pressure.
+  APC Key 25, KeyLab Essential, nanoKONTROL2, Behringer BCR2000 and BCF2000, and the Launchpad X and Mini MK3 as clip launchers with pads in each clip's colour). MPE controllers play each note with its own bend, timbre and pressure.
 
 ### Recording
 
 Notes from the computer keyboard or a MIDI keyboard (MPE too), and audio with punch in / out, loop takes and comping.
 MIDI Out channels play hardware synths, and a hardware insert brings outboard gear into the mixer with delay
-compensation.
+compensation. A **Hardware Instrument** (a MIDI Out channel with its *Audio return* on) plays a hardware synth like a
+built-in one: its sound comes back from audio inputs into the channel, and *Measure* times the synth's latency so it
+plays in time with the rest of the song.
 
 ### Working in LYNX SHARE
 
@@ -466,7 +489,7 @@ approximated or left out. The original file is never changed: saving writes a `.
 |---|:---:|:---:|---|
 | **FL Studio** `.flp`, zipped `.zip` | ✅ | ✅ | Channels, samples, patterns, every arrangement, automation, the mixer and native plugins with their settings. Export as `.flp` or as a zipped loop package with every sample. |
 | **Ableton Live** `.als` (Live 11 and 12) | ✅ | ✅ | Tracks, clips, warp markers, groups, returns, automation, racks and many of Live's devices. Session clips land in the clip grid. |
-| **DAWproject** `.dawproject` (Bitwig, Studio One, Cubase and other apps) | ✅ | ✅ | Tracks, folders, clips, notes, audio with its warp markers, automation, tempo and markers, the mixer with sends, and VST3 / VST2 / CLAP plugins with their state. The clip grid, other arrangements and some per-note details stay behind (listed in the report). |
+| **DAWproject** `.dawproject` (Bitwig, Studio One, Cubase and other apps) | ✅ | ✅ | Tracks, folders, clips, notes, audio with its warp markers, automation, tempo and markers, the mixer with sends, VST3 / VST2 / CLAP plugins with their state, and the clip grid as scenes (both ways). MPE note expressions (pitch, timbre and pressure curves) are imported and exported. Launch modes, follow actions, other arrangements and some per-note details stay behind (listed in the report). |
 | **FL Studio Mobile** `.flm` | ✅ partial | ✅ a copy, with losses listed | Arrangement, samples, drum kits, several instruments and effects, automation and chord sets. Export is *File › Save a copy as FL Studio Mobile project (.flm)...*; see below. |
 | **GarageBand** `.band` (GarageBand 10, GarageBand for iOS) | ✅ partial | — | Tracks, MIDI and audio regions, tempo, key, levels, pan and mute, as Simple-layout tracks. |
 | **BandLab** `.blx` (BandLab project downloaded by Cakewalk / Sonar) | ✅ partial | — | Tracks, MIDI and audio regions with their loops, tempo, key, levels, pan, mute, volume and pan automation and the common effects, as Simple-layout tracks. |

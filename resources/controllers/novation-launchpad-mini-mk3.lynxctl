@@ -1,0 +1,108 @@
+# Novation Launchpad Mini MK3 in Programmer mode, as a clip launcher with full-colour pads (round 190xl). docs/CONTROLLERS.md
+# explains the format.
+#
+# Source (maker document only): "Launchpad Mini [MK3] Programmer's Reference Manual (Novation / Focusrite)",
+# https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf
+#  - SysEx header F0 00 20 29 02 0D; Programmer / Live mode: F0 00 20 29 02 0D 0E <1 / 0> F7.
+#  - Programmer mode runs on the device's MIDI interface ("LPMiniMK3 MIDI", the second interface on Windows), not on its
+#    DAW interface.
+#  - LED colour: F0 00 20 29 02 0D 03 03 <LED index> <red> <green> <blue> F7, each colour 0-127 (lighting type 3,
+#    RGB); the LED index is the pad's note or the button's controller number. A note or a controller on channel 1 lights
+#    a palette colour (static).
+#  - Programmer mode layout: the 8 x 8 pads are notes 11-18 (bottom row) up to 81-88 (top row); the right-hand column
+#    is CC 89 (top) down to CC 19; the top row is CC 91-98 (up, down, left, right, then Session, Drums,
+#    Keys, User). The manual gives these numbers in its layout figure, read from it by position: check on a
+#    device.
+#  - palette indices used below for the buttons: 0 off, 1 dark grey, 3 white, 5 red, 21 green (the manual's palette
+#    table; check on a device).
+#
+# What the controller does:
+#  - the 8 x 8 pads are the 8 x 8 slots of the clip grid inside the session ring (the red box in the Clip-launch layout).
+#    A pad shows its clip's colour: dim when the clip is stopped, pulsing on the beat while it plays, blinking while a
+#    launch waits for its quantisation point; red while a slot records. A pad of an empty slot is dark and stops its track
+#    (its stop button), or records on an armed track, as a click on the slot does.
+#  - the right-hand column launches the 8 scenes of the ring (lit in the scene's colour while the scene holds clips).
+#  - the arrows move the ring by one track or one scene (lit while it can move that way).
+#  - Session: back to launching clips. User: Stop mode: while it is lit, a pad stops its track (any pad of the
+#    column) and the pads keep showing the clips. Keys: stop all clips. Drums: play / pause the song.
+#
+# The right-hand column's labels (Stop Solo Mute ...) and the top row's mode buttons are the device's own modes outside
+# Programmer mode; LYNX gives them the jobs above. Leaving LYNX (or choosing another type) puts the device back in
+# Live mode.
+
+[device]
+name = Novation Launchpad Mini MK3 (clip launching)
+maker = Novation
+source = Launchpad Mini [MK3] Programmer's Reference Manual (Novation / Focusrite), https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf
+match = *Launchpad Mini MK3*LPMiniMK3 MI*, MIDIIN2 (LPMiniMK3 MIDI*
+exclude = *DAW*
+grid = 8x8
+rgb = F0 00 20 29 02 0D 03 03 {num} {r} {g} {b} F7
+layers = Clips, Stop
+
+[init]
+send = F0 00 20 29 02 0D 0E 01 F7
+
+[exit]
+send = F0 00 20 29 02 0D 0E 00 F7
+
+[input]
+note 81-88 ch 1 = clip.launch 1 row=1 layer=Clips
+note 71-78 ch 1 = clip.launch 1 row=2 layer=Clips
+note 61-68 ch 1 = clip.launch 1 row=3 layer=Clips
+note 51-58 ch 1 = clip.launch 1 row=4 layer=Clips
+note 41-48 ch 1 = clip.launch 1 row=5 layer=Clips
+note 31-38 ch 1 = clip.launch 1 row=6 layer=Clips
+note 21-28 ch 1 = clip.launch 1 row=7 layer=Clips
+note 11-18 ch 1 = clip.launch 1 row=8 layer=Clips
+note 81-88 ch 1 = track.stop 1 layer=Stop
+note 71-78 ch 1 = track.stop 1 layer=Stop
+note 61-68 ch 1 = track.stop 1 layer=Stop
+note 51-58 ch 1 = track.stop 1 layer=Stop
+note 41-48 ch 1 = track.stop 1 layer=Stop
+note 31-38 ch 1 = track.stop 1 layer=Stop
+note 21-28 ch 1 = track.stop 1 layer=Stop
+note 11-18 ch 1 = track.stop 1 layer=Stop
+cc 89 ch 1 = scene.launch 1
+cc 79 ch 1 = scene.launch 2
+cc 69 ch 1 = scene.launch 3
+cc 59 ch 1 = scene.launch 4
+cc 49 ch 1 = scene.launch 5
+cc 39 ch 1 = scene.launch 6
+cc 29 ch 1 = scene.launch 7
+cc 19 ch 1 = scene.launch 8
+cc 91 ch 1 = ring.up
+cc 92 ch 1 = ring.down
+cc 93 ch 1 = ring.left
+cc 94 ch 1 = ring.right
+cc 95 ch 1 = layer Clips
+cc 96 ch 1 = transport.play
+cc 97 ch 1 = clips.stop
+cc 98 ch 1 = layer Stop
+cc 99 ch 1 = ignore
+
+[feedback]
+clip.state 1 = note 81-88 ch 1 row=1 rgb=on
+clip.state 1 = note 71-78 ch 1 row=2 rgb=on
+clip.state 1 = note 61-68 ch 1 row=3 rgb=on
+clip.state 1 = note 51-58 ch 1 row=4 rgb=on
+clip.state 1 = note 41-48 ch 1 row=5 rgb=on
+clip.state 1 = note 31-38 ch 1 row=6 rgb=on
+clip.state 1 = note 21-28 ch 1 row=7 rgb=on
+clip.state 1 = note 11-18 ch 1 row=8 rgb=on
+scene.state 1 = cc 89 ch 1 rgb=on
+scene.state 2 = cc 79 ch 1 rgb=on
+scene.state 3 = cc 69 ch 1 rgb=on
+scene.state 4 = cc 59 ch 1 rgb=on
+scene.state 5 = cc 49 ch 1 rgb=on
+scene.state 6 = cc 39 ch 1 rgb=on
+scene.state 7 = cc 29 ch 1 rgb=on
+scene.state 8 = cc 19 ch 1 rgb=on
+ring.up = cc 91 ch 1 on=3 off=0
+ring.down = cc 92 ch 1 on=3 off=0
+ring.left = cc 93 ch 1 on=3 off=0
+ring.right = cc 94 ch 1 on=3 off=0
+layer Clips = cc 95 ch 1 on=21 off=1
+transport.play = cc 96 ch 1 on=21 off=1
+clips.stop = cc 97 ch 1 on=5 off=1
+layer Stop = cc 98 ch 1 on=5 off=1

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -29,6 +30,8 @@
 #include "core/FlWrapper.h"
 #include "core/GeneratorPresets.h"
 #include "core/MissingFiles.h"
+#include "core/Mpe.h"
+#include "core/NoteCurves.h"
 #include "core/NativeEngines.h"
 #include "core/PluginPresets.h"
 #include "core/Sections.h"
@@ -473,6 +476,17 @@ struct Node
         attrs.emplace_back (k, v);
         return *this;
     }
+    // (clip grid export: a slot's own name / colour / play range over what the clip writer set)
+    Node& put (const std::string& k, const std::string& v)
+    {
+        for (auto& [key, value] : attrs)
+            if (key == k)
+            {
+                value = v;
+                return *this;
+            }
+        return set (k, v);
+    }
     Node& add (const std::string& n)
     {
         kids.emplace_back (n);
@@ -527,6 +541,45 @@ std::string numText (double v)
     const auto r = std::to_chars (buf, buf + sizeof buf, v);
     return std::string (buf, r.ptr);
    #endif
+}
+
+// A note's MPE expression as per-note timelines (the reverse of the importer's readNoteExpressions): the pitch curve
+// (plus the fine pitch) as "transpose" in semitones, the timbre curve (or Mod X) as "timbre" from −1 to 1, the pressure
+// curve (or Mod Y above its centre) as "pressure" 0..1; times in beats from the note's start. One timeline goes in the
+// note itself, several in a Lanes [XSD: the note's content is one timeline].
+void writeNoteExpressions (Node& note, const Note& n)
+{
+    std::vector<Node> lanes;
+    // (values kept to 6 decimals: the curves are floats, and 0.8f written in full reads 0.7999999523162842)
+    auto text = [] (double v) { return numText (std::round (v * 1.0e6) / 1.0e6); };
+    auto add = [&] (const char* expression, const char* unit, const std::vector<NoteCurvePoint>& points, float own, auto&& valueOf) {
+        Node pts ("Points");
+        pts.set ("unit", unit);
+        pts.add ("Target").set ("expression", expression);
+        if (points.empty())
+            pts.add ("RealPoint").set ("time", "0").set ("value", text (valueOf (own))).set ("interpolation", "linear");
+        for (const auto& p : points)
+            pts.add ("RealPoint").set ("time", text ((double) p.tick / ppq)).set ("value", text (valueOf (p.value))).set ("interpolation", "linear");
+        lanes.push_back (std::move (pts));
+    };
+    const auto& c = *n.curves;
+    const auto& pitch = c.lane (NoteCurveLane::pitch);
+    const auto& timbre = c.lane (NoteCurveLane::timbre);
+    const auto& pressure = c.lane (NoteCurveLane::pressure);
+    if (! pitch.empty() || n.finePitch != 0.0f)
+        add ("transpose", "semitones", pitch, 0.0f, [&] (float cents) { return ((double) n.finePitch + (pitch.empty() ? 0.0 : (double) cents)) / 100.0; });
+    if (! timbre.empty() || n.modX != 0.5f)
+        add ("timbre", "linear", timbre, n.modX, [] (float v) { return (double) v * 2.0 - 1.0; });
+    if (! pressure.empty() || n.modY > 0.5f)
+        add ("pressure", "linear", pressure, mpe::pressureOfModY (n.modY), [] (float v) { return (double) v; });
+    if (lanes.size() == 1)
+        note.kids.push_back (std::move (lanes.front()));
+    else if (! lanes.empty())
+    {
+        auto& l = note.add ("Lanes");
+        for (auto& p : lanes)
+            l.kids.push_back (std::move (p));
+    }
 }
 std::string boolText (bool b) { return b ? "true" : "false"; }
 
@@ -1445,6 +1498,118 @@ struct Imp
         }
     }
 
+    // Per-note expressions (MPE): a Note holds one Points timeline, or a Lanes of them [XSD: the note's content is a
+    // choice of one timeline]; a point's time is from the note's start [DAWproject reference, Note.java: "Per-note
+    // expressions can be stored within the note object as timelines"]. They become the note's MPE curves
+    // (core/NoteCurves.h); a lane of one point at the start that fits the note's own field becomes that field (fine
+    // pitch, Mod X, Mod Y), so a note exported without curves comes back the same.
+    //   transpose   semitones                         -> pitch curve (cents)
+    //   pitchBend   normalized 0..1, 0.5 = none        -> pitch curve, over the MPE range of ±48 semitones
+    //               (or semitones when unit="semitones")
+    //   timbre      unit="normalized": 0..1 as LYNX's Mod X law (0.5 = the centre);
+    //               otherwise ("linear", Bitwig's note expression) −1..1, 0 = the centre  [ASSUMED: Bitwig's Timbre
+    //               expression is bipolar in its editor; check against a Bitwig export]
+    //   pressure    0..1 ("linear" or "normalized")
+    // Returns true when the note had anything else (gain, pan, formant, MIDI expressions, unreadable timelines).
+    bool readNoteExpressions (const Element& n, const Scope& s, Note& x)
+    {
+        std::vector<Element> timelines;
+        auto other = false;
+        for (const auto& c : n.children())
+        {
+            if (c.name() == "Points")
+                timelines.push_back (c);
+            else if (c.name() == "Lanes")
+            {
+                for (const auto& l : c.children())
+                    if (l.name() == "Points")
+                        timelines.push_back (l);
+                    else
+                        other = true;
+            }
+            else
+                other = true;
+        }
+        if (timelines.empty())
+            return other;
+        const auto noteTime = num (n, "time", 0.0);
+        NoteCurves curves;
+        for (const auto& pts : timelines)
+        {
+            const auto target = pts.child ("Target");
+            const auto what = target ? target.attr ("expression") : std::string();
+            const auto unit = pts.attr ("unit");
+            auto lane = NoteCurveLane::pitch;
+            std::function<float (double)> valueOf;
+            if (what == "transpose")
+                valueOf = [] (double v) { return (float) (v * 100.0); };
+            else if (what == "pitchBend")
+            {
+                if (unit == "semitones")
+                    valueOf = [] (double v) { return (float) (v * 100.0); };
+                else
+                    valueOf = [] (double v) { return (float) ((std::clamp (v, 0.0, 1.0) - 0.5) * 2.0 * notecurves::maxPitchCents); };
+            }
+            else if (what == "timbre")
+            {
+                lane = NoteCurveLane::timbre;
+                if (unit == "normalized")
+                    valueOf = [] (double v) { return (float) v; };
+                else
+                    valueOf = [] (double v) { return (float) ((std::clamp (v, -1.0, 1.0) + 1.0) * 0.5); };
+            }
+            else if (what == "pressure")
+            {
+                lane = NoteCurveLane::pressure;
+                valueOf = [] (double v) { return (float) v; };
+            }
+            if (! valueOf || (pts.hasAttr ("timeUnit") && (pts.attr ("timeUnit") == "seconds") != s.seconds))
+            {
+                other = true;
+                continue;
+            }
+            std::vector<NoteCurvePoint> points;
+            for (const auto& pt : pts.children())
+            {
+                if (pt.name() == "Target")
+                    continue;
+                if (pt.name() != "RealPoint" || ! pt.hasAttr ("time") || ! pt.hasAttr ("value"))
+                {
+                    other = true;
+                    continue;
+                }
+                const auto at = std::max (0.0, spanBeats (noteTime, num (pt, "time", 0.0), s));
+                points.push_back ({ (float) (at * ppq), notecurves::clampValue (lane, valueOf (num (pt, "value", 0.0))) });
+            }
+            if (points.empty())
+                continue;
+            std::stable_sort (points.begin(), points.end(), [] (const NoteCurvePoint& a, const NoteCurvePoint& b) { return a.tick < b.tick; });
+            // one point at the start: the note's own field when it holds the value
+            if (points.size() == 1 && points.front().tick == 0.0f)
+            {
+                const auto v = points.front().value;
+                if (lane == NoteCurveLane::pitch && std::abs (v) <= 120.0f)
+                {
+                    x.finePitch = v;
+                    continue;
+                }
+                if (lane == NoteCurveLane::timbre)
+                {
+                    x.modX = v;
+                    continue;
+                }
+                if (lane == NoteCurveLane::pressure)
+                {
+                    x.modY = mpe::modYOfPressure (v);
+                    continue;
+                }
+            }
+            curves.lane (lane) = std::move (points);
+        }
+        x.curves = std::move (curves);
+        return other;
+    }
+
     void readNotes (const Element& notes, const Scope& s)
     {
         const auto row = rowOf (s.track);
@@ -1492,13 +1657,13 @@ struct Imp
                 x.velocity = (float) std::clamp (num (n, "vel", 100.0 / 127.0), 0.0, 1.0);
                 x.release = (float) std::clamp (num (n, "rel", 0.5), 0.0, 1.0);
                 midiChannels = midiChannels || (int) num (n, "channel", 0) != 0;
-                expressions = expressions || ! n.children().empty();
+                expressions = readNoteExpressions (n, s, x) || expressions;
                 p.notes.push_back (x);
             }
             if (midiChannels)
                 note (&FlpImportReport::approximated, "MIDI channels of notes (all play on the track's instrument)");
             if (expressions)
-                note (&FlpImportReport::notReproduced, "Per-note expressions");
+                note (&FlpImportReport::notReproduced, "Per-note expressions other than pitch, timbre and pressure");
             p.sortNotes();
             song.patterns.push_back (std::move (p));
             pattern = (int) song.patterns.size() - 1;
@@ -1926,6 +2091,10 @@ struct Imp
                     }
                 }
                 first.start = 0;
+                // a disabled clip in a slot is the grid's deactivated clip (Live's / Bitwig's), not a muted one
+                const auto disabled = ! flag (clip, "enable", true);
+                if (disabled)
+                    first.muted = false;
                 const auto id = launcher::setClip (song, row, scene, first);
                 if (id < 0)
                 {
@@ -1937,6 +2106,7 @@ struct Imp
                 slot.colour = colourOf (clip.attr ("color"));
                 slot.loop = loop;
                 slot.startMarker = startMarker;
+                slot.active = ! disabled;
                 any = true;
             }
         };
@@ -2733,6 +2903,17 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
     const auto& song = stripped ? *stripped : input;
     Exp x (song, opt, res);
     const auto& clips = song.playlist;
+    // the clip grid's clips (pattern and audio; an empty slot's stop marker has length 0) count with the Playlist's for
+    // what the rows and channels hold, so a track that only has grid clips is written too
+    std::vector<const Clip*> gridClips;
+    if (song.clipGrid)
+        for (const auto& c : song.clipGrid->clips)
+            if (c.length > 0 && c.track >= 0 && (c.kind == ClipKind::pattern || c.kind == ClipKind::audio) && c.gridSlot >= 0
+                && c.gridSlot < (int) song.clipGrid->slots.size())
+                gridClips.push_back (&c);
+    std::vector<Clip> analysed (clips.begin(), clips.end());
+    for (const auto* c : gridClips)
+        analysed.push_back (*c);
 
     // ---- what is automated (devices list their automated parameters)
     for (const auto& a : song.automations)
@@ -2745,11 +2926,11 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
 
     // ---- the rows: content, depth, channels with notes
     int rows = (int) song.playlistTracks.size();
-    for (const auto& c : clips)
+    for (const auto& c : analysed)
         rows = std::max (rows, c.track + 1);
     std::vector<bool> hasAudio ((std::size_t) rows, false), hasLanes ((std::size_t) rows, false), hasAutomation ((std::size_t) rows, false);
     std::vector<bool> channelNotes (song.channels.size(), false);
-    for (const auto& c : clips)
+    for (const auto& c : analysed)
     {
         if (c.kind == ClipKind::audio && c.track >= 0)
             hasAudio[(std::size_t) c.track] = true;
@@ -2782,7 +2963,7 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             continue;
         int only = -1;
         bool one = true;
-        for (const auto& c : clips)
+        for (const auto& c : analysed)
             if (c.kind == ClipKind::pattern && c.track >= 0 && c.pattern >= 0 && c.pattern < (int) song.patterns.size())
             {
                 const auto& notes = song.patterns[(std::size_t) c.pattern].notes;
@@ -2877,7 +3058,7 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             else if (n.kind == TNode::Kind::audio)
             {
                 n.insert = 0;
-                for (const auto& c : clips)
+                for (const auto& c : analysed)
                     if (c.track == n.row && c.kind == ClipKind::audio && c.channel >= 0 && c.channel < (int) song.channels.size())
                     {
                         n.insert = song.channels[(std::size_t) c.channel].mixerTrack;
@@ -3059,31 +3240,41 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
     // notes: each channel's notes, pattern clip by pattern clip
     std::map<std::pair<int, int>, std::string> notesId;
     bool mutedNotes = false, noteExtras = false;
-    for (const auto& [channel, trackId] : trackIdOfChannel)
-        for (const auto* c : ordered)
+    // a pattern clip has notes for `channel` (muted notes are not written)
+    const auto playsChannel = [&] (const Clip& c, int channel) {
+        if (c.kind != ClipKind::pattern || c.pattern < 0 || c.pattern >= (int) song.patterns.size())
+            return false;
+        const auto& p = song.patterns[(std::size_t) c.pattern];
+        return std::any_of (p.notes.begin(), p.notes.end(), [channel] (const Note& n) { return n.channel == channel && ! n.muted; });
+    };
+    // one channel's notes of a pattern clip, as a Clip in `parent` at `time` ticks. `shared`: the notes written once per
+    // pattern and channel and referenced after (the arrangement); nullptr writes them in the clip (a scene's slot)
+    const auto writeNotesClip = [&] (Node& parent, const Clip& cl, int channel, std::int64_t time, bool off,
+                                     std::map<std::pair<int, int>, std::string>* shared) -> Node& {
+        const auto* c = &cl;
+        const auto& p = song.patterns[(std::size_t) c->pattern];
+        auto& clip = parent.add ("Clip");
+        clip.set ("time", numText ((double) time / ppq)).set ("duration", numText ((double) c->length / ppq));
+        clip.set ("playStart", numText ((double) c->offset / ppq));
+        if (! p.name.empty())
+            clip.set ("name", p.name);
+        if (p.colour != 0)
+            clip.set ("color", colourText (p.colour));
+        if (off)
+            clip.set ("enable", "false");
+        const auto key = std::make_pair (c->pattern, channel);
+        if (shared != nullptr)
         {
-            if (c->kind != ClipKind::pattern || c->pattern < 0 || c->pattern >= (int) song.patterns.size())
-                continue;
-            const auto& p = song.patterns[(std::size_t) c->pattern];
-            if (std::none_of (p.notes.begin(), p.notes.end(), [ch = channel] (const Note& n) { return n.channel == ch && ! n.muted; }))
-                continue;
-            auto& clip = clipsFor (trackId).add ("Clip");
-            clip.set ("time", numText ((double) c->start / ppq)).set ("duration", numText ((double) c->length / ppq));
-            clip.set ("playStart", numText ((double) c->offset / ppq));
-            if (! p.name.empty())
-                clip.set ("name", p.name);
-            if (p.colour != 0)
-                clip.set ("color", colourText (p.colour));
-            if (c->muted || rowMuted (c->track))
-                clip.set ("enable", "false");
-            const auto key = std::make_pair (c->pattern, channel);
-            if (const auto it = notesId.find (key); it != notesId.end())
+            if (const auto it = shared->find (key); it != shared->end())
             {
                 clip.set ("reference", it->second);
-                continue;
+                return clip;
             }
+        }
+        {
             const auto nid = x.newId();
-            notesId[key] = nid;
+            if (shared != nullptr)
+                (*shared)[key] = nid;
             auto& notes = clip.add ("Notes");
             notes.set ("id", nid);
             for (const auto& n : p.notes)
@@ -3095,23 +3286,30 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
                     mutedNotes = true;
                     continue;
                 }
-                noteExtras = noteExtras || n.pan != 0.0f || n.finePitch != 0.0f || n.slide || n.porta || n.hasChance() || n.modX != 0.5f || n.modY != 0.5f;
-                notes.add ("Note")
-                    .set ("time", numText ((double) n.start / ppq))
-                    .set ("duration", numText ((double) n.length / ppq))
-                    .set ("channel", "0")
-                    .set ("key", std::to_string (n.key))
-                    .set ("vel", numText (n.velocity))
-                    .set ("rel", numText (n.release));
+                noteExtras = noteExtras || n.pan != 0.0f || n.slide || n.porta || n.hasChance() || n.modY < 0.5f;
+                writeNoteExpressions (notes.add ("Note")
+                                          .set ("time", numText ((double) n.start / ppq))
+                                          .set ("duration", numText ((double) n.length / ppq))
+                                          .set ("channel", "0")
+                                          .set ("key", std::to_string (n.key))
+                                          .set ("vel", numText (n.velocity))
+                                          .set ("rel", numText (n.release)),
+                                      n);
             }
-            if (c->offset + c->length > p.effectiveLength (song.meter()) && stretchedClipsLoop())
-                x.note ("Pattern clips longer than their pattern (written without the loop)");
         }
+        if (c->offset + c->length > p.effectiveLength (song.meter()) && stretchedClipsLoop())
+            x.note ("Pattern clips longer than their pattern (written without the loop)");
+        return clip;
+    };
+    for (const auto& [channel, trackId] : trackIdOfChannel)
+        for (const auto* c : ordered)
+            if (playsChannel (*c, channel))
+                writeNotesClip (clipsFor (trackId), *c, channel, c->start, c->muted || rowMuted (c->track), &notesId);
     if (mutedNotes)
         x.note ("Muted notes (left out)");
     {
         std::set<int> placed;
-        for (const auto& c : clips)
+        for (const auto& c : analysed)
             if (c.kind == ClipKind::pattern)
                 placed.insert (c.pattern);
         for (std::size_t p = 0; p < song.patterns.size(); ++p)
@@ -3122,16 +3320,12 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             }
     }
     if (noteExtras)
-        x.note ("Note pan, fine pitch, slide, porta, Mod X / Y and chance (not written)");
+        x.note ("Note pan, slide, porta, chance and Mod Y under its centre (not written)");
     // audio clips
     bool clipExtras = false;
-    for (const auto* c : ordered)
-    {
-        if (c->kind != ClipKind::audio || c->channel < 0 || c->channel >= (int) song.channels.size())
-            continue;
-        const auto it = trackIdOfRow.find (c->track);
-        if (it == trackIdOfRow.end())
-            continue;
+    // an audio clip as a Clip in `parent` at `time` ticks; `seconds`: its content (playStart, loops) is in seconds
+    const auto writeAudioClip = [&] (Node& parent, const Clip& cl, std::int64_t time, bool off, bool& seconds_) -> Node& {
+        const auto* c = &cl;
         const auto& ch = song.channels[(std::size_t) c->channel];
         // a channel whose sample is not on this computer (an .flp opened without its samples keeps no path): the clip is
         // written with a reference by the channel's name, so it comes back as a missing file the user can locate
@@ -3179,12 +3373,13 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             else
                 file.set ("path", samplePath).set ("external", "true");
         }
-        auto& clip = clipsFor (it->second).add ("Clip");
-        clip.set ("time", numText ((double) c->start / ppq)).set ("duration", numText ((double) c->length / ppq));
+        auto& clip = parent.add ("Clip");
+        clip.set ("time", numText ((double) time / ppq)).set ("duration", numText ((double) c->length / ppq));
         const auto offsetBeats = ((double) c->offset + (double) c->offsetFraction) / ppq;
+        seconds_ = ! warped;
         if (! ch.name.empty())
             clip.set ("name", ch.name);
-        if (c->muted || rowMuted (c->track))
+        if (off)
             clip.set ("enable", "false");
         clipExtras = clipExtras || c->pan != 0.0f || c->pitch != 0.0f || c->reversed || c->envelope >= 0
                      || (s.keepPitch && s.pitch != 0.0f) || (! warped && speed != 1.0) || s.reverse;
@@ -3222,6 +3417,116 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             if (s.stretchBeats > 0.0f || c->stretch != 1.0 || speed != 1.0)
                 x.note ("Stretched audio whose file length was not known (written unstretched)");
         }
+        return clip;
+    };
+    const auto playsAudio = [&] (const Clip& c) {
+        return c.kind == ClipKind::audio && c.channel >= 0 && c.channel < (int) song.channels.size() && trackIdOfRow.count (c.track) > 0;
+    };
+    for (const auto* c : ordered)
+        if (playsAudio (*c))
+        {
+            bool inSeconds = false;
+            writeAudioClip (clipsFor (trackIdOfRow[c->track]), *c, c->start, c->muted || rowMuted (c->track), inSeconds);
+        }
+
+    // ---- the clip grid → Scenes [XSD: Scene → Lanes → ClipSlot (track, hasStop) → Clip], read back by readScenes:
+    // one Scene per grid scene, a slot's clip in its track's ClipSlot. A pattern clip goes to the track of each channel
+    // it has notes for (as on the arrangement); with Loop on, the clip's range is its loop (loopStart / loopEnd) and
+    // playStart sits on the Start marker. A slot whose clip is switched off (deactivated) is written disabled.
+    Node scenesNode ("Scenes");
+    if (song.clipGrid)
+    {
+        const auto& grid = *song.clipGrid;
+        bool launchExtras = false, sceneExtras = false;
+        for (int k = 0; k < (int) grid.scenes.size(); ++k)
+        {
+            const auto& gs = grid.scenes[(std::size_t) k];
+            auto& scene = scenesNode.add ("Scene");
+            scene.set ("id", x.newId()).set ("name", gs.name.empty() ? std::to_string (k + 1) : gs.name);
+            if (gs.colour != 0)
+                scene.set ("color", colourText (gs.colour));
+            sceneExtras = sceneExtras || gs.tempo > 0.0 || gs.beatsPerBar > 0 || gs.follow.enabled;
+            auto& sceneLanes = scene.add ("Lanes");
+            sceneLanes.set ("id", x.newId()).set ("timeUnit", "beats");
+            std::map<std::string, Node*> slotOfTrack; // a track has one slot per scene
+            const auto slotFor = [&] (const std::string& trackId) -> Node* {
+                if (slotOfTrack.count (trackId))
+                {
+                    x.note ("Grid clips of several tracks that land on one track in a scene (the first kept)");
+                    return nullptr;
+                }
+                auto& s = sceneLanes.add ("ClipSlot");
+                s.set ("id", x.newId()).set ("track", trackId).set ("hasStop", "true");
+                slotOfTrack[trackId] = &s;
+                return &s;
+            };
+            // the slot's own settings over what the clip writer set; `toContent`: ticks → the clip's content units
+            const auto applySlot = [&] (Node& clip, const Clip& c, const ClipGridSlot& s, double toContent) {
+                if (! s.name.empty())
+                    clip.put ("name", s.name);
+                if (s.colour != 0)
+                    clip.put ("color", colourText (s.colour));
+                const auto start = (double) c.offset + (c.kind == ClipKind::audio ? (double) c.offsetFraction : 0.0);
+                if (s.loop)
+                {
+                    const auto lead = launcher::startLead (s, c.length);
+                    clip.put ("loopStart", numText (start * toContent));
+                    clip.put ("loopEnd", numText ((start + (double) c.length) * toContent));
+                    clip.put ("playStart", numText ((start + lead) * toContent));
+                }
+                launchExtras = launchExtras || s.mode != LaunchMode::trigger || s.quant != LaunchQuant::global || s.legato
+                               || s.follow.enabled || s.groove != 0 || s.ownScale;
+            };
+            for (const auto* c : gridClips)
+            {
+                const auto& s = grid.slots[(std::size_t) c->gridSlot];
+                if (s.scene != k)
+                    continue;
+                const auto off = c->muted || ! s.active || rowMuted (c->track);
+                if (c->kind == ClipKind::pattern)
+                {
+                    bool placed = false;
+                    for (const auto& [channel, trackId] : trackIdOfChannel)
+                        if (playsChannel (*c, channel))
+                            if (auto* slot = slotFor (trackId))
+                            {
+                                applySlot (writeNotesClip (*slot, *c, channel, 0, off, nullptr), *c, s, 1.0 / ppq);
+                                placed = true;
+                            }
+                    if (! placed)
+                        x.note ("Grid clips with no notes or whose track was not written (left out)");
+                }
+                else if (playsAudio (*c))
+                {
+                    if (auto* slot = slotFor (trackIdOfRow[c->track]))
+                    {
+                        bool inSeconds = false;
+                        auto& clip = writeAudioClip (*slot, *c, 0, off, inSeconds);
+                        applySlot (clip, *c, s, inSeconds ? 60.0 / (song.bpm * ppq) : 1.0 / ppq);
+                    }
+                }
+                else
+                    x.note ("Grid clips with no notes or whose track was not written (left out)");
+            }
+            // an empty slot without its stop button: a scene launch leaves that track playing
+            for (const auto& c : grid.clips)
+                if (c.length == 0 && c.gridSlot >= 0 && c.gridSlot < (int) grid.slots.size())
+                    if (const auto& s = grid.slots[(std::size_t) c.gridSlot]; s.noStop && s.scene == k)
+                        if (const auto it = trackIdOfRow.find (c.track); it != trackIdOfRow.end() && ! slotOfTrack.count (it->second))
+                        {
+                            auto& slot = sceneLanes.add ("ClipSlot");
+                            slot.set ("id", x.newId()).set ("track", it->second).set ("hasStop", "false");
+                            slotOfTrack[it->second] = &slot;
+                        }
+        }
+        if (launchExtras)
+            x.note ("Grid clip launch modes, quantisation, legato, follow actions, grooves and clip scales (not written)");
+        if (sceneExtras)
+            x.note ("Scene tempos, time signatures and follow actions (not written)");
+        if (mutedNotes)
+            x.note ("Muted notes (left out)");
+        if (noteExtras)
+            x.note ("Note pan, fine pitch, slide, porta, Mod X / Y and chance (not written)");
     }
     if (clipExtras)
         x.note ("Audio clip pan, pitch shifts that keep the length, reverse and clip envelopes (not written)");
@@ -3367,13 +3672,11 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
                 .set ("numerator", std::to_string (m->numerator))
                 .set ("denominator", std::to_string (m->denominator));
     }
-    project.add ("Scenes");
+    project.kids.push_back (std::move (scenesNode));
 
     // what is not written
     if (song.arrangements.size() > 1)
         x.note ("Arrangements other than the current one (not written)");
-    if (song.clipGrid)
-        x.note ("The clip grid (scenes are not written yet)");
     if (song.hasLoop())
         x.note ("The song's loop range (not written)");
     if (! song.vcas.empty())
@@ -3389,7 +3692,7 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
     {
         // (round 190jf, parent: a channel that plays nothing on the Playlist and has no instrument track is not written)
         std::set<int> playing;
-        for (const auto& c : clips)
+        for (const auto& c : analysed)
             if (c.kind == ClipKind::pattern && c.pattern >= 0 && c.pattern < (int) song.patterns.size())
                 for (const auto& n : song.patterns[(std::size_t) c.pattern].notes)
                     playing.insert (n.channel);

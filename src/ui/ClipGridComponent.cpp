@@ -16,9 +16,11 @@
 #include <cstring>
 
 #include "core/ClipLauncher.h"
+#include "core/SetList.h"
 #include "core/ClipWarp.h" // round 190ug: auto-warp on drop
 #include "core/ClipLoopOps.h"
 #include "core/Comping.h"
+#include "core/SessionRing.h"
 #include "core/TrackStates.h"
 #include "core/SessionMixer.h"
 #include "core/DetailChain.h"
@@ -35,9 +37,11 @@
 #include "ui/DetailView.h"
 #include "ui/HintBar.h"
 #include "ui/MapMode.h"
+#include "ui/PerformanceDashboardPanel.h"
 #include "ui/Motion.h"
 #include "ui/GroovePoolComponent.h"
 #include "ui/SessionMixer.h"
+#include "ui/PerformanceOutputPanel.h"
 #include "ui/ExportDialog.h"
 #include "engine/AudioEngine.h"
 #include "ui/I18n.h"
@@ -165,11 +169,12 @@ class ClipGridComponent final : public juce::Component,
                                 private juce::ComponentMovementWatcher
 {
 public:
-    explicit ClipGridComponent (AudioEngine& e) : juce::ComponentMovementWatcher (this), engine (e)
+    explicit ClipGridComponent (AudioEngine& e) : juce::ComponentMovementWatcher (this), engine (e), paStatus (e)
     {
         setWantsKeyboardFocus (true);
         setTitle (tr ("Clip grid"));
         setAccessible (true);
+        addAndMakeVisible (paStatus);
         for (auto* b : { &stopAll, &backToPlaylist, &grooves, &mixerButton })
         {
             addAndMakeVisible (*b);
@@ -203,6 +208,38 @@ public:
         backToPlaylist.setButtonText (tr ("Back to Playlist"));
         backToPlaylist.setTooltip (tr ("Tracks that launched a clip stay silent in the Playlist until this is pressed"));
         backToPlaylist.onClick = [this] { engine.launcherCommand ({ launcher::Command::Type::backToArrangement }); };
+        addAndMakeVisible (dashboardButton);
+        dashboardButton.setButtonText ("Perform");
+        dashboardButton.setTooltip ("Open the performance dashboard");
+        dashboardButton.onClick = [this] {
+            performanceDashboard = std::make_unique<dashboard::Dashboard> (engine, selectedTrack,
+                [this] { return columnMap().columnTracks; });
+            performanceDashboard->onClose = [this] (int track) {
+                for (auto& c : dashboardHiddenChildren) if (c != nullptr) c->setVisible (true);
+                dashboardHiddenChildren.clear();
+                resized();
+                if (track >= 0)
+                {
+                    selectTrackFromArrangement (track);
+                    revealSelection();
+                }
+                grabKeyboardFocus();
+                repaint();
+            };
+            performanceDashboard->onLaunchScene = [this] { launchScene (selectedScene); };
+            performanceDashboard->sceneNumber = [this] { return selectedScene + 1; };
+            dashboardHiddenChildren.clear();
+            for (int i = 0; i < getNumChildComponents(); ++i)
+                if (auto* child = getChildComponent (i); child->isVisible())
+                {
+                    dashboardHiddenChildren.emplace_back (child);
+                    child->setVisible (false);
+                }
+            performanceDashboard->setAlwaysOnTop (true);
+            addAndMakeVisible (*performanceDashboard);
+            performanceDashboard->setBounds (getLocalBounds());
+        };
+
         addAndMakeVisible (globalQuant);
         globalQuant.setTooltip (tr ("Launch quantisation: when a launched clip starts"));
         int id = 1;
@@ -221,9 +258,13 @@ public:
 
     void resized() override
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible())
+        { performanceDashboard->setBounds (getLocalBounds()); return; }
         for (auto* c : std::initializer_list<juce::Component*> { &stopAll, &backToPlaylist, &sessionRecord, &grooves, &mixerButton, &globalQuant })
             c->setVisible (buttonRow); // (round 190iv: Live's places instead, unless the row is asked for)
-        auto foot = getLocalBounds().removeFromBottom (footerNow()).withTrimmedRight (0).reduced (4, 3);
+        auto bottom = getLocalBounds();
+        auto foot = bottom.removeFromBottom (buttonRow ? footerHeight : 0).reduced (4, 3);
+        paStatus.setBounds (bottom.removeFromBottom (performanceoutput::StatusStrip::height));
         auto right = foot.removeFromRight (sceneWidthNow() - 8);
         globalQuant.setBounds (right);
         foot.removeFromRight (6);
@@ -239,6 +280,9 @@ public:
         mixerButton.setBounds (foot.removeFromLeft (juce::jmin (64, juce::jmax (0, foot.getWidth()))));
         if (groovePool != nullptr && groovePool->isVisible())
             groovePool->setBounds (0, getHeight() - footerNow() - poolHeight(), getWidth(), poolHeight());
+        dashboardButton.setBounds (getWidth() - sceneWidthNow() + 2, 1,
+                                   std::min (66, sceneWidthNow() - 4), std::max (1, (int) headerHeight - 2));
+        if (performanceDashboard != nullptr) performanceDashboard->setBounds (getLocalBounds());
         const auto cells = cellArea();
         mixer->setBounds (0, cells.getBottom() + statusHeight + mapStripNow(), getWidth(), mixerHeight());
         clampScroll();
@@ -378,6 +422,8 @@ public:
             g.setColour (c::accent);
             g.drawRect (juce::Rectangle<int> (columnX (deviceDropTrack), 0, columnWidth, cells.getBottom() + statusHeight).reduced (1), 2);
         }
+
+        paintRings (g, cells); // round 190xl: the slots a grid controller's pads show
 
         // round 190iv: without the button row, Stop All Clips is the Main column's status cell (Live: a 9 x 9 square there,
         // design190ia CL-25, ref/live-session.png x 1550 y 566)
@@ -992,6 +1038,7 @@ public:
     // launch button, each track's clip stop button; Stop all clips and Session Record are tagged buttons.
     void mapSpots (std::vector<mapmode::Spot>& out) override
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible()) return;
         const auto cells = cellArea();
         const auto columns = columnCount(), scenes = rowCount();
         for (int t = firstColumn(); t < columns && columnX (t) < cells.getRight(); t = nextShown (t))
@@ -1324,10 +1371,14 @@ private:
     std::uint32_t queuedBlink = 0;
 
     AudioEngine& engine;
+    performanceoutput::StatusStrip paStatus;
     juce::TextButton stopAll, backToPlaylist, grooves, mixerButton;
     std::unique_ptr<SessionMixerComponent> mixer;
     RingButton sessionRecord;
     juce::ComboBox globalQuant;
+    juce::TextButton dashboardButton;
+    std::unique_ptr<dashboard::Dashboard> performanceDashboard;
+    std::vector<juce::Component::SafePointer<juce::Component>> dashboardHiddenChildren;
     bool buttonRow = true, stopAllDown = false; // (round 190iv)
 public:
     // Round 190kc: Live's Relative Session Mapping Strip, under the status row while a map mode is on [Live manual 34.2.4.1:
@@ -1438,6 +1489,24 @@ public:
     juce::Component::SafePointer<juce::Component> dragGhost; // (round 190td) JUCE's drag image while a clip is dragged
     bool clipDragStarted = false;                            // (round 190td) this press started a clip drag
     std::uint64_t dragUid = 0;          // (round 190rw) its uid at the press
+    // Round 190xl: Live's session ring: a box around the slots a grid controller (a Launchpad) shows on its pads. Its
+    // column is a shown column (the controller skips take lanes and hidden tracks as this view does).
+    std::vector<sessionring::Ring> drawnRings;
+    void paintRings (juce::Graphics& g, juce::Rectangle<int> cells) const
+    {
+        const auto columns = shownColumns(), scenes = (int) gridOf()->scenes.size();
+        if (columns <= 0 || scenes <= 0)
+            return;
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (cells);
+        g.setColour (juce::Colour (0xffe8453c));
+        for (const auto& ring : engine.getControllers().rings())
+        {
+            const auto r = sessionring::clamped (ring, columns, scenes);
+            const auto w = juce::jmin (r.width, columns - r.track), h = juce::jmin (r.height, scenes - r.scene);
+            g.drawRect (juce::Rectangle<int> (xOfColumn (r.track), rowY (r.scene), w * columnWidth, h * rowHeight), 2);
+        }
+    }
     int dropTrack = -1, dropScene = -1; // the slot a drag is over
     int deviceDropTrack = -1;           // round 190dr: the track a dragged device is over
     // round 190ef: a scene (its cell clicked) or a column's title is the selection Duplicate / Rename act on
@@ -1535,7 +1604,7 @@ public:
         const auto next = trackOfColumn (juce::jlimit (0, shownColumns() - 1, c + step));
         return next >= 0 ? next : t;
     }
-    int footerNow() const noexcept { return buttonRow ? footerHeight : 0; }
+    int footerNow() const noexcept { return performanceoutput::StatusStrip::height + (buttonRow ? footerHeight : 0); }
     // (round 190iv) Stop All Clips in the scene column's status cell while the button row is hidden
     juce::Rectangle<int> stopAllBox() const
     {
@@ -2383,7 +2452,8 @@ public:
         const auto& scene = row < (int) grid.scenes.size() ? grid.scenes[(std::size_t) row] : unnamed;
         if (liveLook())
         {
-            paintSceneLive (g, scene, row, r);
+            paintSceneLive (g, scene, row, r, songLabel (grid, row));
+            paintSongMark (g, grid, row, r);
             return;
         }
         const auto cell = r.reduced (1);
@@ -2422,19 +2492,44 @@ public:
         }
         // (round 190ig, CL-14a: the name's own colour; it took the launch triangle's, Live's #1E1E1E on #23262C = 1.1:1)
         g.setColour (c::textPrimary);
-        textcache::drawText (g, ! scene.name.empty() ? utf8 (scene.name) : juce::String (row + 1), nameArea, juce::Justification::centredLeft, true);
+        textcache::drawText (g, songLabel (grid, row) + (! scene.name.empty() ? utf8 (scene.name) : juce::String (row + 1)), nameArea,
+                             juce::Justification::centredLeft, true);
         if (sceneSelected && row == selectedScene) // (round 190ef: a selected scene, as a selected slot)
         {
             g.setColour (c::accent);
             g.drawRect (cell, 2);
         }
+        paintSongMark (g, grid, row, r);
+    }
+
+    // Set list (core/SetList.h): the first scene of a song shows the song's name before its own
+    static juce::String songLabel (const ClipGrid& grid, int row)
+    {
+        const auto song = setlist::songOf (grid, row);
+        if (song < 0 || grid.songs[(std::size_t) song].firstScene != row)
+            return {};
+        const auto& s = grid.songs[(std::size_t) song];
+        return "[" + (s.name.empty() ? juce::String (song + 1) : utf8 (s.name)) + "] ";
+    }
+
+    // Set list: a band at the left of a song's scenes (in the song's colour), and a line over its first scene
+    static void paintSongMark (juce::Graphics& g, const ClipGrid& grid, int row, juce::Rectangle<int> r)
+    {
+        const auto song = setlist::songOf (grid, row);
+        if (song < 0)
+            return;
+        const auto& s = grid.songs[(std::size_t) song];
+        g.setColour (s.colour != 0 ? juce::Colour (s.colour) : theme::colour::accent);
+        g.fillRect (r.withWidth (3));
+        if (s.firstScene == row)
+            g.fillRect (r.withHeight (2));
     }
 
     // A scene cell in Live's look (round 190ia CL-14a/b, live-session.png 1540,86,1630,340 and live-launch-states.png):
     // a 17 px #363636 cell over a 1 px #242424 separator, a 7 x 9 #1E1E1E launch triangle 4 px in, the name centred
     // between it and the scene number at the right (both #B5B5B5, cut without an ellipsis as Live cuts "Breakdo"); a
     // selected scene #B0DDEB with #070707 text. A scene with its own tempo or time signature keeps LYNX's cyan triangle.
-    void paintSceneLive (juce::Graphics& g, const ClipGridScene& scene, int row, juce::Rectangle<int> r) const
+    void paintSceneLive (juce::Graphics& g, const ClipGridScene& scene, int row, juce::Rectangle<int> r, const juce::String& songName = {}) const
     {
         namespace c = theme::colour;
         namespace lv = theme::livelook;
@@ -2478,7 +2573,7 @@ public:
             textcache::drawText (g, juce::String (row + 1), nameArea.removeFromRight (24).withTrimmedRight (4), juce::Justification::centred, false);
         }
         g.setColour (ink);
-        textcache::drawText (g, utf8 (scene.name), nameArea, juce::Justification::centred, false);
+        textcache::drawText (g, songName + utf8 (scene.name), nameArea, juce::Justification::centred, false);
     }
 
     // diagonal stripes across a launch button (Live: "Clips and scenes with assigned Follow Actions are indicated by a
@@ -3036,6 +3131,104 @@ private:
         return followMenuFor (-1, scene, f, edit);
     }
 
+    // Set list (core/SetList.h): the songs of the grid, from a scene's menu
+    void editGrid (std::function<void (Song&)> fn)
+    {
+        engine.editSong ([fn] (Song& s) {
+            launcher::ensureGrid (s);
+            fn (s);
+        });
+        repaint();
+    }
+
+    juce::PopupMenu songMenu (int scene)
+    {
+        juce::PopupMenu menu;
+        const auto* grid = gridOf();
+        const auto inGrid = grid != nullptr && scene >= 0 && scene < (int) grid->scenes.size();
+        const auto song = inGrid ? setlist::songOf (*grid, scene) : -1;
+        const auto songs = grid != nullptr ? (int) grid->songs.size() : 0;
+        const auto newName = tr ("Song {0}", { juce::String (songs + 1) }).toStdString();
+        if (song < 0 || grid->songs[(std::size_t) song].firstScene != scene)
+            menu.addItem (tr ("New song from this scene"), inGrid, false, [this, scene, newName] {
+                editGrid ([scene, newName] (Song& s) { setlist::splitSongAt (s, scene, newName); });
+            });
+        if (song >= 0)
+        {
+            const auto& info = grid->songs[(std::size_t) song];
+            menu.addSectionHeader (tr ("Song: {0}", { info.name.empty() ? juce::String (song + 1) : utf8 (info.name) }));
+            menu.addItem (tr ("Launch song"), [this, song] { engine.launchSong (song); });
+            menu.addItem (tr ("Rename song..."), [this, song] { renameSong (song); });
+            menu.addSubMenu (tr ("Song color"), ui::colourMenu (info.colour, [this, song] (std::uint32_t c) {
+                editGrid ([song, c] (Song& s) {
+                    if (song < (int) s.clipGrid->songs.size())
+                        s.clipGrid->songs[(std::size_t) song].colour = c;
+                });
+            }, mouseArea()));
+            juce::PopupMenu end;
+            const auto setEnd = [this, song] (SongEnd e, int jump) {
+                editGrid ([song, e, jump] (Song& s) {
+                    if (song < (int) s.clipGrid->songs.size())
+                    {
+                        s.clipGrid->songs[(std::size_t) song].end = e;
+                        s.clipGrid->songs[(std::size_t) song].jumpSong = jump;
+                    }
+                });
+            };
+            end.addItem (tr ("Loop the song"), true, info.end == SongEnd::loop, [setEnd] { setEnd (SongEnd::loop, 0); });
+            end.addItem (tr ("Stop"), true, info.end == SongEnd::stop, [setEnd] { setEnd (SongEnd::stop, 0); });
+            end.addItem (tr ("Next song"), true, info.end == SongEnd::nextSong, [setEnd] { setEnd (SongEnd::nextSong, 0); });
+            for (int k = 0; k < songs; ++k)
+                if (k != song)
+                {
+                    const auto& other = grid->songs[(std::size_t) k];
+                    end.addItem (tr ("Go to song: {0}", { other.name.empty() ? juce::String (k + 1) : utf8 (other.name) }), true,
+                                 info.end == SongEnd::jumpSong && info.jumpSong == k, [setEnd, k] { setEnd (SongEnd::jumpSong, k); });
+                }
+            menu.addSubMenu (tr ("When the song ends (scene Follow Action Next)"), end);
+            menu.addItem (tr ("Move song earlier in the set"), song > 0, false, [this, song] {
+                editGrid ([song] (Song& s) { setlist::moveSong (s, song, song - 1); });
+            });
+            menu.addItem (tr ("Move song later in the set"), song + 1 < songs, false, [this, song] {
+                editGrid ([song] (Song& s) { setlist::moveSong (s, song, song + 1); });
+            });
+            menu.addItem (tr ("Remove song (its scenes stay)"), [this, song] {
+                editGrid ([song] (Song& s) { setlist::removeSong (s, song); });
+            });
+        }
+        menu.addSeparator();
+        menu.addItem (tr ("Launch next song"), songs > 0, false, [this] { engine.stepSong (1); });
+        menu.addItem (tr ("Launch previous song"), songs > 0, false, [this] { engine.stepSong (-1); });
+        const auto byProgram = grid != nullptr && grid->songsByProgram;
+        menu.addItem (tr ("MIDI Program Change launches a song"), true, byProgram, [this, byProgram] {
+            editGrid ([byProgram] (Song& s) { s.clipGrid->songsByProgram = ! byProgram; });
+        });
+        return menu;
+    }
+
+    void renameSong (int song)
+    {
+        const auto* grid = gridOf();
+        if (grid == nullptr || song < 0 || song >= (int) grid->songs.size())
+            return;
+        auto* window = new juce::AlertWindow (tr ("Rename song"), {}, juce::MessageBoxIconType::NoIcon, this);
+        window->addTextEditor ("name", utf8 (grid->songs[(std::size_t) song].name));
+        window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        juce::Component::SafePointer<ClipGridComponent> self (this);
+        window->enterModalState (true, juce::ModalCallbackFunction::create ([self, window, song] (int result) {
+            const std::unique_ptr<juce::AlertWindow> owned (window);
+            if (result == 1 && self != nullptr)
+            {
+                const auto name = owned->getTextEditorContents ("name").toStdString();
+                self->editGrid ([=] (Song& s) {
+                    if (song < (int) s.clipGrid->songs.size())
+                        s.clipGrid->songs[(std::size_t) song].name = name;
+                });
+            }
+        }), false);
+    }
+
     // the follow action items of a clip (track >= 0) or a scene (track −1)
     juce::PopupMenu followMenuFor (int track, int scene, const ClipFollow& f, std::function<void (std::function<void (ClipFollow&)>)> edit)
     {
@@ -3320,6 +3513,7 @@ public:
         if (info.beatsPerBar > 0)
             menu.addItem (tr ("Disable scene time signature"), [this, scene] { engine.editSong ([scene] (Song& s) { session::setSceneBeats (s, scene, 0); }); });
         menu.addSubMenu (tr ("Follow Action"), sceneFollowMenu (scene)); // round 190lr (DL-14)
+        menu.addSubMenu (tr ("Set list"), songMenu (scene));
         menu.addSeparator();
         addGridOptions (menu);
         return menu;
@@ -3380,6 +3574,7 @@ public:
         if (info.beatsPerBar > 0)
             menu.addItem (tr ("Disable scene time signature"), [this, scene] { engine.editSong ([scene] (Song& s) { session::setSceneBeats (s, scene, 0); }); });
         menu.addSubMenu (tr ("Follow Action"), sceneFollowMenu (scene)); // round 190lr (DL-14)
+        menu.addSubMenu (tr ("Set list"), songMenu (scene));
         menu.addSeparator();
         addGridOptions (menu);
         return menu;
@@ -3798,6 +3993,11 @@ private:
     // Only while the grid is on screen (round 190sz: one step of gridFrames)
     void timerCallback()
     {
+        if (performanceDashboard != nullptr && performanceDashboard->isVisible())
+        {
+            stepQueuedScene (juce::jmax (0, juce::jmin (columnCount(), launcher::maxTracks)));
+            return;
+        }
         syncControls();
         syncMixer();
         if (mixer != nullptr)
@@ -3807,6 +4007,11 @@ private:
             mixer->tick(); // (its meters and arm buttons repaint themselves when they change)
             if (! ui::paintSavings()) // (LYNX_PAINT_SAVINGS=0: the whole mixer every tick, as before)
                 mixer->repaint();
+        }
+        if (auto rings = engine.getControllers().rings(); rings != drawnRings) // round 190xl: a ring moved, came or went
+        {
+            drawnRings = std::move (rings);
+            repaint();
         }
         // round 190im (R6): a launched scene's pulse and its end (before the paths below that return early)
         stepQueuedScene (juce::jmax (0, juce::jmin (columnCount(), launcher::maxTracks)));

@@ -539,7 +539,7 @@ PianoRollComponent::PianoRollComponent (AudioEngine& e)
             refreshScaleBoxes(); // (issue #203: the docked root / scale boxes show the choice)
             if (auto* helper = dynamic_cast<ChordHelperPanel*> (chordHelper.getComponent())) // (round 190ty: its key hint)
                 helper->refresh();
-            scaleSnapButton.setEnabled (scaleIndex() > 0);
+            scaleSnapButton.setEnabled (snapAvailable());
             if (rows.count < 128 || foldToScale)
                 updateKeyRows(); // the folded rows follow the scale
             repaint();
@@ -1352,7 +1352,7 @@ std::vector<int> PianoRollComponent::chordIntervals() const
 // --- round 190nu: key regions and the Scale degree chord (core/KeyRegions.h) ------------------------------------------
 keyregions::Degrees PianoRollComponent::scaleDegreesAt (std::int64_t tick) const
 {
-    const auto state = keyregions::stateAt (currentPattern (engine.getSong()), tick);
+    const auto state = keyregions::stateAt (keyMarkersShown(), tick);
     if (state.kind == keyregions::State::key)
         return keyregions::degreesOf (state.value);
     if (state.kind == keyregions::State::none)
@@ -1391,10 +1391,10 @@ std::vector<int> PianoRollComponent::stampKeys (int key, std::int64_t tick) cons
         }
         return out;
     }
-    const auto snapped = snapKey (key);
+    const auto snapped = snapKey (key, tick);
     for (const auto interval : chordIntervals())
         if (snapped + interval <= 127 && snapped + interval >= 0)
-            add (snapKey (snapped + interval)); // with scale snap the chord follows the scale
+            add (snapKey (snapped + interval, tick)); // with scale snap the chord follows the scale (the key at the click)
     return out;
 }
 
@@ -1452,14 +1452,32 @@ void PianoRollComponent::updateAutoKey()
                                    [this] (int i) { return isSelected (i); });
 }
 
-int PianoRollComponent::snapKey (int key) const
+int PianoRollComponent::snapKey (int key, std::int64_t tick) const
 {
-    return scalesnap::drawKey (snapScale(), key);
+    return scalesnap::drawKey (snapScaleAlong() (tick), key);
 }
 
 scalesnap::Scale PianoRollComponent::snapScale() const
 {
     return { scaleRoot(), scaleIndex(), scaleSnap };
+}
+
+// LYNX extra (Bitwig's key changes): the key markers this editor follows — the pattern's own, and with the option the
+// Playlist's under the pattern's clip (the one at the song position, else the first)
+std::vector<Marker> PianoRollComponent::keyMarkersShown() const
+{
+    const auto& song = engine.getSong();
+    return keyregions::editorKeyMarkers (song, song.currentPattern, followPlaylistKeys, (std::int64_t) engine.getTransport().positionTicks.load());
+}
+
+scalesnap::ScaleAt PianoRollComponent::snapScaleAlong() const
+{
+    return scalesnap::scaleAlong (keyMarkersShown(), snapScale());
+}
+
+bool PianoRollComponent::snapAvailable() const
+{
+    return scaleIndex() > 0 || keyregions::hasKeyMarkers (keyMarkersShown());
 }
 
 void PianoRollComponent::setScaleSnap (bool on)
@@ -1605,7 +1623,7 @@ void PianoRollComponent::drumPaintAt (juce::Point<int> p, bool snapOn)
     // one short hit per grid cell and key, on whatever key is under the mouse (FL's drum painting)
     const auto cell = juce::jmax<std::int64_t> (1, snapOn ? gridTicks() : ticksPerStep);
     const auto start = juce::jmax<std::int64_t> (0, snapOn ? snap (xToTick (p.x), true) : noteedit::snapDown (xToTick (p.x), cell));
-    const auto key = snapKey (yToKey (p.y));
+    const auto key = snapKey (yToKey (p.y), start);
 
     if (start == lastDrumCell && key == lastDrumKey)
         return;
@@ -1792,10 +1810,12 @@ void PianoRollComponent::paint (juce::Graphics& g)
         // round 190pf (P13): the Chord lane's chord at the song position lights its notes' rows (the scale's shade, the
         // rows out of the chord the black-key shade); it wins over the scale and the key regions while it shows
         const auto chordRows = gridHighlights && ! liveLookNotes && shownChord.root >= 0;
-        if (gridHighlights && ! liveLookNotes && ! chordRows && keyregions::hasKeyMarkers (pattern))
+        // (LYNX extra: with "Follow the Playlist's key markers" the Playlist's under the pattern's clip as well)
+        const auto shownKeyMarkers = gridHighlights && ! liveLookNotes && ! chordRows ? keyMarkersShown() : std::vector<Marker> {};
+        if (keyregions::hasKeyMarkers (shownKeyMarkers))
         {
             const auto rightTick = (std::int64_t) xToTick (grid.getRight()) + 1;
-            for (const auto& span : keyregions::spans (pattern, std::max<std::int64_t> (rightTick, 1)))
+            for (const auto& span : keyregions::spans (shownKeyMarkers, std::max<std::int64_t> (rightTick, 1)))
             {
                 auto x0 = (int) std::floor (tickToX ((double) span.from)), x1 = (int) std::ceil (tickToX ((double) span.to));
                 x0 = std::max (x0, grid.getX());
@@ -2382,6 +2402,26 @@ void PianoRollComponent::paint (juce::Graphics& g)
             }
             textcache::drawText (g, label, textX, rulerTop + 10, keyregions::isKeyMarker (m) ? 160 : 110, timelineHeight - 11, juce::Justification::centredLeft);
         }
+
+        // LYNX extra ("Follow the Playlist's key markers"): the Playlist's key markers under the pattern's clip, dimmed and
+        // without a flag (they are edited in the Playlist); one of the pattern's own at the same place hides it
+        if (followPlaylistKeys)
+            if (const auto clip = keyregions::followedClip (song, song.currentPattern, (std::int64_t) engine.getTransport().positionTicks.load()); clip >= 0)
+            {
+                const auto& own = currentPattern (song).markers;
+                for (const auto& m : keyregions::clipKeyMarkers (song.markers(), song.playlist[(std::size_t) clip]))
+                {
+                    if (std::any_of (own.begin(), own.end(), [&m] (const Marker& o) { return keyregions::isKeyMarker (o) && o.tick == m.tick; }))
+                        continue;
+                    const auto x = (float) tickToX ((double) m.tick);
+                    if (x < (float) keyboardWidth - 120.0f || x > (float) ruler.getRight())
+                        continue;
+                    g.setColour (textSecondary.withMultipliedAlpha (0.8f));
+                    g.fillRect (juce::Rectangle<float> (x, (float) rulerTop + 11.0f, 1.0f, (float) timelineHeight - 11.0f));
+                    textcache::drawText (g, juce::String::fromUTF8 (("\xe2\x99\xaa " + keyregions::nameOf (keyregions::stateOf (m))).c_str()),
+                                         (int) x + 4, rulerTop + 10, 160, timelineHeight - 11, juce::Justification::centredLeft);
+                }
+            }
 
         if (playheadTick >= 0.0 && ! gpuPlayhead.isShowing())
         {
@@ -3538,9 +3578,9 @@ void PianoRollComponent::mouseDown (const juce::MouseEvent& e)
         drag = Drag::paint;
         paintLength = juce::jmax<std::int64_t> (1, newNoteLength());
         const auto start = juce::jmax<std::int64_t> (0, snap (xToTick (e.x), snapOn));
-        paintNoteAt (start, snapKey (yToKey (e.y)), noteedit::monophonicPaint (e.mods.isShiftDown(), monophonicPainting));
+        paintNoteAt (start, snapKey (yToKey (e.y), start), noteedit::monophonicPaint (e.mods.isShiftDown(), monophonicPainting));
         nextPaintTick = start + paintLength;
-        previewEdit (snapKey (yToKey (e.y)), noteTemplate.velocity);
+        previewEdit (snapKey (yToKey (e.y), start), noteTemplate.velocity);
         return;
     }
 
@@ -3555,13 +3595,13 @@ void PianoRollComponent::mouseDown (const juce::MouseEvent& e)
     // the chord stamp's notes on the clicked key (round 190nu: or the Scale degree chord in the key of the click's region);
     // the first one leads the drag
     std::vector<Note> stamp;
-    for (const auto k : stampKeys (isDegreeStamp() ? yToKey (e.y) : snapKey (yToKey (e.y)), n.start))
+    for (const auto k : stampKeys (isDegreeStamp() ? yToKey (e.y) : snapKey (yToKey (e.y), n.start), n.start))
     {
         auto chordNote = n;
         chordNote.key = k;
         stamp.push_back (chordNote);
     }
-    n.key = stamp.empty() ? snapKey (yToKey (e.y)) : stamp.front().key;
+    n.key = stamp.empty() ? snapKey (yToKey (e.y), n.start) : stamp.front().key;
     clearDegreeGhost();
 
     std::vector<int> added;
@@ -4097,12 +4137,12 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
             const auto tick = snap (xToTick (e.x), snapOn);
             for (int guard = 0; tick >= nextPaintTick && guard < 64; ++guard)
             {
-                paintNoteAt (nextPaintTick, snapKey (yToKey (e.y)), noteedit::monophonicPaint (e.mods.isShiftDown(), monophonicPainting));
+                paintNoteAt (nextPaintTick, snapKey (yToKey (e.y), nextPaintTick), noteedit::monophonicPaint (e.mods.isShiftDown(), monophonicPainting));
                 nextPaintTick += paintLength;
             }
 
-            if (snapKey (yToKey (e.y)) != previewKey)
-                previewEdit (snapKey (yToKey (e.y)), noteTemplate.velocity);
+            if (const auto heard = snapKey (yToKey (e.y), tick); heard != previewKey)
+                previewEdit (heard, noteTemplate.velocity);
             return;
         }
 
@@ -4110,7 +4150,7 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
         {
             const auto& grabbed = dragOriginals[(std::size_t) (std::find (dragIndices.begin(), dragIndices.end(), dragNote) - dragIndices.begin())];
             auto deltaTicks = juce::jmax<std::int64_t> (0, snap (xToTick (e.x), snapOn) + grabOffset) - grabbed.start;
-            auto deltaKeys = snapKey (yToKey (e.y)) - grabbed.key;
+            auto deltaKeys = snapKey (yToKey (e.y), juce::jmax<std::int64_t> (0, grabbed.start + deltaTicks)) - grabbed.key;
             auto rawKeys = yToKey (e.y) - grabbed.key; // (the mouse's own row, before any snap)
 
             // locks: Shift pressed after the click keeps the pitch, Ctrl keeps the time
@@ -4122,7 +4162,9 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
             const auto& current = currentPattern (engine.getSong()).notes[(std::size_t) dragNote];
             // snap to scale (core/ScaleSnap.h, round 190an): the grabbed note follows the mouse onto the scale and the
             // whole group moves that many scale steps; on the note's own row the pitch is left alone, also off the scale
-            const auto scale = snapScale();
+            // (LYNX extra: with key markers each note steps along the key at its new place, the grabbed one decides the steps)
+            const auto scaleAt = snapScaleAlong();
+            const auto scale = scaleAt (juce::jmax<std::int64_t> (0, grabbed.start + deltaTicks));
             const auto onScale = scale.active() && ! folded();
             const auto scaleSteps = onScale ? scalesnap::dragSteps (scale, grabbed.key, grabbed.key + rawKeys) : 0;
 
@@ -4136,7 +4178,7 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
             // from the original positions: the group keeps its shape even when hitting the limits
             // folded to the scale (round 166d): the notes move by rows (scale degrees), so they stay on shown keys
             const auto deltaRows = folded() ? rowFor (grabbed.key) - rowFor (grabbed.key + deltaKeys) : 0;
-            editNotes ([this, &deltaTicks, &deltaKeys, scale, scaleSteps, onScale, deltaRows] (Pattern& p) {
+            editNotes ([this, &deltaTicks, &deltaKeys, &scaleAt, scaleSteps, onScale, deltaRows] (Pattern& p) {
                 for (std::size_t j = 0; j < dragIndices.size(); ++j)
                     p.notes[(std::size_t) dragIndices[j]] = dragOriginals[j];
 
@@ -4157,7 +4199,7 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
                 // snap to scale: the time moves as a group, the pitch by scale steps (a chord stays a chord of the scale)
                 auto noKeys = 0;
                 noteedit::move (p, dragIndices, deltaTicks, noKeys);
-                scalesnap::moveBySteps (p, dragIndices, scaleSteps, scale);
+                scalesnap::moveBySteps (p, dragIndices, scaleSteps, scaleAt);
             });
 
             const auto& moved = currentPattern (engine.getSong()).notes[(std::size_t) dragNote];
@@ -5268,7 +5310,7 @@ juce::PopupMenu PianoRollComponent::moreMenu()
         menu.addSubMenu (tr ("Zoom"), zoom);
     }
     menu.addSeparator();
-    menu.addItem (tr ("Snap notes to the scale") + keyText ("pianoRoll.scaleSnap"), scaleIndex() > 0, scaleSnap, [this] { setScaleSnap (! scaleSnap); });
+    menu.addItem (tr ("Snap notes to the scale") + keyText ("pianoRoll.scaleSnap"), snapAvailable(), scaleSnap, [this] { setScaleSnap (! scaleSnap); });
     menu.addItem (tr ("Fold to the scale (hide the other keys and their notes)"), scaleIndex() > 0, foldToScale,
                   [this] { setFoldToScale (! foldToScale); });
     menu.addItem (tr ("Chord stamp: the clicked key is the top note"), true, chordTopDown, [this] { chordTopDown = ! chordTopDown; });
@@ -5277,9 +5319,23 @@ juce::PopupMenu PianoRollComponent::moreMenu()
     menu.addSubMenu (tr ("Chord stamp"), stampMenu(), true, juce::Image(), chordBox.getSelectedId() > 1);
     menu.addItem (tr ("Stamp: none (single notes)") + keyText ("pianoRoll.stampNone"), chordBox.getSelectedId() != 1, false,
                   [this] { runAction ("pianoRoll.stampNone"); });
-    menu.addItem (tr ("Move the notes onto the scale"), scaleIndex() > 0, false, [this] {
-        const auto root = scaleRoot(), scale = scaleIndex();
-        runOperation ([root, scale] (Pattern& p, const std::vector<int>& t) { notetools::snapNotesToScale (p, t, root, scale); return t; });
+    menu.addItem (tr ("Move the notes onto the scale"), snapAvailable(), false, [this] {
+        // (LYNX extra: each note onto the key at its own place, a key marker's or the chosen scale)
+        auto editor = snapScale();
+        editor.on = true;
+        runOperation ([scaleAt = scalesnap::scaleAlong (keyMarkersShown(), editor)] (Pattern& p, const std::vector<int>& t) {
+            scalesnap::snapNotes (p, t, scaleAt);
+            return t;
+        });
+    });
+    // LYNX extra (Bitwig's key changes along the arrangement): the Playlist's key markers shade the rows and lead Snap to
+    // scale too, under the pattern's clip (the one at the song position, else its first); off: only the pattern's own (FL)
+    menu.addItem (tr ("Follow the Playlist's key markers"), true, followPlaylistKeys, [this] {
+        followPlaylistKeys = ! followPlaylistKeys;
+        if (EditorGlobals::get().onOptionsChanged)
+            EditorGlobals::get().onOptionsChanged(); // (saved with the UI settings)
+        scaleSnapButton.setEnabled (snapAvailable());
+        repaint();
     });
     menu.addSeparator();
     menu.addItem (tr ("Note names on every key"), true, notenames::everyKeyNamed(), [this] {
@@ -6366,7 +6422,7 @@ bool PianoRollComponent::runAction (const std::string& id)
     else if (is ("pianoRoll.stampNone")) chordBox.setSelectedId (1, juce::sendNotificationSync);
     else if (is ("pianoRoll.scaleSnap"))
     {
-        if (scaleIndex() > 0) // (like its menu item and button: only with a scale chosen)
+        if (snapAvailable()) // (like its menu item and button: only with a scale chosen or a key marker)
             setScaleSnap (! scaleSnap);
     }
     else if (is ("pianoRoll.insertSpace")) spaceOperation (0);
@@ -6957,9 +7013,9 @@ void PianoRollComponent::nudge (std::int64_t ticks, int keys)
     else
     {
         if (keys == 1 || keys == -1) // snap to scale: up / down step along the scale (every selected note, issue #14)
-            if (const auto scale = snapScale(); scale.active())
+            if (snapScale().on && snapAvailable())
             {
-                editNotes ([this, keys, scale] (Pattern& p) { scalesnap::moveBySteps (p, selection, keys, scale); });
+                editNotes ([this, keys, scaleAt = snapScaleAlong()] (Pattern& p) { scalesnap::moveBySteps (p, selection, keys, scaleAt); });
                 keys = 0;
                 if (ticks == 0)
                 {
@@ -7407,6 +7463,9 @@ void PianoRollComponent::timerCallback()
     if (channelBox.getSelectedId() != (allChannels ? allChannelsId : engine.getSelectedChannel() + 1))
         refreshChannelBox();
     updateChordReadout();
+    // (LYNX extra: Snap to scale can be switched on with a key marker in force, also one added or removed meanwhile)
+    if (const auto available = snapAvailable(); scaleSnapButton.isEnabled() != available)
+        scaleSnapButton.setEnabled (available);
 
     // round 190pf (P13): the rows follow the Chord lane's chord at the song position (a check of two ints per tick)
     if (chordlane::pianoRollHighlight())
@@ -8088,7 +8147,7 @@ juce::PopupMenu PianoRollComponent::scaleHighlightMenu()
     // curves190bw-05c-scale-highlighting-menu.png), the toolbar's scale box opens this menu too
     menu.addColumnBreak();
     menu.addSectionHeader (tr ("Scale"));
-    menu.addItem (tr ("Snap notes to the scale") + keyText ("pianoRoll.scaleSnap"), scale > 0, scaleSnap, [this] { setScaleSnap (! scaleSnap); });
+    menu.addItem (tr ("Snap notes to the scale") + keyText ("pianoRoll.scaleSnap"), scale > 0 || snapAvailable(), scaleSnap, [this] { setScaleSnap (! scaleSnap); });
     // FL's radio group Default / Black notes / Automatic (round 190mq, issue #212: Default = no black-key rows)
     menu.addItem (tr ("Default"), true, scaleBox.getSelectedId() == 1 && ! blackKeyRows, [this] {
         blackKeyRows = false;

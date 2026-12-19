@@ -74,6 +74,8 @@ add_library(lynx_core STATIC
     src/core/MarkerPlan.cpp
     src/core/Performance.cpp
     src/core/ClipLauncher.cpp
+    src/core/SetList.cpp
+    src/core/SetListFile.cpp
     src/core/SessionOps.cpp
     src/core/TrackClips.cpp
     src/core/TrackerGrid.cpp
@@ -654,6 +656,7 @@ if(LYNX_BUILD_APP)
     src/engine/NcwFormat.cpp
     src/engine/Mp3Format.cpp
         src/engine/ProjectFile.cpp
+        src/engine/SetListRunner.cpp
         src/engine/ProjectDowngrade.cpp
         src/engine/ProjectPackage.cpp
         src/engine/SessionPack.cpp
@@ -840,6 +843,7 @@ if(LYNX_BUILD_APP)
         src/ui/ArticulatorTools.cpp
         src/ui/SampleProperties.cpp
         src/ui/ToolWindow.cpp
+        src/ui/SetListPanel.cpp
         src/ui/DeleteFade.cpp
         src/ui/StartPage.cpp
         src/ui/SpeechDialog.cpp

@@ -234,6 +234,10 @@ public:
     };
     virtual void setHardwareMidi (bool /*on*/) noexcept {}
     virtual int takeHardwareMidi (HardwareMidi* /*out*/, int /*max*/) noexcept { return 0; }
+    // Its hardware MIDI leaves as soon as it is rendered instead of when the block's audio is heard: a MIDI Out channel
+    // with an audio return (core/HardwareReturn.h), whose synth's sound comes back through the inputs a measured
+    // latency later, which the delay compensation covers
+    virtual bool hardwareMidiEarly() const noexcept { return false; }
     // GitHub #198 (round 190ks): the notes a hosted plugin plays from its own window (pads or keys clicked in it) and sends
     // on its MIDI output, so a take records them on its channel. The rack switches the capture on for the chunk (audio
     // thread, before the chunk's render) while a take records; the instrument keeps each note on / off it sent itself —
@@ -255,8 +259,9 @@ public:
     // calls beginChunk (n) before a chunk's render() calls, which then also add each extra output's audio (gains
     // applied) into auxOutputData (k, side) from the chunk's start; auxOutputTrack (k) = the insert it feeds.
     virtual void beginChunk (int /*n*/) noexcept {}
-    // A generator Patcher holding a Hardware Insert (round 165c): the device's buses for this chunk (null: offline) and
-    // where the chunk starts in the callback piece. The rack calls it after beginChunk.
+    // A generator Patcher holding a Hardware Insert (round 165c), or a MIDI Out channel with an audio return: the device's
+    // buses for this chunk (null: offline) and where the chunk starts in the callback piece. The rack calls it after
+    // beginChunk.
     virtual void setHardwareIo (const LiveInput* /*in*/, HardwareOutput* /*out*/, int /*offset*/) noexcept {}
     virtual int auxOutputCount() const noexcept { return 0; }
     virtual int auxOutputTrack (int /*k*/) const noexcept { return -1; }

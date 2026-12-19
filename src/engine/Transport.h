@@ -77,6 +77,10 @@ struct Transport
     std::atomic<bool> songMode { false };
     std::atomic<double> loopStart { 0.0 }, loopEnd { 0.0 };
     std::atomic<double> songEnd { 0.0 }; // Song::songLength(): without a loop region Song mode loops there
+    // Set list of projects (core/SetListFile.h): the song plays on past its end instead of looping (AudioEngine's
+    // linear song), and the audio thread says when it got there (the UI stops or opens the next project)
+    std::atomic<bool> stopAtSongEnd { false };
+    std::atomic<bool> songEndReached { false };
     std::atomic<double> songStart { 0.0 }; // Performance mode: the song loops back to its Start marker (round 165m)
 
     // The Playlist markers' actions (core/MarkerPlan.h) for the audio thread, published by the UI under a seqlock

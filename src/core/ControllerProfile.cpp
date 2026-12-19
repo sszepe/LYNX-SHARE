@@ -103,6 +103,9 @@ const Named actions[] = {
     { "edit.undo", (int) Action::command, (int) Command::undo },
     { "pattern.previous", (int) Action::command, (int) Command::previousPattern },
     { "pattern.next", (int) Action::command, (int) Command::nextPattern },
+    { "song.previous", (int) Action::command, (int) Command::previousSong },
+    { "song.next", (int) Action::command, (int) Command::nextSong },
+    { "song.restart", (int) Action::command, (int) Command::restartSong },
     { "transport.jog", (int) Action::jog, 0 },
     { "mixer.volume", (int) Action::mixerVolume, 0 },
     { "mixer.pan", (int) Action::mixerPan, 0 },
@@ -132,6 +135,18 @@ const Named actions[] = {
     { "pad.step", (int) Action::padStep, 0 },
     { "layer", (int) Action::layer, 0 },
     { "ignore", (int) Action::none, 0 },
+    { "clip.launch", (int) Action::clipLaunch, 0 },
+    { "scene.launch", (int) Action::sceneLaunch, 0 },
+    { "track.stop", (int) Action::trackStop, 0 },
+    { "clips.stop", (int) Action::stopAllClips, 0 },
+    { "ring.up", (int) Action::ringMove, (int) RingMove::up },
+    { "ring.down", (int) Action::ringMove, (int) RingMove::down },
+    { "ring.left", (int) Action::ringMove, (int) RingMove::left },
+    { "ring.right", (int) Action::ringMove, (int) RingMove::right },
+    { "ring.page.up", (int) Action::ringMove, (int) RingMove::pageUp },
+    { "ring.page.down", (int) Action::ringMove, (int) RingMove::pageDown },
+    { "ring.page.left", (int) Action::ringMove, (int) RingMove::pageLeft },
+    { "ring.page.right", (int) Action::ringMove, (int) RingMove::pageRight },
 };
 
 const Named feedbacks[] = {
@@ -154,6 +169,14 @@ const Named feedbacks[] = {
     { "plugin.param", (int) Feedback::pluginParam, 0 },
     { "pad.step", (int) Feedback::padStep, 0 },
     { "layer", (int) Feedback::layer, 0 },
+    { "clip.state", (int) Feedback::clipState, 0 },
+    { "scene.state", (int) Feedback::sceneState, 0 },
+    { "track.stop", (int) Feedback::trackStop, 0 },
+    { "clips.stop", (int) Feedback::stopAllClips, 0 },
+    { "ring.up", (int) Feedback::ringMove, (int) RingMove::up },
+    { "ring.down", (int) Feedback::ringMove, (int) RingMove::down },
+    { "ring.left", (int) Feedback::ringMove, (int) RingMove::left },
+    { "ring.right", (int) Feedback::ringMove, (int) RingMove::right },
 };
 
 const Named displayTexts[] = {
@@ -187,13 +210,27 @@ bool takesStrip (Action a) noexcept
         case Action::mixerVolume: case Action::mixerPan: case Action::mixerMute: case Action::mixerSolo: case Action::mixerArm:
         case Action::mixerSelect: case Action::mixerTouch: case Action::channelVolume: case Action::channelPan: case Action::channelMute:
         case Action::channelSelect: case Action::pluginParam: case Action::padNote: case Action::padStep:
+        case Action::clipLaunch: case Action::sceneLaunch: case Action::trackStop:
             return true;
         default:
             return false;
     }
 }
 
-bool takesStrip (Feedback f) noexcept { return f != Feedback::command && f != Feedback::masterVolume && f != Feedback::layer; }
+bool takesStrip (Feedback f) noexcept
+{
+    return f != Feedback::command && f != Feedback::masterVolume && f != Feedback::layer && f != Feedback::stopAllClips && f != Feedback::ringMove;
+}
+
+// "row=1": the session ring's row (1 = top)
+bool ringRow (const std::string& value, int& out)
+{
+    const auto n = number (value);
+    if (! n || *n < 1 || *n > 64)
+        return false;
+    out = *n - 1;
+    return true;
+}
 
 struct Parser
 {
@@ -377,12 +414,25 @@ struct Parser
                 if (b.layer < 0)
                     return;
             }
+            else if (key == "button")
+            {
+                if (v != "latch" && v != "momentary")
+                    return error ("button is latch or momentary");
+                b.latch = v == "latch";
+            }
             else if (key == "key")
             {
                 const auto k = number (value);
                 if (! k || *k < 0 || *k > 127)
                     return error ("key is a note number 0-127");
                 b.key = *k;
+            }
+            else if (key == "row")
+            {
+                if (b.action != Action::clipLaunch)
+                    return error ("row= is for clip.launch");
+                if (! ringRow (value, b.row))
+                    return error ("row is a number from 1 (the ring's top row)");
             }
             else
                 return error ("unknown option '" + key + "'");
@@ -437,6 +487,32 @@ struct Parser
                 if (! n || *n < 0 || *n > 127)
                     return error (key + " is a value 0-127");
                 (key == "on" ? f.on : f.off) = *n;
+            }
+            else if (key == "empty" || key == "stopped" || key == "playing" || key == "queued" || key == "recording")
+            {
+                if (f.what != Feedback::clipState && f.what != Feedback::sceneState)
+                    return error (key + "= is for clip.state and scene.state");
+                const auto n = number (value);
+                if (! n || *n < 0 || *n > 127)
+                    return error (key + " is a value 0-127");
+                (key == "empty" ? f.empty : key == "stopped" ? f.stopped : key == "playing" ? f.playing : key == "queued" ? f.queued : f.recording) = *n;
+            }
+            else if (key == "rgb")
+            {
+                if (f.what != Feedback::clipState && f.what != Feedback::sceneState)
+                    return error ("rgb= is for clip.state and scene.state");
+                if (v != "on" && v != "off")
+                    return error ("rgb is on or off");
+                f.rgb = v == "on";
+                if (f.rgb && p.rgb.write.empty())
+                    return error ("rgb=on needs the [device] rgb message first");
+            }
+            else if (key == "row")
+            {
+                if (f.what != Feedback::clipState)
+                    return error ("row= is for clip.state");
+                if (! ringRow (value, f.row))
+                    return error ("row is a number from 1 (the ring's top row)");
             }
             else if (key == "ring")
             {
@@ -646,6 +722,46 @@ ParseResult parseProfile (const std::string& text, const std::string& id, const 
                     parser.error ("strips is a number 1-64");
                 else
                     p.strips = *n;
+            }
+            else if (key == "rgb")
+            {
+                p.rgb.write.clear();
+                for (const auto& w : words (rhs))
+                {
+                    const auto t = lower (w);
+                    if (t == "{num}") p.rgb.write.push_back (RgbMessage::num);
+                    else if (t == "{r}") p.rgb.write.push_back (RgbMessage::r);
+                    else if (t == "{g}") p.rgb.write.push_back (RgbMessage::g);
+                    else if (t == "{b}") p.rgb.write.push_back (RgbMessage::b);
+                    else if (const auto v = number (w, 16); v && *v >= 0 && *v <= 255) p.rgb.write.push_back (*v);
+                    else
+                    {
+                        parser.error ("'" + w + "' is not a byte or {num}, {r}, {g}, {b}");
+                        p.rgb.write.clear();
+                        break;
+                    }
+                }
+            }
+            else if (key == "rgb.scale")
+            {
+                const auto n = number (rhs);
+                if (! n || *n < 1 || *n > 255)
+                    parser.error ("rgb.scale is a number 1-255");
+                else
+                    p.rgb.scale = *n;
+            }
+            else if (key == "grid")
+            {
+                const auto x = lower (rhs).find ('x');
+                const auto c = x == std::string::npos ? std::nullopt : number (trim (rhs.substr (0, x)));
+                const auto r = x == std::string::npos ? std::nullopt : number (trim (rhs.substr (x + 1)));
+                if (! c || ! r || *c < 1 || *c > 64 || *r < 1 || *r > 64)
+                    parser.error ("grid is columns x rows, like 8x8");
+                else
+                {
+                    p.gridColumns = *c;
+                    p.gridRows = *r;
+                }
             }
             else
                 parser.error ("unknown device setting '" + lhs + "'");

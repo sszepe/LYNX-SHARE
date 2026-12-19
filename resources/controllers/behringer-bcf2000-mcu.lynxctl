@@ -1,0 +1,22 @@
+# Behringer B-Control Fader BCF2000 in its Mackie Control (Logic Control) emulation. docs/CONTROLLERS.md explains the
+# format.
+#
+# Sources:
+#  - the BCF2000's emulation modes (firmware 1.06 or later): besides its own B-Control mode the unit can emulate
+#    Mackie Control (for Cubase / Nuendo and for Sonar), Logic Control and HUI. Start it in one of the Mackie Control
+#    or Logic Control modes as the manual's "emulation modes" section says (not the HUI one). Ardour's manual uses the
+#    same mode and lists the global settings (USB mode U-1, device ID 1):
+#    https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/
+#  - in this mode the unit sends the Mackie Control messages, so this profile is the plain Mackie Control map
+#    (resources/controllers/mackie-control.lynxctl): motor faders as pitch bend, encoders as V-Pots with LED rings,
+#    the button rows as the strips' switches. The BCF2000 has no Mackie text display (only its preset number), so display messages do nothing.
+#
+# Not detected automatically: the port name is the same as in the normal CC mode. Choose this type by hand in
+# Settings > MIDI after starting the unit in its Mackie Control mode.
+
+[device]
+extends = mackie-control
+name = Behringer BCF2000 (Mackie Control mode)
+maker = Behringer
+source = B-CONTROL FADER BCF2000 / B-CONTROL ROTARY BCR2000 user manual (Behringer), emulation modes
+source = Ardour manual, "Behringer Devices in Mackie/Logic Control Mode", https://manual.ardour.org/using-control-surfaces/mackie-control-protocol/behringer-devices-in-mackielogic-control-mode/

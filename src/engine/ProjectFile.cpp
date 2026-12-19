@@ -42,6 +42,7 @@
 #include "core/ProjectSafety.h"
 #include "core/RemotePlugins.h"
 #include "core/SessionOps.h"
+#include "core/SetList.h"
 #include "engine/Text.h"
 
 namespace lynx::ProjectFile
@@ -1851,6 +1852,26 @@ juce::var clipGridToVar (const ClipGrid& grid, const std::vector<int>* envelopes
         scenes.add (juce::var (o.release()));
     }
     root->setProperty ("scenes", scenes);
+    if (! grid.songs.empty()) // set list (core/SetList.h): only when there are songs (older LYNX ignores the key)
+    {
+        juce::Array<juce::var> songs;
+        for (const auto& s : grid.songs)
+        {
+            auto o = std::make_unique<juce::DynamicObject>();
+            o->setProperty ("name", str (s.name));
+            if (s.colour != 0)
+                o->setProperty ("colour", (juce::int64) s.colour);
+            o->setProperty ("first", s.firstScene);
+            o->setProperty ("count", s.sceneCount);
+            o->setProperty ("end", (int) s.end);
+            if (s.end == SongEnd::jumpSong)
+                o->setProperty ("jump", s.jumpSong);
+            songs.add (juce::var (o.release()));
+        }
+        root->setProperty ("songs", songs);
+    }
+    if (grid.songsByProgram)
+        root->setProperty ("songsByProgram", true);
     juce::Array<juce::var> clips;
     for (const auto& clip : grid.clips)
     {
@@ -1980,6 +2001,20 @@ std::optional<ClipGrid> clipGridFromVar (const juce::var& v, const Song& song)
         }
     if (grid.scenes.empty())
         grid.scenes.emplace_back();
+    if (const auto* songs = v["songs"].getArray()) // set list (core/SetList.h)
+        for (const auto& o : *songs)
+        {
+            ClipGridSong s;
+            s.name = o["name"].toString().toStdString();
+            s.colour = (std::uint32_t) (juce::int64) o.getProperty ("colour", 0);
+            s.firstScene = (int) o.getProperty ("first", 0);
+            s.sceneCount = (int) o.getProperty ("count", 1);
+            s.end = (SongEnd) juce::jlimit (0, (int) SongEnd::jumpSong, (int) o.getProperty ("end", 0));
+            s.jumpSong = (int) o.getProperty ("jump", 0);
+            grid.songs.push_back (std::move (s));
+        }
+    grid.songsByProgram = (bool) v.getProperty ("songsByProgram", false);
+    setlist::normalise (grid);
     return grid;
 }
 
@@ -2160,6 +2195,16 @@ juce::var channelToVar (const ChannelDef& c)
         o->setProperty ("editorScale", c.editorScale);
     if (c.followChords != 0) // round 190pf: the channel's notes follow the Chord lane (absent = off, as every project before)
         o->setProperty ("followChords", (int) c.followChords);
+    if (c.hwReturn != HardwareReturn {}) // the hardware instrument's audio return (core/HardwareReturn.h; absent = none)
+    {
+        auto* r = new juce::DynamicObject();
+        r->setProperty ("on", c.hwReturn.on);
+        r->setProperty ("input", c.hwReturn.input);
+        r->setProperty ("stereo", c.hwReturn.stereo);
+        r->setProperty ("latencyMs", (double) c.hwReturn.latencyMs);
+        r->setProperty ("gainDb", (double) c.hwReturn.gainDb);
+        o->setProperty ("hwReturn", juce::var (r));
+    }
         if (c.flWrapperFlags >= 0)
             o->setProperty ("flWrapperFlags", c.flWrapperFlags);
         if (c.smartDisable) // (round 190ok: FL's generator smart disable; absent = off, as every project before it)
@@ -2511,6 +2556,14 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
     def.flWrapperFlags = (int) c.getProperty ("flWrapperFlags", -1);
     def.smartDisable = (bool) c.getProperty ("smartDisable", false); // (round 190ok)
     def.followChords = (std::uint8_t) juce::jlimit (0, 2, (int) c.getProperty ("followChords", 0)); // (round 190pf)
+    if (const auto& r = c["hwReturn"]; r.isObject()) // (the hardware instrument's audio return)
+    {
+        def.hwReturn.on = (bool) r.getProperty ("on", false);
+        def.hwReturn.input = juce::jlimit (-1, LiveInput::maxChannels - 1, (int) r.getProperty ("input", -1));
+        def.hwReturn.stereo = (bool) r.getProperty ("stereo", true);
+        def.hwReturn.latencyMs = hwreturn::clampLatency ((float) (double) r.getProperty ("latencyMs", 0.0));
+        def.hwReturn.gainDb = hwreturn::clampGain ((float) (double) r.getProperty ("gainDb", 0.0));
+    }
     if (c.hasProperty ("flOrigin"))
         def.flOrigin = flOriginFromVar (c["flOrigin"]);
     if (const auto& from = c["receiveFrom"]; from.isArray() && from.size() >= 2)
@@ -3066,6 +3119,8 @@ juce::String toJson (const Song& song, bool stampVersion)
     root->setProperty ("warpLaw190ik", true); // round 190ik: channels without laws of their own use PitchAware Beats and the new engines
     root->setProperty ("clipNotes190lq", true); // round 190lq: audio clip channels without "clipNoteLegacy" play notes on FL's law
     root->setProperty ("bpm", song.bpm);
+    if (! song.performanceDashboard.pins().empty())
+        root->setProperty ("performanceDashboard", str (song.performanceDashboard.toText()));
     root->setProperty ("beatsPerBar", song.beatsPerBar);
     if (song.beatUnit != 4) // (round 190fg: the meter's denominator; older files read n/4)
         root->setProperty ("beatUnit", meterUnit (song.beatUnit));
@@ -4239,6 +4294,8 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
 
     Song song;
     song.bpm = juce::jlimit (10.0, 999.0, (double) root.getProperty ("bpm", 130.0));
+    if (root.hasProperty ("performanceDashboard"))
+        song.performanceDashboard.fromText (root["performanceDashboard"].toString().toStdString());
     song.beatsPerBar = juce::jlimit (1, 32, (int) root.getProperty ("beatsPerBar", 4));
     song.beatUnit = meterUnit ((int) root.getProperty ("beatUnit", 4));
     song.flAutomationPpq = juce::jlimit (0, 960, (int) root.getProperty ("flAutomationPpq", 0)); // (round 190tk)

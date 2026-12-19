@@ -37,6 +37,11 @@ device yet: each file lists what the document does not say and has to be checked
 | Akai APC Key 25 mk2 | the device's second port (`MIDIIN2 (APC Key 25 mk2*`, `APC Key 25 mk2 Control*`) | 8 relative knobs (Volume / Pan / Device by the Scene Launch buttons), top two pad rows as 16 steps with lights, lower rows as notes, track buttons select, bank left / right, play, stop, record | APC Key 25 mk2 Communication Protocol v1.1 (Akai Professional) |
 | Arturia KeyLab Essential mk3 (Mackie Control port) | `*KL Essential*MCU*`, `*KeyLab Essential*MCU*` | The Mackie Control map on the keyboard's MCU/HUI port (set the keyboard's DAW mode to Mackie Control) | KeyLab Essential mk3 user manual (Arturia) |
 | Korg nanoKONTROL2 (Mackie Control mode) | never: choose it by hand | The Mackie Control map. Start the device in one of its Mackie Control DAW modes (hold a button while plugging in, see its manual) | nanoKONTROL2 Owner's Manual and Parameter Guide (Korg) |
+| Behringer BCR2000 | `*BCR2000*` | Factory preset 1 (CC mode): the 3 lower encoder rows as mixer volume, mixer pan and Channel Rack volume; the 32 push encoders (all 4 groups) as the selected instrument's parameters 1-32; the button rows as mute and solo; the button box as mixer bank left / right and previous / next channel; every LED ring and button light follows LYNX | B-CONTROL user manual (Behringer); the factory preset's numbers as Mixxx's BCR2000 mapping uses them |
+| Behringer BCF2000 | `*BCF2000*` | Factory preset 1 (CC mode): 8 motor faders as mixer volume; the push encoders by group as pan, instrument parameters 1-16 and Channel Rack volume; the button rows as mute and solo; the button box as mixer bank left / right, play and stop (its numbers are assumed, check on a unit) | the same |
+| Behringer BCF2000 (Mackie Control mode) | never: choose it by hand | The Mackie Control map, for the unit started in one of its Mackie Control / Logic Control emulation modes | B-CONTROL user manual (Behringer); Ardour's manual |
+| Novation Launchpad X (clip launching) | the device's MIDI port (`*Launchpad X*LPX MI*`, `MIDIIN2 (LPX MIDI*`; not the DAW port) | Programmer mode: the 8 x 8 pads launch the clip grid's slots inside the session ring and light in each clip's own colour (dim stopped, pulsing while it plays, blinking while it waits, red while recording); the right-hand column launches scenes; the arrows move the ring; Session / Capture MIDI switch between launching and Stop mode (a pad stops its track); Custom stops all clips; Note plays / pauses | Launchpad X Programmer's Reference Manual (Novation) |
+| Novation Launchpad Mini MK3 (clip launching) | the device's MIDI port (`*Launchpad Mini MK3*LPMiniMK3 MI*`, `MIDIIN2 (LPMiniMK3 MIDI*`) | The same map: Session / User switch launching and Stop mode, Keys stops all clips, Drums plays / pauses | Launchpad Mini [MK3] Programmer's Reference Manual (Novation) |
 
 Not covered, because the maker publishes no MIDI map for them: Akai MPK mini mk3 and the first APC Key 25 (use
 *Generic controller* and link by hand), and the nanoKONTROL2's own CC mode (its numbers are set in Korg's editor).
@@ -51,6 +56,7 @@ HUI is not built.
 | Channel Rack | a bank of channels: volume, pan, mute, select; previous / next channel; the selected channel's volume and pan |
 | Plugin | the parameters of the selected channel's instrument, in pages of one knob per strip; page left / right |
 | Pads | notes into the selected channels; the selected channel's steps in the current pattern |
+| Clip grid | launch a slot, launch a scene, stop a track, stop all clips, move the session ring (the part of the grid the pads show, drawn as a red box in the Clip-launch layout); pads lit in each clip's colour and state |
 | Feedback | lights for every switch above, motor faders, encoder rings, text displays (SysEx) |
 
 Knobs and sliders without motors use **soft takeover**: a control moves its parameter only after it reaches the
@@ -117,6 +123,9 @@ row 2 = mixer.pan layer=pan
 | `strips` | Strips per device, 1 to 64. Default 8. |
 | `group` | Devices of the same group share the mixer bank, the page and the layer. Each device takes the next `strips` strips, in the order of the Input devices list. Used for a control surface and its extenders. |
 | `layers` | Layer names, separated by commas. Must come before the lines that use them. |
+| `grid` | The size of the pad matrix for the clip grid, columns x rows: `grid = 8x8` (the default). It is the session ring's size. |
+| `rgb` | How a pad takes a full colour: hex bytes and the place holders `{num}` (the feedback line's note or controller number), `{r}`, `{g}`, `{b}`. Used by `clip.state` and `scene.state` lines with `rgb=on`. |
+| `rgb.scale` | The largest colour value the device takes (default 127). |
 | `extends` | The id (file name without `.lynxctl`) of a profile to start from. Lines after it add to that profile. `name`, `maker`, `match` and `exclude` are not inherited. |
 
 ### Messages
@@ -144,6 +153,7 @@ first element's.
 | `transport.rewind`, `transport.forward` | One bar back / forward. |
 | `transport.jog` | A relative control moves the song position by beats. |
 | `edit.undo`, `pattern.previous`, `pattern.next` | Undo; previous / next pattern. |
+| `song.previous`, `song.next`, `song.restart` | Set list: launch the previous / next song of the clip grid, or the current song again from its first scene. |
 | `mixer.volume`, `mixer.pan` | A strip's fader and pan. |
 | `mixer.mute`, `mixer.solo`, `mixer.arm`, `mixer.select` | A strip's switches (a press toggles) and selection. |
 | `mixer.touch`, `master.touch` | A touch-sensitive fader is held: LYNX does not move its motor until release. |
@@ -158,6 +168,12 @@ first element's.
 | `pad.note` | Plays a note on the selected channels: `key=` is the first element's note. |
 | `pad.step` | Toggles a step of the selected channel in the current pattern. |
 | `layer <name>` | Switches to a layer. |
+| `clip.launch` | A pad of the session ring: the strip is its column, `row=` its row (1 = the ring's top row). It launches the slot as a click on the slot's launch button does: a clip starts (its release stops Gate clips), an empty slot stops its track, or records on an armed track; the slot that records plays on. |
+| `scene.launch` | Launches a scene of the ring: the strip is the ring's row. |
+| `track.stop` | Stops a track of the ring: the strip is the ring's column. |
+| `clips.stop` | Stops all clips. |
+| `ring.up`, `ring.down`, `ring.left`, `ring.right` | Moves the session ring by one scene / track, kept inside the grid. |
+| `ring.page.up`, `ring.page.down`, `ring.page.left`, `ring.page.right` | Moves it by its own height / width. |
 | `ignore` | Takes the message and does nothing. For buttons LYNX has no use for: without a line they would play as notes or controllers. Lines are read top to bottom and the first match wins, so a catch-all such as `cc 0-127 ch 16 = ignore` goes last. |
 
 Options:
@@ -172,6 +188,8 @@ Options:
 | `pickup=on` / `off` | Soft takeover for an absolute control. On by default; off by default for `bend` (motor faders). |
 | `layer=<name>` | The line applies only while this layer is active. |
 | `key=36` | `pad.note`: the first element's note number. |
+| `row=1` | `clip.launch`: the ring's row the line's pads are on (1 = top). |
+| `button=latch` | The device's button sends on and off on alternate presses (Behringer B-Control's *Toggle On*), so every message counts as one press. `button=momentary` (the default): a press is a value above 0, a release does nothing. |
 
 ### `[feedback]` states
 
@@ -180,6 +198,13 @@ mode), `transport.metronome`, `mixer.volume`, `mixer.pan`, `mixer.mute`, `mixer.
 `mixer.select`, `master.volume`, `channel.volume`, `channel.pan`, `channel.mute`, `channel.select`,
 `plugin.param`, `pad.step`, `layer <name>`.
 
+The clip grid's (round 190xl): `clip.state` (a slot of the ring: strip = column, `row=`), `scene.state` (strip = the
+ring's row: the row's clips together, in the scene's colour), `track.stop` (lit while the ring's column plays a clip),
+`clips.stop` (lit while any clip plays), `ring.up`, `ring.down`, `ring.left`, `ring.right` (lit while the ring can move
+that way). A slot is empty, stopped, waiting to start, playing, waiting to stop, waiting to record or recording; the
+lights that move follow the song's beat (a free 120 BPM while it is stopped): a waiting launch blinks on the eighth
+notes, a playing clip is bright on the first half of each beat and dimmer on the second.
+
 Options:
 
 | Option | Meaning |
@@ -187,6 +212,8 @@ Options:
 | `on=127`, `off=0` | The values sent for a lit and a dark light (a colour index on devices with colour pads). |
 | `ring=dot`, `pan`, `wrap`, `spread` | A Mackie-style encoder ring: one LED, from the centre, filled from the left, spread. |
 | `layer=<name>` | Sent only while this layer is active. |
+| `rgb=on` | `clip.state`, `scene.state`: the clip's own colour through the `[device] rgb` message: a quarter of it when stopped, all of it (and 45 % on the second half of the beat) while playing, red while recording, dark when empty. |
+| `empty=`, `stopped=`, `playing=`, `queued=`, `recording=` | `clip.state`, `scene.state` without `rgb`: the value (a palette colour) for each state; unset: `on` / `off`. |
 
 A position is sent as 0 to 127, or for `bend` as 14 bits with 10 bits of resolution. LYNX sends only what
 changed. A strip with nothing behind it (past the last insert) is dark and shows no text.
