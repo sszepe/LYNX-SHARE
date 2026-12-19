@@ -151,13 +151,14 @@ public:
     {
         for (int i = 0; i < matrixRouteCount; ++i) clear (i);
         untilUpdate = 0;
+        manualScene.store (-1, std::memory_order_release);
         resetPerformance();
         clipUid.store (0, std::memory_order_relaxed);
     }
     bool busy() const noexcept override
     {
         // A sleeping graph must also consume a pending UI edit/reset.
-        if (settings.pending() || reset.load (std::memory_order_acquire)) return true;
+        if (settings.pending() || reset.load (std::memory_order_acquire) || manualScene.load (std::memory_order_acquire) >= 0) return true;
         // Keep processing if a ramp or a final, not-yet-delivered CC is pending.
         if (! cfg.enabled) return false;
         // A timeline cue can arrive with no input events or held notes.
@@ -189,6 +190,13 @@ public:
     std::uint64_t matrixClipUid() const noexcept override { return clipUid.load (std::memory_order_relaxed); }
     int matrixActiveScene() const noexcept override { return activeScene.load (std::memory_order_relaxed); }
     int matrixQueuedScene() const noexcept override { return queuedScene.load (std::memory_order_relaxed); }
+    bool requestMatrixScene (int scene) noexcept override
+    {
+        if (scene < 0 || scene >= matrixSceneCount) return false;
+        manualScene.store (scene, std::memory_order_release); // newest launch wins before the next audio block
+        return true;
+    }
+    float matrixSceneProgress() const noexcept override { return sceneProgress.load (std::memory_order_relaxed); }
     void process (const Event* events, int count, int n, const Transport& t, EventList& out) noexcept override
     {
         if (reset.exchange (false, std::memory_order_acq_rel)) releaseAll (out);
@@ -238,6 +246,9 @@ public:
                 learn.store ((++learnSerial << 11) | ((std::uint64_t) (e.voice.colour & 15) << 7)
                              | (std::uint64_t) e.voice.key, std::memory_order_relaxed);
         }
+        // Consume on the audio thread, after pending config and panic. The actual
+        // scene is validated by requestScene against the current audio settings.
+        const int manualRequest = n > 0 || ! performanceOn() ? manualScene.exchange (-1, std::memory_order_acq_rel) : -1;
         if (! cfg.enabled)
         {
             for (int k = 0; k < count; ++k) out.add (events[k]);
@@ -377,7 +388,9 @@ public:
                     }
                 }
             }
-            request = -1;
+            // A same-sample MIDI/clip launch overrides a UI launch, just as
+            // MIDI and clip launches share the existing single request path.
+            request = i == 0 && performanceOn() ? manualRequest : -1;
             while (pos < count && events[pos].offset <= i) consume (events[pos++]);
             if (request >= 0) requestScene (request, sync, startTick + i * tps);
             const bool periodic = --untilUpdate <= 0;
@@ -394,6 +407,9 @@ public:
         }
 
         if (n > 0) { advanceFromPreviousBlock = true; previousTps = tps; }
+        sceneProgress.store (activeScene.load (std::memory_order_relaxed) < 0 ? -1.0f
+                             : duration > 0 ? (float) std::clamp (progress / duration, 0.0, 1.0) : 1.0f,
+                             std::memory_order_relaxed);
         settling = false;
         for (std::size_t i = 0; i < lanes.size(); ++i)
         {
@@ -435,6 +451,7 @@ private:
         levels = currentLevels (cfg);
         progress = duration = 0; lastCue = -1; lastAttackClip = 0; wasPlaying = false; advanceFromPreviousBlock = false;
         activeScene.store (-1, std::memory_order_relaxed);
+        sceneProgress.store (-1.0f, std::memory_order_relaxed);
         cancelQueue(); recomputeTargets();
     }
     void beginScene (int scene, bool immediate) noexcept
@@ -489,7 +506,8 @@ private:
     int lastCue = -1, queued = -1;
     std::uint64_t lastAttackClip = 0;
     bool wasPlaying = false, advanceFromPreviousBlock = false;
-    std::atomic<int> activeScene { -1 }, queuedScene { -1 };
+    std::atomic<int> activeScene { -1 }, queuedScene { -1 }, manualScene { -1 };
+    std::atomic<float> sceneProgress { -1.0f };
     std::atomic<std::uint64_t> clipUid { 0 };
     std::atomic<std::uint64_t> learn { 0 };
     std::uint64_t learnSerial = 0;

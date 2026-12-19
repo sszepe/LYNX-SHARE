@@ -4683,6 +4683,31 @@ public:
         ui::setHint (curveEditor, tr ("Drag points vertically; release to apply. Use the point selector and value for exact percentages."));
         ui::setHint (diagram, tr ("Click an input to edit or learn it"));
         diagram.onSource = [this] (int i) { sourceSlot.setSelectedId (i + 1, juce::sendNotificationSync); };
+        for (int k = 0; k < vfx::matrixSceneCount; ++k)
+        {
+            auto& pad = scenePads[(std::size_t) k];
+            pad.setButtonText (tr ("Scene {0}", { juce::String (k + 1) }));
+            pad.onClick = [this, k] {
+                sceneSlot.setSelectedId (k + 1, juce::sendNotificationSync);
+                // Editing selects a capture slot. In live mode, captured pads
+                // launch through the audio processor without changing the saved preset.
+                if (settings.performance.enabled && settings.enabled && ! settings.morphEnabled
+                    && settings.scenes[(std::size_t) k].captured)
+                {
+                    const auto keep = running ? running() : nullptr;
+                    auto* p = keep ? keep->noteProcessor() : nullptr;
+                    if (! p || p->kind() != vfx::Kind::modulationMatrix || ! p->requestMatrixScene (k))
+                        padStatus.setText (tr ("No running matrix"), juce::dontSendNotification);
+                    else
+                        padStatus.setText (tr ("Launch requested: scene {0}", { juce::String (k + 1) }), juce::dontSendNotification);
+                }
+            };
+            ui::setHint (pad, tr ("Select a scene slot; in Performance mode, launch a captured scene at the chosen quantization"));
+            addAndMakeVisible (pad);
+        }
+        padStatus.setJustificationType (juce::Justification::centredRight);
+        padStatus.setFont (theme::font (theme::type::small));
+        addAndMakeVisible (padStatus);
         sceneSlot.onChange = [this] { refreshAdvanced(); };
         capture.setButtonText (tr ("Capture")); recall.setButtonText (tr ("Recall")); clear.setButtonText (tr ("Clear"));
         capture.onClick = [this] { change ([i = sceneIndex()] (auto& s) { vfx::captureMatrixScene (s, i); }); };
@@ -4719,6 +4744,27 @@ public:
         fade.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 24);
         quantize.onValueChange = [this] { change ([v = (int) quantize.getValue()] (auto& s) { s.performance.quantizeTicks = v; }); };
         fade.onValueChange = [this] { change ([v = (int) fade.getValue()] (auto& s) { s.performance.fadeTicks = v; }); };
+        auto timingMenu = [this] (juce::ComboBox& box, bool isFade) {
+            box.addItem (isFade ? tr ("Instant") : tr ("Immediate"), 1);
+            const char* names[] = { "1/32", "1/16", "1/8", "1/4", "1/2", "1 whole note", "2 whole notes", "4 whole notes" };
+            for (int k = 0; k < 8; ++k) box.addItem (tr (names[k]), k + 2);
+            box.addItem (tr ("Custom ticks"), 10);
+            auto* control = &box;
+            box.onChange = [this, control, isFade] {
+                const int id = control->getSelectedId();
+                if (id >= 1 && id <= 9)
+                {
+                    const int ticks = id == 1 ? 0 : 120 * (1 << (id - 2));
+                    change ([ticks, isFade] (auto& s) {
+                        if (isFade) s.performance.fadeTicks = ticks;
+                        else s.performance.quantizeTicks = ticks;
+                    });
+                }
+                refreshTimingMenus();
+            };
+            addAndMakeVisible (box);
+        };
+        timingMenu (quantizeGrid, false); timingMenu (fadeGrid, true);
         for (int i = 0; i < vfx::matrixClipBindingCount; ++i)
             bindingSlot.addItem (tr ("Slot {0}", { juce::String (i + 1) }), i + 1);
         bindingSlot.setSelectedId (1, juce::dontSendNotification);
@@ -4763,7 +4809,7 @@ public:
     }
     ~MatrixBody() override { stopTimer(); }
     int preferredWidth() const override { return 1080; }
-    int preferredHeight() const override { return 822; }
+    int preferredHeight() const override { return 930; }
 
     void refresh (const std::vector<std::uint8_t>& fl) override
     {
@@ -4811,6 +4857,9 @@ public:
         g.drawText (valid ? tr ("Map Mod 1–8 in Patcher or Rack; enable Send for MIDI CC. Standalone matrices also appear under internal controllers.")
                           : tr ("Invalid matrix state. Load a preset to restore valid settings."),
                     area.removeFromTop (24), juce::Justification::centredLeft);
+        auto sceneHeader = area.removeFromTop (22);
+        g.drawText (tr ("Scene pads"), sceneHeader.removeFromLeft (240), juce::Justification::centredLeft);
+        area.removeFromTop (44);
         auto header = area.removeFromTop (24);
         const char* labels[] = { "Route", "Input CC", "Input ch.", "Polarity", "Base", "Depth", "Slew (ms)", "MIDI CC",
                                  "Output CC", "Output ch.", "Live A–D / out" };
@@ -4851,6 +4900,9 @@ public:
             { "Quantize ticks", 146 }, { "Fade ticks", 146 } })
             g.drawText (tr (pair.first), h2.removeFromLeft (pair.second).reduced (2, 0), juce::Justification::centredLeft);
         area.removeFromTop (30);
+        auto musical = area.removeFromTop (30);
+        musical.removeFromLeft (420);
+        g.drawText (tr ("Musical timing"), musical.removeFromLeft (146), juce::Justification::centredLeft);
         auto h3 = area.removeFromTop (18);
         for (const auto& pair : std::initializer_list<std::pair<const char*, int>> {
             { "Binding slot", 96 }, { "Clip UID (hex)", 172 }, { "Clip scene", 112 }, { "", 232 },
@@ -4865,7 +4917,13 @@ public:
         auto top = area.removeFromTop (36).reduced (2, 3);
         enabled.setBounds (top.removeFromLeft (108)); top.removeFromLeft (8);
         pass.setBounds (top.removeFromLeft (150));
-        area.removeFromTop (48);
+        area.removeFromTop (24);
+        auto sceneHeader = area.removeFromTop (22);
+        sceneHeader.removeFromLeft (240); padStatus.setBounds (sceneHeader.reduced (3, 0));
+        auto pads = area.removeFromTop (44);
+        const int padWidth = pads.getWidth() / vfx::matrixSceneCount;
+        for (auto& pad : scenePads) pad.setBounds (pads.removeFromLeft (padWidth).reduced (3, 3));
+        area.removeFromTop (24);
         for (auto& r : rows)
         {
             const auto c = cells (area.removeFromTop (38));
@@ -4911,6 +4969,10 @@ public:
         quantize.setBounds (row.removeFromLeft (146).reduced (2, 2));
         fade.setBounds (row.removeFromLeft (146).reduced (2, 2));
         performanceStatus.setBounds (row.reduced (4, 2));
+        auto musical = area.removeFromTop (30);
+        musical.removeFromLeft (566);
+        quantizeGrid.setBounds (musical.removeFromLeft (146).reduced (2, 2));
+        fadeGrid.setBounds (musical.removeFromLeft (146).reduced (2, 2));
         area.removeFromTop (18);
         row = area.removeFromTop (30);
         bindingSlot.setBounds (row.removeFromLeft (96).reduced (2, 2));
@@ -4924,6 +4986,30 @@ public:
     }
 
 private:
+    void refreshTimingMenus()
+    {
+        const auto idForTicks = [] (int ticks) {
+            if (ticks == 0) return 1;
+            for (int k = 0; k < 8; ++k) if (ticks == 120 * (1 << k)) return k + 2;
+            return 10;
+        };
+        quantizeGrid.setSelectedId (idForTicks (settings.performance.quantizeTicks), juce::dontSendNotification);
+        fadeGrid.setSelectedId (idForTicks (settings.performance.fadeTicks), juce::dontSendNotification);
+        quantizeGrid.setEnabled (valid); fadeGrid.setEnabled (valid);
+    }
+    void updatePads (int active, int queued)
+    {
+        for (int k = 0; k < vfx::matrixSceneCount; ++k)
+        {
+            auto& pad = scenePads[(std::size_t) k];
+            const bool captured = settings.scenes[(std::size_t) k].captured;
+            const auto state = k == queued ? tr ("Queued") : k == active ? tr ("Active") : captured ? tr ("Saved") : tr ("Empty");
+            const auto title = tr ("Scene {0}", { juce::String (k + 1) }) + " · " + state;
+            if (pad.getButtonText() != title) pad.setButtonText (title);
+            pad.setToggleState (k == sceneIndex(), juce::dontSendNotification);
+            pad.setEnabled (valid);
+        }
+    }
     int bindingIndex() const { return std::clamp (bindingSlot.getSelectedId() - 1, 0, vfx::matrixClipBindingCount - 1); }
     void refreshPerformance()
     {
@@ -4934,6 +5020,7 @@ private:
         triggerChannel.setSelectedId (p.channel + 1, juce::dontSendNotification);
         quantize.setValue (p.quantizeTicks, juce::dontSendNotification);
         fade.setValue (p.fadeTicks, juce::dontSendNotification);
+        refreshTimingMenus();
         const auto i = (std::size_t) bindingIndex();
         const auto& clip = p.clips[i]; const auto& cue = p.cues[i];
         clipUidEditor.setText (clip.uid ? juce::String (uids::toHex (clip.uid)) : juce::String(), false);
@@ -5010,6 +5097,7 @@ private:
         morphOn.setEnabled (valid && vfx::matrixMorphReady (settings));
         morphOn.setToggleState (settings.morphEnabled, juce::dontSendNotification);
         morph.setEnabled (valid && settings.morphEnabled); morph.setValue (settings.morphPosition, juce::dontSendNotification);
+        updatePads (-1, -1);
     }
     void cancelLearn()
     {
@@ -5096,11 +5184,22 @@ private:
             const int queued = p->matrixQueuedScene(), scene = p->matrixActiveScene();
             const auto status = queued >= 0 ? tr ("Queued scene {0}", { juce::String (queued + 1) })
                 : scene >= 0 ? tr ("Target scene {0}", { juce::String (scene + 1) }) : tr ("Ready");
+            updatePads (scene, queued);
+            const auto progress = p->matrixSceneProgress();
+            const auto live = queued >= 0 ? status : scene >= 0 && progress >= 0.0f && progress < 1.0f
+                ? tr ("Scene {0}", { juce::String (scene + 1) }) + " · " + juce::String (juce::roundToInt (progress * 100.0f)) + "%"
+                : status;
+            padStatus.setText (live, juce::dontSendNotification);
             // Keep the label useful without overwriting a just-rejected edit each timer tick.
             if (status != lastPerformanceStatus) { lastPerformanceStatus = status; performanceStatus.setText (status, juce::dontSendNotification); }
         }
-        else if (lastPerformanceStatus.isNotEmpty())
-        { lastPerformanceStatus = juce::String(); performanceStatus.setText (juce::String(), juce::dontSendNotification); }
+        else
+        {
+            updatePads (-1, -1);
+            padStatus.setText (settings.performance.enabled ? tr ("No running matrix") : tr ("Select a slot to capture or recall"), juce::dontSendNotification);
+            if (lastPerformanceStatus.isNotEmpty())
+            { lastPerformanceStatus = juce::String(); performanceStatus.setText (juce::String(), juce::dontSendNotification); }
+        }
         useClip.setEnabled (valid && p && p->kind() == vfx::Kind::modulationMatrix && p->matrixClipUid() != 0);
         for (int i = 0; i < vfx::matrixRouteCount; ++i)
         {
@@ -5124,7 +5223,9 @@ private:
     juce::Slider sourceCc, sourceDepth, morph, curveValue;
     juce::TextButton performanceOn, triggerPass, useClip, applyClip, applyCue;
     juce::Slider triggerCc, quantize, fade, cueTick;
-    juce::ComboBox triggerChannel, bindingSlot, clipScene, cueScene;
+    juce::ComboBox triggerChannel, bindingSlot, clipScene, cueScene, quantizeGrid, fadeGrid;
+    std::array<juce::TextButton, vfx::matrixSceneCount> scenePads;
+    juce::Label padStatus;
     juce::TextEditor clipUidEditor;
     juce::Label performanceStatus;
     juce::String lastPerformanceStatus;
@@ -5246,7 +5347,13 @@ public:
         body = makeBody (kind);
         body->edit = [this] (Body::Edit change) { editState ([change] (vfx::State& st) { change (st.fl); }); };
         body->running = std::move (r);
-        addAndMakeVisible (*body);
+        if (kind == vfx::Kind::modulationMatrix)
+        {
+            matrixViewport.setViewedComponent (body.get(), false);
+            matrixViewport.setScrollBarsShown (true, true);
+            addAndMakeVisible (matrixViewport);
+        }
+        else addAndMakeVisible (*body);
 
         presetButton.onClick = [this] { showPresetMenu(); };
         ui::setHint (presetButton, tr ("Presets: LYNX SHARE's own and, with FL Studio installed, FL's factory presets"));
@@ -5279,7 +5386,18 @@ public:
 
         engine.addChangeListener (this);
         refresh();
-        setSize (std::max (620, body->preferredWidth()), 44 + (channel >= 0 ? 34 : 0) + body->preferredHeight());
+        int width = std::max (620, body->preferredWidth());
+        int height = 44 + (channel >= 0 ? 34 : 0) + body->preferredHeight();
+        if (kind == vfx::Kind::modulationMatrix)
+        {
+            // Reserve enough height for the title bar/window frame on small displays.
+            if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+            {
+                width = std::min (width + 20, std::max (620, display->userArea.getWidth() - 48));
+                height = std::min (height + 20, std::max (380, display->userArea.getHeight() - 120));
+            }
+        }
+        setSize (width, height);
     }
 
     ~VfxEditor() override { engine.removeChangeListener (this); }
@@ -5315,7 +5433,13 @@ public:
             row.removeFromLeft (10);
             connect.setBounds (row.removeFromLeft (170));
         }
-        body->setBounds (area);
+        if (kind == vfx::Kind::modulationMatrix)
+        {
+            matrixViewport.setBounds (area);
+            body->setSize (std::max (body->preferredWidth(), area.getWidth() - matrixViewport.getScrollBarThickness()),
+                           std::max (body->preferredHeight(), area.getHeight() - matrixViewport.getScrollBarThickness()));
+        }
+        else body->setBounds (area);
     }
 
 private:
@@ -5501,6 +5625,7 @@ private:
     int channel;
     vfx::Kind kind;
     std::unique_ptr<Body> body;
+    juce::Viewport matrixViewport;
     juce::TextButton presetButton, prev { juce::String::fromUTF8 ("\xe2\x97\x80") }, next { juce::String::fromUTF8 ("\xe2\x96\xb6") };
     juce::String presetName;
     juce::Slider port;

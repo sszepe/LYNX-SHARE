@@ -182,3 +182,52 @@ TEST (V12TempoChangeAndMidiCcOffsets)
     CHECK(close(p->controlOutput(0),.9f) && out.size()>0);
     for(int i=1;i<out.size();++i)CHECK(out[i].offset>=out[i-1].offset);
 }
+
+TEST (MatrixGuiSceneLaunchQuantizationAndFade)
+{
+    using namespace vfxv12; using vfxv10::close;
+    auto s = performanceSettings();
+    s.performance.quantizeTicks = 100;
+    auto p = makeMatrixProcessor (writeMatrix (s));
+    step (*p, 20, 0, { controlEvent (1, 0, 0) });
+    CHECK (! p->requestMatrixScene (-1) && ! p->requestMatrixScene (8));
+    CHECK (p->requestMatrixScene (7));
+    step (*p, 80, 20);
+    CHECK (p->matrixQueuedScene() == 7 && p->matrixActiveScene() == -1);
+    step (*p, 1, 100);
+    CHECK (p->matrixActiveScene() == 7 && p->matrixQueuedScene() == -1);
+    CHECK (close (p->matrixSceneProgress(), 0.0f));
+    step (*p, 50, 101);
+    CHECK (close (p->matrixSceneProgress(), 0.5f) && close (p->controlOutput (0), 0.5f));
+    step (*p, 50, 151);
+    CHECK (close (p->matrixSceneProgress(), 1.0f) && close (p->controlOutput (0), 0.9f));
+    CHECK (p->requestMatrixScene (3));
+    step (*p, 1, 201, { scene (0) }, false); // same-sample MIDI request wins
+    CHECK (p->matrixActiveScene() == 0);
+    CHECK (p->requestMatrixScene (7));
+    p->requestReleaseAll();
+    step (*p, 1, 202, {}, false);
+    CHECK (p->matrixActiveScene() == -1 && p->matrixSceneProgress() == -1.0f);
+}
+
+TEST (MatrixGuiSceneLaunchValidatesLatestState)
+{
+    using namespace vfxv12;
+    auto s = performanceSettings();
+    s.performance.fadeTicks = 0;
+    auto p = makeMatrixProcessor (writeMatrix (s));
+    CHECK (p->requestMatrixScene (2)); // uncaptured, ignored on audio thread
+    step (*p, 1, 0);
+    CHECK (p->matrixActiveScene() == -1);
+    CHECK (p->requestMatrixScene (7) && p->requestMatrixScene (3));
+    step (*p, 1, 1);
+    CHECK (p->matrixActiveScene() == 3); // newest pending request wins
+    s.performance.enabled = false;
+    CHECK (p->configure (writeMatrix (s)) && p->requestMatrixScene (7));
+    step (*p, 1, 2);
+    CHECK (p->matrixActiveScene() == -1);
+    s.performance.enabled = true;
+    CHECK (p->configure (writeMatrix (s)));
+    step (*p, 1, 3);
+    CHECK (p->matrixActiveScene() == -1); // disabled launch not replayed
+}
