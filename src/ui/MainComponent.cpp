@@ -11694,7 +11694,7 @@ void MainComponent::openSetListEntry (int entry, bool play)
             return;
         auto& self = *safe;
         if (! self.setList->isOpen() || self.setList->projectFile (entry) != file
-            || self.engine.getOpenCount() != sourceOpenCount || self.projectLoadRunning())
+            || self.engine.getOpenCount() != sourceOpenCount || projectLoadRunning())
             return; // a delayed save/confirmation must never open a different entry
         self.playWhenOpened = juce::File();
         if (auto ready = self.setList->take (entry))

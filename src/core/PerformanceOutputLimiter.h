@@ -134,7 +134,7 @@ public:
         ringB.resize ((std::size_t) delay + 1);
         bounds.resize ((std::size_t) delay + 1);
         future.prepare (delay + 1);
-        near.prepare (Peak4x::taps);
+        nearWindow.prepare (Peak4x::taps);
         attack = (float) (1.0 - std::exp (-1.0 / (0.001 * rate)));
         release = (float) (1.0 - std::exp (-1.0 / (0.100 * rate)));
         reset();
@@ -147,7 +147,7 @@ public:
         std::fill (bounds.begin(), bounds.end(), 0.0f);
         detector.reset();
         future.clear();
-        near.clear();
+        nearWindow.clear();
         index = 0;
         gain = 1.0f;
     }
@@ -176,7 +176,7 @@ public:
         const auto outputIndex = index - delay;
         const auto latestRelevant = outputIndex + Peak4x::taps - 1;
         const auto relevantBound = latestRelevant >= 0 ? bounds[(std::size_t) latestRelevant % size] : 0.0f;
-        const auto maxNear = near.push (latestRelevant, relevantBound, Peak4x::taps);
+        const auto maxNear = nearWindow.push (latestRelevant, relevantBound, Peak4x::taps);
         gain = std::min (gain, cap (targetLevel, maxNear));
         if (outputIndex >= 0)
         {
@@ -192,7 +192,7 @@ public:
 private:
     static float cap (float ceiling, float peak) noexcept { return peak > ceiling ? ceiling / peak : 1.0f; }
     Peak4x detector;
-    PeakWindow future, near;
+    PeakWindow future, nearWindow; // not "near": <windows.h> defines it (and "far") as an empty macro
     std::vector<float> ringA, ringB, bounds;
     std::int64_t index = 0;
     double rate = 48000.0;
