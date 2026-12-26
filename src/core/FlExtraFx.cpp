@@ -181,6 +181,34 @@ std::string clockText (const Song& song, double ticks, Meter meter, Display d)
     }
     return text;
 }
+
+std::optional<FlState> parseFl (const std::vector<std::uint8_t>& state)
+{
+    if (state.empty())
+        return FlState {}; // a new instance: FL's defaults
+    if (state.size() < 3 || state[0] != 2)
+        return std::nullopt;
+    FlState s;
+    s.beats = state[1] != 0;
+    s.colour = std::clamp ((int) state[2], 0, colours - 1);
+    return s;
+}
+
+std::vector<std::uint8_t> writeFl (const FlState& s)
+{
+    return { 2, (std::uint8_t) (s.beats ? 1 : 0), (std::uint8_t) std::clamp (s.colour, 0, colours - 1), 0, 0, 0 };
+}
+
+bool fromFl (const std::vector<std::uint8_t>& state, EffectSlot& slot)
+{
+    const auto s = parseFl (state);
+    if (! s)
+        return false;
+    slot.params[display] = displayValue (s->beats ? Display::barBeatTick : Display::barStepTick);
+    if (! state.empty())
+        slot.state = state;
+    return true;
+}
 } // namespace bigclock
 
 // ================================================================================================ Tuner
@@ -713,6 +741,10 @@ std::string inertPluginNote (const std::string& flPluginName)
         return "ReWired (ReWire is discontinued; the channel is left silent)";
     if (flPluginName == "FL Studio Mobile Rack FX")
         return "FL Studio Mobile Rack FX (its modules are not reproduced; the slot is left out)";
+    // round 190yo (ledger A-FLEX:9.0:6f4c39; the owner's standing rule: FLEX packs are Image-Line's encrypted content and
+    // are never decrypted): say which channels are stand-ins and how their preset was chosen
+    if (flPluginName == "FLEX")
+        return "FLEX (its sound packs are Image-Line content LYNX SHARE does not open: the synth preset is picked by the FLEX preset's name)";
     if (flPluginName == "FL Studio Mobile" || flPluginName == "FL Studio Mobile Rack")
         return flPluginName + " (its instruments are not reproduced; played with a LYNX SHARE synth preset)";
     return {};

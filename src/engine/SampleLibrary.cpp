@@ -1,7 +1,10 @@
 #include "engine/FileSort.h"
+#include "engine/SafeText.h"
+#include "core/SafeLimits.h"
 #include "engine/SampleLibrary.h"
 #include "core/FlSettings.h"
 #include "core/CacheBudget.h"
+#include "core/CacheView.h" // round 190zb_b: the budget of the sample copies (Settings › General › Cache)
 #include "core/CacheCheck.h"
 #include "platform/Paths.h"
 
@@ -21,6 +24,7 @@
 #include "core/ContentShare.h"
 #include "core/SampleFiles.h"
 #include "core/OggVorbis.h"
+#include "engine/OpusFormat.h"
 #include "core/Mp3Decoder.h"
 #include "core/TimeStretch.h"
 #include "core/VideoTrack.h"
@@ -35,12 +39,20 @@
  #endif
  #include <windows.h>
 #else
+ #include <fcntl.h> // (round 190zo-C: syncPcmLater)
  #include <sys/mman.h>
  #include <unistd.h>
 #endif
 
 namespace lynx
 {
+// round 190yw: core/SampleFiles.h's gaplessMp3Suffix as a juce::String, made once (a name is checked without a std::string copy)
+static const juce::String& gaplessMp3SuffixJuce()
+{
+    static const juce::String suffix = juce::String::fromUTF8 (gaplessMp3Suffix.data(), (int) gaplessMp3Suffix.size());
+    return suffix;
+}
+
 namespace
 {
 // Decoded samples are shared by every SampleLibrary of the process (the export's engine finds what the open project
@@ -55,6 +67,8 @@ struct SharedCache
     // round 190ks: the decoded samples in RAM by their content's fingerprint, so a second file with the same audio (a copy
     // in another folder) shares the first one's data instead of holding it twice
     std::multimap<std::uint64_t, std::weak_ptr<const SampleData>> byContent;
+    // round 190zo-C: the RAM budget's paths (SampleLibrary::setMappablePaths) and those it sent to the disk cache
+    std::set<juce::String> mappable, budgetMapped;
     // stretched copies (pitch-preserving tempo follow): the latest length per file, kept (shared like the decoded ones)
     std::mutex stretchLock;
     std::map<juce::String, std::shared_ptr<const SampleData>> stretched;
@@ -65,6 +79,9 @@ SharedCache& sharedCache()
     static SharedCache c;
     return c;
 }
+
+std::atomic<std::int64_t> ramBudgetBytes { 0 }; // (round 190zo-C: SampleLibrary::setRamBudget; 0 = no limit)
+thread_local bool budgetMappedNow = false;      // (decode tells loadVia that the budget sent the sample to the disk cache)
 } // namespace
 
 namespace
@@ -227,6 +244,191 @@ std::unique_ptr<juce::AudioFormatReader> createFlOggReader (const juce::File& fi
 
     return std::make_unique<DecodedReader> (std::move (decoded));
 }
+
+// Round 190yh (audit G-audioDecode: "64-bit float WAV refused; FFmpeg / REAPER / Live read it"): JUCE's WAV reader takes
+// at most 32 bits a sample, so a WAVE_FORMAT_IEEE_FLOAT file of 64 bits (plain or WAVE_FORMAT_EXTENSIBLE with the float
+// sub-format) is read here, each double rounded to the nearest float (LYNX's targets are all little-endian, as the file). RIFF only (RF64 / RIFX 64-bit float
+// files were not seen).
+class Float64WavReader final : public juce::AudioFormatReader
+{
+public:
+    Float64WavReader (juce::InputStream* in, juce::int64 dataStart, juce::int64 frames, unsigned int channels, double rate)
+        : juce::AudioFormatReader (in, "WAV file"), start (dataStart)
+    {
+        sampleRate = rate;
+        bitsPerSample = 64;
+        usesFloatingPointData = true;
+        numChannels = channels;
+        lengthInSamples = frames;
+    }
+
+    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile, int numSamples) override
+    {
+        const auto frameBytes = (std::size_t) numChannels * 8;
+        for (int c = 0; c < numDestChannels; ++c)
+            if (destSamples[c] != nullptr)
+                std::fill_n (reinterpret_cast<float*> (destSamples[c]) + startOffsetInDestBuffer, numSamples, 0.0f);
+        auto from = std::max<juce::int64> (0, startSampleInFile);
+        const auto to = std::min<juce::int64> (lengthInSamples, startSampleInFile + numSamples);
+        while (from < to)
+        {
+            const auto n = (int) std::min<juce::int64> (to - from, 4096);
+            block.resize ((std::size_t) n * frameBytes);
+            if (! input->setPosition (start + from * (juce::int64) frameBytes))
+                return false;
+            const auto got = input->read (block.data(), (int) block.size()) / (int) frameBytes;
+            for (int c = 0; c < numDestChannels && c < (int) numChannels; ++c)
+            {
+                if (destSamples[c] == nullptr)
+                    continue;
+                auto* dest = reinterpret_cast<float*> (destSamples[c]) + startOffsetInDestBuffer + (from - startSampleInFile);
+                for (int i = 0; i < got; ++i)
+                {
+                    double v;
+                    std::memcpy (&v, block.data() + (std::size_t) i * frameBytes + (std::size_t) c * 8, 8);
+                    dest[i] = std::isfinite (v) ? (float) v : 0.0f;
+                }
+            }
+            if (got < n)
+                break;
+            from += n;
+        }
+        return true;
+    }
+
+private:
+    juce::int64 start = 0;
+    std::vector<char> block;
+};
+
+std::unique_ptr<juce::AudioFormatReader> createFloat64WavReader (const juce::File& file)
+{
+    auto in = file.createInputStream();
+    if (in == nullptr)
+        return nullptr;
+    char riff[12] {};
+    if (in->read (riff, 12) != 12 || std::memcmp (riff, "RIFF", 4) != 0 || std::memcmp (riff + 8, "WAVE", 4) != 0)
+        return nullptr;
+    const auto fileSize = in->getTotalLength();
+    unsigned int channels = 0;
+    double rate = 0.0;
+    bool float64 = false;
+    for (int chunks = 0; chunks < 4096 && in->getPosition() + 8 <= fileSize; ++chunks)
+    {
+        char id[4] {};
+        if (in->read (id, 4) != 4)
+            return nullptr;
+        const auto size = (juce::int64) (juce::uint32) in->readInt();
+        const auto body = in->getPosition();
+        if (std::memcmp (id, "fmt ", 4) == 0 && size >= 16)
+        {
+            const auto tag = (juce::uint16) in->readShort();
+            channels = (unsigned int) (juce::uint16) in->readShort();
+            rate = (double) (juce::uint32) in->readInt();
+            in->skipNextBytes (6); // byte rate, block align
+            const auto bits = (juce::uint16) in->readShort();
+            auto format = tag;
+            if (tag == 0xFFFE && size >= 40) // WAVE_FORMAT_EXTENSIBLE: the sub-format GUID's first two bytes
+            {
+                in->skipNextBytes (8); // cbSize, valid bits, channel mask
+                format = (juce::uint16) in->readShort();
+            }
+            float64 = format == 3 && bits == 64;
+            if (! float64)
+                return nullptr; // (every other WAV is JUCE's)
+        }
+        else if (std::memcmp (id, "data", 4) == 0)
+        {
+            if (! float64 || channels == 0 || channels > 64 || ! (rate >= saferead::minFileRate && rate <= saferead::maxFileRate))
+                return nullptr;
+            const auto bytes = std::min (size, fileSize - body);
+            const auto frames = bytes / ((juce::int64) channels * 8);
+            return std::make_unique<Float64WavReader> (in.release(), body, frames, channels, rate);
+        }
+        if (! in->setPosition (body + size + (size & 1)))
+            return nullptr;
+    }
+    return nullptr;
+}
+
+// Round 190yh (audit G-audioDecode: "multichannel files (5.1 WAV / FLAC) keep only L / R, no downmix"): a file of more
+// than two channels plays as its stereo downmix, ITU-R BS.775's: the left and right channels at unity, the centre and
+// the surrounds at -3 dB (0.7071) into their side, LFE left out; a centre surround at -6 dB into both. Channels the file
+// does not name (a discrete layout) alternate left / right at -3 dB after the first two. Every read path of the library
+// gets the two channels; before, the third and later channels were silently dropped.
+class StereoDownmixReader final : public juce::AudioFormatReader
+{
+public:
+    explicit StereoDownmixReader (std::unique_ptr<juce::AudioFormatReader> s)
+        : juce::AudioFormatReader (nullptr, s->getFormatName()), source (std::move (s))
+    {
+        sampleRate = source->sampleRate;
+        bitsPerSample = 32;
+        usesFloatingPointData = true;
+        numChannels = 2;
+        lengthInSamples = source->lengthInSamples;
+        metadataValues = source->metadataValues;
+        const auto layout = source->getChannelLayout();
+        const auto n = (int) source->numChannels;
+        for (int c = 0; c < n; ++c)
+        {
+            using T = juce::AudioChannelSet;
+            const auto type = layout.size() == n ? layout.getTypeOfChannel (c) : T::discreteChannel0;
+            constexpr float half = 0.70710678f;
+            std::pair<float, float> g { 0.0f, 0.0f };
+            switch (type)
+            {
+                case T::left: g = { 1.0f, 0.0f }; break;
+                case T::right: g = { 0.0f, 1.0f }; break;
+                case T::centre: g = { half, half }; break;
+                case T::LFE: case T::LFE2: break;
+                case T::leftSurround: case T::leftSurroundRear: case T::leftSurroundSide: case T::leftCentre: case T::wideLeft:
+                case T::topFrontLeft: case T::topRearLeft: case T::topSideLeft:
+                    g = { half, 0.0f };
+                    break;
+                case T::rightSurround: case T::rightSurroundRear: case T::rightSurroundSide: case T::rightCentre: case T::wideRight:
+                case T::topFrontRight: case T::topRearRight: case T::topSideRight:
+                    g = { 0.0f, half };
+                    break;
+                case T::centreSurround: case T::topMiddle: case T::topFrontCentre: case T::topRearCentre:
+                    g = { 0.5f, 0.5f };
+                    break;
+                default: // discrete / unknown: the first two are left and right, the rest alternate
+                    g = c < 2 ? std::pair<float, float> { c == 0 ? 1.0f : 0.0f, c == 1 ? 1.0f : 0.0f }
+                              : std::pair<float, float> { c % 2 == 0 ? half : 0.0f, c % 2 == 1 ? half : 0.0f };
+                    break;
+            }
+            gains.push_back (g);
+        }
+    }
+
+    juce::AudioChannelSet getChannelLayout() override { return juce::AudioChannelSet::stereo(); }
+
+    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile, int numSamples) override
+    {
+        buffer.setSize ((int) source->numChannels, numSamples, false, false, true);
+        if (! source->read (&buffer, 0, numSamples, startSampleInFile, true, true))
+            return false;
+        for (int d = 0; d < numDestChannels; ++d)
+        {
+            if (destSamples[d] == nullptr)
+                continue;
+            auto* dest = reinterpret_cast<float*> (destSamples[d]) + startOffsetInDestBuffer;
+            std::fill_n (dest, numSamples, 0.0f);
+            if (d > 1)
+                continue;
+            for (int c = 0; c < buffer.getNumChannels(); ++c)
+                if (const auto g = d == 0 ? gains[(std::size_t) c].first : gains[(std::size_t) c].second; g != 0.0f)
+                    juce::FloatVectorOperations::addWithMultiply (dest, buffer.getReadPointer (c), g, numSamples);
+        }
+        return true;
+    }
+
+private:
+    std::unique_ptr<juce::AudioFormatReader> source;
+    std::vector<std::pair<float, float>> gains;
+    juce::AudioBuffer<float> buffer;
+};
 } // namespace
 
 SampleLibrary::SampleLibrary()
@@ -240,7 +442,8 @@ SampleLibrary::SampleLibrary()
 
 bool SampleLibrary::isSampleFile (const juce::File& file)
 {
-    return isSampleExtension (file.getFileExtension().toStdString());
+    // (round 190xc: a .webm / .mkv with only audio in it, e.g. what the downloader saves, is a sample; a video is not)
+    return isSampleExtension (file.getFileExtension().toStdString()) || (file.hasFileExtension ("webm;mkv") && isAudioOnlyMatroska (file));
 }
 
 bool SampleLibrary::readMono (const juce::File& file, double seconds, std::vector<float>& mono, double& sampleRate)
@@ -290,15 +493,71 @@ std::atomic<SampleLibrary::SoundFileDecoder> soundFileDecoder { nullptr };
 
 void SampleLibrary::setSoundFileDecoder (SoundFileDecoder decoder) noexcept { soundFileDecoder.store (decoder); }
 
-std::unique_ptr<juce::AudioFormatReader> SampleLibrary::createReader (const juce::File& file)
+// Round 190wx (L-1, L-9): how many frames a file of this size can really hold. A header's length is never compared with
+// the file by JUCE: a 22 KB WAV whose data chunk claims 2 GB wrote 4.29 GB of stream cache (FLAC STREAMINFO and RF64's
+// ds64 the same). PCM stores every frame; a compressed stream costs at least a few bytes per 4,096 frames even for
+// digital silence (FLAC's constant subframes), so 2,048 frames per byte is far above any real file.
+juce::int64 SampleLibrary::framesFileCanHold (const juce::File& file, const juce::AudioFormatReader& reader)
 {
-    // a video file: its sound track, decoded by the system into a cached WAV (round als190ka, issue #193)
-    if (videotrack::isVideoPath (file.getFullPathName().toStdString()))
+    const auto bytes = std::max<juce::int64> (0, file.getSize());
+    const auto format = reader.getFormatName();
+    // (an M4A / AAC file off macOS is read from the WAV the system decoder wrote: the WAV reader, the small AAC file;
+    // the Windows self-test's 1.5 s tone came out 0.1 s long with the PCM bound)
+    // (JUCE's own two names exactly: "WavPack" contains "WAV", and FL's packed .wv samples were cut to an eighth or so)
+    const bool pcm = (format == "WAV file" || format == "AIFF file")
+                     && ! isSystemDecodedExtension (file.getFileExtension().toStdString());
+    const auto frameBytes = (juce::int64) std::max (1, (int) reader.numChannels) * std::max (1, (int) reader.bitsPerSample / 8);
+    const auto bound = pcm ? bytes / frameBytes : bytes * 2048;
+    return std::min<juce::int64> (bound, (juce::int64) saferead::maxStreamFrames);
+}
+
+std::unique_ptr<juce::AudioFormatReader> SampleLibrary::createReader (const juce::File& file, bool gaplessMp3)
+{
+    // a video file: its sound track, decoded by the system into a cached WAV (round als190ka, issue #193); a WebM /
+    // Matroska file with only Opus or Vorbis audio in it is read by LYNX itself (round 190xc)
+    if (videotrack::isVideoPath (file.getFullPathName().toStdString()) && ! isAudioOnlyMatroska (file))
     {
         if (const auto decoder = videoSoundDecoder.load(); decoder != nullptr)
             if (const auto wav = decoder (file); wav.existsAsFile())
                 return std::unique_ptr<juce::AudioFormatReader> (formats.createReaderFor (wav));
         return nullptr;
+    }
+
+    // round 190wx: the length and rate a file claims, checked against what it can hold (see framesFileCanHold); a rate
+    // outside 1 kHz … 768 kHz is not audio (a 200 MHz header scaled the in-memory cap to a 4.3 GB buffer, L-9)
+    auto checked = [&file] (std::unique_ptr<juce::AudioFormatReader> reader) -> std::unique_ptr<juce::AudioFormatReader> {
+        if (reader == nullptr)
+            return nullptr;
+        if (! (reader->sampleRate >= saferead::minFileRate && reader->sampleRate <= saferead::maxFileRate) || reader->numChannels > 64)
+            return nullptr;
+        reader->lengthInSamples = std::min (reader->lengthInSamples, framesFileCanHold (file, *reader));
+        if (reader->numChannels > 2) // (round 190yh: the stereo downmix, above)
+            return std::make_unique<StereoDownmixReader> (std::move (reader));
+        return reader;
+    };
+    // round 190wx (W6-L-2): every reader that decodes up front (MP3, FL's Ogg, WavPack, NCW) can run out of memory on
+    // a long file; that fails this file's load as unreadable, it never ends LYNX (field crash 6e571509: bad_alloc out of
+    // the MP3 reader while a project opened)
+    const auto guarded = [&checked] (auto&& open) -> std::unique_ptr<juce::AudioFormatReader> {
+        try
+        {
+            return checked (open());
+        }
+        catch (const std::bad_alloc&)
+        {
+            return nullptr;
+        }
+    };
+    return guarded ([&]() -> std::unique_ptr<juce::AudioFormatReader> {
+
+    // round 190yw (G-audioDecode:6.0): a channel's gapless MP3 — LYNX's MP3 reader with the gapless timing (another
+    // file named .mp3 that it does not take goes on as any file)
+    if (gaplessMp3)
+    {
+        Mp3AudioFormat gapless (mp3::Timing::gapless);
+        if (auto stream = file.createInputStream())
+            if (auto reader = std::unique_ptr<juce::AudioFormatReader> (gapless.createReaderFor (stream.release(), true)))
+                return reader;
     }
 
     // round 190ud (issue #375): M4A / AAC. macOS: JUCE's CoreAudioFormat reads them (by extension); elsewhere the app's
@@ -321,6 +580,10 @@ std::unique_ptr<juce::AudioFormatReader> SampleLibrary::createReader (const juce
     if (auto reader = std::unique_ptr<juce::AudioFormatReader> (formats.createReaderFor (file)))
         return reader;
 
+    // a 64-bit float WAV (round 190yh), which JUCE's reader refuses
+    if (auto reader = createFloat64WavReader (file))
+        return reader;
+
     // Misleading extension (e.g. an Ogg saved as .wav): try every format by content.
     if (auto* reader = formats.createReaderFor (file.createInputStream()))
         return std::unique_ptr<juce::AudioFormatReader> (reader);
@@ -335,6 +598,7 @@ std::unique_ptr<juce::AudioFormatReader> SampleLibrary::createReader (const juce
     }
 
     return nullptr;
+    });
 }
 
 namespace
@@ -351,7 +615,8 @@ constexpr auto stretchHeader = (int) cachecheck::str::headerBytes;
 // channel is stored, both read it (Thief: the stretched copies of its four long stems, 67 MB of the 229 MB locked in
 // RAM). An older LYNX refuses the file (channels other than 1 / 2) and stretches again.
 constexpr std::int32_t stretchStereoSame = cachecheck::str::stereoSame;
-constexpr juce::int64 stretchCacheLimit = 1024LL * 1024 * 1024; // pruned (oldest first) to 3/4 of it when exceeded
+// the stretched copies' limit: a third of Settings › General › Cache's budget (1 GB at its default; round 190zb_b), pruned
+// (oldest first) to 3/4 of it when exceeded: cacheview::stretchLimitBytes()
 
 std::uint64_t fnv (const void* data, std::size_t bytes, std::uint64_t h = 1469598103934665603ULL) noexcept
 {
@@ -428,10 +693,13 @@ juce::String stretchMapKey (const StretchMap& map)
 juce::File stretchCacheFile (const juce::String& path, double ratio, StretchMethod method, double semitones, const StretchMap& map,
                              const StretchOptions& options)
 {
-    const auto source = platform::localFile (path);
+    // (round 190yw: a gapless MP3's name, core/SampleFiles.h samplePlayKey: the file's, its stretch kept apart)
+    // (no std::string of the path unless it carries the suffix: this runs for every stretched sample a view asks for)
+    const auto gapless = path.endsWith (gaplessMp3SuffixJuce());
+    const auto source = platform::localFile (gapless ? path.dropLastCharacters ((int) gaplessMp3SuffixJuce().length()) : path);
     if (! source.existsAsFile())
         return {};
-    const auto key = source.getFullPathName() + "|" + juce::String (source.getSize()) + "|" + juce::String (source.getLastModificationTime().toMilliseconds())
+    const auto key = source.getFullPathName() + (gapless ? "|gapless" : "") + "|" + juce::String (source.getSize()) + "|" + juce::String (source.getLastModificationTime().toMilliseconds())
                    + "|" + juce::String (ratio, 10) + "|" + juce::String ((int) method) + "|" + juce::String::toHexString ((juce::int64) stretchFingerprint (method))
                    + (semitones != 0.0 ? "|st" + juce::String (semitones, 6) : juce::String()) + stretchMapKey (map)
                    + juce::String (stretchOptionsKey (options, method)) + proFingerprintKey (method, options);
@@ -523,8 +791,9 @@ void unlock (const void* at, std::size_t bytes)
 }
 
 // the bytes of [at, at + bytes) that are resident and locked now (Windows: the working set's Valid + Locked bits;
-// elsewhere resident pages, the lock itself is mlock's promise) — the load log's proof
-std::int64_t lockedBytes (const void* at, std::size_t bytes)
+// elsewhere resident pages, the lock itself is mlock's promise) — the load log's proof. `locked` false (round 190zo-C,
+// the RAM view): resident, locked or not.
+std::int64_t lockedBytes (const void* at, std::size_t bytes, bool locked = true)
 {
     if (at == nullptr || bytes == 0)
         return 0;
@@ -544,12 +813,13 @@ std::int64_t lockedBytes (const void* at, std::size_t bytes)
         blocks[i].va = reinterpret_cast<void*> (first + i * page);
     if (! query (GetCurrentProcess(), blocks.data(), (DWORD) (blocks.size() * sizeof (Block))))
         return -1;
-    std::int64_t locked = 0;
+    std::int64_t in = 0;
     for (const auto& b : blocks)
-        if ((b.flags & 1u) != 0 && (b.flags & (1u << 22)) != 0)
-            locked += (std::int64_t) page;
-    return std::min<std::int64_t> (locked, (std::int64_t) bytes);
+        if ((b.flags & 1u) != 0 && (! locked || (b.flags & (1u << 22)) != 0))
+            in += (std::int64_t) page;
+    return std::min<std::int64_t> (in, (std::int64_t) bytes);
 #else
+    juce::ignoreUnused (locked);
     const auto page = (std::size_t) sysconf (_SC_PAGESIZE);
     const auto first = reinterpret_cast<std::uintptr_t> (at) / page * page;
     const auto pages = (reinterpret_cast<std::uintptr_t> (at) + bytes - first + page - 1) / page;
@@ -705,7 +975,7 @@ void pruneStretchCache()
     std::vector<cachebudget::Entry> entries;
     for (const auto& f : files)
         entries.push_back ({ f.getSize(), f.getLastModificationTime().toMilliseconds() });
-    for (const auto i : cachebudget::toPrune (entries, stretchCacheLimit))
+    for (const auto i : cachebudget::toPrune (entries, cacheview::stretchLimitBytes())) // (round 190zb_b: Settings › General › Cache)
         files[(int) i].deleteFile();
 }
 
@@ -862,7 +1132,7 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStretchedSpan (const juce::
         return nullptr;
     if (! stretchBakesPitch (method, options.modes))
         semitones = 0.0;
-    const auto key = path + "|span|" + juce::String::fromUTF8 (variantKey.c_str()) + "|" + juce::String (ratio, 10) + "|"
+    const auto key = path + "|span|" + lynx::utf8text::toJuce (variantKey) + "|" + juce::String (ratio, 10) + "|"
                      + juce::String ((int) method) + (semitones != 0.0 ? "|st" + juce::String (semitones, 6) : juce::String())
                      + juce::String (stretchOptionsKey (options, method));
     auto& shared = sharedCache();
@@ -1071,11 +1341,14 @@ void checkPcmLater (const juce::String& path, std::vector<juce::File> files)
     });
 }
 
+// round 190xe: this thread's load is loadMapped's: loadStreamed leaves the pages on disk
+static thread_local bool mappedLoad = false;
+
 // Round 167e: the decoded copies (*.L.pcm / *.R.pcm) had no size limit (2.4 GB in the temp folder of the PC LYNX is
 // made on). Like the stretched copies: past the limit the least recently used go (oldest first) down to 3/4 of it, once
 // per session in the background. A copy mapped right now is not lost: Windows refuses to delete it, and elsewhere the
 // mapping keeps the data until it is unmapped. A copy found again is marked as used (its date), so it goes last.
-constexpr juce::int64 pcmCacheLimit = 2048LL * 1024 * 1024;
+// (the decoded copies' limit: two thirds of the budget, 2 GB at its default: cacheview::pcmLimitBytes(), round 190zb_b)
 
 void markUsed (const juce::File& file)
 {
@@ -1087,7 +1360,71 @@ void markUsed (const juce::File& file)
 void prunePcmCacheLater()
 {
     static std::once_flag once;
-    std::call_once (once, [] { cacheWriter().addJob ([] { SampleLibrary::prunePcmCache (pcmCacheLimit); }); });
+    std::call_once (once, [] { cacheWriter().addJob ([] { SampleLibrary::prunePcmCache (cacheview::pcmLimitBytes()); }); }); // (round 190zb_b)
+}
+
+// Round 190zo-C: a decoded copy is written under "<name>.<random>.tmp" beside its place and renamed once complete
+juce::File pcmTempFor (const juce::File& target)
+{
+    return target.getSiblingFile (target.getFileName() + "." + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".tmp");
+}
+
+// Round 190zo-C: the decoded copies written by this session reach the disk in the background, well after the open: one
+// batch on a thread of its own (not the cache writer: its stretched copies must not wait) that waits until no project is
+// opening, then 30 s more (the system's own writeback has written most of it by then, so the fsync is cheap and does not
+// compete with the open's reads or the message thread's own small fsyncs), then syncs every file queued by then.
+// Linux / macOS: fsync. Windows keeps a mapped file open without write sharing, so a flush from here can't open it there:
+// the system's lazy writer writes it within seconds. Either way the next session checks each copy against its hash.
+std::mutex& syncLock()
+{
+    static std::mutex m;
+    return m;
+}
+std::vector<juce::File>& syncQueue()
+{
+    static std::vector<juce::File> files;
+    return files;
+}
+juce::ThreadPool& pcmSyncer()
+{
+    static auto* pool = new juce::ThreadPool (juce::ThreadPoolOptions{}
+                                                  .withThreadName ("LYNX cache sync")
+                                                  .withNumberOfThreads (1)
+                                                  .withDesiredThreadPriority (juce::Thread::Priority::background));
+    return *pool;
+}
+
+void syncPcmLater (std::vector<juce::File> files)
+{
+   #if JUCE_WINDOWS
+    juce::ignoreUnused (files);
+   #else
+    bool startJob = false;
+    {
+        const std::scoped_lock l (syncLock());
+        auto& queue = syncQueue();
+        startJob = queue.empty();
+        queue.insert (queue.end(), files.begin(), files.end());
+    }
+    if (! startJob)
+        return;
+    pcmSyncer().addJob ([] {
+        for (int i = 0; i < 6000 && loadtrace::active(); ++i) // (the open first, at most 10 minutes)
+            juce::Thread::sleep (100);
+        juce::Thread::sleep (30000);
+        std::vector<juce::File> batch;
+        {
+            const std::scoped_lock l (syncLock());
+            batch.swap (syncQueue());
+        }
+        for (const auto& f : batch)
+            if (const auto fd = ::open (f.getFullPathName().toRawUTF8(), O_RDONLY | O_CLOEXEC); fd >= 0)
+            {
+                ::fsync (fd);
+                ::close (fd);
+            }
+    });
+   #endif
 }
 
 // Reads one sample per page so the OS brings the range in from disk now (off the audio thread).
@@ -1107,7 +1444,9 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStreamed (const juce::File&
     const auto key = juce::String::toHexString ((file.getFullPathName() + "|" + juce::String (file.getSize()) + "|"
                                                  + juce::String (file.getLastModificationTime().toMilliseconds())
                                                  // the decoder too: a file read by another one is decoded again
-                                                 + (reader.getFormatName() == Mp3AudioFormat::formatName ? juce::String ("|") + mp3::decoderId : juce::String()))
+                                                 + (reader.getFormatName() == Mp3AudioFormat::formatName ? juce::String ("|") + mp3::decoderId : juce::String())
+                                                 // round 190yw: the gapless decode of an MP3 is another file than FL's timing
+                                                 + (reader.metadataValues["Mp3Timing"] == "gapless" ? juce::String ("|gapless") : juce::String()))
                                                     .hashCode64());
     auto leftFile = cacheFolder().getChildFile (key + ".L.pcm");
     auto rightFile = cacheFolder().getChildFile (key + ".R.pcm");
@@ -1181,13 +1520,20 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStreamed (const juce::File&
         sameFile.deleteFile();
         diffFile.deleteFile();
         rightIsLeft = false;
-        bool same = channels > 1;
+        bool same = channels > 1, writeFailed = false;
+        // round 190zo-C (audit 190zl finding 4): written under temporary names and renamed once complete, so a write cut
+        // short (a crash, a full disk) never leaves a file under the cache's name, and no other process maps a half-written
+        // one. No fsync here: it ran on the open's threads, the message thread among them (a cold stream.lynx, 24 x 60 s
+        // takes, froze the window > 60 s on a busy disk); the samples are in the system's file cache once written, which is
+        // what the mapping reads. The files are synced in the background after the open (syncPcmLater), and every later
+        // session checks them against their hash anyway (round 190tg).
+        const auto tempLeft = pcmTempFor (leftFile), tempRight = pcmTempFor (rightFile);
         {
-            juce::FileOutputStream outL (leftFile);
+            juce::FileOutputStream outL (tempLeft);
             std::unique_ptr<juce::FileOutputStream> outR;
 
             if (channels > 1)
-                outR = std::make_unique<juce::FileOutputStream> (rightFile);
+                outR = std::make_unique<juce::FileOutputStream> (tempRight);
 
             // round 190tg: the header's first 24 bytes now, its hash (of them and of the samples, as they are decoded) at the end
             char header[cacheHeader];
@@ -1195,26 +1541,31 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStreamed (const juce::File&
             cachecheck::Hasher hashL, hashR;
             hashL.add (header, cachecheck::pcm::hashOffset);
             hashR.add (header, cachecheck::pcm::hashOffset);
-            if (outL.failedToOpen() || (outR != nullptr && outR->failedToOpen()) || ! outL.write (header, cacheHeader)
-                || (outR != nullptr && ! outR->write (header, cacheHeader)))
-                return nullptr;
+            // (a file that can't be made: the streams close and the temporary files go below, as for a failed write)
+            writeFailed = outL.failedToOpen() || (outR != nullptr && outR->failedToOpen()) || ! outL.write (header, cacheHeader)
+                          || (outR != nullptr && ! outR->write (header, cacheHeader));
 
             constexpr int block = 1 << 16;
-            juce::AudioBuffer<float> buffer (channels, block);
+            juce::AudioBuffer<float> buffer (channels, writeFailed ? 0 : block);
 
             double sealMs = 0.0; // (round 190tg: the hash's own share of the write, load.log's cache_seal)
-            for (juce::int64 done = 0; done < frames; done += block)
+            for (juce::int64 done = 0; ! writeFailed && done < frames; done += block)
             {
                 const auto n = (int) juce::jmin<juce::int64> (block, frames - done);
                 reader.read (&buffer, 0, n, done, true, channels > 1);
-                outL.write (buffer.getReadPointer (0), (size_t) n * sizeof (float));
+                // round 190wx (L-1): a failed write (a full disk) stops the decode; it went on to the claimed length
+                if (! outL.write (buffer.getReadPointer (0), (size_t) n * sizeof (float))
+                    || (outR != nullptr && ! outR->write (buffer.getReadPointer (1), (size_t) n * sizeof (float))))
+                {
+                    writeFailed = true;
+                    break;
+                }
                 auto t = juce::Time::getMillisecondCounterHiRes();
                 hashL.add (buffer.getReadPointer (0), (size_t) n * sizeof (float));
                 sealMs += juce::Time::getMillisecondCounterHiRes() - t;
 
                 if (outR != nullptr)
                 {
-                    outR->write (buffer.getReadPointer (1), (size_t) n * sizeof (float));
                     t = juce::Time::getMillisecondCounterHiRes();
                     hashR.add (buffer.getReadPointer (1), (size_t) n * sizeof (float));
                     sealMs += juce::Time::getMillisecondCounterHiRes() - t;
@@ -1222,34 +1573,68 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStreamed (const juce::File&
                 }
             }
 
+            // the hash into the header; the move back to the start hands the stream's buffer to the system (a failed
+            // write shows in its status), without flush()'s fsync (round 190zo-C)
             const auto sealed = [] (juce::FileOutputStream& out, std::uint64_t hash) {
-                return out.setPosition ((juce::int64) cachecheck::pcm::hashOffset) && out.write (&hash, sizeof (hash));
+                return out.setPosition ((juce::int64) cachecheck::pcm::hashOffset) && out.write (&hash, sizeof (hash)) && out.setPosition (0)
+                       && out.getStatus().wasOk();
             };
             loadtrace::add ("cache_seal", sealMs);
-            sealed (outL, hashL.value());
-            outL.flush();
-            if (outR != nullptr)
+            if (! writeFailed)
+                writeFailed = ! sealed (outL, hashL.value()) || (outR != nullptr && ! sealed (*outR, hashR.value()));
+        }
+        if (writeFailed) // (the streams are closed: the partial files go, the sample is not loaded)
+        {
+            tempLeft.deleteFile();
+            tempRight.deleteFile();
+            return nullptr;
+        }
+        // complete: under the cache's names now. The right file is written as it decodes (whether the channels match is
+        // only known at the end) and dropped then; the marker is made once the left file is in place, so a crash between
+        // the steps leaves a copy the next load decodes again, never a wrong one.
+        const auto placed = [] (const juce::File& temp, const juce::File& target) {
+            if (temp.moveFileTo (target))
+                return true;
+            temp.deleteFile(); // (another LYNX placed its copy meanwhile and maps it (Windows): that one is used below)
+            return false;
+        };
+        auto own = placed (tempLeft, leftFile);
+        if (! own)
+        {
+            // another LYNX's copy of the same file: what it says about its right channel holds
+            tempRight.deleteFile();
+            rightIsLeft = channels > 1 && sameFile.existsAsFile();
+        }
+        else if (channels > 1)
+        {
+            if (same && sameFile.create().wasOk())
             {
-                sealed (*outR, hashR.value());
-                outR->flush();
+                tempRight.deleteFile();
+                rightIsLeft = true;
+            }
+            else
+            {
+                sameFile.deleteFile();
+                diffFile.create();
+                own = placed (tempRight, rightFile);
             }
         }
-        // (the right file is written as it decodes — whether the channels match is only known at the end — and dropped
-        // then; the marker is made once the left file is complete)
-        if (same && sameFile.create().wasOk() && rightFile.deleteFile())
-            rightIsLeft = true;
-        else
-        {
-            sameFile.deleteFile();
-            if (channels > 1)
-                diffFile.create();
-        }
+        if (! leftFile.existsAsFile())
+            return nullptr;
 
-        mapped->left = mapChannel (leftFile, reader.sampleRate, frames, whyLeft, false);
-        mapped->right = channels > 1 && ! rightIsLeft ? mapChannel (rightFile, reader.sampleRate, frames, whyRight, false) : nullptr;
+        // (`content` false only for what this process wrote: a copy another one placed meanwhile is checked in full)
+        mapped->left = mapChannel (leftFile, reader.sampleRate, frames, whyLeft, ! own);
+        mapped->right = channels > 1 && ! rightIsLeft ? mapChannel (rightFile, reader.sampleRate, frames, whyRight, ! own) : nullptr;
 
         if (mapped->left == nullptr || (channels > 1 && ! rightIsLeft && mapped->right == nullptr))
             return nullptr;
+        if (own)
+        {
+            std::vector<juce::File> written { leftFile };
+            if (mapped->right != nullptr)
+                written.push_back (rightFile);
+            syncPcmLater (std::move (written));
+        }
     }
 
     if (foundOnDisk && ! checkNow && mapped->left != nullptr)
@@ -1271,8 +1656,9 @@ std::shared_ptr<const SampleData> SampleLibrary::loadStreamed (const juce::File&
                             : (rightIsLeft ? data->mappedLeft : nullptr); // (stereo, the same samples: isStereo() stays true)
     data->mapping = mapped;
 
-    // the first seconds already in memory: the clip start doesn't wait for the disk
-    const auto head = juce::jmin ((std::size_t) frames, (std::size_t) (reader.sampleRate * 3.0));
+    // the first seconds already in memory: the clip start doesn't wait for the disk (round 190xe: not for loadMapped's
+    // thousands of short samples read after an open, whose whole files would be brought in: they come in when played)
+    const auto head = mappedLoad ? (std::size_t) 0 : juce::jmin ((std::size_t) frames, (std::size_t) (reader.sampleRate * 3.0));
     volatile float sink = touch (data->leftData(), 0, head) + touch (data->rightData(), 0, head);
     juce::ignoreUnused (sink);
     return data;
@@ -1299,6 +1685,10 @@ bool SampleLibrary::waitForCacheChecks (int timeoutMs)
 
 juce::int64 SampleLibrary::prunePcmCache (juce::int64 limitBytes)
 {
+    // round 190zo-C: writes cut short by quitting or a crash (an hour old: not one another LYNX is writing now)
+    for (const auto& t : cacheFolder().findChildFiles (juce::File::findFiles, false, "*.pcm.*.tmp"))
+        if (t.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::hours (1))
+            t.deleteFile();
     const auto files = cacheFolder().findChildFiles (juce::File::findFiles, false, "*.pcm");
     std::vector<cachebudget::Entry> entries;
     juce::int64 total = 0;
@@ -1335,6 +1725,7 @@ void SampleLibrary::forgetShared (const juce::String& path)
     {
         const std::scoped_lock l (shared.lock);
         shared.entries.erase (path);
+        shared.entries.erase (path + gaplessMp3SuffixJuce()); // (round 190yw: its gapless decode too)
     }
     const std::scoped_lock l (shared.stretchLock);
     for (auto it = shared.stretched.begin(); it != shared.stretched.end();)
@@ -1343,6 +1734,18 @@ void SampleLibrary::forgetShared (const juce::String& path)
 
 std::shared_ptr<const SampleData> SampleLibrary::load (const juce::String& path)
 {
+    return loadVia (path, false);
+}
+
+std::shared_ptr<const SampleData> SampleLibrary::loadMapped (const juce::String& path)
+{
+    mappedLoad = true;
+    const juce::ScopeGuard done { [] { mappedLoad = false; } };
+    return loadVia (path, true);
+}
+
+std::shared_ptr<const SampleData> SampleLibrary::loadVia (const juce::String& path, bool mapped)
+{
     auto& shared = sharedCache();
     {
         std::unique_lock l (shared.lock);
@@ -1350,14 +1753,31 @@ std::shared_ptr<const SampleData> SampleLibrary::load (const juce::String& path)
         {
             if (const auto it = shared.entries.find (path); it != shared.entries.end())
                 if (auto cached = it->second.lock())
-                    return cached;
+                {
+                    // round 190zo-C: a copy the RAM budget mapped, asked for by a project in which not only audio clips
+                    // play it, is read into RAM again (its holders keep the mapped one)
+                    if (! (cached->isMapped() && ! mapped && shared.budgetMapped.count (path) > 0 && shared.mappable.count (path) == 0))
+                        return cached;
+                }
             if (shared.loading.count (path) == 0)
                 break;
             shared.done.wait (l);
         }
         shared.loading.insert (path);
     }
-    auto data = decode (path);
+    // round 190wx: a file that asks for more memory than there is (or that a decoder throws on) is unreadable, never
+    // the end of LYNX: std::bad_alloc from a decoder went uncaught (L-6, L-9)
+    std::shared_ptr<const SampleData> data;
+    budgetMappedNow = false;
+    try
+    {
+        data = decode (path, mapped);
+    }
+    catch (const std::exception&)
+    {
+        data = nullptr;
+    }
+    const auto byBudget = std::exchange (budgetMappedNow, false) && data != nullptr;
     // round 190ks: a sample decoded into RAM whose audio another file already holds shares that one's (mapped ones are
     // the OS's page cache already). The print is made outside the lock.
     const auto print = data != nullptr && ! data->isMapped() && data->frames() > 0 && contentshare::enabled() ? contentPrint (*data) : 0;
@@ -1367,7 +1787,13 @@ std::shared_ptr<const SampleData> SampleLibrary::load (const juce::String& path)
         if (data != nullptr && print != 0)
             data = shareContent (shared, std::move (data), print);
         if (data != nullptr)
+        {
             shared.entries[path] = data;
+            if (byBudget)
+                shared.budgetMapped.insert (path);
+            else
+                shared.budgetMapped.erase (path);
+        }
     }
     shared.done.notify_all();
     return data;
@@ -1375,27 +1801,88 @@ std::shared_ptr<const SampleData> SampleLibrary::load (const juce::String& path)
 
 namespace
 {
-// A WAV's cue points / regions and ACID beats (core/AudioEdit decodeWavExtras): its chunks read without the audio
+// A WAV's cue points / regions and ACID beats (core/AudioEdit decodeWavExtras): its chunks read without the audio.
+// Round 190xp (audit 0.1.35 G-fileMarkers): known by its content, not its name (a WAV named .aif or without an
+// extension kept no markers), RF64 / BW64 too (their data chunk's real size is in ds64), and the markers of AIFF / AIFC
+// (MARK, INST loops) and FLAC (CUESHEET) files.
 void readWavExtras (const juce::File& file, SampleData& data)
 {
-    if (! file.hasFileExtension ("wav"))
-        return;
     juce::FileInputStream in (file);
     if (! in.openedOk())
         return;
-    std::vector<std::uint8_t> riff (12);
-    if (in.read (riff.data(), 12) != 12 || std::memcmp (riff.data(), "RIFF", 4) != 0 || std::memcmp (riff.data() + 8, "WAVE", 4) != 0)
+    std::vector<std::uint8_t> head (12);
+    if (in.read (head.data(), 12) != 12)
         return;
     const auto total = in.getTotalLength();
+    const auto frames = (std::int64_t) data.frames();
+    const auto is = [&head] (const char* tag, int at = 0) { return std::memcmp (head.data() + at, tag, 4) == 0; };
+    auto useCues = [&data] (const audioedit::WavExtras& x) {
+        data.markerStarts = x.markerStarts;
+        data.fileMarkers.clear();
+        for (const auto& c : x.cues)
+            data.fileMarkers.push_back ({ c.start, c.end, c.name });
+    };
+    if (is ("fLaC"))
+    {
+        // the metadata blocks (the cue sheet is small; a picture block is skipped, not read)
+        std::vector<std::uint8_t> blocks (head.begin(), head.begin() + 4);
+        in.setPosition (4);
+        for (int guard = 0; guard < 128 && in.getPosition() + 4 <= total; ++guard)
+        {
+            std::uint8_t h[4];
+            if (in.read (h, 4) != 4)
+                break;
+            const auto len = ((std::int64_t) h[1] << 16) | ((std::int64_t) h[2] << 8) | h[3];
+            const auto next = in.getPosition() + len;
+            if ((h[0] & 0x7f) == 5 && len <= (1 << 20) && next <= total)
+            {
+                const auto at = blocks.size();
+                blocks.insert (blocks.end(), h, h + 4);
+                blocks[at] |= 0x80; // (the last block read here)
+                blocks.resize (at + 4 + (std::size_t) len);
+                if (in.read (blocks.data() + at + 4, (int) len) != (int) len)
+                    return;
+                break;
+            }
+            if ((h[0] & 0x80) != 0 || next > total || ! in.setPosition (next))
+                break;
+        }
+        if (blocks.size() > 4)
+            useCues (audioedit::decodeFlacCues (blocks.data(), blocks.size(), frames));
+        return;
+    }
+    const auto aiff = is ("FORM") && (is ("AIFF", 8) || is ("AIFC", 8));
+    const auto wav = (is ("RIFF") || is ("RF64") || is ("BW64")) && is ("WAVE", 8);
+    if (! aiff && ! wav)
+        return;
+    std::vector<std::uint8_t> riff (head);
+    if (wav)
+        std::memcpy (riff.data(), "RIFF", 4); // (decodeWavExtras reads the chunks the same way)
+    std::int64_t ds64Data = -1; // RF64's real data chunk size
     for (int guard = 0; guard < 256 && in.getPosition() + 8 <= total; ++guard)
     {
         std::uint8_t h[8];
         if (in.read (h, 8) != 8)
             break;
-        const auto len = (std::int64_t) ((std::uint32_t) h[4] | ((std::uint32_t) h[5] << 8) | ((std::uint32_t) h[6] << 16) | ((std::uint32_t) h[7] << 24));
+        auto len = aiff ? (std::int64_t) (((std::uint32_t) h[4] << 24) | ((std::uint32_t) h[5] << 16) | ((std::uint32_t) h[6] << 8) | (std::uint32_t) h[7])
+                        : (std::int64_t) ((std::uint32_t) h[4] | ((std::uint32_t) h[5] << 8) | ((std::uint32_t) h[6] << 16) | ((std::uint32_t) h[7] << 24));
+        if (wav && std::memcmp (h, "ds64", 4) == 0 && len >= 16 && len <= 4096)
+        {
+            std::uint8_t d[16];
+            if (in.read (d, 16) != 16)
+                break;
+            std::uint64_t size = 0;
+            for (int b = 7; b >= 0; --b)
+                size = (size << 8) | d[8 + b];
+            ds64Data = (std::int64_t) std::min<std::uint64_t> (size, (std::uint64_t) total);
+            in.setPosition (in.getPosition() - 16);
+        }
+        if (wav && std::memcmp (h, "data", 4) == 0 && len == 0xffffffffLL && ds64Data >= 0)
+            len = ds64Data;
         const auto next = in.getPosition() + len + (len & 1);
-        const auto wanted = std::memcmp (h, "cue ", 4) == 0 || std::memcmp (h, "LIST", 4) == 0 || std::memcmp (h, "acid", 4) == 0
-                            || std::memcmp (h, "strc", 4) == 0;
+        const auto wanted = aiff ? (std::memcmp (h, "MARK", 4) == 0 || std::memcmp (h, "INST", 4) == 0)
+                                 : (std::memcmp (h, "cue ", 4) == 0 || std::memcmp (h, "LIST", 4) == 0 || std::memcmp (h, "acid", 4) == 0
+                                    || std::memcmp (h, "strc", 4) == 0);
         if (wanted && len <= (1 << 20) && in.getPosition() + len <= total)
         {
             const auto at = riff.size();
@@ -1409,11 +1896,13 @@ void readWavExtras (const juce::File& file, SampleData& data)
     }
     if (riff.size() <= 12)
         return;
-    const auto x = audioedit::decodeWavExtras (riff.data(), riff.size(), (std::int64_t) data.frames());
-    data.markerStarts = x.markerStarts;
-    data.fileMarkers.clear();
-    for (const auto& c : x.cues) // (issue #316, round 190st)
-        data.fileMarkers.push_back ({ c.start, c.end, c.name });
+    if (aiff)
+    {
+        useCues (audioedit::decodeAiffMarkers (riff.data(), riff.size(), frames));
+        return;
+    }
+    const auto x = audioedit::decodeWavExtras (riff.data(), riff.size(), frames);
+    useCues (x);
     data.sliceMarkers = x.sliceMarkers;
     // (FL's General › "Read sample tempo information", round 190bx: off = the tempo stored in the file is ignored)
     data.acidBeats = flsettings::sampleTempoBeats (x.acidBeats);
@@ -1472,7 +1961,11 @@ SampleLibrary::MemoryUse SampleLibrary::memoryUse()
             if (const auto data = weak.lock(); data != nullptr && counted.insert (data.get()).second)
             {
                 if (data->isMapped())
+                {
                     ++use.mappedSamples, use.mappedBytes += mappedBytesOf (*data);
+                    if (shared.budgetMapped.count (path) > 0) // (round 190zo-C)
+                        ++use.budgetMapped, use.budgetMappedBytes += mappedBytesOf (*data);
+                }
                 else
                     ++use.samples, use.sampleBytes += heldBytes (*data);
             }
@@ -1488,8 +1981,77 @@ SampleLibrary::MemoryUse SampleLibrary::memoryUse()
     return use;
 }
 
-std::shared_ptr<const SampleData> SampleLibrary::decode (const juce::String& path)
+std::int64_t SampleLibrary::residentMappedBytes()
 {
+    std::vector<std::shared_ptr<const SampleData>> live;
+    {
+        auto& shared = sharedCache();
+        {
+            const std::scoped_lock l (shared.lock);
+            std::set<const SampleData*> counted;
+            for (const auto& [path, weak] : shared.entries)
+                if (auto data = weak.lock(); data != nullptr && data->isMapped() && counted.insert (data.get()).second)
+                    live.push_back (std::move (data));
+        }
+        const std::scoped_lock l (shared.stretchLock);
+        for (const auto& [key, data] : shared.stretched)
+            if (data != nullptr && data->isMapped())
+                live.push_back (data);
+    }
+    std::int64_t resident = 0;
+    for (const auto& d : live)
+    {
+        const auto bytes = d->mappedFrames * sizeof (float);
+        const auto left = lockedpages::lockedBytes (d->mappedLeft, bytes, false);
+        const auto right = d->mappedRight != nullptr && d->mappedRight != d->mappedLeft ? lockedpages::lockedBytes (d->mappedRight, bytes, false) : 0;
+        if (left < 0 || right < 0)
+            return -1;
+        resident += left + right;
+    }
+    return resident;
+}
+
+void SampleLibrary::setRamBudget (std::int64_t bytes) noexcept
+{
+    ramBudgetBytes.store (std::max<std::int64_t> (0, bytes));
+}
+
+std::int64_t SampleLibrary::ramBudget() noexcept
+{
+    return ramBudgetBytes.load();
+}
+
+void SampleLibrary::setMappablePaths (std::set<juce::String> paths)
+{
+    auto& shared = sharedCache();
+    const std::scoped_lock l (shared.lock);
+    shared.mappable = std::move (paths);
+}
+
+namespace
+{
+// Round 190zo-C: whether a sample of `bytes` decoded into RAM would take the decoded samples past the RAM budget, for a
+// path that only audio clips play (the budget's only candidates)
+bool overRamBudget (const juce::String& path, std::int64_t bytes)
+{
+    const auto budget = ramBudgetBytes.load();
+    if (budget <= 0)
+        return false;
+    {
+        auto& shared = sharedCache();
+        const std::scoped_lock l (shared.lock);
+        if (shared.mappable.count (path) == 0)
+            return false;
+    }
+    return SampleLibrary::memoryUse().sampleBytes + bytes > budget;
+}
+} // namespace
+
+std::shared_ptr<const SampleData> SampleLibrary::decode (const juce::String& key, bool mapped)
+{
+    // round 190yw: a name from samplePlayKey ("<file>|mp3-gapless") is the file's gapless MP3 decode
+    const auto gaplessMp3 = key.endsWith (gaplessMp3SuffixJuce());
+    const auto path = gaplessMp3 ? key.dropLastCharacters ((int) gaplessMp3SuffixJuce().length()) : key;
     auto file = platform::localFile (path); // FL's Windows spelling on macOS/Linux (platform/Paths.h)
 
     if (! file.existsAsFile())
@@ -1497,7 +2059,7 @@ std::shared_ptr<const SampleData> SampleLibrary::decode (const juce::String& pat
 
     // a video's sound track (round als190ka): read from its decoded WAV, which also keys the disk cache (a cache keyed on
     // the video would outlive a better decode of the same file)
-    if (videotrack::isVideoPath (file.getFullPathName().toStdString()))
+    if (videotrack::isVideoPath (file.getFullPathName().toStdString()) && ! isAudioOnlyMatroska (file)) // (round 190xc: audio-only WebM is a sample)
     {
         const auto decoder = videoSoundDecoder.load();
         const auto wav = decoder != nullptr ? decoder (file) : juce::File();
@@ -1523,17 +2085,42 @@ std::shared_ptr<const SampleData> SampleLibrary::decode (const juce::String& pat
         return data;
     }
 
-    auto reader = createReader (file);
+    auto reader = createReader (file, gaplessMp3);
 
     if (reader == nullptr || reader->lengthInSamples <= 0 || reader->numChannels == 0)
         return nullptr;
 
-    if ((double) reader->lengthInSamples > reader->sampleRate * streamAboveSeconds)
+    // the file's own loop (WAV smpl, first loop; JUCE gives the end frame inclusive), its markers and ACID beats
+    const auto addFileMetadata = [&reader, &file] (SampleData& data, std::int64_t frames) {
+        const auto& meta = reader->metadataValues;
+        if (meta.getValue ("NumSampleLoops", "0").getIntValue() > 0)
+        {
+            const auto start = meta.getValue ("Loop0Start", "-1").getLargeIntValue();
+            const auto end = meta.getValue ("Loop0End", "-1").getLargeIntValue() + 1;
+            if (start >= 0 && end > start && end <= frames)
+                data.loopStart = start, data.loopEnd = end;
+        }
+        readWavExtras (file, data);
+    };
+
+    if (mapped || (double) reader->lengthInSamples > reader->sampleRate * streamAboveSeconds)
         if (auto streamed = loadStreamed (file, *reader))
             return streamed;
     // In memory: 10-minute safety limit (long ones go through the disk cache).
-    const auto frames = (int) juce::jmin<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 600.0));
+    // (round 190wx: in frames, not seconds at the file's own rate, so no header can scale it: 10 minutes at 192 kHz)
+    const auto frames = (int) juce::jmin<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 600.0), (juce::int64) saferead::maxInMemoryFrames);
     const auto channels = juce::jmin (2, (int) reader->numChannels);
+
+    // round 190zo-C: past the RAM budget, a sample only audio clips play goes to the disk cache like a long one; the
+    // metadata a RAM decode reads is added, so it plays exactly as it would from RAM
+    if (frames == reader->lengthInSamples && overRamBudget (key, (std::int64_t) frames * channels * (std::int64_t) sizeof (float)))
+        if (auto streamed = loadStreamed (file, *reader))
+        {
+            auto data = std::make_shared<SampleData> (*streamed);
+            addFileMetadata (*data, frames);
+            budgetMappedNow = true;
+            return data;
+        }
 
     auto data = std::make_shared<SampleData>();
     data->sampleRate = reader->sampleRate;
@@ -1565,20 +2152,7 @@ std::shared_ptr<const SampleData> SampleLibrary::decode (const juce::String& pat
         if (channels > 1)
             data->right.assign (buffer.getReadPointer (1), buffer.getReadPointer (1) + frames);
     }
-    // the file's own loop (WAV smpl, first loop; JUCE gives the end frame inclusive)
-    {
-        const auto& meta = reader->metadataValues;
-        if (meta.getValue ("NumSampleLoops", "0").getIntValue() > 0)
-        {
-            const auto start = meta.getValue ("Loop0Start", "-1").getLargeIntValue();
-            const auto end = meta.getValue ("Loop0End", "-1").getLargeIntValue() + 1;
-            if (start >= 0 && end > start && end <= frames)
-                data->loopStart = start, data->loopEnd = end;
-        }
-    }
-
-    readWavExtras (file, *data);
-
+    addFileMetadata (*data, frames);
     return data;
 }
 
@@ -1606,5 +2180,45 @@ bool SampleLibrary::readForAnalysis (const juce::File& file, double seconds, Sam
     }
     readWavExtras (file, out);
     return true;
+}
+
+std::string undecodableReason (const juce::File& file)
+{
+    const auto size = file.getSize();
+    if (size <= 0)
+        return "the file is empty";
+    unsigned char head[12] {};
+    {
+        juce::FileInputStream in (file);
+        if (! in.openedOk())
+            return "the file could not be opened (in use or no permission)";
+        in.read (head, (int) sizeof (head));
+    }
+    const auto is = [&head] (int at, const char* tag) { return std::memcmp (head + at, tag, std::strlen (tag)) == 0; };
+    const char* container = nullptr;
+    if (is (0, "RIFF") || is (0, "RF64") || is (0, "BW64"))
+        container = "WAV";
+    else if (is (0, "FORM"))
+        container = "AIFF";
+    else if (is (0, "fLaC"))
+        container = "FLAC";
+    else if (is (0, "OggS"))
+        container = "Ogg";
+    else if (is (0, "ID3") || (head[0] == 0xff && (head[1] & 0xe0) == 0xe0))
+        container = "MP3";
+    else if (is (0, "caff"))
+        container = "CAF";
+    else if (is (4, "ftyp"))
+        container = "MP4 / M4A";
+    if (container == nullptr)
+        return "not an audio format LYNX reads";
+    {
+        // a well-formed file without a single frame (an empty "data" chunk): silence, as in FL, not a decoding failure
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        if (const std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file)); reader != nullptr && reader->lengthInSamples == 0)
+            return {};
+    }
+    return std::string ("a ") + container + " file whose encoding LYNX does not decode, or a damaged one";
 }
 } // namespace lynx

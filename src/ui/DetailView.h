@@ -92,6 +92,10 @@ public:
     void setPage (Page page);
     Page getPage() const noexcept { return devicesPage ? Page::devices : Page::clip; }
     void togglePage(); // Shift+Tab
+    // round 190zc (C-detailView e8f28f): the page and the Device View's scroll a project reopens with (per user, never the
+    // project file: decision D1 a)
+    juce::var chainScrollState() const;
+    void restoreChainScrollState (const juce::var& state);
     // The owner took a docked editor back (its panel was shown): the Clip page offers to dock it again.
     void editorTakenBack();
     // The Clip page lets go of a docked editor (Pattern workflow chosen, the window closing).
@@ -139,6 +143,9 @@ public:
     bool clipEditorDockedForCheck() const; // (round 190qu: the Clip page docks an editor for the clip it shows)
     int arrangementClipForCheck() const;   // (round 190qu: the Arrangement clip it shows, −1: the grid's slot)
     bool duplicateLoopForCheck(); // (round gap190og, detail-019: the Clip page's Duplicate button pressed)
+    juce::StringArray envelopeChooserItemsForCheck (bool devices) const; // (round 190zp-B, d75dfc: Live's Device / Control choosers)
+    bool envelopeChoosersShownForCheck() const;
+    bool pickEnvelopeControlForCheck (int device, int control);
     void selectCardForCheck (int card);
     bool duplicateCardForCheck (int card);
     bool groupCardForCheck (int card, bool ungroup); // (round 190hr: Ctrl+G / Ctrl+Shift+G on the instrument card)
@@ -151,6 +158,8 @@ public:
     int chainInsertForCheck() const;
     double knobValueForCheck (int card, int knob) const; // (hotfix 0.1.31.1: the value a card's knob shows; -100: none)
     int chainChannelForCheck() const;
+    // round 190wt: a drag dropped on the Device View's chain (false: the chain refused it)
+    bool dropOnChainForCheck (const juce::DragAndDropTarget::SourceDetails& details);
     bool isFoldedForCheck (int card) const;
     void toggleFoldForCheck (int card);
     void deviceLevelsForSnapshot (float left, float right); // round 190lr (DL-87): every device meter at these peaks

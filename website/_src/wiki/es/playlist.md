@@ -1,5 +1,6 @@
 ---
-source: e07aed1797
+source: 26a1c34449
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![La Playlist con clips en pistas](/assets/img/playlist.webp)
 
@@ -52,6 +53,17 @@ Las letras funcionan mientras el piano del teclado de escritura (`Ctrl+T`) está
 - `Hacer único como muestra` en el menú de un clip de audio da al clip un archivo nuevo con lo que sonaba, con su tono, estiramiento e inversión ya aplicados al audio.
 - Un clip de audio con marcadores de warp los muestra como pequeñas banderas en su borde superior. Arrastra una bandera hacia un lado para mover el marcador.
 
+### Cuando Auto-warp elige el tempo equivocado
+
+Auto-warp lee el tempo primero del nombre del archivo (`loop_140bpm.wav`) y, si no, del audio. Solo con el audio puede dar con un tempo relacionado en lugar del correcto: la mitad o el doble (70 en lugar de 140 BPM), o dos tercios o tres medios (un shuffle leído como recto). El clip suena entonces el doble de rápido, la mitad de rápido o descompasado. Para arreglarlo, abre el clip en el editor de audio (`Editar muestra` en el menú del clip), activa `Marcadores de warp › Mostrar marcadores de warp` en su menú y haz clic derecho en el carril de warp sobre la onda, en el primer tiempo fuerte. Los mismos comandos están en `Marcadores de warp`:
+
+- `Warp from here (start at … BPM)` vuelve a hacer el warp empezando por el tempo del proyecto. Pon antes el tempo del proyecto en el tempo real del loop cuando lo sepas.
+- `Warp … BPM from here` coloca los marcadores directamente al tempo del proyecto, sin análisis. Úsalo para un loop tocado con clic.
+- `Warp as …-bar loop` ajusta todo el archivo a ese número de compases. Úsalo para un loop que dura exactamente 1, 2, 4 u 8 compases.
+- `Fijar 1.1.1 aquí` mueve el inicio del compás al marcador cuando el tempo es correcto pero el clip empieza medio tiempo desplazado.
+
+`Quitar todos los marcadores de warp` y `Ctrl+Z` devuelven el clip a como estaba.
+
 ## Menús Edit y Select
 
 El menú de la Playlist tiene un submenú `Editar` y uno `Seleccionar`. `Editar` contiene los comandos de clips: cortar, copiar y pegar, `Desplazar a la izquierda`, `Desplazar a la derecha`, `Desplazar arriba`, `Desplazar abajo`, `Hacer único`, `Hacer único como muestra`, `Insertar espacio`, `Eliminar espacio`, los comandos de unión y las opciones de fundido. `Seleccionar` tiene `Seleccionar por la fuente seleccionada` (`Shift+C`), `Invertir selección` (`Shift+I`), `Deseleccionar` (`Ctrl+D`), los clips silenciados y los que se solapan, y `Lazo mágico`. Con `Lazo mágico` activado, mueve el ratón en un bucle alrededor de los clips, sin pulsar ningún botón, para seleccionarlos.
@@ -60,19 +72,19 @@ El menú de la Playlist tiene un submenú `Editar` y uno `Seleccionar`. `Editar`
 
 En la cabecera de una pista, el clic selecciona, `Ctrl`+clic añade o quita, `Shift`+clic selecciona un rango y el clic derecho abre el menú de la pista. `Shift`+rueda mueve la pista hacia arriba o abajo. La luz de la pista la silencia (clic) o la pone en solo (`Ctrl`+clic o clic derecho). Arrastra el separador entre dos pistas para cambiar el tamaño de una, o `Shift`+arrastrar para cambiar el de todas.
 
-Un arrastre simple en la cabecera de una pista mueve la pista hacia arriba o abajo, con su grupo; arrastrada a la derecha o a la izquierda, entra en un grupo o sale de él. Es `Arrastrar la cabecera de una pista mueve la pista (LYNX)` en Configuración › Extras de LYNX, activado por defecto. FL Studio no hace nada con ese arrastre, y con el extra desactivado solo `Alt`+arrastrar mueve una pista. `Alt+Up` y `Alt+Down` mueven las pistas seleccionadas.
+Un arrastre simple en la cabecera de una pista mueve la pista hacia arriba o abajo, con su grupo; arrastrada a la derecha o a la izquierda, entra en un grupo o sale de él. Es `Arrastrar la cabecera de una pista mueve la pista (LYNX)` en Settings › LYNX extras, activado por defecto. FL Studio no hace nada con ese arrastre, y con el extra desactivado solo `Alt`+arrastrar mueve una pista. `Alt+Up` y `Alt+Down` mueven las pistas seleccionadas.
 
-Con `Vincular pistas de la Playlist a pistas del mezclador` activado, el silencio de una pista y el interruptor de su pista del mixer van juntos: silenciar uno silencia el otro, así que ambos muestran siempre el mismo estado.
+Con `Vincular pistas de la Playlist a pistas del Mixer` activado, el silencio de una pista y el interruptor de su pista del mixer van juntos: silenciar uno silencia el otro, así que ambos muestran siempre el mismo estado.
 
 `Ver` en el menú de la Playlist elige qué muestran los encabezados de pista: `Mostrar controles en las pistas de audio`, `Mostrar niveles en las pistas de audio` y `Mostrar niveles en las pistas de instrumento`.
 
-`Modo de pista` en el menú de la pista convierte una pista en `Sin asignar`, `Pista de audio` o `Pista de instrumento`, como en FL Studio. `Pista de audio` lista primero `Nueva(s) pista(s) del mezclador` y luego cada insert del mixer por número y nombre. La elección se aplica a todas las pistas seleccionadas. `Pista de instrumento` tiene `Usar un canal existente`, `Más plugins...` y la lista de instrumentos del Channel rack.
+`Modo de pista` en el menú de la pista convierte una pista en `Sin asignar`, `Pista de audio` o `Pista de instrumento`, como en FL Studio. `Pista de audio` lista primero `Nueva(s) pista(s) del Mixer` y luego cada insert del mixer por número y nombre. La elección se aplica a todas las pistas seleccionadas. `Pista de instrumento` tiene `Usar un canal existente`, `Más plugins...` y la lista de instrumentos del Channel rack.
 
 El `+` de arriba a la izquierda de las cabeceras de pista abre las mismas opciones para una pista nueva: `Añadir pista de audio`, `Más plugins...` y los instrumentos. Un clic derecho en `+` añade de inmediato una pista de audio.
 
 ## Pattern Blocks
 
-Con `Bloques de patrón (proyecto actual)` activado en el menú de la Playlist, una sección bajo las pistas tiene una fila por patrón. Ahí, el Lápiz coloca un bloque y lo arrastra a lo largo de su fila, el Pincel pinta bloques y la Goma los elimina. El clic derecho borra con cualquier herramienta.
+Con `Bloques de patrón (proyecto actual)` activado en el menú de la Playlist, una sección bajo las pistas tiene una fila por patrón. Ahí, el Lápiz coloca un bloque y lo arrastra a lo largo de su fila, el Pincel pinta bloques y el Borrador los elimina. El clic derecho borra con cualquier herramienta.
 
 ## Regla, bucle y marcadores
 
@@ -82,6 +94,19 @@ Con `Bloques de patrón (proyecto actual)` activado en el menú de la Playlist, 
 - `Alt+T` añade un marcador. Haz clic en un marcador para saltar a él.
 - `Ctrl`+rueda hace zoom, `Alt`+rueda cambia la altura de las pistas.
 - La banda sobre la regla muestra toda la canción. Arrástrala para desplazarte, o arrastra los bordes de su ventana para hacer zoom. Un clic simple ahí no hace nada, así que un clic pensado para la regla no puede mover la vista.
+
+### Marcadores de archivo en clips de audio
+
+Un archivo WAV puede llevar marcadores que otro programa puso en él, como puntos de cue, regiones con nombre, un bucle e información de tempo. LYNX SHARE los lee cuando el archivo es un `.wav`:
+
+- **Los puntos de cue** se muestran como pequeñas banderas en la parte superior del clip de audio con una línea fina a lo largo del clip: naranja para un marcador, azul para el inicio de una región y un azul más oscuro para su final. Sus nombres vienen del archivo. Apunta a una bandera y la barra de ayuda la nombra.
+- **Las regiones** son puntos de cue con una duración. Haz clic derecho en el clip y abre `Región › Seleccionar región`: la lista tiene `Completo` y cada punto de cue por su nombre, y al elegir uno se selecciona esa parte del clip.
+- `Copiar los marcadores del archivo a la Playlist` en el menú del clip añade los marcadores del archivo a los marcadores propios de la Playlist (`Alt+T` añade uno a mano).
+- El **bucle** del archivo (el primero de su bloque `smpl`) se convierte en el bucle del sample. Su información de **tempo** (los tiempos `acid`) y el número de cortes de FL también se leen.
+
+Cuando exportas un WAV, las casillas `Información de tempo`, `Marcadores de bucle` y `Marcadores de la playlist` de la ventana de exportación los escriben de vuelta en el archivo: los marcadores de la Playlist como puntos de cue con sus nombres, el bucle y el tempo. Mira [Exportación](/wiki/exporting/).
+
+Lo que no se lee: los marcadores de otros tipos de archivo (AIFF, FLAC, MP3 y demás), de archivos WAV cuyo nombre no termina en `.wav`, o de archivos WAV de 64 bits (RF64); ni la referencia de tiempo de emisión ni los datos `iXML`. Esos archivos suenan, pero sin sus marcadores.
 
 ## Automatización
 
@@ -122,11 +147,11 @@ El cuadro de arreglo de la barra de herramientas cambia entre arreglos. Un proye
 ## Conviene saber
 
 - La Playlist solo se oye en el modo Canción. En el modo Patrón, `Space` reproduce el patrón actual, sea lo que sea lo que haya en las pistas.
-- `Ver › Estilo de diseño › Diseño de lanzamiento de clips` añade una cuadrícula de clips y escenas junto a la Playlist. Es opcional. Consulta [Disposiciones](/wiki/layouts/).
+- `Ver › Diseño › Lanzamiento de clips (Ableton Live)` añade una cuadrícula de clips y escenas junto a la Playlist. Es opcional. Consulta [Disposiciones](/wiki/layouts/).
 - Con varios clips de automatización superpuestos en un mismo control, la elección de cuál suena puede diferir de la de FL Studio (notas de la versión 0.1.25).
 - Como en FL Studio, un patrón suena desde un solo clip a la vez. Cuando empieza un clip posterior del mismo patrón, en cualquier pista, el clip anterior deja de iniciar notas desde ahí. Los clips de patrones distintos suenan juntos. Esto vale en proyectos nuevos y en proyectos de FL Studio. Un proyecto .lynx guardado antes de la 0.1.27 sigue tocando cada clip completo.
 - Un tempo movido por un controlador MIDI vinculado no cambia el tamaño de los clips de audio.
-- En Linux, el vídeo necesita FFmpeg.
+- En Linux, el video necesita FFmpeg.
 
 ## Relacionado
 
@@ -135,3 +160,4 @@ El cuadro de arreglo de la barra de herramientas cambia entre arreglos. Un proye
 - [Grabación](/wiki/recording/)
 - [Exportación](/wiki/exporting/)
 - [Disposiciones](/wiki/layouts/)
+- [Modos de stretch y warp](/wiki/stretch-and-warp-modes/)

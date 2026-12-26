@@ -18,6 +18,7 @@ namespace lynx
 class AudioEngine;
 
 class FinishDock final : public juce::Component,
+                         public juce::FileDragAndDropTarget, // (round 190zc-W: a reference track dropped on the dock)
                          private juce::Timer
 {
 public:
@@ -33,7 +34,17 @@ public:
         std::function<void()> exportOtherApps;
         // round 190ch: the Reference match window (ui/ReferenceMatchPanel.h); without it the button is not shown
         std::function<void()> referenceMatch;
+        // round 190xt (audit UX-exportDialog-A27): the rows save at once in their format (save dialog, then the render;
+        // BandLab's Mixdown As), "More options..." opens the Export window (exportAudio); without it the rows open that
+        std::function<void (int format)> exportQuick;
+        // round 190zc-W (C-finishDock 719bda): the Mixer on the Master, offered when the Master has no room for a look
+        std::function<void()> showMaster;
+        // round 190zc-W (C-finishDock f58db3): the Reference match window on a file (an audio file dropped on the dock)
+        std::function<void (const juce::File&)> referenceMatchWith;
     };
+    // (the check: the answer to the "no room" box, 1 = Show the Master, 0 = Cancel; nullptr = ask)
+    static inline std::function<int()> noRoomAnswerForCheck;
+    void chooseForCheck (int id) { choose (id); }
 
     FinishDock (AudioEngine& engine, std::function<void()> onClose, Saving saving = {});
     ~FinishDock() override;
@@ -42,6 +53,13 @@ public:
     void refresh();
 
     void paint (juce::Graphics& g) override;
+    void paintOverChildren (juce::Graphics& g) override;
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override;
+    void fileDragExit (const juce::StringArray&) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
+    juce::PopupMenu dockMenuForCheck() { return dockMenu(); }
+    juce::PopupMenu hearMenu(); // "Hear without"'s right-click (round 190zc-W: also for the checks)
     void resized() override;
 
 private:
@@ -49,6 +67,8 @@ private:
     class SaveRow;
     void save (int format); // the look is switched back on first: the file is what "Hear without" is not
     void choose (int id);
+    juce::PopupMenu dockMenu(); // (round 190zc-W, f58db3: a right-click on the dock, its tiles and buttons)
+    bool dropping = false;
     void changed (bool structural); // the intensity / tone moved: the chain follows (one undo step per drag)
     void autoLevel();
     // round 190ld (DS-44, owner decision S7): "Hear without" plays the song without the look at the look's loudness
@@ -69,7 +89,7 @@ private:
     int saveRowCount() const noexcept { return saveRows[2] != nullptr ? 3 : 2; }
     static int saveRowFormat (int row) noexcept { return row == 0 ? 0 : row == 1 ? 1 : 5; } // (exportopts::Format: wav, mp3, aac)
     juce::Label title, status, intensityLabel, toneLabel, levelInfo, peakHint, saveLabel;
-    juce::TextButton closeButton, hearWithout, autoButton, removeButton, otherApps, matchButton;
+    juce::TextButton closeButton, hearWithout, autoButton, removeButton, otherApps, matchButton, moreOptions;
     juce::Slider intensity, tone[3];
     juce::Label toneNames[3], marks[3];
     // round 190ke (owner decision D5, GarageBand's Mix › Fade Out): "Fade out the end" and its length

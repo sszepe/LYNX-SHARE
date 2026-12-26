@@ -1,5 +1,6 @@
 ---
-source: cbd205f138
+source: a5e400b4e0
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![La página MIDI de la configuración: dispositivos de entrada, dispositivos de salida con sincronización maestra y sincronización externa](/assets/img/wiki/settings-midi.webp)
 
@@ -29,7 +30,7 @@ LYNX SHARE recibe notas y movimientos de controladores de cualquier dispositivo 
 ## Vincular un mando a un control
 
 1. Haz clic derecho en el mando o fader en LYNX SHARE.
-2. Elige `Vincular a un controlador MIDI (mueve un control del controlador)`.
+2. Elige `Vínculo rápido: mueve un control del controlador (LYNX)`.
 3. Mueve el mando o fader de tu hardware. El vínculo queda hecho.
 
 El vínculo se guarda con el proyecto. Para quitarlo, haz clic derecho de nuevo en el control y elige `Desvincular controlador`. El elemento del menú muestra el número de CC en uso.
@@ -38,7 +39,7 @@ El vínculo se guarda con el proyecto. Para quitarlo, haz clic derecho de nuevo 
 |---|---|---|
 | `Vincular a controlador...` | ninguna | Abre la ventana `Configuración de control remoto` del control, donde ves y fijas su vínculo a mano (abajo) |
 | `Reemplazar vínculo global...` | ninguna | Crea un vínculo que funciona en todos los proyectos. Se guarda en la configuración, no en el proyecto |
-| `Sobrescribir vínculo global... (para todos los proyectos: mueve un control del controlador)` | ninguna | Crea un vínculo global en un solo paso: mueve a continuación el control de hardware. El elemento sin los paréntesis abre en su lugar la ventana `Configuración de vínculo global` |
+| `Vínculo global rápido, para todos los proyectos: mueve un control del controlador (LYNX)` | ninguna | Crea un vínculo global en un solo paso: mueve a continuación el control de hardware. `Reemplazar vínculo global...` abre en su lugar la ventana `Configuración de vínculo global` |
 | `Quitar vínculo global` | ninguna | Lo quita de nuevo |
 | `Multivínculo a controladores` | `Ctrl+J` | Mientras está activado, los controles que mueves se vinculan, en orden, a los controles de hardware que muevas a continuación. Está en el menú `Opciones` |
 | `Pickup (modo de recogida)` | ninguna | En la página MIDI. Un controlador mueve un parámetro solo después de alcanzar su valor actual, así que nada da saltos |
@@ -49,7 +50,7 @@ A los parámetros de un plugin de terceros se llega con `Automatizar parámetro 
 
 ## La ventana Remote control settings
 
-`Vincular a controlador...` abre esta ventana, como en FL Studio. `Configuración de vínculo global` (desde `Reemplazar vínculo global...`) tiene los mismos campos salvo la lista de vínculos, `Omni`, el controlador interno y `Quitar conflictos`. Un doble clic en un vínculo de la lista de la página MIDI también la abre.
+`Vincular a controlador...` abre esta ventana, como en FL Studio. `Configuración de vínculo global` (desde `Reemplazar vínculo global...`) tiene los mismos campos salvo la lista de vínculos, `Omni`, el controlador interno y `Quitar conflictos`. Un doble clic en un vínculo de la lista de la página MIDI también la abre. A pesar de su nombre, que viene de FL Studio, esta ventana no tiene nada que ver con la sección `Control remoto` de `Opciones › Configuración general...`: esa activa la [API remota](/wiki/remote-api/).
 
 | Ajuste | Qué hace |
 |---|---|
@@ -95,7 +96,7 @@ MPE está en una primera etapa. Un controlador MPE toca cada nota con su propio 
 
 - Una nota grabada conserva un valor de cada uno: su bend como afinación fina, su timbre como Mod X y su presión más fuerte como Mod Y. No es una curva.
 - De los instrumentos integrados, el Sampler y el sintetizador integrado siguen estos valores.
-- Un plugin de terceros recibe MPE cuando `MPE` está activado en `MIDI` dentro de `Configuración del wrapper` de la ventana del plugin. Cada nota sale entonces por su propio canal MIDI, del 2 al 16.
+- Un plugin de terceros recibe MPE cuando `MPE` está activado en `MIDI` dentro de `Opciones del plugin` de la ventana del plugin. Cada nota sale entonces por su propio canal MIDI, del 2 al 16.
 - Todavía no se ha probado con un controlador MPE real.
 
 ## MIDI Map Mode y Key Map Mode
@@ -154,3 +155,7 @@ En el [diseño Clip-launch](/wiki/layouts/), los clips, las escenas y los botone
 - [Channel Rack](/wiki/channel-rack/)
 - [Configuración](/wiki/settings/)
 - [Atajos](/wiki/shortcuts/)
+- [MPE: expresión por nota](/wiki/mpe/)
+- [Sincronizar con hardware](/wiki/sync-with-hardware/)
+- [Táctil y gamepad](/wiki/touch-and-gamepad/)
+- [Tocar un sintetizador de hardware](/wiki/hardware-synth/)

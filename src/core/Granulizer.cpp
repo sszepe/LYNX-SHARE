@@ -14,6 +14,13 @@
 
 #include "core/FlAutoSlicer.h"
 #include "core/FlVoiceProcessor.h"
+#if defined(__SSE2__) || defined(_M_X64)
+ #include <emmintrin.h> // (round 190zy-B: sincFrame four lanes at a time)
+ #include "core/CpuFeatures.h"
+ #define LYNX_GRAN_SSE 1
+#else
+ #define LYNX_GRAN_SSE 0
+#endif
 
 // Port of our round-67 reference model (r67/py/granmodel.py, REA_rodada67). The model emulates the DLL's float32
 // arithmetic with numpy float32 scalars, doubles where the DLL computes in double and 80-bit long doubles where it uses
@@ -230,7 +237,8 @@ LYNX_NOINLINE void sincStart (double fr, const double* sn, double wc, double cc,
 // The windowed sinc of the library (0x5f8f40 → 0x5f8c40, ippsSin_64f_A50, 0x5f8ca0; float data: 0x5f9880), one frame:
 // taps L/R hold frames i − pts + 1 … i + pts; our restatement, with rcpps replaced by the exact reciprocal and IPP's
 // sine by the C library's (REA_rodada67 §3.3)
-void sincFrame (const float* tl, const float* tr, int pts, double fr, double wa, double wc, double cb, double cc, float& outL, float& outR) noexcept
+template <bool lanes>
+void sincFrameT (const float* tl, const float* tr, int pts, double fr, double wa, double wc, double cb, double cc, float& outL, float& outR) noexcept
 {
     if (! (fr >= 1e-25))
         fr = 1e-25; // ippsThreshold_LT_64f_I
@@ -244,6 +252,41 @@ void sincFrame (const float* tl, const float* tr, int pts, double fr, double wa,
     const float inc[4] = { -6.28318548f, 6.28318548f, -6.28318548f, 6.28318548f };
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     const int i0 = pts - 1;
+#if LYNX_GRAN_SSE
+    if constexpr (lanes) // (the reader's cpu::level() >= sse2; LYNX_CPU=baseline / tests: the scalar loop)
+    // round 190zy-B: the loop below with its four lanes (x, r2, cur / prev, acc) in SSE registers: every lane goes
+    // through the same float operations in the same order (divps / mulps / addps / subps per lane = the scalar ones), the
+    // window weights of lanes 2 / 3 computed beside lanes 0 / 1 and the products added to the same accumulators. Bit-identical.
+    {
+        auto X = _mm_loadu_ps (x), CUR = _mm_loadu_ps (cur), PREV = _mm_loadu_ps (prev), ACC = _mm_setzero_ps();
+        const auto MUL = _mm_loadu_ps (mul), INC = _mm_loadu_ps (inc), one = _mm_set1_ps (1.0f), k64 = _mm_set1_ps (0.64f),
+                   k36 = _mm_set1_ps (0.36f);
+        const auto weight = [&] (__m128 o) noexcept { // lanes 0 / 1: (o[k] · r) · ((0.64 w) w + w + 0.36), w = o[2 + k]
+            const auto w = _mm_movehl_ps (o, o);
+            return _mm_add_ps (_mm_add_ps (_mm_mul_ps (_mm_mul_ps (k64, w), w), w), k36);
+        };
+        for (int it = 0; it < pts / 2; ++it)
+        {
+            const auto r = _mm_div_ps (one, X);
+            const auto x1 = _mm_mul_ps (_mm_mul_ps (X, r), r);
+            const auto R2 = _mm_sub_ps (_mm_add_ps (r, r), x1);
+            const auto O6 = PREV;
+            PREV = CUR;
+            CUR = _mm_sub_ps (_mm_mul_ps (CUR, MUL), O6);
+            const auto C01 = _mm_mul_ps (_mm_mul_ps (O6, R2), weight (O6));
+            X = _mm_add_ps (X, INC);
+            const auto f0 = i0 + 1 + 2 * it, b1 = i0 - 2 * it, f1 = i0 + 2 + 2 * it, b0 = i0 - 1 - 2 * it;
+            ACC = _mm_add_ps (ACC, _mm_mul_ps (_mm_unpacklo_ps (C01, C01), _mm_setr_ps (tl[f0], tr[f0], tl[b1], tr[b1])));
+            const auto O6b = PREV;
+            PREV = CUR;
+            CUR = _mm_sub_ps (_mm_mul_ps (CUR, MUL), O6b);
+            const auto C23 = _mm_mul_ps (_mm_mul_ps (O6b, _mm_movehl_ps (R2, R2)), weight (O6b));
+            ACC = _mm_add_ps (ACC, _mm_mul_ps (_mm_unpacklo_ps (C23, C23), _mm_setr_ps (tl[f1], tr[f1], tl[b0], tr[b0])));
+        }
+        _mm_storeu_ps (acc, ACC);
+    }
+    else
+#endif
     for (int it = 0; it < pts / 2; ++it)
     {
         float r2[4];
@@ -298,6 +341,15 @@ void sincFrame (const float* tl, const float* tr, int pts, double fr, double wa,
     outR = (acc[3] + acc[1]) * 0.5f;
 }
 
+void sincFrame (const float* tl, const float* tr, int pts, double fr, double wa, double wc, double cb, double cc, float& outL, float& outR,
+                bool lanes = true) noexcept
+{
+    if (lanes)
+        sincFrameT<true> (tl, tr, pts, fr, wa, wc, cb, cc, outL, outR);
+    else
+        sincFrameT<false> (tl, tr, pts, fr, wa, wc, cb, cc, outL, outR);
+}
+
 // One grain's sample reader (the library's FUN_005fc5c0 class): positions in double, the copy path at unity speed,
 // otherwise the sinc above; edges and loops through a window of repeated / wrapped frames (FUN_005fd480)
 struct Reader
@@ -308,9 +360,13 @@ struct Reader
     int pts = defaultPoints, quality = defaultPoints, loops = 0;
     double pos = 0.0, speed = 1.0, wa = 0.0, wc = 0.0, cb = 0.0, cc = 0.0;
     bool copy = false;
+    bool lanes = true; // (round 190zy-B: sincFrame's SSE2 loop; read at init)
 
     void init (const Sample& smp, bool looped, int points) noexcept
     {
+       #if LYNX_GRAN_SSE
+        lanes = lynx::cpu::level() >= lynx::cpu::sse2;
+       #endif
         quality = std::clamp (points, 1, maxPoints);
         s = &smp;
         loop = looped;
@@ -413,7 +469,7 @@ struct Reader
     void interp (std::int64_t i, double fr, bool edge, float* tl, float* tr, float& oL, float& oR) const noexcept
     {
         taps (i, tl, tr, edge);
-        sincFrame (tl, tr, pts, fr, wa, wc, cb, cc, oL, oR);
+        sincFrame (tl, tr, pts, fr, wa, wc, cb, cc, oL, oR, lanes);
     }
 
     // FUN_005fd890 (…, 1): n frames into out (interleaved stereo); returns how many it produced
@@ -1045,6 +1101,7 @@ struct Setup
     int ppq = 96;
     double tempo = 140.0;
     float beats = 0.0f;
+    std::int32_t knobModX = 256, knobModY = 0; // (issue #502: the snapshot's Mod X / Y before the Levels offsets)
 };
 
 // What FL hands the plugin as the sample's beat count (Dispatcher 0x13): the WAV's ACID beats, else the channel's
@@ -1095,6 +1152,7 @@ public:
         const auto tempo = bpm > 0.0 ? bpm : 140.0;
         const auto beats = hostBeats (channel, sample.get());
         const auto levelX = channel.misc.levels.modX, levelY = channel.misc.levels.modY; // (round 190rt, issue #311)
+        levelsLive.store (channel.engineRev >= 17, std::memory_order_relaxed); // (issue #502)
         if (channel.pluginState == state && ppq == lastPpq && tempo == lastTempo && beats == lastBeats && levelX == lastLevelX
             && levelY == lastLevelY)
             return;
@@ -1105,6 +1163,8 @@ public:
         auto s = std::make_unique<Setup>();
         s->P = p;
         std::memcpy (s->snap.data(), channel.pluginState.data() + 64, snapshotSize);
+        std::memcpy (&s->knobModX, s->snap.data() + 0x15c, 4);
+        std::memcpy (&s->knobModY, s->snap.data() + 0x160, 4);
         flvoice::addLevelOffsets (s->snap.data(), levelX, levelY);
         s->ppq = ppq, s->tempo = tempo, s->beats = beats;
         state = channel.pluginState, lastPpq = ppq, lastTempo = tempo, lastBeats = beats, lastLevelX = levelX, lastLevelY = levelY;
@@ -1205,7 +1265,17 @@ public:
         }
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportPosition; } // (round 190zj: only setSongPosition)
     bool idle() const noexcept override { return engine.count == 0; }
+    int voicesSounding() const noexcept override { return engine.count; } // (issue #496)
+    // round 190yt (channel Mono, revision 17): a voice of this key not yet released (a released one is not taken over)
+    int keySounding (int key) const noexcept override
+    {
+        for (int i = 0; i < engine.count; ++i)
+            if (const auto& v = engine.voices[(std::size_t) engine.order[(std::size_t) i]]; v.key == key && ! v.proc.released)
+                return 1;
+        return 0;
+    }
 
     // automation (round 168q): the clip's 0…1 over the knob's range; "Key to" too. The transients source and tempo
     // lock re-slice the sample: those follow the channel's state, not the clip.
@@ -1345,11 +1415,29 @@ private:
             engine.beats = current.beats;
             useSlices (current.P.sliceMode);
             std::memcpy (engine.snap.data(), current.snap.data(), snapshotSize);
+            levelOffsets.knobX = current.knobModX, levelOffsets.knobY = current.knobModY; // (issue #502)
+            levelOffsets.live = levelsLive.load (std::memory_order_relaxed);
+            levelOffsets.write (engine.snap.data(), engine.S.modX, engine.S.modY);
             engine.timing (current.ppq, current.tempo);
             engine.update();
             retired.store (s);
         }
     }
+
+public:
+    // Issue #502 (round 190yt, revision 17 on): a clip on the Levels adjustment's Mod X / Y offsets moves the channel
+    // filter's Mod X / Y (Settings::modX / modY, read by every filter step), as the saved offsets do at configure
+    void setLevelModOffsets (float x, float y) noexcept override
+    {
+        take();
+        levelOffsets.live = levelsLive.load (std::memory_order_relaxed);
+        if (levelOffsets.take (x, y))
+            levelOffsets.write (engine.snap.data(), engine.S.modX, engine.S.modY);
+    }
+
+private:
+    flvoice::LiveLevelOffsets levelOffsets; // (audio thread)
+    std::atomic<bool> levelsLive { false };
 
     static constexpr int blockSize = 512;
     static constexpr double ppq = (double) lynx::ppq; // LYNX's song ticks per beat (setSongPosition): 960

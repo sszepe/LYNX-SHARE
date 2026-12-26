@@ -1,4 +1,5 @@
 #include "ui/AutoSamplerDialog.h"
+#include "engine/SafeText.h"
 
 #include <limits>
 
@@ -49,7 +50,7 @@ public:
     {
         if (ok && ! cancelled)
         {
-            const auto zones = autosample::zones (plan, paths);
+            const auto zones = autosample::zones (plan, paths, loops); // (round 190zu-C: FL's Loop panel, when on)
             const auto source = channel;
             const auto o = options;
             engine.editSong ([&] (Song& s) {
@@ -59,7 +60,7 @@ public:
             });
         }
         else if (! cancelled)
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not sample the instrument"), error);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not sample the instrument: see the reason below, then try again"), error);
         if (! ok || cancelled)
             folder.deleteRecursively();
         renderFile.deleteFile();
@@ -88,7 +89,7 @@ private:
         juce::WavAudioFormat wav;
         for (std::size_t i = 0; i < cuts.size() && ! threadShouldExit(); ++i)
         {
-            const auto file = folder.getChildFile (juce::String::fromUTF8 (autosample::takeFileName (baseName, plan.takes[i]).c_str()));
+            const auto file = folder.getChildFile (lynx::utf8text::toJuce (autosample::takeFileName (baseName, plan.takes[i])));
             // (rollup 0.1.32 step 6: round 190rm's checked writer; createOutputStream appended to a take of the same name)
             const auto chans = cuts[i].right.empty() ? 1 : 2;
             float* data[2] = { const_cast<float*> (cuts[i].left.data()), const_cast<float*> (cuts[i].right.data()) };
@@ -106,6 +107,7 @@ private:
                 return false;
             }
             paths.push_back (file.getFullPathName().toStdString());
+            loops.emplace_back (cuts[i].loopStart, cuts[i].loopEnd);
             setProgress (0.9 + 0.1 * (double) (i + 1) / (double) cuts.size());
         }
         return ! threadShouldExit() && paths.size() == cuts.size();
@@ -120,6 +122,7 @@ private:
     double sampleRate;
     std::string baseName; // read on the UI thread
     std::vector<std::string> paths;
+    std::vector<std::pair<std::int64_t, std::int64_t>> loops; // (round 190zu-C) each take's loop (none: 0, 0)
     bool ok = false;
     juce::String error;
 };
@@ -134,7 +137,7 @@ void start (AudioEngine& engine, int channel, const autosample::Options& options
     if (plan.takes.empty())
         return;
 
-    const auto name = juce::String::fromUTF8 (song.channels[(std::size_t) channel].name.c_str());
+    const auto name = lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name);
     const auto root = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("LYNX/Samples");
     root.createDirectory();
     const auto folder = root.getNonexistentChildFile (juce::File::createLegalFileName (name + " (sampled)"), {});
@@ -233,7 +236,7 @@ void showAutoSamplerDialog (AudioEngine& engine, int channel)
     const auto& song = engine.getSong();
     if (channel < 0 || channel >= (int) song.channels.size())
         return;
-    auto* w = new OptionsWindow (juce::String::fromUTF8 (song.channels[(std::size_t) channel].name.c_str()), lastOptions);
+    auto* w = new OptionsWindow (lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name), lastOptions);
     auto* engineRef = &engine;
     w->enterModalState (true, juce::ModalCallbackFunction::create ([w, engineRef, channel] (int result) {
         if (result != 1)

@@ -2,11 +2,13 @@
 #include "core/SpaceVerb.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include "core/Simd.h"
 
+#include "core/FxSleep.h" // (round 190zk-A)
 #include "core/IldspMath.h"
 
 // FL Studio's LuxeVerb (REA_rodada60). The engine reproduces the operation order of FL's shared shimmer-reverb
@@ -214,6 +216,74 @@ struct Shifter
         }
     }
 
+    // the grain scheduler's start of a grain (process() and restStep(), round 190zk-A: one copy, the same operations)
+    void startGrain (std::uint32_t& seed) noexcept
+    {
+        seed = seed * 0x343fdu + 0x269ec3u;
+        const int r1 = (int) ((seed >> 16) & 0x7fffu);
+        const float j = ((float) r1 * hx (0xb8000100)) * (jitterTime * jitterScale);
+        const int jc = truncF (j);
+        countdown = truncF ((float) grainLen / density + 0.5f) - jc;
+        int k = 0;
+        bool ok = true;
+        if (active[0] != 0)
+        {
+            do ++k;
+            while (k < 20 && active[(size_t) k] != 0); // the engine scans on past 20; never reached in practice
+            if (k >= 20) ok = false;
+        }
+        if (ok)
+        {
+            active[(size_t) k] = 1;
+            int back = 0;
+            if (ratio > 1.0f) back = _mm_cvttsd_si32 (_mm_set_sd ((double) (ratio - 1.0f) * (double) grainLen));
+            const float pos0 = (float) (recWrite - back - 5);
+            seed = seed * 0x343fdu + 0x269ec3u;
+            const int r2 = (int) ((seed >> 16) & 0x7fffu);
+            const float jj = ((float) r2 * hx (0x38000100)) * (jitterPos * jitterScale);
+            float p = pos0 - jj;
+            pos[(size_t) k] = p;
+            while (0.0f > pos[(size_t) k]) pos[(size_t) k] = (float) recSize + pos[(size_t) k];
+            while (! ((float) recSize > pos[(size_t) k])) pos[(size_t) k] = pos[(size_t) k] - (float) recSize;
+            rate[(size_t) k] = ratio;
+            length[(size_t) k] = grainLen;
+            remain[(size_t) k] = grainLen;
+        }
+    }
+
+    // Round 190zk-A (exact sleep, core/FxSleep.h): one sample of process() on silence from a silent shifter — every
+    // recording, delay and filter state holds +0, so the grains read +0, the filter and the output stay +0 and every write
+    // writes the +0 already there. Only the clocks move, and they move here with process()'s own operations, in its order:
+    // the delay's glide, the recording's write position, the grain scheduler (its draws from the shared seed), each grain's
+    // read position and lifetime, the delay line's write position.
+    void restStep (std::uint32_t& seed) noexcept
+    {
+        if (mode != 1)
+        {
+            const float d = (delayTarget - delayCur) * delayCoef + delayCur;
+            delayCur = d;
+            const int e = truncF (d);
+            const float fr = d - (float) e;
+            delayFrac = fr;
+        }
+        lp = (float) std::fmin ((double) (2.0f - ratio), 1.0);
+        recWrite = recWrite + 1 >= recSize ? 0 : recWrite + 1;
+        countdown -= 1;
+        if (countdown < 1)
+            startGrain (seed);
+        for (size_t k = 0; k < 20; ++k)
+        {
+            if (active[k] == 0) continue;
+            const float np = pos[k] + rate[k];
+            pos[k] = np;
+            if (np >= (float) recSize) pos[k] = np - (float) recSize;
+            remain[k] -= 1;
+            if (remain[k] < 1) active[k] = 0;
+        }
+        if (mode != 1) // (process(): the filter and the delay line run in every mode but 1)
+            delayWrite = delayWrite + 1 > delaySize - 1 ? 0 : delayWrite + 1;
+    }
+
     static float clip (float t) noexcept // soft clip of t = k·x: (2 − |t/2|)·t/2 inside ±2
     {
         if (t > 2.0f) return 1.0f;
@@ -261,38 +331,7 @@ struct Shifter
         recWrite = recWrite + 1 >= recSize ? 0 : recWrite + 1;
         countdown -= 1;
         if (countdown < 1) // start a grain
-        {
-            seed = seed * 0x343fdu + 0x269ec3u;
-            const int r1 = (int) ((seed >> 16) & 0x7fffu);
-            const float j = ((float) r1 * hx (0xb8000100)) * (jitterTime * jitterScale);
-            const int jc = truncF (j);
-            countdown = truncF ((float) grainLen / density + 0.5f) - jc;
-            int k = 0;
-            bool ok = true;
-            if (active[0] != 0)
-            {
-                do ++k;
-                while (k < 20 && active[(size_t) k] != 0); // the engine scans on past 20; never reached in practice
-                if (k >= 20) ok = false;
-            }
-            if (ok)
-            {
-                active[(size_t) k] = 1;
-                int back = 0;
-                if (ratio > 1.0f) back = _mm_cvttsd_si32 (_mm_set_sd ((double) (ratio - 1.0f) * (double) grainLen));
-                const float pos0 = (float) (recWrite - back - 5);
-                seed = seed * 0x343fdu + 0x269ec3u;
-                const int r2 = (int) ((seed >> 16) & 0x7fffu);
-                const float jj = ((float) r2 * hx (0x38000100)) * (jitterPos * jitterScale);
-                float p = pos0 - jj;
-                pos[(size_t) k] = p;
-                while (0.0f > pos[(size_t) k]) pos[(size_t) k] = (float) recSize + pos[(size_t) k];
-                while (! ((float) recSize > pos[(size_t) k])) pos[(size_t) k] = pos[(size_t) k] - (float) recSize;
-                rate[(size_t) k] = ratio;
-                length[(size_t) k] = grainLen;
-                remain[(size_t) k] = grainLen;
-            }
-        }
+            startGrain (seed);
         float accL = 0.0f, accR = 0.0f;
         const int n = 0x400;
         for (size_t k = 0; k < 20; ++k)
@@ -551,6 +590,47 @@ struct Engine::Impl
     float wetGain = 0;
     std::uint32_t seed = 0x3920a; // the library's LCG seed (process-wide in FL, per instance here)
 
+    // Round 190zk-A (CPU, the same samples): render() works out per sample some values from inputs that mostly hold
+    // still (settled smoothers, the decay, the wet level): the output peak's coefficients (a sine and a cosine), the wet
+    // gain and the feedback's decay gain (a power each), a line's damping (two powers). Each is a pure function of its
+    // inputs, the rounding mode (render() always runs toward zero, FTZ / DAZ) and the FMA choice of IldspMath.h, so when
+    // those inputs are the same bits as the last time render() worked it out, the stored result is what it would compute
+    // again. The keys are render()'s own: setRate() and the Size control (which work the damping out in the set-up's
+    // rounding mode) make them stale.
+    bool pkMemo = false, wgMemo = false, fbgMemo = false, memoFused = false;
+    std::uint32_t pkKey[3] {}, wgKey = 0, fbgKey = 0;
+    float wgMemoVal = 0.0f, fbgMemoVal = 0.0f;
+    std::array<bool, 16> dampMemo {};
+    std::array<std::uint32_t, 16> dampKeyD {}, dampKeyB {};
+    float dampX10 = 0.0f; // (the x10 render() passes: rest() passes the same bits, however the compiler folded it)
+
+    void forgetMemos() noexcept
+    {
+        pkMemo = wgMemo = fbgMemo = false;
+        dampMemo.fill (false);
+    }
+    // the FMA choice of this render() (a test can switch it): the stored results hold for the choice they were made with
+    void memoChoice (bool fused) noexcept
+    {
+        if (fused != memoFused)
+        {
+            forgetMemos();
+            memoFused = fused;
+        }
+    }
+    // dampCoef from render() (and rest()), skipped when this line's damping was last worked out here from the same decay
+    void dampRender (int k, float x10) noexcept
+    {
+        const auto kd = fbits (decay), kb = fbits (decayBright);
+        if (dampMemo[(size_t) k] && dampKeyD[(size_t) k] == kd && dampKeyB[(size_t) k] == kb)
+            return;
+        dampCoef (k, x10);
+        dampX10 = x10;
+        dampMemo[(size_t) k] = true;
+        dampKeyD[(size_t) k] = kd;
+        dampKeyB[(size_t) k] = kb;
+    }
+
     Impl()
     {
         for (size_t k = 0; k < 16; ++k) { dA1[k] = 0.0f; dB0[k] = 1.0f; dB1[k] = 0.0f; dZ[k] = 0.0f; }
@@ -761,6 +841,7 @@ struct Engine::Impl
         freezeMode = 1;
         for (size_t j = 0; j < 6; ++j) sm[j].setRate (fs);
         for (size_t j = 6; j < 13; ++j) sm[j].setRate (fs16);
+        forgetMemos(); // (round 190zk-A: the rate, line lengths and coefficients are new)
         reset();
     }
 
@@ -831,6 +912,7 @@ struct Engine::Impl
                     groups[(size_t) (k >> 2)].target[(size_t) (k & 3)] = d;
                     dampCoef (k, x13);
                 }
+                dampMemo.fill (false); // (round 190zk-A: worked out here, in the set-up's rounding mode)
                 sizeGain = (s - 250.0f) * hx (0x3aaec33e) + 1.0f;
                 break;
             }
@@ -913,6 +995,7 @@ struct Engine::Impl
     {
         const float h = 0.5f, one = 1.0f, two = 2.0f;
         float envDb = 0.0f;
+        memoChoice (useFma()); // (round 190zk-A)
         for (int s = 0; s < n; ++s)
         {
             const float xL = in[2 * s], xR = in[2 * s + 1];
@@ -990,7 +1073,16 @@ struct Engine::Impl
             if (feedbackOn && pitchType == 0) // feedback injection (level compensated for decay and pitch)
             {
                 float f = (fbGain * fbSample) * 8.0f;
-                const float g = fminf_ (powf_ (decay, hx (0xbe4ccccd)), one);
+                float g; // (round 190zk-A: worked out again only for another decay)
+                if (fbgMemo && fbgKey == fbits (decay))
+                    g = fbgMemoVal;
+                else
+                {
+                    g = fminf_ (powf_ (decay, hx (0xbe4ccccd)), one);
+                    fbgMemo = true;
+                    fbgKey = fbits (decay);
+                    fbgMemoVal = g;
+                }
                 const float sem = fbSemis;
                 const float k = sem * hx (0x3daaaaab);
                 f = f * g;
@@ -1041,69 +1133,81 @@ struct Engine::Impl
                 }
                 const float br = sm[4].step();
                 decayBright = decay * br;
-                dampCoef (dampNext, one / (hx (0x4504ccc2) * hx (0x40c90fdb)));
+                dampRender (dampNext, one / (hx (0x4504ccc2) * hx (0x40c90fdb))); // (round 190zk-A: dampCoef unless already so)
                 dampNext = dampNext + 1 >= 16 ? 0 : dampNext + 1;
                 const float fz = sm[1].cur, ofz = one - fz;
+                // Round 191a-C (CPU, the same bits): each group's four lines in the four lanes of SSE vectors — the glide,
+                // the truncation (cvttps = cvttss per lane), the read positions, the interpolation and the shelf, every lane
+                // the scalar line's float operations in their order; the reads stay four scalar loads per tap
+                const auto fzv = _mm_set1_ps (fz), ofzv = _mm_set1_ps (ofz), halfv = _mm_set1_ps (0.5f), onev = _mm_set1_ps (one);
+                const auto oneI = _mm_set1_epi32 (1);
                 for (size_t g = 0; g < 4; ++g)
                 {
                     auto& G = groups[g];
-                    float v[4];
                     const int w = G.write;
-                    for (size_t l = 0; l < 4; ++l)
+                    const auto cur = _mm_loadu_ps (G.cur.data());
+                    const auto c = _mm_add_ps (_mm_mul_ps (_mm_sub_ps (_mm_loadu_ps (G.target.data()), cur), _mm_loadu_ps (G.smooth.data())), cur);
+                    _mm_storeu_ps (G.cur.data(), c);
+                    const auto ip = _mm_cvttps_epi32 (c);
+                    const auto fr = _mm_sub_ps (c, _mm_cvtepi32_ps (ip));
+                    const auto mask = _mm_loadu_si128 ((const __m128i*) (const void*) G.mask.data());
+                    const auto i0 = _mm_and_si128 (_mm_sub_epi32 (_mm_set1_epi32 (w), ip), mask);
+                    const float* const b0 = G.buf[0].data();
+                    const float* const b1 = G.buf[1].data();
+                    const float* const b2 = G.buf[2].data();
+                    const float* const b3 = G.buf[3].data();
+                    alignas (16) int at[4];
+                    const auto gather = [&] (__m128i idx) noexcept {
+                        _mm_store_si128 ((__m128i*) (void*) at, idx);
+                        return _mm_setr_ps (b0[at[0]], b1[at[1]], b2[at[2]], b3[at[3]]);
+                    };
+                    __m128 v;
+                    if (hq)
                     {
-                        const float c = (G.target[l] - G.cur[l]) * G.smooth[l] + G.cur[l];
-                        G.cur[l] = c;
-                        const int ip = truncF (c);
-                        const float fr = c - (float) ip;
-                        const int mask = G.mask[l];
-                        const int i0 = (w - ip) & mask;
-                        const float* buf = G.buf[l].data();
-                        if (hq)
-                        {
-                            const int i1 = (i0 + 1) & mask, im1 = (i0 - 1) & mask, im2 = (im1 - 1) & mask;
-                            const float y0 = buf[i0], yn = buf[i1], yo = buf[im1], yo2 = buf[im2];
-                            const float d1 = y0 - yo;
-                            const float d3 = (yo - yn) * 0.5f;
-                            float d15 = (yo2 - y0) * 0.5f;
-                            const float d2 = d1 + d3;
-                            const float d0 = d2 + d1;
-                            d15 = d15 + d0;
-                            const float d0b = d15 + d2;
-                            d15 = d15 * fr;
-                            d15 = d15 - d0b;
-                            d15 = d15 * fr;
-                            d15 = d15 + d3;
-                            d15 = d15 * fr;
-                            v[l] = d15 + y0;
-                        }
-                        else
-                        {
-                            const int i1 = (i0 - 1) & mask;
-                            v[l] = buf[i0] * (one - fr) + buf[i1] * fr;
-                        }
+                        const auto im1 = _mm_and_si128 (_mm_sub_epi32 (i0, oneI), mask);
+                        const auto y0 = gather (i0), yn = gather (_mm_and_si128 (_mm_add_epi32 (i0, oneI), mask)), yo = gather (im1),
+                                   yo2 = gather (_mm_and_si128 (_mm_sub_epi32 (im1, oneI), mask));
+                        const auto d1 = _mm_sub_ps (y0, yo);
+                        const auto d3 = _mm_mul_ps (_mm_sub_ps (yo, yn), halfv);
+                        auto d15 = _mm_mul_ps (_mm_sub_ps (yo2, y0), halfv);
+                        const auto d2 = _mm_add_ps (d1, d3);
+                        const auto d0 = _mm_add_ps (d2, d1);
+                        d15 = _mm_add_ps (d15, d0);
+                        const auto d0b = _mm_add_ps (d15, d2);
+                        d15 = _mm_mul_ps (d15, fr);
+                        d15 = _mm_sub_ps (d15, d0b);
+                        d15 = _mm_mul_ps (d15, fr);
+                        d15 = _mm_add_ps (d15, d3);
+                        d15 = _mm_mul_ps (d15, fr);
+                        v = _mm_add_ps (d15, y0);
+                    }
+                    else
+                    {
+                        const auto y0 = gather (i0), y1 = gather (_mm_and_si128 (_mm_sub_epi32 (i0, oneI), mask));
+                        v = _mm_add_ps (_mm_mul_ps (y0, _mm_sub_ps (onev, fr)), _mm_mul_ps (y1, fr));
                     }
                     G.write = (w + 1) & G.mask[1];
-                    for (size_t l = 0; l < 4; ++l)
-                    {
-                        const size_t c = 4 * g + l;
-                        const float y = v[l] * dB0[c] + dZ[c];
-                        dZ[c] = v[l] * dB1[c] - y * dA1[c];
-                        lineOut[c] = y * fz + v[l] * ofz;
-                    }
+                    float* const z = dZ.data() + 4 * g;
+                    const auto y = _mm_add_ps (_mm_mul_ps (v, _mm_loadu_ps (dB0.data() + 4 * g)), _mm_loadu_ps (z));
+                    _mm_storeu_ps (z, _mm_sub_ps (_mm_mul_ps (v, _mm_loadu_ps (dB1.data() + 4 * g)), _mm_mul_ps (y, _mm_loadu_ps (dA1.data() + 4 * g))));
+                    _mm_storeu_ps (lineOut.data() + 4 * g, _mm_add_ps (_mm_mul_ps (y, fzv), _mm_mul_ps (v, ofzv)));
                 }
                 for (size_t i = 0; i < 7; ++i) { inj[2 + 2 * i] = L; inj[3 + 2 * i] = R; }
                 const float mm = (R + L) * h;
                 inj[0] = mm; inj[1] = mm;
                 const auto x = lineOut;
+                // round 191a-C (CPU, the same bits): the four lanes qq of each row in one SSE vector — lane qq is
+                // (x[qq]·M[qq] + x[4 + qq]·M[4 + qq]) + (x[8 + qq]·M[8 + qq] + x[12 + qq]·M[12 + qq]) as before
+                const auto x0 = _mm_loadu_ps (x.data()), x1 = _mm_loadu_ps (x.data() + 4), x2 = _mm_loadu_ps (x.data() + 8),
+                           x3 = _mm_loadu_ps (x.data() + 12);
                 for (size_t i = 0; i < 16; ++i)
                 {
                     const auto& M = mat[i];
-                    float lane[4];
-                    for (size_t qq = 0; qq < 4; ++qq)
+                    alignas (16) float lane[4];
                     {
-                        const float p01 = x[qq] * M[qq] + x[4 + qq] * M[4 + qq];
-                        const float p23 = x[8 + qq] * M[8 + qq] + x[12 + qq] * M[12 + qq];
-                        lane[qq] = p01 + p23;
+                        const auto p01 = _mm_add_ps (_mm_mul_ps (x0, _mm_loadu_ps (M.data())), _mm_mul_ps (x1, _mm_loadu_ps (M.data() + 4)));
+                        const auto p23 = _mm_add_ps (_mm_mul_ps (x2, _mm_loadu_ps (M.data() + 8)), _mm_mul_ps (x3, _mm_loadu_ps (M.data() + 12)));
+                        _mm_store_ps (lane, _mm_add_ps (p01, p23));
                     }
                     float acc = lane[0] + lane[1];
                     acc = acc + lane[2];
@@ -1191,21 +1295,29 @@ struct Engine::Impl
             }
             { // output peak filter (coefficients follow the smoothed frequency / gain / Q)
                 const float fq = sm[6].step();
-                const float w = (fq * hx (0x40c90fdb)) / fs;
                 const float gn = sm[7].step();
                 float qv = sm[8].step();
-                const float sn = sinf_ (w);
-                qv = qv * two;
-                const float A = (qv - sn) / (qv + sn);
-                const float cs = cosf_ (w);
-                pkA2 = A;
-                const float nc = -(cs * (A + one));
-                pkB1 = nc; pkA1 = nc;
-                const float hb = (A + one) * h;
-                float hg = (one - A) * h;
-                hg = hg * gn;
-                pkB2 = hb - hg;
-                pkB0 = hb + hg;
+                // (round 190zk-A: the coefficients stay as they are while frequency, gain and Q hold their bits)
+                if (! (pkMemo && pkKey[0] == fbits (fq) && pkKey[1] == fbits (gn) && pkKey[2] == fbits (qv)))
+                {
+                    pkMemo = true;
+                    pkKey[0] = fbits (fq);
+                    pkKey[1] = fbits (gn);
+                    pkKey[2] = fbits (qv);
+                    const float w = (fq * hx (0x40c90fdb)) / fs;
+                    const float sn = sinf_ (w);
+                    qv = qv * two;
+                    const float A = (qv - sn) / (qv + sn);
+                    const float cs = cosf_ (w);
+                    pkA2 = A;
+                    const float nc = -(cs * (A + one));
+                    pkB1 = nc; pkA1 = nc;
+                    const float hb = (A + one) * h;
+                    float hg = (one - A) * h;
+                    hg = hg * gn;
+                    pkB2 = hb - hg;
+                    pkB0 = hb + hg;
+                }
             }
             float oL, oR;
             {
@@ -1229,9 +1341,18 @@ struct Engine::Impl
                 wetDb = z * x + outWetDb;
             }
             else wetDb = outWetDb;
-            float wg = powf_ (10.0f, wetDb * hx (0x3d4ccccd));
-            wg = fminf_ (wg, hx (0x40b33333));
-            wg = fmaxf_ (wg, 0.0f);
+            float wg; // (round 190zk-A: worked out again only for another wet level)
+            if (wgMemo && wgKey == fbits (wetDb))
+                wg = wgMemoVal;
+            else
+            {
+                wg = powf_ (10.0f, wetDb * hx (0x3d4ccccd));
+                wg = fminf_ (wg, hx (0x40b33333));
+                wg = fmaxf_ (wg, 0.0f);
+                wgMemo = true;
+                wgKey = fbits (wetDb);
+                wgMemoVal = wg;
+            }
             wetGain = wg;
             const float k = gainK;
             const float dry = (dryTarget - dryCur) * k + dryCur;
@@ -1244,6 +1365,100 @@ struct Engine::Impl
             side = side * wdt;
             out[2 * s] = (side + mid) * wet + dry * xL;
             out[2 * s + 1] = xR * dry + (mid - side) * wet;
+        }
+    }
+
+    // ---- round 190zk-A: exact sleep (core/FxSleep.h; the effect slot below holds the guard) ----------------------------
+    // An engine that has heard only +0.0f since it was made (main and side input; the guard's FreshOnly state: flush()
+    // keeps followers, smoothers and the feed-forward shifters' recordings) holds +0 in every line, recording, all-pass and
+    // filter state: render() multiplies +0 by its coefficients and adds +0 (a −0 product meets a +0 term before it is
+    // stored, and the output peak's second state, whose sign follows its coefficients, is read only into a sum with +0),
+    // so it writes +0 where +0 is and its output is +0. What still moves is the clocks: the modulation LFO and the 16 line
+    // lengths gliding after it, the pre-delay's glide and the ring write positions, the damping's line counter, the
+    // feedback / feed-forward shifters' clocks and grains with their draws from the seed (Shifter::restStep). rest()
+    // carries those on with render()'s own operations, sample by sample and in its order, under its rounding mode.
+    // The rest of the state is held, so rest() is asked only once it is a fixed point (restExact): the envelope and the
+    // limiter's meters at +0, and every smoother render() steps (and the dry / wet / limiter glides) unmoved by a step.
+    static bool still (const Smoother& m) noexcept { return fbits ((m.target - m.cur) * m.coef + m.cur) == fbits (m.cur); }
+    bool restExact() const noexcept
+    {
+        if (fbits (sm[2].cur) != 0 || fbits (env.state) != 0 || fbits (meterL.state) != 0 || fbits (meterR.state) != 0)
+            return false;
+        for (const int j : { 0, 1, 3, 6, 7, 8, 9, 10 })
+            if (! still (sm[(size_t) j]))
+                return false;
+        if (reverbOn && (! still (sm[4]) || ! still (sm[5])))
+            return false;
+        if (feedbackOn && pitchType == 0 && (! still (sm[11]) || ! still (sm[12])))
+            return false;
+        const float limT = limiter ? fmaxf_ (meterL.state, meterR.state) : hx (0x3e7ffd61);
+        if (fbits ((limT - limCur) * limCoef + limCur) != fbits (limCur))
+            return false;
+        if (fbits ((dryTarget - dryCur) * gainK + dryCur) != fbits (dryCur) || fbits ((wetGain - wetCur) * gainK + wetCur) != fbits (wetCur))
+            return false;
+        return true;
+    }
+    void rest (int n) noexcept
+    {
+        const float one = 1.0f;
+        const bool ffOn = pitchType == 1 && feedbackOn, fbOn = feedbackOn && pitchType == 0;
+        memoChoice (useFma());
+        for (int s = 0; s < n; ++s)
+        {
+            if (ffOn)
+            {
+                ff1.restStep (seed);
+                ff2.restStep (seed);
+            }
+            if (reverbOn)
+            {
+                for (auto& p : pre) // (read: the glide; push: the write position)
+                {
+                    const float c = (p.target - p.cur) * p.coef + p.cur;
+                    p.cur = c;
+                    if (++p.write >= predelaySize) p.write = 0;
+                }
+                for (auto& df : diff)
+                    df.write = (df.write + 1) & (diffuserSize - 1);
+                float ph = lfoInc + lfoPhase;
+                ph = ph - (float) truncF (ph);
+                lfoPhase = ph;
+                for (size_t g = 0; g < 4; ++g)
+                    for (size_t l = 0; l < 4; ++l)
+                    {
+                        float t = ph + lfoOfs[4 * g + l];
+                        t = t - (float) cvtF (t);
+                        t = t + t;
+                        const float a = t < one ? t : one;
+                        float b = t > one ? t : one;
+                        b = b - one;
+                        const float a2 = a - a * a;
+                        const float b2 = b - b * b;
+                        float tri = a2 - b2;
+                        tri = tri * 4.0f;
+                        tri = tri * modDepth[l];
+                        tri = tri + one;
+                        tri = tri * lineLen[4 * g + l];
+                        groups[g].target[l] = tri;
+                    }
+                for (auto& G : groups)
+                {
+                    for (size_t l = 0; l < 4; ++l)
+                    {
+                        const float c = (G.target[l] - G.cur[l]) * G.smooth[l] + G.cur[l];
+                        G.cur[l] = c;
+                    }
+                    G.write = (G.write + 1) & G.mask[1];
+                }
+            }
+            if (fbOn)
+                fb.restStep (seed);
+        }
+        if (reverbOn) // the damping of the lines the counter passed (a held decay: the same coefficients, in any order)
+        {
+            for (int i = 0; i < std::min (n, 16); ++i)
+                dampRender ((dampNext + i) % 16, dampX10);
+            dampNext = (dampNext + n) % 16;
         }
     }
 };
@@ -1368,6 +1583,22 @@ std::optional<Settings> parseState (const std::vector<std::uint8_t>& d)
     return s;
 }
 
+std::vector<std::uint8_t> writeState (const Settings& s)
+{
+    std::vector<std::uint8_t> d (13 + 4 * (size_t) luxeVerbControlCount + 2, 0);
+    auto put = [&d] (size_t o, std::int32_t v) { std::memcpy (d.data() + o, &v, 4); };
+    put (0, 9);
+    put (4, 0); // no side-chain input
+    d[8] = s.sync[0] ? 1 : 0;
+    d[9] = s.sync[1] ? 1 : 0;
+    d[10] = 1; // (the three display switches as FL's Default preset has them)
+    for (int k = 0; k < luxeVerbControlCount; ++k)
+        put (13 + 4 * (size_t) k, std::clamp (s.raw[(size_t) k], ranges[(size_t) k].lo, ranges[(size_t) k].hi));
+    d[13 + 4 * (size_t) luxeVerbControlCount] = s.sync[2] ? 1 : 0;
+    d[13 + 4 * (size_t) luxeVerbControlCount + 1] = s.sync[3] ? 1 : 0;
+    return d;
+}
+
 // ------------------------------------------------------------------------------------------------- engine
 
 namespace
@@ -1431,6 +1662,18 @@ void Engine::set (const Settings& s, double bpm)
     }
     cur = s;
     curBpm = bpm;
+}
+
+bool Engine::restExact() const noexcept
+{
+    CsrScope csr (0xe040u); // (render()'s rounding mode)
+    return d->restExact();
+}
+
+void Engine::rest (int n) noexcept
+{
+    CsrScope csr (0xe040u);
+    d->rest (n);
 }
 
 void Engine::process (float* left, float* right, int n, const float* scLeft, const float* scRight) noexcept
@@ -1571,17 +1814,22 @@ public:
         spaceEngine.prepare (rate > 0 ? rate : 44100);
         created = true;
         ready = false;
+        restGuard = fxsleep::Guard (fxsleep::Guard::FreshOnly {}); // (round 190zk-A: a new engine has heard nothing)
+        restGuard.prepare (sampleRate);
     }
     void reset() noexcept override
     {
         if (created) engine.flush();
         spaceEngine.reset();
+        restGuard.reset(); // round 190zk-A
     }
+    void setEngineRev (int r) noexcept override { rev = r; } // (round 190ym: 10 = the start-up pre-roll)
     void setSidechain (const float* l, const float* r) noexcept override
     {
         // called only when the slot has a side input: a silent source is silence (FL hands the plugin its buffer)
         scL = l != nullptr ? l : zeros.data();
         scR = r != nullptr ? r : zeros.data();
+        restGuard.side (0, l != nullptr ? l : r, r != nullptr ? r : l); // round 190zk-A (a missing channel: the other one)
     }
     void process (float* left, float* right, int n, const EffectParams& params, double bpm) noexcept override
     {
@@ -1593,11 +1841,24 @@ public:
             spaceEngine.set (luxeverb::sp::settingsOf (params));
             spaceEngine.process (left, right, n);
             scL = scR = nullptr;
+            restGuard.side (0, nullptr, nullptr); // (round 190zk-A: the LuxeVerb engine did not hear it)
             return;
         }
         if (spaceOn && created)
             engine.flush();
         spaceOn = false;
+        // Round 190zk-A (exact sleep, core/FxSleep.h): an engine that has heard nothing since it was made sleeps once its
+        // input and output have been +0 for the guard's hold with the same settings and tempo, and its held state is a
+        // fixed point of silence (Engine::restExact); a skipped block runs only the engine's clocks (Engine::rest), so
+        // the next block that runs starts from the state it would have had. Its first block (the load and pre-roll) runs.
+        fxsleep::Pass restPass (restGuard, left, right, n, params, bpm);
+        if (ready && restPass.skip() && engine.restExact())
+        {
+            engine.rest (n);
+            scL = scR = nullptr;
+            restGuard.side (0, nullptr, nullptr);
+            return;
+        }
         const auto s = luxeverb::fromParams (params);
         const double t = bpm > 0.0 ? bpm : 120.0;
         if (! ready)
@@ -1609,20 +1870,36 @@ public:
             }
             engine.load (s, t);
             ready = true;
+            if (rev >= 10)
+            {
+                // round 190ym (rea-luxe-distructor/NOTES.md): FL's mixer runs a plug-in for a few blocks of silence before
+                // a render starts (1024…2304 samples, most often 1536 / 1792 / 2048), and the modulation LFOs run free
+                // through it. FL's /R renders of all 12 factory presets null against this engine (−76…−82 dB) once it has
+                // run the same silence first; LYNX takes 1536 (3 blocks of 512), as Transmitter does
+                std::array<float, 512> zl {}, zr {};
+                for (int done = 0; done < 1536; done += 512)
+                {
+                    zl.fill (0.0f), zr.fill (0.0f);
+                    engine.process (zl.data(), zr.data(), 512, nullptr, nullptr);
+                }
+            }
         }
         else engine.set (s, t);
         if (scL == zeros.data() && (int) zeros.size() < n) // longer than the silence buffer: follow the input
             scL = scR = nullptr;
         engine.process (left, right, n, scL, scR);
         scL = scR = nullptr;
+        restGuard.side (0, nullptr, nullptr); // (round 190zk-A: as scL / scR, the side input is this block's)
     }
 
 private:
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190zk-A
     luxeverb::Engine engine;
     spaceverb::Engine spaceEngine;
     bool spaceOn = false;
     int rate = 44100;
     bool created = false, ready = false;
+    int rev = 0;
     const float* scL = nullptr;
     const float* scR = nullptr;
     std::vector<float> zeros = std::vector<float> (8192, 0.0f);

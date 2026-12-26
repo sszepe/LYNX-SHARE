@@ -1,4 +1,5 @@
 #include "core/SlicexInstrument.h"
+#include "engine/SafeText.h"
 #include "core/ClipLinks.h"
 #include "core/FlCurve.h"
 #include "ui/FlMods.h"
@@ -10,6 +11,7 @@
 #include "ui/DemoMode.h" // round 190pl
 #include "ui/RemoteControl.h"
 #include "core/PlaylistOps.h"
+#include "core/PreFxVolume.h" // round 190y1 (#315)
 #include "core/LastTweaked.h"
 #include "core/RackAutomation.h" // round 190ow (DE-123)
 #include "engine/SafeWrite.h"
@@ -44,7 +46,7 @@ namespace
 {
 juce::String nameOf (const std::string& s)
 {
-    return juce::String::fromUTF8 (s.c_str());
+    return lynx::utf8text::toJuce (s);
 }
 
 juce::AudioPluginInstance* pluginFor (AudioEngine& engine, const AutomationTarget& t)
@@ -101,7 +103,7 @@ public:
         g.setColour ((on ? theme::colour::accent.brighter (0.3f) : theme::colour::textSecondary).withAlpha (over ? 1.0f : 0.8f));
         g.drawEllipse (led, 1.0f);
         g.setColour (over ? theme::colour::textPrimary : theme::colour::textSecondary);
-        g.setFont (theme::font (10.0f, true));
+        g.setFont (theme::font (theme::px (10.0f), true));
         g.drawText (getButtonText(), getLocalBounds().withTrimmedLeft (13), juce::Justification::centredLeft);
     }
 };
@@ -402,7 +404,7 @@ public:
             if (handle >= 0) // FL: right-click on the tension handle = straight segment
             {
                 automationPointMemory().tension = 0.0f; // FL's "default tension" also clears the editor's memory
-                edit ([handle] (Automation& x) { setAutomationSegmentTension (editedPoints (x), handle, 0.0f); });
+                edit ([handle] (Automation& x) { setAutomationSegmentTension (editedPoints (x), handle, 0.0f); }, undonames::Action::pointTension);
                 return;
             }
             // FL: right-click adds a point there, dragged while the button is held (Shift: on the curve, keeping its
@@ -455,7 +457,7 @@ public:
         }
 
         AutomationPoint p;
-        p.tick = snap (xToTick (e.x), ! e.mods.isShiftDown());
+        p.tick = snap (xToTick (e.x), ! e.mods.isAltDown()); // (round 190yl, C-automation 263570: Alt, FL's no-snap key, as everywhere here)
         p.value = yToValue (e.y);
         addAndDrag (p);
     }
@@ -465,7 +467,8 @@ public:
     void addAndDrag (const AutomationPoint& p)
     {
         int added = -1;
-        edit ([p, &added, m = automationPointMemory()] (Automation& x) { added = insertAutomationPoint (editedPoints (x), p, m.mode, m.tension); });
+        edit ([p, &added, m = automationPointMemory()] (Automation& x) { added = insertAutomationPoint (editedPoints (x), p, m.mode, m.tension); },
+              undonames::Action::pointAdd);
         dragPoint = added;
     }
 
@@ -530,7 +533,7 @@ public:
             const auto up = -(float) e.getDistanceFromDragStartY() / (flmods::ctrl (e.mods) ? 400.0f : 100.0f);
             const auto tension = juce::jlimit (-1.0f, 1.0f, tensionStart + tensionSign * up); // the segment follows the mouse
             automationPointMemory().tension = tension;
-            edit ([i = tensionPoint, tension] (Automation& x) { setAutomationSegmentTension (editedPoints (x), i, tension); });
+            edit ([i = tensionPoint, tension] (Automation& x) { setAutomationSegmentTension (editedPoints (x), i, tension); }, undonames::Action::pointTension);
             return;
         }
 
@@ -539,7 +542,7 @@ public:
 
         // the point can't pass its neighbours (order doesn't change while dragging)
         const auto& points = editedPoints (*a);
-        auto tick = snap (xToTick (e.x), ! e.mods.isShiftDown() && ! e.mods.isAltDown());
+        auto tick = snap (xToTick (e.x), ! e.mods.isAltDown()); // (round 190yl: Alt only; Shift after the click keeps the time)
         const auto lo = dragPoint > 0 ? points[(std::size_t) dragPoint - 1].tick : 0;
         const auto hi = dragPoint + 1 < (int) points.size() ? points[(std::size_t) dragPoint + 1].tick : std::numeric_limits<std::int64_t>::max();
         tick = juce::jlimit (lo, hi, tick);
@@ -554,7 +557,7 @@ public:
         edit ([i = dragPoint, tick, value] (Automation& x) {
             editedPoints (x)[(std::size_t) i].tick = tick;
             editedPoints (x)[(std::size_t) i].value = value;
-        });
+        }, undonames::Action::pointMove);
     }
 
     void mouseUp (const juce::MouseEvent& e) override
@@ -598,7 +601,7 @@ private:
         const auto* a = current();
         if (a != nullptr && a->lfo.on) // the LFO's amplitude
             return tr ("LFO amplitude") + " " + juce::String (juce::roundToInt (v * 100.0f)) + "%";
-        return a != nullptr ? automationPointValueText (a->target, v) : juce::String();
+        return a != nullptr ? automationPointValueText (engine, a->target, v) : juce::String();
     }
 
     void showPointMenu (int point)
@@ -614,22 +617,22 @@ private:
             edit ([point] (Automation& x) {
                 if (editedPoints (x).size() > 1)
                     eraseAutomationPoint (editedPoints (x), point);
-            });
+            }, undonames::Action::pointDelete);
         });
         addAutomationModeItems (menu, automationPointMode (editedPoints (*a), point), point > 0,
-                                [this, point] (int mode) { edit ([point, mode] (Automation& x) { setAutomationPointMode (editedPoints (x), point, mode); }); });
+                                [this, point] (int mode) { edit ([point, mode] (Automation& x) { setAutomationPointMode (editedPoints (x), point, mode); }, undonames::Action::pointCurve); });
         menu.addSeparator();
         menu.addItem (tr ("Copy value"), [value] { copiedAutomationValue() = value; });
         menu.addItem (tr ("Paste value"), copiedAutomationValue() >= 0.0f, false, [this, point] {
             edit ([point, v = copiedAutomationValue()] (Automation& x) {
                 if (point < (int) editedPoints (x).size())
                     editedPoints (x)[(std::size_t) point].value = v;
-            });
+            }, undonames::Action::pointMove);
         });
         menu.addItem (tr ("Type in value..."), [this, point] { typeValue (point); });
         menu.addSeparator();
         menu.addItem (tr ("Straight segment (reset the curve)"), [this, point] {
-            edit ([point] (Automation& x) { setAutomationSegmentTension (editedPoints (x), point, 0.0f); });
+            edit ([point] (Automation& x) { setAutomationSegmentTension (editedPoints (x), point, 0.0f); }, undonames::Action::pointTension);
         });
         menu.addSubMenu (tr ("Whole curve"), curveMenu());
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
@@ -691,9 +694,11 @@ private:
         return automation >= 0 && automation < (int) song.automations.size() ? &song.automations[(std::size_t) automation] : nullptr;
     }
 
-    void edit (const std::function<void (Automation&)>& fn)
+    // round 190yl (C-automation e93a4b): every point edit is a named undo step (FL's names in Pattern, Live's in
+    // Clip-launch, core/UndoNames.h)
+    void edit (const std::function<void (Automation&)>& fn, undonames::Action action = undonames::Action::automationEdit)
     {
-        engine.editSong ([this, &fn] (Song& s) {
+        engine.editSong (action, [this, &fn] (Song& s) {
             if (automation >= 0 && automation < (int) s.automations.size())
                 fn (s.automations[(std::size_t) automation]);
         });
@@ -720,7 +725,7 @@ private:
 
     void addLfoKnob (const juce::String& name, const juce::String& shortName, double lo, double hi, double initial,
                      std::function<juce::String (double)> text, std::function<double (const AutomationLfo&)> get,
-                     std::function<void (AutomationLfo&, double)> set)
+                     std::function<void (AutomationLfo&, double)> set, const juce::String& lfoHelp = {})
     {
         ui::ValueSpec spec;
         spec.name = name;
@@ -733,6 +738,9 @@ private:
             &engine, spec, [this, get] { const auto* a = current(); return a != nullptr ? get (a->lfo) : 0.0; },
             [this, set] (double v) { editLfo ([&set, v] (AutomationLfo& l) { set (l, v); }); });
         knob->shortName = shortName;
+        // round 190yq (audit C-automation 911a61, UX-automation-C02): what each LFO knob does, in the hint bar
+        if (lfoHelp.isNotEmpty())
+            ui::setHint (*knob, lfoHelp, true); // (its name first: the title for screen readers stays "LFO speed"...)
         addChildComponent (*knob);
         lfoKnobs.push_back (knob.get());
         ownedKnobs.push_back (std::move (knob));
@@ -754,16 +762,18 @@ private:
                 return beats >= 1.0 ? tr ("{0} beats", { juce::String (beats, beats < 10.0 ? 2 : 1) })
                                     : "1/" + juce::String (1.0 / beats, 1) + " " + tr ("beat");
             },
-            [] (const AutomationLfo& l) { return (double) l.speed; }, [] (AutomationLfo& l, double v) { l.speed = (int) v; });
+            [] (const AutomationLfo& l) { return (double) l.speed; }, [] (AutomationLfo& l, double v) { l.speed = (int) v; },
+            tr ("LFO speed: how long one cycle of the waveform lasts, in beats of the song"));
         addLfoKnob (tr ("LFO tension"), tr ("TNS"), -128, 128, 0, plain, [] (const AutomationLfo& l) { return (double) l.tension; },
-                    [] (AutomationLfo& l, double v) { l.tension = (int) v; });
+                    [] (AutomationLfo& l, double v) { l.tension = (int) v; }, tr ("LFO tension: how curved the waveform's slopes are (0: straight)"));
         addLfoKnob (tr ("LFO skew"), tr ("SKEW"), -128, 128, 0, plain, [] (const AutomationLfo& l) { return (double) l.skew; },
-                    [] (AutomationLfo& l, double v) { l.skew = (int) v; });
+                    [] (AutomationLfo& l, double v) { l.skew = (int) v; }, tr ("LFO skew: moves the waveform's peak toward the start or the end of each cycle"));
         addLfoKnob (tr ("LFO pulse width"), tr ("PW"), -112, 112, 0, plain, [] (const AutomationLfo& l) { return (double) l.pulseWidth; },
-                    [] (AutomationLfo& l, double v) { l.pulseWidth = (int) v; });
+                    [] (AutomationLfo& l, double v) { l.pulseWidth = (int) v; }, tr ("LFO pulse width: how much of each cycle the waveform stays up"));
         // FL's AMNT: the LFO's level (the clip's PHASE stays a passthrough value: FL shows no control for it)
         addLfoKnob (tr ("LFO amount"), tr ("AMNT"), -128, 128, 64, plain, [] (const AutomationLfo& l) { return (double) l.level; },
-                    [] (AutomationLfo& l, double v) { l.level = (int) v; });
+                    [] (AutomationLfo& l, double v) { l.level = (int) v; },
+                    tr ("LFO amount: how far the LFO moves the value; below 0 the waveform is upside down"));
 
         mulButton.setButtonText (tr ("MUL"));
         mulButton.setTooltip (tr ("Multiply with envelope level (off: the LFO is added)"));
@@ -890,7 +900,7 @@ private:
         }
 
         if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
-            w->setName (tr ("Automation - {0}", { juce::String::fromUTF8 (current()->name.c_str()) }));
+            w->setName (tr ("Automation - {0}", { lynx::utf8text::toJuce (current()->name) }));
 
         refreshLfoPanel();
         repaint();
@@ -1046,7 +1056,7 @@ public:
             const auto down = b == add && addMode;
             if (down) // FL: the + stays down, framed and lit
             {
-                g.setColour (colour::accent.withAlpha (0.18f));
+                g.setColour (colour::accent.withAlpha (theme::alpha::wash));
                 g.fillRoundedRectangle (r, 2.0f);
                 g.setColour (colour::accent);
                 g.drawRoundedRectangle (r, 2.0f, 1.0f);
@@ -1405,8 +1415,7 @@ public:
         setResizable (true, false);
         setResizeLimits (400, 200, 4000, 2000);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev)
     }
 
     int getIndex() const { return static_cast<AutomationClipPage*> (getContentComponent())->getIndex(); }
@@ -1434,6 +1443,16 @@ void AutomationWindow::closeButtonPressed()
 juce::String automationPointValueText (const AutomationTarget& target, float v)
 {
     return target.kind == AutomationTargetKind::tempo ? juce::String (tempoFromValue (v), 2) + " BPM" : juce::String (v * 100.0f, 1) + "%";
+}
+
+juce::String automationPointValueText (AudioEngine& engine, const AutomationTarget& target, float v)
+{
+    // round 190yl (C-automation 8a95b6, K-feedback 6bba32): the target's own unit ("-6.0 dB", "L 25", "440 Hz") when its
+    // control has one; the clip's own 0..100 % otherwise
+    if (target.kind != AutomationTargetKind::tempo)
+        if (const auto text = targetValueTextAt (engine, target, v); text.isNotEmpty())
+            return text;
+    return automationPointValueText (target, v);
 }
 
 float& copiedAutomationValue()
@@ -1527,6 +1546,23 @@ juce::String describeAutomationTarget (AudioEngine& engine, const AutomationTarg
                                                        : tr ("Modulation Y offset"));
         case AutomationTargetKind::mixerVolume: return trackName + " - " + tr ("Volume");
         case AutomationTargetKind::mixerPan: return trackName + " - " + tr ("Pan");
+        case AutomationTargetKind::mixerStereo: return trackName + " - " + tr ("Stereo separation"); // (round 190zc)
+        // round 190zh (a324c5): the track EQ's band quantities, FL's slot switch, the master pitch and the main swing
+        case AutomationTargetKind::mixerEq:
+        {
+            const auto band = t.param % 3 == 0 ? tr ("Low") : t.param % 3 == 1 ? tr ("Mid") : tr ("High");
+            const auto quantity = t.param / 3 == 0 ? tr ("Gain") : t.param / 3 == 1 ? tr ("Frequency") : tr ("Bandwidth");
+            return trackName + " - " + tr ("EQ") + " " + band + " " + quantity;
+        }
+        case AutomationTargetKind::effectEnabled:
+        {
+            juce::String effect = "FX " + juce::String (t.slot + 1);
+            if (t.index < (int) song.mixer.size() && t.slot >= 0 && t.slot < (int) song.mixer[(std::size_t) t.index].effects.size())
+                effect = utf8 (effectInfo (song.mixer[(std::size_t) t.index].effects[(std::size_t) t.slot].kind).name);
+            return trackName + " - " + effect + " - " + tr ("Enabled");
+        }
+        case AutomationTargetKind::masterPitch: return tr ("Master pitch");
+        case AutomationTargetKind::swing: return tr ("Swing");
 
         case AutomationTargetKind::channelParam:
             if (t.param == channelPitchParam) // (round 190py: the channel's PITCH knob, FL's channel parameter 4)
@@ -1655,7 +1691,7 @@ juce::String targetValueTextAt (AudioEngine& engine, const AutomationTarget& tar
             return text;
         }
     }
-    return juce::String::fromUTF8 (lasttweak::valueText (engine.getSong(), target, value).c_str());
+    return lynx::utf8text::toJuce (lasttweak::valueText (engine.getSong(), target, value));
 }
 
 juce::String describeTargetValue (AudioEngine& engine, const AutomationTarget& target)
@@ -1681,7 +1717,7 @@ juce::String describeTargetValue (AudioEngine& engine, const AutomationTarget& t
         }
     }
     const auto text = lasttweak::valueText (engine.getSong(), target, value);
-    return text.empty() ? juce::String (juce::roundToInt (value * 100.0f)) + "%" : juce::String::fromUTF8 (text.c_str());
+    return text.empty() ? juce::String (juce::roundToInt (value * 100.0f)) + "%" : lynx::utf8text::toJuce (text);
 }
 
 namespace
@@ -1721,7 +1757,7 @@ void createAutomationLane (AudioEngine& engine, const AutomationTarget& target, 
             placed = -1;
     });
     if (placed >= 0)
-        ui::postHint ({ tr ("Automation lane added under {0}", { tr ("Track {0}", { juce::String (placed + 1) }) }), juce::String::fromUTF8 (name.c_str()) }, 3000);
+        ui::postHint ({ tr ("Automation lane added under {0}", { tr ("Track {0}", { juce::String (placed + 1) }) }), lynx::utf8text::toJuce (name) }, 3000);
         howto::windowShown (howto::Window::automation, nullptr); // (round 190qx: the one-time tip)
 }
 
@@ -1730,26 +1766,59 @@ void addAutomationClip (AudioEngine& engine, const AutomationTarget& target, con
     // FL's placement (round 177b, REA FUN_01191a50): the time selection, else the playback position (Options › General
     // "Create automation clips at the playback position", Song mode) or the song start; the first free track
     const auto playTick = engine.getSong().mode == PlayMode::song ? (std::int64_t) engine.getTransport().positionTicks.load() : 0;
-    engine.editSong ([&] (Song& s) {
-        const auto place = autoclipplace::forNewClip (s, autoclipplace::atPlayback(), playTick);
-
-        Automation a;
-        a.name = name;
-        a.target = target;
-        a.points = { { 0, value, 0.0f }, { place.length, value, 0.0f } };
-        a.colour = autoclipplace::colourFor (target); // FL: by parameter (round 190jd)
-        s.automations.push_back (std::move (a));
-
-        Clip clip;
-        clip.kind = ClipKind::automation;
-        clip.automation = (int) s.automations.size() - 1;
-        clip.track = place.track;
-        clip.start = place.start;
-        clip.length = place.length;
-        s.playlist.push_back (clip);
-    });
+    engine.editSong ([&] (Song& s) { prefx::appendAutomationClip (s, target, name, value, autoclipplace::atPlayback(), playTick); });
 
     openAutomationEditor (engine, (int) engine.getSong().automations.size() - 1);
+}
+
+juce::String preFxVolumeItemText (const AudioEngine& engine, const AutomationTarget& target)
+{
+    if (target.kind == AutomationTargetKind::mixerVolume)
+        return tr ("Create pre-FX volume automation");
+    // a channel's Volume knob: the pre-FX volume of the mixer track it plays into (named, as other channels may play there)
+    const auto& song = engine.getSong();
+    if (target.kind == AutomationTargetKind::channelVolume && target.index >= 0 && target.index < (int) song.channels.size())
+        if (const auto insert = song.channels[(std::size_t) target.index].mixerTrack; insert > 0 && insert < (int) song.mixer.size())
+            return tr ("Create pre-FX volume automation ({0})", { nameOf (song.mixer[(std::size_t) insert].name) });
+    return {};
+}
+
+int preFxVolumeTrackOf (const AudioEngine& engine, const AutomationTarget& target)
+{
+    const auto& song = engine.getSong();
+    if (target.kind == AutomationTargetKind::mixerVolume)
+        return target.index >= 0 && target.index < (int) song.mixer.size() ? target.index : -1;
+    if (target.kind == AutomationTargetKind::channelVolume && target.index >= 0 && target.index < (int) song.channels.size())
+        if (const auto insert = song.channels[(std::size_t) target.index].mixerTrack; insert > 0 && insert < (int) song.mixer.size())
+            return insert;
+    return -1;
+}
+
+int createPreFxVolumeAutomation (AudioEngine& engine, int track)
+{
+    // issue #315 (round 190y1, LYNX extra; core/PreFxVolume.h): Fruity Balance in slot 1 + "Create automation clip" on its
+    // Volume, as ONE undo step (a structural edit: effects may move down a slot, their live settings go into the step)
+    const auto& song = engine.getSong();
+    if (track < 0 || track >= (int) song.mixer.size())
+        return -1;
+    const auto trackName = nameOf (song.mixer[(std::size_t) track].name);
+    const auto name = (trackName + " - " + tr ("Pre-FX volume")).toStdString();
+    const auto playTick = song.mode == PlayMode::song ? (std::int64_t) engine.getTransport().positionTicks.load() : 0;
+    prefx::Created made;
+    engine.editSongStructural ([&] (Song& s) { made = prefx::create (s, track, name, autoclipplace::atPlayback(), playTick); });
+    if (made.automation < 0)
+    {
+        ui::postHint ({ tr ("Create pre-FX volume automation"), tr ("{0} has no free effect slot for Fruity Balance.", { trackName }) }, 4000);
+        return -1;
+    }
+    const auto slot = juce::String (mixerops::effectRows (engine.getSong().mixer[(std::size_t) track].effects)[(std::size_t) made.balance.slot] + 1);
+    ui::postHint ({ tr ("Pre-FX volume"),
+                    made.balance.shifted ? tr ("Fruity Balance put in slot 1 of {0}; the effects that were there moved down one slot. Its Volume is automated before every other effect.", { trackName })
+                    : made.balance.added ? tr ("Fruity Balance put in slot 1 of {0}. Its Volume is automated before every other effect.", { trackName })
+                                         : tr ("The Fruity Balance in slot {0} of {1} is automated before every other effect.", { slot, trackName }) },
+                  5000);
+    openAutomationEditor (engine, made.automation);
+    return made.automation;
 }
 
 void createUnlinkedAutomationClip (AudioEngine& engine)
@@ -1862,9 +1931,14 @@ AutomationTarget hostFor (const AutomationTarget& t)
         case AutomationTargetKind::channelAdjust: return { AutomationTargetKind::channelVolume, t.index, 0, 0 };
         case AutomationTargetKind::mixerVolume:
         case AutomationTargetKind::mixerPan:
+        case AutomationTargetKind::mixerStereo: // (round 190zc)
+        case AutomationTargetKind::effectEnabled: // (round 190zh)
+        case AutomationTargetKind::mixerEq:
         case AutomationTargetKind::effectParam:
         case AutomationTargetKind::effectMix:
         case AutomationTargetKind::mixerSend: return { AutomationTargetKind::mixerVolume, t.index, 0, 0 };
+        case AutomationTargetKind::masterPitch:
+        case AutomationTargetKind::swing:
         case AutomationTargetKind::tempo:
         case AutomationTargetKind::vcaLevel:
         case AutomationTargetKind::crossfader:
@@ -1970,7 +2044,7 @@ public:
         if (modring::assign (index, *target))
             ui::postHint ({ tr ("Modulated: {0}", { describeAutomationTarget (engine, *target) }), {} }, 2500);
         else if (! Modulator::canModulate (engine.getSong(), *target))
-            ui::postHint ({ tr ("This control can't be modulated"), describeAutomationTarget (engine, *target) }, 2500);
+            ui::postHint ({ tr ("This control can't be modulated: pick another one"), describeAutomationTarget (engine, *target) }, 2500);
     }
 
 private:
@@ -2019,7 +2093,7 @@ public:
         addChildComponent (shape);
         sync.setButtonText (tr ("Sync"));
         sync.setTooltip (tr ("Tempo-synced (off: a rate in Hz)"));
-        sync.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent.withAlpha (0.6f));
+        sync.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent.withAlpha (theme::alpha::line));
         sync.onClick = [this] { edit ([] (Modulator& m) { m.sync = ! m.sync; }); };
         addChildComponent (sync);
         for (int r = 0; r < (int) std::size (modRates); ++r)
@@ -2050,7 +2124,7 @@ public:
         addChildComponent (source);
         unipolar.setButtonText (tr ("0..1"));
         unipolar.setTooltip (tr ("Unipolar: the modulator moves the value one way only (off: both ways)"));
-        unipolar.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent.withAlpha (0.6f));
+        unipolar.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent.withAlpha (theme::alpha::line));
         unipolar.onClick = [this] { edit ([] (Modulator& m) { m.unipolar = ! m.unipolar; }); };
         addChildComponent (unipolar);
         remove.setButtonText (juce::String::fromUTF8 ("\xc3\x97"));
@@ -2110,7 +2184,7 @@ public:
         if (m == nullptr)
             return;
         const auto& song = engine.getSong();
-        name.setButtonText (juce::String::fromUTF8 (m->name.c_str()));
+        name.setButtonText (lynx::utf8text::toJuce (m->name));
         assign.setToggleState (modring::armed() == index, juce::dontSendNotification);
         shape.setSelectedId ((int) m->shape + 1, juce::dontSendNotification);
         sync.setToggleState (m->sync, juce::dontSendNotification);
@@ -2393,7 +2467,7 @@ private:
                 {
                     const auto v = m.unipolar ? (m.steps[(std::size_t) k] + 1.0f) * 0.5f : m.steps[(std::size_t) k];
                     const auto y = yOf (v);
-                    g.setColour ((k / 4) % 2 == 0 ? colour::accent.withAlpha (0.75f) : colour::accent.withAlpha (0.5f));
+                    g.setColour ((k / 4) % 2 == 0 ? colour::accent.withAlpha (theme::alpha::bold) : colour::accent.withAlpha (theme::alpha::line));
                     g.fillRect (juce::Rectangle<float>::leftTopRightBottom (r.getX() + w * (float) k + 1.0f, juce::jmin (y, zero), r.getX() + w * (float) (k + 1) - 1.0f,
                                                                             juce::jmax (y, zero) + 1.0f));
                 }
@@ -2426,7 +2500,7 @@ private:
                 return;
             }
             case ModKind::macro: caption (tr ("Move or automate the Macro knob: every target follows it")); return;
-            case ModKind::keytrack: caption (tr ("The last note's key on {0} (C5 = centre)", { whereNotes() })); return;
+            case ModKind::keytrack: caption (tr ("The last note's key on {0} (C5 = center)", { whereNotes() })); return;
             case ModKind::velocity: caption (tr ("The last note's velocity on {0}", { whereNotes() })); return;
         }
         g.setColour (colour::accent);
@@ -2453,7 +2527,7 @@ private:
         if (m == nullptr)
             return;
         auto* window = new juce::AlertWindow (tr ("Rename"), {}, juce::MessageBoxIconType::NoIcon);
-        window->addTextEditor ("name", juce::String::fromUTF8 (m->name.c_str()));
+        window->addTextEditor ("name", lynx::utf8text::toJuce (m->name));
         window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<ModulatorRow> safe (this);
@@ -2657,7 +2731,7 @@ void addModulationItems (juce::PopupMenu& menu, AudioEngine& engine, const Autom
         const auto& mod = song.modulators[(std::size_t) m];
         const auto route = std::find_if (mod.routes.begin(), mod.routes.end(), [&] (const ModRoute& r) { return r.target == target; });
         const auto routed = route != mod.routes.end();
-        auto label = juce::String::fromUTF8 (mod.name.c_str());
+        auto label = lynx::utf8text::toJuce (mod.name);
         if (routed)
             label << "  (" << (route->depth > 0 ? "+" : "") << juce::roundToInt (route->depth * 100.0f) << "%)";
         sub.addItem (label, true, routed, [&engine, target, m, routed] {
@@ -2744,7 +2818,7 @@ std::vector<ControllerOutput> controllerOutputs (const Song& song)
         {
             ControllerOutput o;
             o.automation = a;
-            o.label = juce::String::fromUTF8 (clip.name.c_str());
+            o.label = lynx::utf8text::toJuce (clip.name);
             out.push_back (o);
         }
     return out;
@@ -2825,12 +2899,52 @@ void addControllerLinkItems (juce::PopupMenu& menu, AudioEngine& engine, const A
 
 std::function<void (const AutomationTarget&)> onEditEventsInPianoRoll;
 
+// round 190zp-c (C-automation 911a61, a LYNX extra: FL's Param_* menu items have no DFM hint): what the control menu's
+// automation and link items do, in the hint bar while the item is highlighted (ui::setMenuItemHint)
+void hintAutomationItems (juce::PopupMenu& menu)
+{
+    static const std::pair<const char*, const char*> hints[] {
+        { "Edit events in the pattern", "Opens this control's events in the event editor of the current pattern" },
+        { "Edit events in new window", "Opens this control's events in another event editor window" },
+        { "Edit events in piano roll", "Opens this control's events in the Piano roll's event lane" },
+        { "Init song with this position", "The song starts with this control at its current value" },
+        { "Delete initial value", "The song no longer sets this control when it starts" },
+        { "Create automation clip", "A new automation clip in the Playlist that moves this control" },
+        { "Automate in lane", "Draws this control's automation in a lane under its Playlist track" },
+        { "Edit automation clip...", "Opens the automation clip that moves this control" },
+        { "Link to controller...", "Links this control to a knob or fader of a MIDI controller, in this project" },
+        { "Override global link...", "Links this control to a MIDI controller for every project" },
+        { "Link to internal controller", "An Envelope, Formula or Peak Controller, or an automation clip, drives this control" },
+        { "Remove controller link", "This control no longer follows the internal controller" },
+        { "Automate MIDI controller (CC, aftertouch, pitch bend)", "Automates a MIDI CC, the aftertouch or the pitch bend the plugin receives" },
+    };
+    std::vector<juce::String> captions; // (translated once per call)
+    for (const auto& h : hints)
+        captions.push_back (tr (h.first));
+    for (juce::PopupMenu::MenuItemIterator it (menu, true); it.next();)
+    {
+        auto& item = it.getItem();
+        if (item.isSeparator || item.isSectionHeader || ui::menuItemHint (item).isNotEmpty())
+            continue;
+        for (std::size_t i = 0; i < captions.size(); ++i)
+            if (item.text == captions[i])
+            {
+                ui::setMenuItemHint (item, tr (hints[i].second));
+                break;
+            }
+    }
+}
+
 void addAutomationItem (juce::PopupMenu& menu, AudioEngine& engine, const AutomationTarget& target, bool headers)
 {
+    const juce::ScopeGuard hinted { [&menu] { hintAutomationItems (menu); } };
     if (headers)
         menu.addSectionHeader (tr ("Automation"));
     // (the tempo too, issue #86: "Edit events" as in FL; "Edit events in piano roll" is a LYNX addition, FL greyed it in our tests)
     menu.addItem (tr ("Edit events in the pattern"), [&engine, target] { openEventEditor (engine, target); });
+    // round 190zp-c (C-controlMenu 04b814, ledger wrapper_wheel-0028): FL's Param_EditNewMenu "Edit events in new window"
+    // (WheelMenu, right under Edit events): the same editor in a window of its own
+    menu.addItem (tr ("Edit events in new window"), [&engine, target] { openEventEditor (engine, target, true); });
     if (onEditEventsInPianoRoll)
         menu.addItem (tr ("Edit events in piano roll"), [target] {
             if (onEditEventsInPianoRoll)
@@ -2847,6 +2961,9 @@ void addAutomationItem (juce::PopupMenu& menu, AudioEngine& engine, const Automa
         engine.editSong ([target] (Song& s) { s.removeInitialValue (target); });
     });
     menu.addItem (tr ("Create automation clip"), [&engine, target] { createAutomationClip (engine, target); });
+    // issue #315 (round 190y1, LYNX extra): right under FL's item, as the issue asked: the same clip, but before the effects
+    if (const auto preFx = preFxVolumeItemText (engine, target); preFx.isNotEmpty())
+        menu.addItem (preFx, [&engine, track = preFxVolumeTrackOf (engine, target)] { createPreFxVolumeAutomation (engine, track); });
     if (autolanes::shown()) // round 177b: only while Playlist › Automation lanes is on (FL's menu is unchanged otherwise)
         menu.addItem (tr ("Automate in lane"), [&engine, target] { createAutomationLane (engine, target); });
     {
@@ -2860,17 +2977,19 @@ void addAutomationItem (juce::PopupMenu& menu, AudioEngine& engine, const Automa
     }
     if (headers)
         menu.addSectionHeader (tr ("Remote control"));
-    menu.addItem (tr ("Link to MIDI controller (move a knob on the controller)"), [&engine, target] {
+    // FL's Remote control section, FL's order and captions (DFM Param_LinkMenu "&Link to controller...", Param_GenLinkMenu
+    // "&Override global link..."; round 190zc, K-lang-en 0b300c, owner decision 7 of 190yl / 190yv, option A): the Remote
+    // control settings window (round 190bt), where the link is seen and edited (port, channel, controller, formula,
+    // smoothing); then a global link, for every project, kept in the settings (form "Global link settings")
+    menu.addItem (tr ("Link to controller..."), [&engine, target] { openRemoteControlSettings (engine, { target }, false); });
+    menu.addItem (tr ("Override global link..."), [&engine, target] { openRemoteControlSettings (engine, { target }, true); });
+    // LYNX's one-step learn pair, after FL's items and named apart from them (they were near-twins of FL's two captions)
+    menu.addItem (tr ("Quick link: move a knob on the controller (LYNX)"), [&engine, target] {
         engine.learnMidiController (target);
     });
-    // FL's "Link to controller..." (round 190bt): the Remote control settings window, where the link is seen and
-    // edited (port, channel, controller, formula, smoothing); the item above stays the one-step way
-    menu.addItem (tr ("Link to controller..."), [&engine, target] { openRemoteControlSettings (engine, { target }, false); });
-    // FL's "Override global link..." (form "Global link settings"): a link for every project, kept in the settings
-    menu.addItem (tr ("Override global link... (for all projects: move a knob on the controller)"), [&engine, target] {
+    menu.addItem (tr ("Quick global link, for all projects: move a knob on the controller (LYNX)"), [&engine, target] {
         engine.learnGlobalLink (target);
     });
-    menu.addItem (tr ("Override global link..."), [&engine, target] { openRemoteControlSettings (engine, { target }, true); });
 
     if (target.kind != AutomationTargetKind::tempo)
         addControllerLinkItems (menu, engine, target);
@@ -2939,6 +3058,7 @@ void addMidiParameterItems (juce::PopupMenu& menu, AudioEngine& engine, const Au
     midi.addSubMenu (tr ("Channel aftertouch"), pressure);
     midi.addSubMenu (tr ("Pitch bend"), bend);
     menu.addSubMenu (tr ("Automate MIDI controller (CC, aftertouch, pitch bend)"), midi);
+    hintAutomationItems (menu); // round 190zp-c (C-automation 911a61)
 }
 
 void addPluginParameterItems (juce::PopupMenu& menu, AudioEngine& engine, juce::AudioPluginInstance& plugin,
@@ -2985,7 +3105,7 @@ void addPatcherParameterItems (juce::PopupMenu& menu, AudioEngine& engine, const
         target.param = k;
         juce::PopupMenu item;
         addAutomationItem (item, engine, target);
-        params.addSubMenu (juce::String (k + 1) + ". " + juce::String::fromUTF8 (p.name.c_str()), item);
+        params.addSubMenu (juce::String (k + 1) + ". " + lynx::utf8text::toJuce (p.name), item);
     }
     if (params.getNumItems() > 0)
         menu.addSubMenu (tr ("Automate Patcher parameter"), params);

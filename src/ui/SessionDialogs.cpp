@@ -1,4 +1,5 @@
 #include "ui/SessionDialogs.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <memory>
@@ -21,7 +22,7 @@ namespace
 // stems are rendered at one rate on every PC (their hashes do not depend on the audio device)
 constexpr double stemRate = 44100.0;
 
-juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String str (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 std::unique_ptr<juce::FileChooser>& chooser()
 {
@@ -151,7 +152,7 @@ void writePackage (Context c, const juce::String& title, std::vector<sessionpack
                                            c.engine.editSong ([&rendered] (Song& s) { sessionpack::apply (s, rendered); }, false);
                                        if (! ok)
                                        {
-                                           warn (title, tr ("Could not write the package:") + "\n" + error);
+                                           warn (title, tr ("Could not write the package (check the folder and the free disk space):") + "\n" + error);
                                            return;
                                        }
                                        after (result, rendered);
@@ -440,7 +441,7 @@ void openPackage (Context c, const juce::File& file)
     const auto manifest = sessionpack::readManifest (file, error);
     if (! manifest)
     {
-        warn (tr ("Could not open"), ui::couldNotOpenText (file, error)); // (issue #346: the box names the file)
+        warn (tr ("Could not open: check the file below, then try again"), ui::couldNotOpenText (file, error)); // (issue #346: the box names the file)
         return;
     }
     if (manifest->part)

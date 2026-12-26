@@ -130,9 +130,19 @@ over Partner Center's limits.
 - **Third-party plugin hosting** is allowed: LYNX SHARE loads VST3 / CLAP / VST2 the user installed themself; it downloads
   no code (Store policy 10.2.2: no dynamic code from the network).
 - **No surprises:** no telemetry, ads, accounts or purchases; the Store build's only network use is the crash report,
-  **opt-in** (asked after a crash; *Settings › General › Crash reports*). Say so in the privacy questions. (The other
+  **opt-in** (asked after a crash; *Settings › General › Crash reports*), and since 0.1.35 the anonymous session counter,
+  **off by default** (*Settings › General › Crash reports › Count sessions*: six fields, no ID, PRIVACY.md). Say so in
+  the privacy questions. (The other
   builds also have an update check, a version query to GitHub; a packaged LYNX never runs it, so the Store privacy
   answers stay as they are.)
+- **No downloader (round 190xa):** the GitHub and site builds can install the user's own downloader for *Get from a link*
+  (yt-dlp, a third-party program fetched from its GitHub release). The Store's LYNX.exe is built without it
+  (`LYNX_DOWNLOADER=0 scripts/build-windows-zig.sh`, the release workflow's `build-store` job): no code, no words, no
+  network use of it, and the packaged PRIVACY.md loses its lines between `<!-- downloader:start/end -->`.
+  Its JavaScript runtime (Deno, round 190xc) lives in the same files, so the Store build has none of it either; the
+  Opus / WebM audio reader is part of every build.
+  `scripts/make-msix-layout.py` refuses an exe that still carries it, so a package made by hand from the GitHub build's
+  exe fails instead of shipping it.
 - **`runFullTrust`** is a restricted capability; the submission asks why. Answer: *"LYNX SHARE is a desktop digital audio
   workstation (Win32/JUCE). It needs full trust to host the user's VST3/CLAP audio plugins, open ASIO/WASAPI audio
   drivers with low latency and read and write the user's project and sample files anywhere on disk."*

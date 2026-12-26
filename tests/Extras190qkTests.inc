@@ -16,8 +16,11 @@ TEST (extras190qk_default_lists)
         CHECK (ids.count (id) == 1 && named.insert (id).second);
     for (const auto id : extras::onBefore0132)
         CHECK (ids.count (id) == 1 && named.insert (id).second);
+    // FL's own: on before 0.1.32 already. Round 191u: menus.flExact is the one switch FL-exact turns on to take LYNX's own
+    // menu sections away (0.1.34's menus); it is off by default
     for (const auto id : extras::onInFlExact)
-        CHECK (ids.count (id) == 1 && extras::defaultOnBefore0132 (id)); // FL's own: on before 0.1.32 already
+        CHECK (ids.count (id) == 1 && (extras::defaultOnBefore0132 (id) || id == "menus.flExact"));
+    CHECK (! extras::defaultOn ("menus.flExact") && ! extras::defaultOnBefore0132 ("menus.flExact") && extras::flExactOn ("menus.flExact"));
     CHECK (std::size (extras::onSince0132) == 13); // (round 190rs: playlist.routingHints; round 190ti: PR #268's veil off, #360)
     // the five turned on are views only (none changes a key, click, file or sound; rollup 0.1.32 step 2 added PR #268's
     // veil; round 190ro took round 190qh's two Mixer views and PR #267's veil out again, below)
@@ -62,9 +65,11 @@ TEST (extras190qk_default_lists)
     // FL-exact: FL's own two on, the stretched clips' loop (issue #25) off
     CHECK (extras::flExactOn ("general.escCloses") && extras::flExactOn ("general.startPage"));
     CHECK (! extras::flExactOn ("general.stretchedClipsLoop") && extras::defaultOn ("general.stretchedClipsLoop"));
-    // every extra but the game controller and the Soft look (round 190qw: kept in the theme) is kept in ui-options.txt
+    // every extra but the game controller and the Soft look (round 190qw: kept in the theme) is kept in ui-options.txt;
+    // round 190zb: Value Scaling and the learn detection are MIDI settings (midi-settings.txt, read by the engine)
     for (const auto& item : extras::items)
-        CHECK (extras::uiKeyOf (item).empty() == (item.id == "midi.gamepad" || item.id == "theme.softLook" || item.id == "theme.tracksFromAccent"));
+        CHECK (extras::uiKeyOf (item).empty() == (item.id == "midi.gamepad" || item.id == "theme.softLook" || item.id == "theme.tracksFromAccent"
+                                                  || item.id == "midi.valueScaling" || item.id == "midi.learnDetect"));
     // the Soft look (round 190qw) is off by default and in FL-exact
     CHECK (! extras::defaultOn ("theme.softLook") && ! extras::flExactOn ("theme.softLook"));
 }

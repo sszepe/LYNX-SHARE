@@ -2,8 +2,8 @@
 
 // LYNX's own algorithmic reverbs (round 100, docs/analise/REA_rodada100.md).
 //
-// Six effects on one engine, each "inspired by" a well-known plugin whose behaviour we measured from the outside
-// (black-box: VST3 parameter API and test signals only) so a project that used that plugin sounds close when LYNX
+// Six effects on one engine, each "inspired by" a well-known plugin whose behaviour we measured
+// (VST3 parameter API and test signals in, audio out) so a project that used that plugin sounds close when LYNX
 // stands in for it (core/PluginSubstitutes.h):
 //
 //   Epoch Verb   multi-mode vintage-digital reverb: 22 algorithms, three eras of converter colour
@@ -163,6 +163,18 @@ public:
     void reset() noexcept;
     // processes the wet signal in place (the dry/wet is the front-end's)
     void process (float* left, float* right, int n, const Settings& s) noexcept;
+    // round 190wv (W4 P4, EffectSlot::engineRev 7): law 1's per-sample sines as rotations; false = std::sin as before
+    void setFastMod (bool on) noexcept;
+    // Round 190zk (EffectSlot::engineRev 22): false = law 1's tank without its constant 1e-18 offset (a silent tank then
+    // holds exact zeros and may sleep); true (the default) = the offset, as before
+    void setTiny (bool on) noexcept;
+    // Round 190yp (exact sleep, core/FxSleep.h): false once law 1 has run since reset() (its tank takes a constant 1e-18
+    // against denormals: it never rests and its output is never exact zeros)
+    bool restExact() const noexcept;
+    // Round 190yp: n samples of exact zeros into an engine that has heard nothing since reset() and runs law 0, with the
+    // settings of its last block: moves what process() would (write positions, modulator phases, the length glide),
+    // with the same operations; the output would be exact zeros
+    void rest (int n) noexcept;
 
 private:
     struct Impl;
@@ -201,6 +213,9 @@ constexpr int revision = paramCount; // round 190it, hidden (no control, saved w
 constexpr int reaLaw = paramCount + 1; // round 190ls, hidden (read only with the engine law and revision 1): 1 = the
                                        //   ValhallaRoom role on the dense late tank (32 lines, the reference's count, static REA)
                                        //   with its laws refitted (new instances, translated states); 0 = revision 1 as before
+constexpr int liveLaw = paramCount + 2; // round 190xx, hidden (saved while non-zero; set only by the Live Reverb translator):
+                                       //   1 = the wet level follows Decay as Live's; 0 = as before; 2 (round 190yu,
+                                       //   new translations) = 1 plus Live's slow diffusion build, C80 and narrower side
 constexpr int typeCount = 12;
 const char* typeName (int index) noexcept;
 double decaySec (float v) noexcept;

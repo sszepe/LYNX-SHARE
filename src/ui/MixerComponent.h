@@ -14,6 +14,8 @@
 #include "core/MeterBallistics.h"
 #include "core/MixerLayout.h"
 #include "ui/DemoMode.h"
+#include "ui/AccessibilityLynx.h" // (round 190zg-b, K-a11yScreenReader d5a8e4)
+#include "ui/MenuKey.h" // (round 190yv, a11yKeyboard 4d044a)
 #include "core/MixerOps.h"
 #include "core/StripInserts.h"
 #include "engine/AudioEngine.h"
@@ -87,6 +89,17 @@ juce::String label (const AudioEngine& engine, int track, bool compact = false);
 bool isCustom (const AudioEngine& engine, int track);
 // The output target menu of a track.
 void showMenu (AudioEngine& engine, int track, juce::Component* target, juce::Rectangle<int> screenArea);
+// Issue #289 (round 190ya): the strip badge's text: the hardware target (label, compact) and / or the Master channel the
+// route to the Master lands on (the speaker: "C", "Ls-Rs"); empty when both are the defaults.
+juce::String badge (const AudioEngine& engine, int track);
+// "Stereo" (translated), "5.1", "7.1", "7.1.4"
+juce::String layoutText (int channels);
+// The Master's "Channels (LYNX)" items: Stereo / 5.1 / 7.1 / 7.1.4 and "Fold down to stereo for monitoring".
+void addMasterChannelsItems (juce::PopupMenu& menu, AudioEngine& engine);
+// An insert's "To Master channel (LYNX)" submenu.
+juce::PopupMenu masterChannelMenu (AudioEngine& engine, int track);
+// The 5.1 / 7.1 helper's submenu for the mixer track menu: the selected inserts (or `track` and the next ones).
+juce::PopupMenu surroundBedMenu (AudioEngine& engine, int track, const std::vector<int>& selection);
 } // namespace mixeroutput
 
 // Mixer options (round 163): Options › Mixer and the mixer track menu's "Mixer" section.
@@ -98,6 +111,10 @@ extern std::function<void()> changed;
 extern std::function<void (bool)> setShowUsedOnly;
 // Shows or hides the loudness panel beside the Master and starts or stops its measurement (round 190am).
 extern std::function<void (bool)> setShowLoudness;
+// The same for the Simple layout's own switch (round 190y1, on by default).
+extern std::function<void (bool)> setShowLoudnessSimple;
+// Shows or hides the phase panel beside the Master (round 190y1) and starts or stops its tap.
+extern std::function<void (bool)> setShowPhase;
 // Shows or hides the insert effects list on the strips (issue #154 part 2, round 190io).
 extern std::function<void (bool)> setShowStripInserts;
 // Shows or hides the peak values / correlation bars under the meters (round 190qh; Settings › LYNX extras, rollup 0.1.32).
@@ -178,6 +195,13 @@ public:
     std::function<void (int, ChannelDef)> onInstrumentDropped;
     bool isInterestedInDragSource (const SourceDetails& details) override;
     void itemDropped (const SourceDetails& details) override;
+    // Round 190wt (audit W3 C-mixer C01, K-feedback): the strip a Browser / picker drag would land on is outlined while
+    // the drag is over it (FL's Channel Rack and Live's tracks mark their drop target; the Mixer marked none)
+    void itemDragEnter (const SourceDetails& details) override { itemDragMove (details); }
+    void itemDragMove (const SourceDetails& details) override;
+    void itemDragExit (const SourceDetails&) override { setDropHover (-1); }
+    void paintOverChildren (juce::Graphics& g) override;
+    int dropHoverForCheck() const noexcept { return dropHover; }
 
     // Multi-selection (docs/WORKFLOW_FL.md P2, M1; FL's own, round 170b): Ctrl+click or Ctrl+drag across strips selects
     // a range, Ctrl+Shift adds or removes it, Shift+click selects a range (LYNX); selected faders and pans move together
@@ -217,6 +241,26 @@ public:
     // (LUFS) and the true peak (dBTP) of the Master's output, and a Reset button (core/MasterLoudness.h).
     static inline bool showLoudness = false;
     void setShowLoudness (bool on);
+    // Round 190y1 (pro audit C34, the owner's decision; extras-default-on: Simple isn't FL): the same panel in the Simple
+    // layout has its own switch, ON by default (ui-options.txt "mixerLoudnessSimple", Settings › LYNX extras
+    // "mixer.loudnessSimple"); showLoudness stays the Pattern and Clip-launch layouts' switch (off = FL's mixer).
+    static inline bool showLoudnessSimple = true;
+    void setShowLoudnessSimple (bool on);
+    static bool loudnessOn() noexcept; // the switch of the layout shown now
+    void applyLoudness();              // the measurement and the panel follow loudnessOn() (also after a layout switch)
+    // Round 190y1 (pro audit C35, the owner's decision; a LYNX extra, off by default: FL's Master has no such meter): the
+    // Mixer menu's "Phase meter beside the Master (LYNX)" (ui-options.txt "mixerPhase"; Settings › LYNX extras
+    // "mixer.phase"): a narrow panel right of the Master (and of the loudness panel) with the stereo correlation of the
+    // Master's output (-1 ... +1, a number and a bar) and, with its goniometer button lit ("mixerGoniometer", on by default), a
+    // goniometer of the same signal. Nothing is measured while it is off or not on screen (core/MasterScope.h); it
+    // repaints only while it shows a change.
+    static inline bool showPhase = false;
+    static inline bool phaseGoniometer = true;
+    void setShowPhase (bool on);
+    void setPhaseGoniometer (bool on);
+    juce::Rectangle<int> phaseArea() const noexcept;      // the panel's plate; empty while it is off
+    juce::Rectangle<int> phaseScopeArea() const noexcept; // the goniometer's square (empty: no room, or its view is off)
+    void feedPhaseForSnapshot (const float* left, const float* right, int n); // (--snapshot / checks: no audio runs)
     // Round 190qh (LYNX extras, off by default: on in rollup 0.1.32 steps 2-4, off again since round 190ro — together
     // they make every strip's fader and meter 19 px shorter, so FL's 0 dB spot and dB per pixel move, and the bars cost
     // +1.6 % a playhead column; ui-options.txt "mixerPeakValues" / "mixerCorrelation"): View › "Peak
@@ -327,6 +371,7 @@ public:
     juce::Rectangle<int> panAreaForSnapshot (int track) const { return panArea (track); }
     juce::Rectangle<int> soloAreaForSnapshot (int track) const { return soloArea (track); }
     juce::Rectangle<int> headerAreaForSnapshot (int track) const { return headerArea (track); }
+    juce::String nameShownForSnapshot (int track) const; // (round 190ye: the strip name as drawn, middle ellipsis included)
     juce::Rectangle<int> armAreaForSnapshot (int track) const { return armArea (track); } // (round 190rj: the automation mode's row 8)
     juce::Rectangle<int> effectSlotsIconForSnapshot (int track) const { return effectSlotsIcon (track); } // (round 190tm, #361)
     juce::Rectangle<int> currentPlugIconForSnapshot() const { return currentPlugIcon(); } // (round 190to)
@@ -365,8 +410,45 @@ private:
     static constexpr int loudnessWidth = 58;
     int loudnessX = hiddenX;
     MasterLoudness::Reading loudnessShown;
+    // the phase panel (round 190y1): its layout x, the correlation shown (smoothed), the goniometer's points this frame
+    static constexpr int phaseWidth = 76;
+    int phaseX = hiddenX;
+    float phaseCorrelation = 0.0f, phaseEnvelope = 0.0f;
+    bool phaseHeard = false; // (any sound in the last frame: the goniometer shows points)
+    int phaseShownPx = 0;
+    juce::String phaseShownText;
+    std::vector<juce::Point<float>> phasePoints; // (-1..1 in the square, x = side, y = mid)
+    std::vector<float> phaseLeft, phaseRight;     // (the frames read this tick)
+    bool phaseButtonHovered = false;
+    juce::Rectangle<int> phaseBarArea() const noexcept;
+    juce::Rectangle<int> phaseButtonArea() const noexcept;
+    void paintPhasePanel (juce::Graphics& g) const;  // the plate, caption, bar well and scale, button (kept in the picture)
+    void paintPhaseValues (juce::Graphics& g) const; // the number, the bar and the goniometer (drawn over the picture)
+    void takePhaseFrames (const float* left, const float* right, int n, double elapsedMs);
+    void advancePhase (double elapsedMs, juce::Rectangle<int>& dirty, bool showing);
+    void showPhaseMenu();
     bool loudnessResetHovered = false;
     juce::Rectangle<int> loudnessResetArea() const noexcept;
+    // the N-channel Master's channels (round 190ya, issue #289): a panel after the Master's other panels while the Master
+    // has more than 2 channels (Song::masterChannels), one bar per channel; its layout x, channel count and levels
+    int bedX = hiddenX;
+    int bedChannels = 2;
+    bool bedFoldShown = false;
+    std::array<meters::PeakHold, 12> bedLevels {};
+public:
+    static int bedWidthFor (int channels) noexcept { return 18 + channels * 11; }
+    void setBedLevelsForSnapshot (const float* peaks, int n) // (checks: no audio runs, no frames)
+    {
+        for (int k = 0; k < n && k < (int) bedLevels.size(); ++k)
+            bedLevels[(std::size_t) k].level = bedLevels[(std::size_t) k].peak = peaks[k];
+        repaint();
+    }
+    juce::Rectangle<int> bedArea() const noexcept;     // the panel's plate; empty while the Master is stereo
+    juce::Rectangle<int> bedWellArea() const noexcept; // the bars
+private:
+    void paintBedPanel (juce::Graphics& g) const;  // the plate, caption, wells and labels (kept in the picture)
+    void paintBedValues (juce::Graphics& g) const; // the bars (drawn over the picture)
+    void showBedMenu();
     juce::Rectangle<int> loudnessBarArea() const noexcept;
     void paintLoudnessPanel (juce::Graphics& g) const;  // the plate, captions and scale (kept in the picture)
     void paintLoudnessValues (juce::Graphics& g) const; // the numbers and the bar (drawn over the picture)
@@ -381,6 +463,14 @@ public:
     }
 private:
     std::vector<std::pair<int, MixerDock>> dockGaps, separatorLines;
+    // issue #503 (round 190yv, core/TrackSpacers.h): the visual spacers' bands (x before pinning, dock); empty while the
+    // project has none, the extra is off or the layout isn't the Pattern layout
+    std::vector<std::pair<int, MixerDock>> spacerBands;
+    bool layoutSpaced = false;
+    bool spacersShown() const noexcept;
+public:
+    int spacerBandsForCheck() const noexcept { return (int) spacerBands.size(); } // (round 190yv check)
+private:
     int blockStart[3] {}, blockEnd[3] {};                        // each dock block's layout span (0 width = empty)
     int contentWidth = 0;
     // FL keeps the left / right docks in view while the middle scrolls (round 149): the x shift of a dock block
@@ -389,6 +479,8 @@ private:
     MixerDock dockOf (int track) const noexcept;
     void moved() override { repaint(); }
     static constexpr int dockGap = 14, separatorGap = 8;
+    int dropHover = -1; // (round 190wt) the strip under a drop, -1 none; == tracks: the "+" button (a new track)
+    void setDropHover (int track);
     int stripWidthOf (int track) const noexcept
     {
         return track == 0 || track == currentStrip ? spec().masterWidth : isFoldTab (track) ? foldTabWidth : spec().stripWidth;
@@ -574,6 +666,17 @@ private:
     std::vector<std::pair<int, float>> groupStart; // (track, value) of the selection when a group drag starts
     float groupGrab = 0.0f;
     void showMenu (int track);
+public:
+    bool openMenuForSelected(); // round 190yv (a11yKeyboard 4d044a): the selected track's menu at its strip (Shift+F10 / Menu key)
+    juce::PopupMenu menuForPalette (juce::String& title); // round 190zg-b (8571de): that menu, not shown (the command palette)
+    // round 190zg-b (C-mixer f869ab; ui/MixerAccessibility190zg.inc): the selected strip's focus ring, shown once the keys
+    // moved the selection (a click hides it) while the Mixer has the keys (keysHere: MainComponent's focus, unset = yes)
+    bool keyRing = false;
+    static inline std::function<bool()> keysHere;
+    void showKeyRing() { keyRing = true; repaint(); }
+    bool keyRingShownForCheck() const noexcept { return keyRing; }
+    int a11yStripCountForCheck() const noexcept { return (int) a11yStrips.size(); }
+private:
     void askInsertCount(); // the "+" menu's "Increase number of tracks to..." (round 190fl)
     // the track menu's "Insert multiple..." (before track `at`) / the "+" menu's "Add multiple..." (`adding`: at the end);
     // FL 2026's boxes, defaults and range rules (round 190gw)
@@ -585,6 +688,13 @@ private:
     ui::ValueSpec specFor (Part part, int track) const;
     void setValue (Part part, int track, double value);
     double valueOf (Part part, int track) const;
+    // round 190zg-b (K-a11yScreenReader d5a8e4; ui/MixerAccessibility190zg.inc): the strips' stand-ins for a screen reader,
+    // made only once one asks for the strips; and the keyboard's focus ring (C-mixer f869ab)
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    bool a11yOn = false;
+    std::vector<std::unique_ptr<a11y::Proxy>> a11yStrips;
+    void syncA11yStrips();
+    void paintKeyRing (juce::Graphics& g);
 
     AudioEngine& engine;
     int selected = 0;
@@ -655,6 +765,19 @@ public:
     void filesDropped (const juce::StringArray& files, int x, int y) override;
     bool dropPreset (const juce::File& file, juce::Point<int> position);
     bool dropEffect (EffectSlot fx, juce::Point<int> position);
+    // Round 190zp-c (K-feedback 0ec299): while an effect, a preset or a preset file is dragged over the panel, the slot it
+    // would land on is outlined with what the drop does there ("Replace" on a filled slot, "Add here" on an empty one, the
+    // list outlined with "First free slot" elsewhere), as the strips mark theirs (round 190wt)
+    void itemDragEnter (const SourceDetails& details) override { itemDragMove (details); }
+    void itemDragMove (const SourceDetails& details) override;
+    void itemDragExit (const SourceDetails&) override { markDrop (std::nullopt); }
+    void fileDragEnter (const juce::StringArray& files, int x, int y) override { fileDragMove (files, x, y); }
+    void fileDragMove (const juce::StringArray& files, int x, int y) override;
+    void fileDragExit (const juce::StringArray&) override { markDrop (std::nullopt); }
+    void paintOverChildren (juce::Graphics& g) override;
+    void markDrop (std::optional<juce::Point<int>> at);
+    int dropMarkForCheck() const noexcept { return dropMark; } // -2 none, -1 the first free slot, else the row
+    juce::String dropMarkTextForCheck() const;
     // A generator dragged from the Plugin database onto the panel (a slot or anywhere else): as on the strip, a new
     // channel routed to the panel's insert; the slots don't change (FL 2026, round 167u).
     std::function<void (int, ChannelDef)> onInstrumentDropped;
@@ -664,6 +787,12 @@ public:
 
     void setTrack (int track);
     int getSelectedSlot() const noexcept { return selectedSlot; }
+    // round 190zp-c (K-a11yScreenReader d5a8e4; ui/MixerSlotsAccessibility190zp.inc): the effect slots' stand-ins for a
+    // screen reader, made only once one asks for the panel
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    void syncA11ySlots();
+    bool a11yOn = false;
+    std::vector<std::unique_ptr<a11y::Proxy>> a11ySlots;
     juce::Rectangle<int> slotBoundsForCheck (int row) const { return slotBounds (row); } // --selftest (ui/MixerBasicsCheck.h)
     juce::Rectangle<int> ledBoundsForCheck (int row) const { return ledBounds (row); } // (round 190qh's shot route)
     // --slots260shot / --selftest slots260 (round 190qf): the slot list's first row in view, the "+" tab and the scroll bar
@@ -711,6 +840,10 @@ public:
     // round 190qh (D2-MX12): the Mixer's selected inserts (a slot LED then acts on all of them); nullptr: this insert only
     std::function<std::vector<int>()> selectedInserts;
     static inline juce::PopupMenu* slotMenuForSnapshot = nullptr;    // the shot routes: the next slot menu goes here instead of opening
+    static inline juce::PopupMenu* addMenuForSnapshot = nullptr;     // (round 191u) the same for an empty slot's add menu
+    // Round 191u (round 2, item a1): `fx` into the insert's first empty slot, its window opened as a menu pick opens it;
+    // the slot's index, -1 when the insert is full
+    int addEffectToFreeSlot (EffectSlot fx);
     // Round 190ce: the slot menu's "Hot-swap in the Browser" (set once by the main window; nullptr: no such item)
     static inline std::function<void (int track, int slot)> onHotSwapSlot;
     // the knob of parameter `param` of effect `slot` (param -1: the slot's Mix), as the Mixer shows and sets it
@@ -740,6 +873,9 @@ public:
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
+    // round 190zk (E-smartDisable a24bfd, LYNX extra "mixer.sleepingSlots"): bit i = the shown insert's slot i sleeps now
+    std::uint32_t sleepingSlots() const;
+    std::uint32_t asleepShown = 0;
     void showTip (int param, int slot, bool transient);
     // the input row above the slots (inserts only): arm switch, input source box with its level
     juce::Rectangle<int> armBounds() const;
@@ -848,6 +984,7 @@ private:
     double wheelAccumulator = 0.0; // a trackpad's small wheel steps over a slot, added up
     int wheelSlot = -1;
     int slotScroll = 0;            // the slot list's first row in view (round 190qf; firstRow() keeps it in range)
+    int dropMark = -2;             // round 190zp-c: the row a drag over the panel would land on (-1 the first free slot, -2 none)
     double slotScrollWheel = 0.0;  // a trackpad's small steps scrolling the list, added up
     bool slotScrollDrag = false;   // dragging the list's scroll bar
     bool hoverAddTab = false;
@@ -942,10 +1079,15 @@ private:
     MixerLayoutBox& layout;
 };
 
-class MixerComponent final : public juce::Component
+class MixerComponent final : public juce::Component,
+                             public ui::ContextMenuTarget // (round 190yv, a11yKeyboard 4d044a)
 {
 public:
     explicit MixerComponent (AudioEngine& engine);
+    bool openContextMenuFromKeyboard() override { return strips.openMenuForSelected(); } // round 190yv (4d044a)
+    juce::PopupMenu contextMenuForPalette (juce::String& title) override { return strips.menuForPalette (title); } // round 190zg-b (8571de)
+    // round 190zp-c (8571de, extended): the selected slot's menu (the one a click on the slot opens)
+    void moreContextMenusForPalette (std::vector<std::pair<juce::String, juce::PopupMenu>>& menus) override;
     void resized() override;
 
     // Selects the first track that has effects (used by --snapshot mode).
@@ -965,6 +1107,8 @@ public:
     }
     int getSelectedTrack() const noexcept { return strips.getSelectedTrack(); }
     EffectsPanel& getEffectsForSnapshot() noexcept { return effects; } // (round 190oa)
+    // round 191u (a1): the command palette's effect rows: into the selected insert's first empty slot (-1: none)
+    int addEffectToSelectedTrack (EffectSlot fx) { return effects.addEffectToFreeSlot (std::move (fx)); }
     // Round 183a: the strips' meters run (they are on screen), and the level one shows.
     bool metersShowing() const { return strips.isShowing(); }
     float shownLevel (int track, int side) const noexcept { return strips.shownLevel (track, side); }
@@ -991,6 +1135,19 @@ public:
     MixerSwitchChips& getSwitchChips() { return switchChips; }
 
     static constexpr int effectsWidth = 300;
+    // round 190zp-c (C-mixer fdec81; FL 2026 Mixer › View › "Track inspector on left side", capture mv-toggled-inspectorleft.png):
+    // the effects panel on the strips' left instead of their right (off by default, as FL; ui-options.txt mixerInspectorLeft)
+    static inline bool inspectorLeft = false;
+
+    // Round 190zp-c (C-mixer f869ab): the Mixer's view of a project (the selected inserts and the one shown first, the
+    // horizontal scroll) kept per user in project-views.json ("mixer"), never in the .lynx; the strip width stays the
+    // user's own Mixer layout (FL keeps FXViewMode per user, REA 168h)
+    juce::var viewState() const;
+    bool restoreViewState (const juce::var& state);
+    void rememberViewState (const juce::File& project);
+    void restoreViewState (const juce::File& project);
+    juce::Point<int> scrollForCheck() const { return viewport.getViewPosition(); }
+    void scrollForCheck (juce::Point<int> p) { viewport.setViewPosition (p); }
 
 private:
     AudioEngine& engine;

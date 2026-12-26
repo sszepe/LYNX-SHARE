@@ -56,6 +56,22 @@
 //   Meld (an instrument)           → Braid (LYNX's own two-engine macro synth; AlsImport places it)
 //   Spectral Time                  → Timeprism (LYNX's own spectral freezer / delay)
 //   Spectral Resonator             → Harmonia (LYNX's own spectral resonator)
+// Lot 7 (round 190xe, AlsDevicesLot7.cpp; Live 12 Trial cannot render here: laws [ASSUMED], every one reported as
+// approximated):
+//   Amp                            → Fret Channel (its guitar / bass amp, tone stack as its EQ)
+//   Cabinet                        → Facet EQ (a speaker's band per cabinet and mic position)
+//   Pedal                          → Ember Saturator (tube / transistor / fuzz, the tone stack on band 1)
+//   Dynamic Tube                   → Ember Saturator (tube)
+//   Auto Pan-Tremolo (AutoPan2)    → Auto-pan (the panner) or Fruity PanOMatic (the tremolo; round 191h-A)
+//   Spectrum                       → Wave Candy (its spectrum view; not approximated: neither touches the sound)
+// Lot 8 (round 191h-A, AlsDevicesLot8.cpp; laws [ASSUMED], every one reported as approximated):
+//   Shifter                        → Pitch shift (Pitch mode) or FL's Frequency Shifter (Frequency / Ring mode)
+//   Frequency Shifter (legacy)     → FL's Frequency Shifter
+//   Phaser, Flanger (legacy)       → Fruity Phaser, Fruity Flanger
+//   Auto Pan (legacy) in phase     → Fruity PanOMatic's volume LFO (a tremolo)
+//   Filter Delay                   → an Audio Effect Rack "Filter Delay": per line Utility (its input) → Echoform, a dry chain
+//   Auto Shift                     → LYNX Tune (correction, retune time, key, transpose, formants, vibrato)
+//   Collision (struck bars), Electric → LYNX Model (marimba … tubular bells; kalimba); Analog → the built-in synth
 
 #include <array>
 #include <functional>
@@ -129,16 +145,28 @@ bool eqEightToFacet (const xml::Element& device, EffectSlot& slot, Notes& notes)
 double glueAttackMs (int index) noexcept;
 double glueReleaseMs (int index) noexcept; // 0 for Auto (index 6)
 double glueRatio (int index) noexcept;
+// round 190xx: Glue's static curve per ratio button (2, 4, 10): the threshold's offset from the set value, the effective
+// ratio and the knee width (dB), a soft knee fitted to Live's 1 kHz stair [MEASURED 190cz]
+struct GlueStatic
+{
+    double thresholdOffsetDb, ratio, kneeDb;
+};
+GlueStatic glueStatic (int index) noexcept;
 // Compressor's look-ahead choices [DOC]: 0, 1, 10 ms
 double compressorLookaheadMs (int index) noexcept;
-// A side-chain input the device names: the set's track id (−1 = none or not a track), and whether Live taps it
-// somewhere LYNX cannot (LYNX's side chain is the insert's post-fader output)
+// A side-chain input the device names: the set's track id (−1 = none or not a track), Live's tap point (round 190zu-C:
+// EffectSlot::SideTap — "TrackOut" Post Mixer, "PreFxOut" Pre FX, "PostFxOut" Post FX) and whether Live taps it
+// somewhere LYNX cannot (inside the track's device chain: then LYNX takes the insert's output)
 struct SideInput
 {
     bool on = false;
     int trackId = -1;
     bool otherTap = false;
+    std::uint8_t tap = 0; // (int) EffectSlot::SideTap
 };
+// Live's routing name of a tap point ("TrackOut", "PreFxOut", "PostFxOut") and its chooser's text (round 190zu-C)
+const char* liveSideTapName (std::uint8_t tap) noexcept;
+const char* liveSideTapText (std::uint8_t tap) noexcept;
 // (exposed for lot 2: Gate, Multiband Dynamics and the Expand mode read the same routing)
 SideInput sideInputOf (const xml::Element& device);
 bool compressorToCrest (const xml::Element& device, EffectSlot& slot, Notes& notes, SideInput& side);
@@ -159,6 +187,7 @@ struct LiveUtility
     bool midSideOn = false;   // the Width control shows Mid/Side balance instead
     double midSide = 1.0;     // 0 mid only … 1 neutral … 2 side only
     double balance = 0.0;     // −1 … 1
+    double bassHz = 120.0;    // Bass Mono's frequency, 50 … 500 Hz (round 190zj: carried on LYNX's Utility stage)
     bool operator== (const LiveUtility&) const = default;
 };
 // out L = ll·L + rl·R, out R = lr·L + rr·R (before gain; the balance included)
@@ -178,9 +207,14 @@ StereoMatrix utilityMatrix (const LiveUtility& u) noexcept;
 // DC filter
 bool utilityIsExact (const LiveUtility& u) noexcept;
 LiveUtility readUtility (const xml::Element& device);
-bool utilityToUtility (const xml::Element& device, EffectSlot& slot, Notes& notes);
+// Round 190zj (190yz's follow-up): Bass Mono, or a width / balance whose matrix does not fit LYNX's ±2 coefficients, go on
+// the Utility's own Live controls (Effects.h, utilstage): the matrix then holds the phase switches, channel mode and Mono or
+// the mid/side balance (Live's order), the stage the width (M + w·S), Bass Mono and Live's balance law; *stage says so
+// (the importer links Width, Balance and Bass Mono's controls only then). Every other Utility imports as before.
+bool utilityToUtility (const xml::Element& device, EffectSlot& slot, Notes& notes, bool* stage = nullptr);
 // The other way, for the export (decision D: only what is exact): a LYNX Utility slot as Live's settings, nullopt
-// when it holds anything Live's device cannot say exactly (a balance, a free matrix)
+// when it holds anything Live's device cannot say exactly (LYNX's own balance law, a free matrix, the stage's phase
+// switches after a matrix; round 190zj: the stage's width, Bass Mono and Live balance are read back)
 std::optional<LiveUtility> liveUtilityOf (const EffectSlot& slot) noexcept;
 
 // ---- Reverb → Atrium (decay and high damping measured in round 190cz; the rest fitted by reading) --------------
@@ -256,6 +290,7 @@ double filterQOfResonance (double resonance, bool legacy) noexcept;
 float filterTypeValue (int type) noexcept;
 float filterCutoffValue (double hz) noexcept;
 float filterQValue (double q) noexcept;
+float filterQValueLive (double q) noexcept; // (round 190xx) Q 0.5 … 48 log, the Filter's Live law (filterLiveLaw on)
 float lofiRateValue (double hz) noexcept;
 float lofiBitsValue (double bits) noexcept;
 float eqGainValue (double db) noexcept;
@@ -303,6 +338,7 @@ struct SaturatorFit
     const char* name;
     int style, character;
     double driveDb, outputDb;
+    int liveCurve = 0; // round 190y3: Ember's hidden liveCurve (1 … 5: Live's own curve, 5 = Waveshaper (190ym); 0 = the fit above)
 };
 const SaturatorFit& saturatorFit (int type) noexcept;
 bool overdriveToDistortion (const xml::Element& device, Translated& out);
@@ -313,6 +349,9 @@ bool channelEqToEq (const xml::Element& device, Translated& out);
 bool chorusToChorus (const xml::Element& device, Translated& out);       // Chorus2 (Chorus-Ensemble) and Chorus
 bool autoPanToAutoPan (const xml::Element& device, const Context& context, Translated& out);
 bool reduxToLofi (const xml::Element& device, Translated& out);
+// Live's legacy Redux (round 190zp): Downsample (Hard: SampleResRough, a whole factor 1 … 200; Soft: SampleResSoft, 1 … 20
+// with fractions) and Bit Reduction (BitDepth 1 … 16 while BitDepthOn) → Lo-fi (false: no legacy Redux data)
+bool reduxLegacyToLofi (const xml::Element& device, Translated& out);
 
 // ---- MIDI effects -----------------------------------------------------------------------------------------------
 // Arpeggiator → the channel arpeggiator (false: the element holds no arpeggiator data)
@@ -404,11 +443,81 @@ bool looperToSlot (const xml::Element& device, Translated& out);
 // ================================================================================================ lot 6 (190ko)
 // Meld → Braid (core/Braid.h keeps Meld's units: every value and the 50 × 19 matrix copied as Live stores them)
 bool meldToBraid (const xml::Element& device, ChannelDef& channel, Notes& notes);
+// (round 191h-A, G-alsExport 874f25) the values an instrument translator copies as Live stores them — Tetra keeps
+// Operator's units, Braid Meld's: the state index (ChannelDef::modelParams) and the element's path in the device; the
+// .als export writes an edited value back into that element's Manual (or its plain Value). Operator and Meld (not Meld's
+// modulation matrix); empty for any other device
+struct InstrumentValueLink
+{
+    int index = 0;
+    std::string path;
+};
+std::vector<InstrumentValueLink> instrumentValueLinks (const xml::Element& device);
+std::vector<InstrumentValueLink> meldValueLinks (const xml::Element& device);
 // Meld's automatable parameters: (AutomationTarget Id, Braid's parameter index) — Live's values are Braid's own units
 std::vector<std::pair<std::string, int>> braidAutomatable (const xml::Element& device);
 // Spectral Time → Timeprism, Spectral Resonator → Harmonia (core/Timeprism.h, core/Harmonia.h have the measured laws)
 bool spectralTimeToTimeprism (const xml::Element& device, Translated& out);
 bool spectralResonatorToHarmonia (const xml::Element& device, Translated& out);
+
+// ================================================================================================ lot 7 (190xe)
+// Amp → Fret Channel: the model's pre-amp gain (dB), a tone knob (0 … 10, 5 flat) in dB, Volume (0 … 10) as the output
+double ampPreAmpDb (int type) noexcept;
+double ampToneDb (double knob) noexcept;   // (knob − 5) × 2.4, ±12 dB
+double ampVolumeDb (double volume) noexcept; // (volume − 7) × 2
+bool ampToFret (const xml::Element& device, Translated& out);
+// Cabinet → Facet EQ: the speaker's band for CabinetType 0 … 4, MicrophonePosition 0 … 2 and the mic type
+struct CabinetCurve
+{
+    double lowCutHz = 80.0, resonanceHz = 110.0, resonanceDb = 4.0, presenceDb = 0.0, highCutHz = 5000.0;
+};
+CabinetCurve cabinetCurve (int cabinet, int micPosition, bool condenser) noexcept;
+bool cabinetToFacet (const xml::Element& device, Translated& out);
+bool pedalToEmber (const xml::Element& device, Translated& out);
+bool tubeToEmber (const xml::Element& device, Translated& out);
+bool autoPan2ToAutoPan (const xml::Element& device, double bpm, Translated& out);
+bool spectrumToWaveCandy (const xml::Element& device, Translated& out);
+// (round 190xe) Phaser-Flanger (PhaserNew): Fruity Phaser / Fruity Flanger / Orbit's Doubler by its Mode
+bool phaserFlangerTo (const xml::Element& device, Translated& out);
+// (round 191h-A) the Phaser and Flanger laws of Phaser-Flanger, shared with the legacy Phaser and Flanger: a rate in Hz,
+// the sweep's amount 0 … 1 around the centre (Hz) or the delay (ms), feedback −1 … 1, dry / wet 0 … 1, the right side's
+// LFO offset (°), an output gain (linear), the notches, the flanger's inverted wet
+struct ModFxSettings
+{
+    double hz = 0.5, amount = 0.5, feedback = 0.0, dryWet = 1.0, offset = 0.0, gain = 1.0, centreHz = 1000.0, notches = 8.0, delayMs = 2.5;
+    bool invertWet = false;
+};
+void fruityPhaserOf (const ModFxSettings& settings, Translated& out);
+void fruityFlangerOf (const ModFxSettings& settings, Translated& out);
+// (round 191h-A) Auto Pan-Tremolo's LFO period in quarter notes, read by Auto Filter's (AutoFilter2) Lfo_TimeMode table —
+// the one table for both (autoFilter2LfoBeats); `synced` = it follows the tempo
+double autoPan2Beats (const xml::Element& device, double bpm, bool* synced = nullptr);
+int autoPan2PanOMaticShape (int waveform) noexcept;
+
+// ================================================================================================ lot 8 (191h-A)
+// (core/AlsDevicesLot8.cpp has the list and the evidence)
+// FL's Frequency Shifter's Frequency control (its 20 kHz range) for a shift in Hz (ring: the ring modulator's 0 … 20 kHz)
+float flShifterFrequencyValue (double hz, bool ring) noexcept;
+bool shifterTo (const xml::Element& device, const Context& context, Translated& out);          // Shifter
+bool frequencyShifterTo (const xml::Element& device, const Context& context, Translated& out); // Frequency Shifter (legacy)
+bool phaserLegacyTo (const xml::Element& device, const Context& context, Translated& out);     // Phaser (legacy)
+bool flangerLegacyTo (const xml::Element& device, const Context& context, Translated& out);    // Flanger (legacy)
+// Fruity PanOMatic's LFO period (s, FL's law at 44.1 kHz) for its Speed (0 … 55000), and the speed nearest a period
+double panOMaticPeriodSeconds (int speed) noexcept;
+int panOMaticSpeedFor (double seconds) noexcept;
+// A tremolo of `depth` (the gain between 1 and 1 − depth) with a cycle of `seconds` on Fruity PanOMatic's volume LFO;
+// `shape` PanOMatic's 0 sine, 1 triangle, 2 square, −1 another wave (as a sine, listed)
+bool tremoloToPanOMatic (double depth, double seconds, int shape, Translated& out);
+bool autoPanTremoloTo (const xml::Element& device, const Context& context, Translated& out);   // Auto Pan (legacy), in phase
+bool filterDelayToRack (const xml::Element& device, const Context& context, Translated& out);  // Filter Delay
+bool autoShiftToTune (const xml::Element& device, Translated& out);                             // Auto Shift → LYNX Tune
+// The instruments with no engine of their own (no new DSP): Collision's struck bars (Beam, Marimba, Plate, Pipe, Tube
+// resonators) and Electric's tines on LYNX Model, Analog on the built-in synth. False: not that device, or (Collision) a
+// string / membrane resonator LYNX Model has no model for
+int collisionModel (int resonatorType, double decay) noexcept; // lm::Model, −1 = none
+bool collisionToLynxModel (const xml::Element& device, ChannelDef& channel, Notes& notes);
+bool electricToLynxModel (const xml::Element& device, ChannelDef& channel, Notes& notes);
+bool analogToSynth (const xml::Element& device, ChannelDef& channel, double bpm, Notes& notes);
 
 // nullopt: not one of the devices above, or its element lacks the parameters (then the importer does what it did
 // before: the device is dropped and listed)
@@ -493,12 +602,21 @@ struct CutoffModulation
     bool invert = false;
     std::vector<float> curve;
 };
-CutoffModulation cutoffModulation (double c0, double lfoDepth, double envDepth, bool turnOver = false) noexcept;
+// (round 190zv-A) `envHeadroom`: the curve carries the envelope up to that many times its full-scale level (Live's follower
+// passes 1 on loud noise: 1.9 × its rms for the legacy device, up to ~4.5 for AutoFilter2's peak detector); `points`: the
+// curve's length (a cutoff range corner falls between two points and is cut across: 1025 points keep that within 0.3
+// semitone); `top`: the highest cutoff (the legacy device stops at its pitch 135, 19.91 kHz [MEASURED f32])
+CutoffModulation cutoffModulation (double c0, double lfoDepth, double envDepth, bool turnOver = false, double envHeadroom = 1.0, int points = 33,
+                                   double top = 1.0) noexcept;
 // (round 190ek, measured in Live 12.4 by round 190ei: the cutoff tracked on noise and on a sine staircase) the depths in
 // semitones of the cutoff: the older device's LfoAmount is semitones as it stands, its ModHub 0.94 semitone per unit at a
 // full-scale peak; the new device's Lfo_Amount 94 and Envelope_Amount 96 semitones per 1.0
-constexpr double legacyEnvelopeSemitonesPerUnit = 0.94;
-constexpr double af2LfoSemitonesPerUnit = 94.0;
+// Round 190zv-A (the cutoff fitted per sample from the same renders, core/LiveAutoFilter.h): ModHub is 1.0 semitone per
+// unit of the follower's output (attack / release one-pole + smoother; the 0.94 above was that output's ripple on a
+// sine read as its peak), Lfo_Amount 96 semitones per 1.0 (48.000 fitted at 0.5, 95.998 at 1.0; the 94 was a tracker's
+// coarse read near the cutoff's ends)
+constexpr double legacyEnvelopeSemitonesPerUnit = 1.0;
+constexpr double af2LfoSemitonesPerUnit = 96.0;
 constexpr double af2EnvelopeSemitonesPerUnit = 96.0;
 // the new device's synced rates (Lfo_SyncedRate 0 … 21) in quarter notes: the older table turned round, 8 bars … 1/64
 // [MEASURED: 9 = 1.5 beats]

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include <functional>
 #include <optional>
 
@@ -44,6 +46,9 @@ struct ValueSpec
     // Hz): that spec, and the conversions from / to this control's value. Empty = this spec.
     std::shared_ptr<const ValueSpec> typeInSpec;
     std::function<double (double)> toTypeIn, fromTypeIn;
+    // round 190zx (FL 2026 capture: the Channel settings' Time GATE and Arpeggiator TIME knobs): FL's "Set" submenu right
+    // after Reset, values by name ("1/4 step" ... "4 steps"); empty = none
+    std::vector<std::pair<juce::String, double>> presets;
 
     juce::String text (double value) const;
     std::optional<double> parse (const juce::String& typed) const;
@@ -124,16 +129,29 @@ bool wheelGestureTakes (const juce::MouseEvent& e, const juce::MouseWheelDetails
 // Checks only: a wheel event at `position` (the component's own coordinates) at time `ms`, delivered as the Desktop does
 // (the global listeners, then the component's handler, which bubbles up the parents).
 void sendWheelForTests (juce::Component& target, juce::Point<float> position, juce::int64 ms, const juce::MouseWheelDetails& wheel);
+// Issue #519 (round 190zp-c): the same in JUCE's order — the enter when `entered` (the pointer stood still while the page
+// scrolled a control under it), the component's own handler, then the Desktop's listeners — without a mouse move first
+void sendWheelAsJuceDoes (juce::Component& target, juce::Point<float> position, juce::int64 ms, const juce::MouseWheelDetails& wheel, bool entered);
 
 // The right-click menu. `set` receives the new value (typed or reset). `engine` may be null when the
 // control cannot be automated.
 void showValueMenu (juce::Component& target, AudioEngine* engine, const ValueSpec& spec, double current, std::function<void (double)> set);
+// Round 190yl (audit C-controlMenu 846138, Live capture 190yl L4): in the Clip-launch layout the menu is Live 12's device
+// parameter menu — Show Automation, Show Automation In New Lane / Return to Default / Edit MIDI Map Ctrl+M, Edit Key Map
+// Ctrl+K / Copy Parameter Name — with FL's whole menu under "More". The map modes are the main window's: it sets this
+// (`keyMode` false: MIDI Map Mode), the parameter selected in the mode.
+inline std::function<void (bool keyMode, const AutomationTarget& target)> onValueMenuEditMap;
+void addLiveValueItems (juce::PopupMenu& menu, juce::Component& target, AudioEngine* engine, const ValueSpec& spec, double current,
+                        std::function<void (double)> set);
 
 // A juce::Slider's parameter menu in FL's order (name: value, Reset, Automation, Remote control, Value), with the
 // automation items when `target` is set. A slider that shows it itself calls setOwnMenu, so the app-wide slider
 // contract does not open its plain value menu on top of it (two menus at once, round 165z-b).
 void showSliderMenu (juce::Slider& slider, AudioEngine* engine, const std::optional<AutomationTarget>& target);
 void setOwnMenu (juce::Slider& slider);
+// Issue #445 (round 190xm): a slider whose value is already shown beside it (a dB read-out drawn by its owner) gets no
+// floating value bubble while dragged (the bubble covered the title above it)
+void setOwnReadout (juce::Slider& slider);
 
 // A context menu's title band in the colour of what it is about (FL tints a mixer track's menu with the track's
 // colour; LYNX draws a band in its own style): `kind` in small caps ("Mixer track"), then `name`. A transparent
@@ -155,9 +173,14 @@ void typeValue (juce::Component& target, const ValueSpec& spec, double current, 
 // `control` is the control's area in `over`'s coordinates; the tip sits above it.
 void showValueTip (juce::Component& over, juce::Rectangle<int> control, const juce::String& text);
 void flashValueTip (juce::Component& over, juce::Rectangle<int> control, const juce::String& text);
+// issue #501 (round 190yv): the hover read-out's showValueTip, which glides after the pointer and fades in (Animations on)
+void showHoverValueTip (juce::Component& over, juce::Rectangle<int> control, const juce::String& text);
 // (issue #299, round 190ri; tests) one pass of the tip's watch now — true when it hid the tip — and whether it shows
 bool checkValueTipNow();
 bool valueTipShown();
+// issue #501 (round 190yv): checks step the read-out's glide / fade by hand; its bounds now
+bool stepValueTipForCheck (double ms);
+juce::Rectangle<int> valueTipBoundsForCheck();
 void hideValueTip();
 
 // --- hints -----------------------------------------------------------------------------------------
@@ -192,6 +215,17 @@ void drawFittingText (juce::Graphics& g, const juce::String& text, juce::Rectang
 
 // A fixed hint for a component (stored in its properties; wins over the tooltip).
 void setHint (juce::Component& c, const juce::String& text, bool hasMenu = false, bool automatable = false);
+
+// round 190yv (C-controlMenu f0e1ec): a hint-bar text for a menu item, as FL's hint bar describes the highlighted menu item.
+// The item carries it (a PopupMenu::CustomCallback that lets the item run as before); the menu look calls
+// menuItemHighlighted for the highlighted row it draws (ui/Theme.cpp), which posts the item's hint while that menu shows
+// (an item without one takes the hint away). Copies of the item (Customize › Menus, the Simple layout's short menu) keep it.
+void setMenuItemHint (juce::PopupMenu::Item& item, const juce::String& hint);
+juce::String menuItemHint (const juce::PopupMenu::Item& item); // "" when none
+void menuItemHighlighted (const juce::PopupMenu::Item& item);
+// menu.addItem (text, enabled, false, action) with a hint
+void addItemWithHint (juce::PopupMenu& menu, const juce::String& text, bool enabled, std::function<void()> action, const juce::String& hint);
+juce::String menuHintShownForCheck(); // the menu hint the bar is given now ("" none)
 
 // The hint for the component under the mouse (walks up to the parents).
 Hint hintFor (juce::Component* component, juce::Point<int> positionInComponent);

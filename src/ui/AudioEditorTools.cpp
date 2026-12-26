@@ -39,6 +39,7 @@ const char* toolTitle (Tool tool)
         case Tool::pasteSpectral: return TR_NOOP ("Paste mix (spectral)");
         case Tool::stretch: return TR_NOOP ("Time stretcher / pitch shifter");
         case Tool::deverb: return TR_NOOP ("Deverb");
+        case Tool::undoMixSpectral: return TR_NOOP ("Undo mix (spectral)");
     }
     return "";
 }
@@ -150,7 +151,7 @@ void CurveEditor::paint (juce::Graphics& g)
         }
         fill.lineTo (a.getRight(), centreLine ? toScreen (0, 0.5).y : a.getBottom());
         fill.closeSubPath();
-        g.setColour (theme::colour::accent.withAlpha (0.14f));
+        g.setColour (theme::colour::accent.withAlpha (theme::alpha::faint));
         g.fillPath (fill);
         g.setColour (theme::colour::accent);
         g.strokePath (curve, juce::PathStrokeType (1.6f));
@@ -162,7 +163,7 @@ void CurveEditor::paint (juce::Graphics& g)
                 continue;
             const auto mx = 0.5 * (a0.x + b0.x);
             const auto h = toScreen (mx, envelope.at (mx));
-            g.setColour (i == bending || h.getDistanceFrom (hover) < 6.0f ? theme::colour::textPrimary : theme::colour::accent.withAlpha (0.8f));
+            g.setColour (i == bending || h.getDistanceFrom (hover) < 6.0f ? theme::colour::textPrimary : theme::colour::accent.withAlpha (theme::alpha::strong));
             g.drawEllipse (h.x - 3.0f, h.y - 3.0f, 6.0f, 6.0f, 1.2f);
         }
         for (int i = 0; i < (int) envelope.points.size(); ++i)
@@ -781,7 +782,7 @@ private:
                         describe = [where] { return where + "\n" + tr ("Copy the reference audio first (Ctrl+C in any audio editor), then open Match spectrum."); };
                 }
                 else
-                    describe = [where] { return where + "\n" + tr ("Draw the gain over frequency (centre line = unchanged). Right-click adds a point, right-click or Alt+click on a point deletes it, the hollow handles bend."); };
+                    describe = [where] { return where + "\n" + tr ("Draw the gain over frequency (center line = unchanged). Right-click adds a point, right-click or Alt+click on a point deletes it, the hollow handles bend."); };
                 makeProcess = [=, this, &c] {
                     ae::EqSettings s;
                     s.gain = *phasesShown ? *other : c.envelope;
@@ -796,17 +797,22 @@ private:
                 break;
             }
             case Tool::pasteSpectral:
+            case Tool::undoMixSpectral:
             {
-                // FL's spectral paste mix: the clipboard and the audio under it cross-faded per frequency
+                // FL's spectral paste mix: the clipboard and the audio under it cross-faded per frequency; Undo mix
+                // (spectral) (round 190zb_c, Edison 0x87d0a0): the same with an undo state as the source
+                const auto undoMix = tool == Tool::undoMixSpectral;
                 const auto h = header (tr ("Spectral mask"));
                 auto& c = curve (h);
                 c.axis = CurveEditor::Axis::frequency;
                 c.envelope = ae::Envelope::flat (1.0); // FL's default mask: all clipboard
-                const auto& clip = host.toolClipboard();
+                const auto& clip = undoMix ? host.toolUndoMixSource() : host.toolClipboard();
                 c.background = spectrumBackground (clip, { 0, clip.frames() }, 1.0);
-                c.describe = [&c] (double x, double y) {
+                c.describe = [&c, undoMix] (double x, double y) {
                     const auto hz = ae::curveFrequency (x, c.freqScale, c.sampleRate);
-                    return juce::String (hz < 1000 ? juce::String ((int) hz) + " Hz" : juce::String (hz / 1000.0, 2) + " kHz") + "  " + tr ("clipboard {0}%", { juce::String (juce::roundToInt (y * 100.0)) });
+                    const auto pct = juce::String (juce::roundToInt (y * 100.0));
+                    return juce::String (hz < 1000 ? juce::String ((int) hz) + " Hz" : juce::String (hz / 1000.0, 2) + " kHz") + "  "
+                           + (undoMix ? tr ("undo state {0}%", { pct }) : tr ("clipboard {0}%", { pct }));
                 };
                 const auto scale = slider (tr ("Freq scale"), 0, 100, 1, 100, percent, 1);
                 static_cast<juce::Slider*> (editors[scale].get())->onValueChange = [this, &c, scale] {
@@ -814,12 +820,16 @@ private:
                     c.repaint();
                     controlChanged();
                 };
-                describe = [where] { return where + "\n" + tr ("Per frequency: top = the clipboard, bottom = the original audio, between = a mix of both. The clipboard goes at the selection's start."); };
+                describe = [where, undoMix] {
+                    return where + "\n"
+                           + (undoMix ? tr ("Per frequency: top = the undo state, bottom = the audio now, between = a mix of both.")
+                                      : tr ("Per frequency: top = the clipboard, bottom = the original audio, between = a mix of both. The clipboard goes at the selection's start."));
+                };
                 selectionOnly = true;
                 makeProcess = [=, this, &c] {
                     const auto mask = c.envelope;
                     const auto fs = value (scale) / 100.0;
-                    const auto clipCopy = host.toolClipboard();
+                    const auto clipCopy = undoMix ? host.toolUndoMixSource() : host.toolClipboard();
                     return Process ([mask, fs, clipCopy] (ae::Document& d, ae::Range r, ae::Progress& p) { ae::pasteMixSpectral (d, r.start, clipCopy, mask, fs, &p); });
                 };
                 break;

@@ -1,4 +1,5 @@
 #include "ui/AdrWindow.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <algorithm>
@@ -66,9 +67,14 @@ std::vector<float> clipAudio (AudioEngine& engine, const Song& s, const Clip& c,
     std::vector<float> out;
     if (c.channel < 0 || c.channel >= (int) s.channels.size())
         return out;
-    const auto data = engine.getSampleLibrary().load (juce::String::fromUTF8 (s.channels[(std::size_t) c.channel].samplePath.c_str()));
-    if (data == nullptr || data->left.empty())
+    const auto data = engine.getSampleLibrary().load (lynx::utf8text::toJuce (s.channels[(std::size_t) c.channel].samplePath));
+    // (round 190zo-D: through the accessors: a take over 30 s is read from the mapped disk cache)
+    if (data == nullptr || data->frames() == 0)
         return out;
+    const auto frames = (long long) data->frames();
+    const auto* l = data->leftData();
+    const auto* r = data->rightData();
+    const auto stereo = data->isStereo();
     rate = data->sampleRate;
     // the clip's start in the file: its offset (ticks at the song tempo, as the Playlist's audio clips)
     const auto clipStart = s.secondsForTicks (c.start);
@@ -78,8 +84,8 @@ std::vector<float> clipAudio (AudioEngine& engine, const Song& s, const Clip& c,
     for (long long k = a; k < b; ++k)
     {
         float v = 0.0f;
-        if (k >= 0 && k < (long long) data->left.size())
-            v = data->right.empty() ? data->left[(std::size_t) k] : 0.5f * (data->left[(std::size_t) k] + data->right[(std::size_t) k]);
+        if (k >= 0 && k < frames)
+            v = ! stereo ? l[k] : 0.5f * (l[k] + r[k]);
         out[(std::size_t) (k - a)] = v;
     }
     return out;
@@ -312,7 +318,7 @@ public:
 
         lineEditor.setMultiLine (true, true);
         lineEditor.setReturnKeyStartsNewLine (true);
-        lineEditor.setFont (juce::FontOptions (18.0f));
+        lineEditor.setFont (theme::font (theme::px (18.0f)));
         lineEditor.setTextToShowWhenEmpty (tr ("The line (what the character says)"), colour::textDisabled);
         lineEditor.onFocusLost = [this] { editCue ([t = lineEditor.getText().toStdString()] (AdrCue& c) { c.line = t; }); };
         addAndMakeVisible (lineEditor);
@@ -320,7 +326,7 @@ public:
         characterEditor.onFocusLost = [this] { editCue ([t = characterEditor.getText().trim().toStdString()] (AdrCue& c) { c.character = t; }); };
         characterEditor.onReturnKey = characterEditor.onFocusLost;
         addAndMakeVisible (characterEditor);
-        notesEditor.setTextToShowWhenEmpty (tr ("Notes"), colour::textDisabled);
+        notesEditor.setTextToShowWhenEmpty (trc ("@ADR cue: Notes"), colour::textDisabled); // (round 190zp: memo, not musical notes)
         notesEditor.onFocusLost = [this] { editCue ([t = notesEditor.getText().toStdString()] (AdrCue& c) { c.notes = t; }); };
         notesEditor.onReturnKey = notesEditor.onFocusLost;
         addAndMakeVisible (notesEditor);
@@ -577,7 +583,7 @@ private:
             auto file = fc.getResult();
             if (! file.hasFileExtension ("csv"))
                 file = file.withFileExtension ("csv");
-            safewrite::replaceWithText (file, juce::String::fromUTF8 (adr::toCsv (s.adr.cues, s.video.rate, s.video.startTimecode).c_str()), false, false, "\r\n");
+            safewrite::replaceWithText (file, lynx::utf8text::toJuce (adr::toCsv (s.adr.cues, s.video.rate, s.video.startTimecode)), false, false, "\r\n");
             self->status.setText (tr ("Saved {0}", { file.getFileName() }), juce::dontSendNotification);
         });
     }
@@ -605,11 +611,11 @@ private:
         juce::String text;
         switch (column)
         {
-            case 1: text = juce::String::fromUTF8 (c.id.c_str()); break;
+            case 1: text = lynx::utf8text::toJuce (c.id); break;
             case 2: text = tc (s, c.in); break;
             case 3: text = tc (s, c.out); break;
-            case 4: text = juce::String::fromUTF8 (c.character.c_str()); break;
-            case 5: text = juce::String::fromUTF8 (c.line.c_str()).replaceCharacters ("\r\n", "  "); break;
+            case 4: text = lynx::utf8text::toJuce (c.character); break;
+            case 5: text = lynx::utf8text::toJuce (c.line).replaceCharacters ("\r\n", "  "); break;
             case 6: text = tr (adr::statusName (c.status)); break;
             case 7: text = c.takes.empty() ? juce::String() : juce::String ((int) c.takes.size()); break;
             default: break;
@@ -645,8 +651,8 @@ private:
             engine.seek ((double) ticksAt (s, column == 2 ? c.in : c.out));
             return;
         }
-        const juce::String current = column == 1 ? juce::String::fromUTF8 (c.id.c_str()) : column == 4 ? juce::String::fromUTF8 (c.character.c_str())
-                                                                                                         : juce::String::fromUTF8 (c.line.c_str());
+        const juce::String current = column == 1 ? lynx::utf8text::toJuce (c.id) : column == 4 ? lynx::utf8text::toJuce (c.character)
+                                                                                                         : lynx::utf8text::toJuce (c.line);
         auto* w = new juce::AlertWindow (column == 1 ? tr ("Cue") : column == 4 ? tr ("Character") : tr ("Line"), {}, juce::MessageBoxIconType::NoIcon);
         w->addTextEditor ("v", current);
         w->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
@@ -710,7 +716,7 @@ private:
             g.fillEllipse (6.0f, (float) h * 0.5f - 3.5f, 7.0f, 7.0f);
             g.setColour (colour::textPrimary);
             g.setFont (font (type::body));
-            juce::String text = juce::String::fromUTF8 (t.name.c_str());
+            juce::String text = lynx::utf8text::toJuce (t.name);
             if (t.circled)
                 text = "(o) " + text;
             g.drawText (text, 20, 0, w - 110, h, juce::Justification::centredLeft, true);
@@ -759,7 +765,7 @@ private:
             return;
         const auto it = std::find_if (c->takes.begin(), c->takes.end(), [n] (const AdrTake& t) { return t.number == n; });
         auto* w = new juce::AlertWindow (tr ("Rename"), {}, juce::MessageBoxIconType::NoIcon);
-        w->addTextEditor ("v", juce::String::fromUTF8 (it->name.c_str()));
+        w->addTextEditor ("v", lynx::utf8text::toJuce (it->name));
         w->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         w->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w, n, clip = it->clip] (int r) {
@@ -886,7 +892,7 @@ private:
         if (! folder.isDirectory())
             folder = platform::cacheFolder ("adr");
         folder.createDirectory();
-        const auto file = folder.getNonexistentChildFile (juce::String::fromUTF8 (takeName.c_str()), ".wav", false);
+        const auto file = folder.getNonexistentChildFile (lynx::utf8text::toJuce (takeName), ".wav", false);
         status.setText (tr ("Aligning..."), juce::dontSendNotification);
         juce::Component::SafePointer<AdrPanel> self (this);
         const auto takeTrack = s.playlist[(std::size_t) ti].track, takeChannel = s.playlist[(std::size_t) ti].channel;
@@ -900,7 +906,7 @@ private:
                     return;
                 if (! ok)
                 {
-                    self->status.setText (tr ("The alignment failed"), juce::dontSendNotification);
+                    self->status.setText (tr ("The alignment failed: try again, or record a new take"), juce::dontSendNotification);
                     return;
                 }
                 self->addTakeClip (file, from, to, takeName, takeTrack, takeChannel, true);
@@ -1223,7 +1229,7 @@ private:
             for (int i = 1; i < (int) s.mixer.size(); ++i)
             {
                 const auto& n = s.mixer[(std::size_t) i].name;
-                box.addItem (tr ("Insert {0}", { juce::String (i) }) + (n.empty() ? juce::String() : " - " + juce::String::fromUTF8 (n.c_str())), i + 2);
+                box.addItem (tr ("Insert {0}", { juce::String (i) }) + (n.empty() ? juce::String() : " - " + lynx::utf8text::toJuce (n)), i + 2);
             }
             box.setSelectedId (current >= 1 ? current + 2 : 1, juce::dontSendNotification);
         };
@@ -1233,7 +1239,7 @@ private:
         phonesBox.addItem (tr ("(none)"), 1);
         const auto names = engine.getOutputChannelNames();
         for (int i = 0; i + 1 < (int) names.size(); i += 2)
-            phonesBox.addItem (juce::String::fromUTF8 (names[(std::size_t) i].c_str()) + " + " + juce::String::fromUTF8 (names[(std::size_t) i + 1].c_str()), i + 2);
+            phonesBox.addItem (lynx::utf8text::toJuce (names[(std::size_t) i]) + " + " + lynx::utf8text::toJuce (names[(std::size_t) i + 1]), i + 2);
         phonesBox.setSelectedId (s.adr.settings.headphoneOutput >= 0 ? s.adr.settings.headphoneOutput + 2 : 1, juce::dontSendNotification);
 
         table.updateContent();
@@ -1242,11 +1248,11 @@ private:
         table.repaint();
         const auto* c = currentCue();
         if (! lineEditor.hasKeyboardFocus (true))
-            lineEditor.setText (c != nullptr ? juce::String::fromUTF8 (c->line.c_str()) : juce::String(), false);
+            lineEditor.setText (c != nullptr ? lynx::utf8text::toJuce (c->line) : juce::String(), false);
         if (! characterEditor.hasKeyboardFocus (true))
-            characterEditor.setText (c != nullptr ? juce::String::fromUTF8 (c->character.c_str()) : juce::String(), false);
+            characterEditor.setText (c != nullptr ? lynx::utf8text::toJuce (c->character) : juce::String(), false);
         if (! notesEditor.hasKeyboardFocus (true))
-            notesEditor.setText (c != nullptr ? juce::String::fromUTF8 (c->notes.c_str()) : juce::String(), false);
+            notesEditor.setText (c != nullptr ? lynx::utf8text::toJuce (c->notes) : juce::String(), false);
         takes.updateContent();
         takes.repaint();
         comp.repaint();
@@ -1290,10 +1296,10 @@ private:
                 g.setColour (juce::Colours::black.withAlpha (0.55f));
                 g.fillRect (band);
                 g.setColour (sig.inLine ? juce::Colours::white : juce::Colours::white.withAlpha (0.55f));
-                g.setFont (juce::FontOptions (juce::jlimit (12.0f, 30.0f, (float) picture.getHeight() * 0.05f)));
-                auto text = juce::String::fromUTF8 (c->line.c_str());
+                g.setFont (lynx::theme::font (juce::jlimit (12.0f, 30.0f, (float) picture.getHeight() * 0.05f))); // (round 190zp-a: the Interface font)
+                auto text = lynx::utf8text::toJuce (c->line);
                 if (! c->character.empty())
-                    text = juce::String::fromUTF8 (c->character.c_str()).toUpperCase() + ": " + text;
+                    text = lynx::utf8text::toJuce (c->character).toUpperCase() + ": " + text;
                 g.drawFittedText (text, band.reduced (8, 2), juce::Justification::centred, 3);
             }
             if (self->mode == Mode::record && t >= c->in && t < c->out)
@@ -1363,6 +1369,11 @@ void show (AudioEngine& engine)
     if (w == nullptr)
         w = std::make_unique<AdrWindow> (engine);
     w->toFront (true);
+}
+
+void close()
+{
+    AdrWindow::window().reset();
 }
 
 std::unique_ptr<juce::Component> makePanel (AudioEngine& engine)

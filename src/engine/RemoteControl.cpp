@@ -6,6 +6,8 @@
 #endif
 
 #include "engine/RemoteControl.h"
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "engine/AudioEngine.h"
 #include "engine/RemotePluginControl.h"
 #include "engine/RemotePlaylistControl.h"
@@ -54,7 +56,7 @@ juce::var object (std::initializer_list<Field> fields)
     return result;
 }
 
-juce::String text (const std::string& value) { return juce::String::fromUTF8 (value.c_str()); }
+juce::String text (const std::string& value) { return lynx::utf8text::toJuce (value); }
 juce::var success (juce::var result) { return object ({ { "ok", true }, { "result", std::move (result) } }); }
 juce::var failure (const juce::String& error, const juce::String& code = "invalid", bool uncertain = false)
 {
@@ -300,6 +302,10 @@ struct RemoteControl::Impl final : juce::Thread
                 throw RemoteError ("changed", "Project changed since it was read or expectedRevision is missing; inspect the session again");
             if (engine.isRecording())
                 throw RemoteError ("busy", "Stop recording before changing the project through remote control");
+            // round 190zo-D: a project is opening behind the progress panel: an edit would go to the project it replaces
+            // (Play is remembered and starts the new project once it is in)
+            if (engine.isOpeningProject() && op != "transport.play")
+                throw RemoteError ("busy", "A project is opening; try again once it has loaded");
             if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
                 throw RemoteError ("busy", "Finish the current mouse gesture before remote editing or history changes");
             if (args.hasProperty ("expectedDeviceStateHash") && (op == "history.undo" || op == "history.redo"))
@@ -429,9 +435,12 @@ struct RemoteControl::Impl final : juce::Thread
 #elif JUCE_WINDOWS
         pid = (juce::int64) GetCurrentProcessId();
 #endif
-        writeDiscovery (discovery, juce::JSON::toString (object ({
+        // round 190zx (190zs decision 9): the record is written (fsync + rename) at the start of the API's own thread,
+        // not on the message thread; the folder / file checks stay here, so a refused folder still stops the API at once
+        remote_files::checkDiscoveryTarget (discovery);
+        discoveryJson = juce::JSON::toString (object ({
             { "protocol", protocol }, { "host", "127.0.0.1" }, { "port", listener.getBoundPort() },
-            { "token", token }, { "pid", pid }, { "appVersion", JUCE_APPLICATION_VERSION_STRING } }), true));
+            { "token", token }, { "pid", pid }, { "appVersion", JUCE_APPLICATION_VERSION_STRING } }), true);
         startThread();
     }
 
@@ -457,7 +466,7 @@ struct RemoteControl::Impl final : juce::Thread
             return failure ("Request is invalid UTF-8 or exceeds the JSON nesting limit");
         const auto json = juce::String::fromUTF8 (bytes.data(), (int) bytes.size());
         juce::var input;
-        if (juce::JSON::parse (json, input).failed() || input.getDynamicObject() == nullptr)
+        if (lynx::safejson::parse (json, input).failed() || input.getDynamicObject() == nullptr)
             return failure ("Invalid JSON request");
         if (input.getDynamicObject()->getProperties().size() != 2 || input.hasProperty ("token"))
             return failure ("Authenticated requests require only op and args");
@@ -566,7 +575,7 @@ struct RemoteControl::Impl final : juce::Thread
         if (! readLine (socket, pending, line, maxHandshake, deadline)
             || ! remote_json::withinNestingLimit (line, 8)) return false;
         juce::var hello;
-        if (juce::JSON::parse (juce::String::fromUTF8 (line.data(), (int) line.size()), hello).failed()
+        if (lynx::safejson::parse (juce::String::fromUTF8 (line.data(), (int) line.size()), hello).failed()
             || hello.getDynamicObject() == nullptr || hello.getDynamicObject()->getProperties().size() != 3
             || hello["type"].toString() != "hello" || hello["protocol"].toString() != protocol
             || ! hello["nonce"].isString() || ! remote_auth::isLowerHex (hello["nonce"].toString().toStdString(), 32))
@@ -580,7 +589,7 @@ struct RemoteControl::Impl final : juce::Thread
             || ! readLine (socket, pending, line, maxHandshake, deadline)
             || ! remote_json::withinNestingLimit (line, 8)) return false;
         juce::var auth;
-        if (juce::JSON::parse (juce::String::fromUTF8 (line.data(), (int) line.size()), auth).failed()
+        if (lynx::safejson::parse (juce::String::fromUTF8 (line.data(), (int) line.size()), auth).failed()
             || auth.getDynamicObject() == nullptr || auth.getDynamicObject()->getProperties().size() != 2
             || auth["type"].toString() != "auth" || ! auth["proof"].isString()) return false;
         const auto supplied = auth["proof"].toString().toStdString();
@@ -621,6 +630,21 @@ struct RemoteControl::Impl final : juce::Thread
 
     void run() override
     {
+        try
+        {
+            writeDiscovery (discovery, discoveryJson);
+        }
+        catch (const std::exception& e)
+        {
+            juce::Logger::writeToLog ("LYNX Remote Control did not start: " + juce::String (e.what()));
+            state->active = false;
+            return;
+        }
+        catch (...)
+        {
+            state->active = false;
+            return;
+        }
         while (state->active && ! threadShouldExit())
         {
             if (listener.waitUntilReady (true, 100) <= 0)
@@ -636,6 +660,7 @@ struct RemoteControl::Impl final : juce::Thread
     juce::StreamingSocket listener;
     juce::File discovery;
     juce::String token;
+    juce::String discoveryJson; // (round 190zx: written by run())
 };
 
 RemoteControl::RemoteControl (std::unique_ptr<Impl> value) : impl (std::move (value)) {}

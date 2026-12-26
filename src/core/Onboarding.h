@@ -64,8 +64,10 @@ inline const char* choiceTitle (Choice c) noexcept
 {
     switch (c)
     {
-        case Choice::mobile: return TR_NOOP ("BandLab, FL Studio Mobile or GarageBand");
-        case Choice::fl: return TR_NOOP ("FL Studio");
+        // (round 190yl, audit K-onboarding 4d80ab: FL Studio Mobile is a step sequencer, channels and a piano roll, so its
+        // users go to the Pattern layout, FL's; it was grouped with BandLab and GarageBand, the Simple layout)
+        case Choice::mobile: return TR_NOOP ("BandLab or GarageBand");
+        case Choice::fl: return TR_NOOP ("FL Studio or FL Studio Mobile");
         case Choice::live: return TR_NOOP ("Ableton Live or Bitwig");
         case Choice::timeline: return TR_NOOP ("Logic, Cubase, Reaper, Pro Tools or Studio One");
         case Choice::newcomer: return TR_NOOP ("I'm new to making music");
@@ -80,7 +82,9 @@ inline const char* choiceText (Choice c) noexcept
         case Choice::mobile: return TR_NOOP ("A mobile or simple app. Simple layout: tracks, loops, a drum machine and quick recording.");
         case Choice::fl: return TR_NOOP ("Pattern layout: Channel Rack, Piano roll, Playlist and Mixer, with FL's shortcuts. Your .flp projects open.");
         case Choice::live: return TR_NOOP ("Clip-launch layout: a clip grid with scenes beside the arrangement. Your .als sets open.");
-        case Choice::timeline: return TR_NOOP ("Simple layout with the Mixer at hand: one track per instrument on a timeline.");
+        // (round 190yi, notes A15a / 190wg UX-H2-02, decided 12-05: "Simple" told a pro it was the reduced layout; the card
+        // promises the timeline, the layout it opens is still Simple)
+        case Choice::timeline: return TR_NOOP ("Timeline layout with the Mixer at hand: one track per instrument.");
         case Choice::newcomer: return TR_NOOP ("Simple layout and a short first-song tour (about five minutes).");
         default: return "";
     }
@@ -115,16 +119,45 @@ inline Starter starterFor (Choice c) noexcept
 
 inline bool showsMixer (Choice c) noexcept { return c == Choice::timeline; } // (owner decision O2: Simple with the Mixer)
 
+// Round 191u (item d1, owner decision O5): FL Studio's "Detach all new plugins" follows the choice. Live, Bitwig, Logic,
+// Cubase, Reaper, Pro Tools and Studio One float plugin windows by default (round 191r's COMPARE.md), so those two choices
+// turn it on; FL Studio docks them (its default, off), and BandLab / GarageBand and newcomers keep them docked, where a
+// window can't get lost behind the main one. No choice (Skip) leaves it as it is.
+inline bool detachFor (Choice c) noexcept { return c == Choice::live || c == Choice::timeline; }
+
+// The Next-3 card's second line for the choices that float plugin windows (its subtitle stays one line)
+inline const char* next3DetachNote (Choice c) noexcept
+{
+    return detachFor (c) ? TR_NOOP ("Plugin windows float. Change it: Settings › General.") : "";
+}
+
+// Round 191u (item c1): Help › Work like ▸, the welcome card's choices in the order FL users read first
+inline constexpr Choice workLikeOrder[] { Choice::fl, Choice::live, Choice::mobile, Choice::timeline, Choice::newcomer };
+
+// The item's name in Work like ▸ (the welcome card's titles, without the newcomer's long one)
+inline const char* workLikeTitle (Choice c) noexcept
+{
+    switch (c)
+    {
+        case Choice::fl: return TR_NOOP ("FL Studio");
+        case Choice::newcomer: return TR_NOOP ("I'm new");
+        default: return choiceTitle (c);
+    }
+}
+
 // --- what happens at start-up -------------------------------------------------------------------------------------------
-enum class StartAction { none, welcomeCard, setupWizard };
+enum class StartAction { none, welcomeCard, setupWizard, reask };
 
 // `setupDone`: setup-done.txt exists (the old wizard or this card was answered once). `hadProfile`: the settings folder
 // already held LYNX's UI settings before this start (an upgrade, or a user who never finished the old wizard).
 // `welcomePending`: the card was shown and not answered yet (a restart for another language, the app closed).
-inline StartAction startAction (bool setupDone, bool hadProfile, bool welcomePending) noexcept
+// Round 191u (round 3, item c5; owner decision O3): `answered` = onboard.txt has a choice ("skip" and "keep" count). A
+// profile that was set up before the card existed and never answered it is asked once more ("reask": the card with "Keep
+// my setup" first, which stores "keep"); a fresh profile and an answered one are not.
+inline StartAction startAction (bool setupDone, bool hadProfile, bool welcomePending, bool answered = true) noexcept
 {
     if (setupDone)
-        return StartAction::none;
+        return hadProfile && ! answered && ! welcomePending ? StartAction::reask : StartAction::none;
     if (welcomePending)
         return StartAction::welcomeCard;
     return hadProfile ? StartAction::setupWizard : StartAction::welcomeCard; // (an existing user keeps the old wizard)
@@ -302,7 +335,9 @@ inline EmptyHint emptyHintFor (layoutstyle::Style style, const Song& song, bool 
     {
         case layoutstyle::Style::pattern: return playlistEmpty (song) ? EmptyHint::playlist : EmptyHint::none;
         case layoutstyle::Style::clipLaunch: return clipGridEmpty (song) && playlistEmpty (song) ? EmptyHint::clipGrid : EmptyHint::none;
-        case layoutstyle::Style::simple: return ! simpleCardShowing && simpletracks::isEmptySong (song) ? EmptyHint::simple : EmptyHint::none;
+        // #341 follow-up / issue #473 (round 190wm): an empty Simple song already shows the drop strip under the tracks ("Drop
+        // a loop, audio or MIDI file here"), which is its empty state: the "Drag a loop here" card would say it twice
+        case layoutstyle::Style::simple: (void) simpleCardShowing; return EmptyHint::none;
         default: return EmptyHint::none;
     }
 }
@@ -440,6 +475,11 @@ struct State
     bool tipsOff = false;      // "No more tips"
     std::uint32_t tipsSeen = 0; // tips retired with "Got it" (bit per Tip)
     bool hintsOff = false;     // Help › "Show tips and hints" unticked: no empty-state hints, no tips
+    // round 191u (round 3, item c4): the Clip-launch suggestion: how often it showed, the day it last did (days since
+    // 1970), and "Don't suggest again"
+    int layoutSuggests = 0;
+    std::int64_t layoutSuggestDay = 0;
+    bool layoutSuggestOff = false;
     bool operator== (const State&) const = default;
 };
 
@@ -448,6 +488,8 @@ inline std::string serialize (const State& s)
     std::ostringstream out;
     out << "choice=" << s.choice << "\npending=" << (s.pending ? 1 : 0) << "\nnext3Hidden=" << (s.next3Hidden ? 1 : 0) << "\nticked=" << s.ticked
         << "\ntipsOff=" << (s.tipsOff ? 1 : 0) << "\ntipsSeen=" << s.tipsSeen << "\nhintsOff=" << (s.hintsOff ? 1 : 0) << "\n";
+    if (s.layoutSuggests > 0 || s.layoutSuggestOff) // (round 191u: written once it showed or was turned off)
+        out << "layoutSuggests=" << s.layoutSuggests << "\nlayoutSuggestDay=" << s.layoutSuggestDay << "\nlayoutSuggestOff=" << (s.layoutSuggestOff ? 1 : 0) << "\n";
     return out.str();
 }
 
@@ -466,7 +508,7 @@ inline State parse (const std::string& text)
         const auto name = line.substr (0, eq), value = line.substr (eq + 1);
         if (name == "choice")
         {
-            if (value == "skip" || choiceFromId (value) != Choice::none)
+            if (value == "skip" || value == "keep" || choiceFromId (value) != Choice::none) // ("keep": round 191u c5)
                 s.choice = value;
             continue;
         }
@@ -485,6 +527,9 @@ inline State parse (const std::string& text)
         else if (name == "tipsOff") s.tipsOff = v != 0;
         else if (name == "tipsSeen") s.tipsSeen = (std::uint32_t) (v & ((1 << tipCount) - 1));
         else if (name == "hintsOff") s.hintsOff = v != 0;
+        else if (name == "layoutSuggests") s.layoutSuggests = (int) std::clamp<long long> (v, 0, 100);
+        else if (name == "layoutSuggestDay") s.layoutSuggestDay = v;
+        else if (name == "layoutSuggestOff") s.layoutSuggestOff = v != 0;
     }
     return s;
 }
@@ -514,6 +559,35 @@ inline bool tick (State& s, Choice c, const Song& song, const Context& ctx)
 }
 
 inline bool ticked (const State& s, Item i) noexcept { return (s.ticked & (1u << (std::uint32_t) i)) != 0; }
+
+// --- round 191u (round 3, item c5): the re-asked card's "Keep my setup" ----------------------------------------------------
+inline void keepSetup (State& s)
+{
+    s.choice = "keep";
+    s.pending = false;
+}
+
+// --- round 191u (round 3, item c4): "Coming from Ableton Live?" ------------------------------------------------------------
+// Signals that someone works the Live way in the Pattern or Simple layout: an .als set opened (at once), or two presses in a
+// session of Live keys that nothing in LYNX took there (Ctrl+Alt+B / L / O: Live's Browser, Detail and Overview; Tab is
+// left out: FL Studio uses it to cycle windows). At most twice ever, seven days apart, never during playback or recording,
+// never after "Don't suggest again", "No more tips" or with the hints off.
+inline constexpr int layoutSuggestMax = 2, layoutSuggestGapDays = 7, liveKeyPresses = 2;
+inline bool isLiveSignalKey (int keyCode, bool ctrl, bool alt, bool shift) noexcept
+{
+    const auto k = keyCode >= 'a' && keyCode <= 'z' ? keyCode - 'a' + 'A' : keyCode;
+    return ctrl && alt && ! shift && (k == 'B' || k == 'L' || k == 'O');
+}
+inline bool canSuggestLayout (const State& s, std::int64_t today, bool busy) noexcept
+{
+    return ! busy && ! s.tipsOff && ! s.hintsOff && ! s.layoutSuggestOff && s.layoutSuggests < layoutSuggestMax
+           && (s.layoutSuggests == 0 || today - s.layoutSuggestDay >= layoutSuggestGapDays);
+}
+inline void layoutSuggested (State& s, std::int64_t today) noexcept
+{
+    ++s.layoutSuggests;
+    s.layoutSuggestDay = today;
+}
 
 // At most one tip per session, never one retired, none after "No more tips" or with the hints off
 class TipGate

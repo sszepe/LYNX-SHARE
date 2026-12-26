@@ -43,6 +43,9 @@ bool sameEffectSetup (const EffectSlot& a, const EffectSlot& b)
         return a == b; // its children are built in
     if (a.kind == EffectKind::patcher)
         return sameStructure (a.patcher, b.patcher);
+    // round 191o: another engine revision, another engine (as the rack's rule, RackState::build); not for a hosted plugin
+    if (a.kind != EffectKind::plugin && a.engineRev != b.engineRev)
+        return false;
     // a Hardware Insert's round trip is its latency, which the graph's delay compensation is built on (round 165c): a new
     // ping result builds the graph again
     if (a.kind == EffectKind::hardwareInsert)
@@ -59,6 +62,9 @@ bool sameInstrumentSetup (const ChannelDef& a, const ChannelDef& b)
     if (a.instrument == InstrumentKind::vfx || b.instrument == InstrumentKind::vfx)
         return a.instrument == b.instrument && vfx::kindOf (a) == vfx::kindOf (b);
     if (a.instrument != b.instrument)
+        return false;
+    // (round 191o: its engine revision, as sameEffectSetup; a nested Patcher's units have their own)
+    if (a.instrument != InstrumentKind::plugin && a.instrument != InstrumentKind::patcher && a.engineRev != b.engineRev)
         return false;
     // (a Layer node's children take notes in their key regions: round 165c)
     if (a.keyLow != b.keyLow || a.keyHigh != b.keyHigh)
@@ -894,12 +900,28 @@ void Graph::setSongPosition (double position) noexcept
     {
         if (n->effect != nullptr)
             n->effect->setSongPosition (position);
-        if (n->instrument != nullptr)
+        if (n->instrument != nullptr && (n->instrument->transportCalls() & Instrument::transportPosition) != 0) // (round 190zj)
             n->instrument->setSongPosition (position);
         for (auto& h : n->heads)
             if (h.effect != nullptr)
                 h.effect->setSongPosition (position);
     }
+}
+
+// (a generator node of engine revision 14 on, ChannelDef::engineRev: before, a node got neither, so it played the host's
+// blocks at the channel's own tempo, and a project saved then keeps that)
+void Graph::setSongPlaying (bool on, int ppqOfSong) noexcept
+{
+    for (auto& n : nodes)
+        if (n->instrument != nullptr && n->channel.engineRev >= 14 && (n->instrument->transportCalls() & Instrument::transportPlaying) != 0)
+            n->instrument->setSongPlaying (on, ppqOfSong);
+}
+
+void Graph::setSongTempo (double bpm) noexcept
+{
+    for (auto& n : nodes)
+        if (n->instrument != nullptr && n->channel.engineRev >= 14 && (n->instrument->transportCalls() & Instrument::transportTempo) != 0)
+            n->instrument->setSongTempo (bpm);
 }
 
 void Graph::setPlaying (bool on) noexcept
@@ -1808,7 +1830,7 @@ void Graph::renderNodes (const float* inL, const float* inR, const float* scL, c
             if (sleepOk)
                 node.asleep = node.nested != nullptr ? node.nested->asleep() || node.instrument->idle() : node.sleeps && node.instrument->idle();
             if (node.instrument != nullptr && ! node.asleep)
-                node.instrument->render (oL, oR, n, 1.0f, 1.0f);
+                node.instrument->render (oL, oR, n, generatorGainLeft, generatorGainRight);
             if (watched)
                 measured (node, oL, oR);
             continue;
@@ -1999,7 +2021,18 @@ public:
     void setNextNoteModulation (float modX, float modY) noexcept override { graph.setNextNoteModulation (modX, modY); }
     void setNextNoteRelease (float velocity) noexcept override { graph.setNextNoteRelease (velocity); }
     void setNextNoteColour (int colour) noexcept override { graph.setNextNoteColour (colour); }
+    // (round 190zj: reads all three transport calls; one call for them, the three below in their order, inline in this final class)
+    std::uint8_t transportNeeds() const noexcept override { return transportAll | transportAsOne; }
+    void setTransport (double bpm, bool songPlays, int ppqOfSong, double ticks) noexcept override
+    {
+        setSongTempo (bpm);
+        setSongPlaying (songPlays, ppqOfSong);
+        setSongPosition (ticks);
+    }
     void setSongPosition (double ticks) noexcept override { graph.setSongPosition (ticks); }
+    // (round 190yg: a native generator node renders FL's calls while the song plays, as on a channel of its own)
+    void setSongPlaying (bool playing, int ppqOfSong) noexcept override { graph.setSongPlaying (playing, ppqOfSong); }
+    void setSongTempo (double bpm) noexcept override { graph.setSongTempo (bpm); }
     void setParameter (int index, float value) noexcept override { graph.setPublished (index, value); }
     int latencySamples() const noexcept override { return graph.latencySamples(); }
     // (round 190ts: or its graph sleeps while stopped, Graph::setStoppedSleep)
@@ -2014,6 +2047,7 @@ public:
     {
         tempo.store (bpm, std::memory_order_relaxed);
         graph.voiceProps.store (channel.engineRev >= 5, std::memory_order_relaxed); // (issue #271)
+        generatorGains.store (channel.engineRev >= 21, std::memory_order_relaxed); // (round 190zj, see render)
         graph.takeValues (channel.patcher, bpm);
         if (tracks != nullptr)
             for (int k = 1; k <= graph.auxOutputs(); ++k)
@@ -2026,6 +2060,16 @@ public:
     void render (float* left, float* right, int n, float gainLeft, float gainRight) noexcept override
     {
         static const std::vector<float> silence ((std::size_t) Graph::capacity, 0.0f);
+        // Round 190zj (ChannelDef::engineRev 21): FL hands the hosted generators the Patcher channel's Final.Vol and
+        // Final.Pan, so an engine that uses them inside (Sytrus' voice gain ramps, which move a bounded step per sample)
+        // plays as on a channel of its own: FL's render tests "Patcher (generator)" and "Sytrus" (the same Sytrus, the
+        // same notes) are bit-identical, LYNX's Patcher had a ~700-sample burst at every note change (−24.0 dB ESR).
+        // The Patcher's output then takes no gain of its own. Before 21: the nodes at unit gain, the gains on the output.
+        if (generatorGains.load (std::memory_order_relaxed))
+        {
+            graph.generatorGainLeft = gainLeft, graph.generatorGainRight = gainRight;
+            gainLeft = gainRight = 1.0f;
+        }
         for (int done = 0; done < n; done += Graph::capacity)
         {
             const auto piece = std::min (Graph::capacity, n - done);
@@ -2088,6 +2132,7 @@ private:
     int hwOffset = 0;
     std::atomic<bool> idleWhenQuiet { true };
     std::atomic<double> tempo { 140.0 };
+    std::atomic<bool> generatorGains { false }; // (round 190zj: ChannelDef::engineRev >= 21)
 };
 } // namespace
 

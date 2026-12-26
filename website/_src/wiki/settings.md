@@ -2,6 +2,7 @@
 title: Settings
 summary: Every page of the Settings window and what each setting does.
 status: full
+glyph: win.settings
 ---
 ![The General page of the Settings window, with the page tabs along the top](/assets/img/wiki/settings-general.webp)
 
@@ -59,6 +60,7 @@ The Settings window has eight pages: Audio, MIDI, General, Theme, Files, LYNX ex
 | `Note names`, `Black notes` | English, Germanic or solfège names, with sharps or flats |
 | `Plugin style` | The look of the built-in plugin windows: automatic, or one style for every plugin |
 | `Animations`, `Animation rate` | Interface animations, and how often the playhead and meters move |
+| `Slower animation while LYNX SHARE is in the background` | Windows and macOS: while another program has the focus, the playhead and meters move at most 30 times a second (on by default; saves CPU) |
 | `Draw with the GPU (Direct2D)` | Turn off if the graphics driver crashes or the screen flickers |
 | Startup | Splash screen, startup sound, and looking for new plugins in the background at every start |
 | Editing | Typing keyboard to piano, keeping channel editors open, remembering the seek time, looping stretched pattern clips |
@@ -73,7 +75,8 @@ The Settings window has eight pages: Audio, MIDI, General, Theme, Files, LYNX ex
 | `Substitute missing plugins with LYNX SHARE equivalents` | On by default. When a project uses a third-party plugin that is not installed, LYNX SHARE's stand-in loads with matching settings where it has one. The project keeps the original plugin and uses it again once it is installed |
 | `Limit the number of open plugin editors` | At most 25 plugin editor windows stay open. On by default |
 | `Crash reports` | Ask after a crash or freeze (default), always send or never send |
-| `Check for updates automatically` | The start-up update check, with `Check now` |
+| `Check for updates automatically` | The start-up update check, with `Check now`. When the last automatic check failed, a line under it says when and why |
+| `Offline mode (no network connection at all)` | No update check, crash report upload, model download or live session, from the moment you switch it on and at every start. The window title says `(offline)`, and web links are copied instead of opening your browser. `LYNX_OFFLINE=1` or `--offline` turn it on for one run |
 
 ## Theme
 
@@ -158,6 +161,38 @@ The `Customize` window is not a Settings page. Right-click the toolbar and choos
 ## Info
 
 `Options › Project info...`. Title, author, genre, web link and comments of the project, and `Show this page when the project is opened`. The foot shows when the project was created and the working time.
+
+## Where LYNX keeps caches
+
+LYNX SHARE keeps some work on disk so that the next play or open is quicker. These files can be deleted at any time. They are made again when needed, and no project depends on them, except one case noted below.
+
+| What | Where | Size |
+|---|---|---|
+| Stretched copies of samples (made when you change tempo or pitch) | A folder named `LYNX-cache` in the system's temporary folder | Trimmed to 3/4 of 1 GB when it is over 1 GB, oldest first |
+| Decoded copies of samples that are not WAV, for fast playback | The same `LYNX-cache` folder | Trimmed to 3/4 of 2 GB when it is over 2 GB, oldest first |
+| Waveform pictures (`wavecache`) | Cache folder of LYNX SHARE (below) | At most 600 files; the oldest go first |
+| Plugin pictures for the plugin list (`plugin-thumbs`) | Cache folder of LYNX SHARE | Small |
+| Sound taken out of a video, M4A / AAC decoded to WAV, and ADR beeps (`video-audio`, `adr`) | Cache folder of LYNX SHARE | No limit |
+
+The cache folder of LYNX SHARE is `~/.cache/LYNX` on Linux (or under `$XDG_CACHE_HOME`), `~/Library/Caches/LYNX` on macOS, and the `LYNX` settings folder on Windows (`%APPDATA%\LYNX`).
+
+The trimming runs once per session, in the background. Leftover temporary files in the stretch cache that are older than an hour are removed too.
+
+Take care with one case: when you send a video's sound to the Playlist, the project points to the extracted WAV in `video-audio`. Do not empty that folder while a project uses it. `File › Collect all and save` copies such files into the project.
+
+## Clean up a project
+
+These commands remove files of a project, and they ask first:
+
+| Command | What it does |
+|---|---|
+| `File › Delete unused recordings and save...` | Deletes the takes of this project in its `Audio/Recorded` folder that no channel or clip uses, then saves. They go to the trash when the system has one. Save the project first. When you close a project that has takes it will not use, LYNX SHARE asks the same |
+| `Tools › Macros › Purge unused audio clips` | Removes the audio clips that are not placed on any Playlist track |
+| `File › Collect all and save` | Copies the files from outside the project's folder into it, and saves |
+
+Backups and autosaves are in the `autosave` folder of the settings folder. LYNX SHARE rotates them by itself.
+
+If a save is interrupted, a hidden file named like `.<project>_temp<letters>.lynx` can stay next to the project. It is a partial copy. If the project itself opens fine, you can delete it.
 
 ## Good to know
 

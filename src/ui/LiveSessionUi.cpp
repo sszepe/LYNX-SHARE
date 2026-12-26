@@ -1,4 +1,5 @@
 #include "ui/LiveSessionUi.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <memory>
@@ -81,6 +82,8 @@ void addMenuItems (juce::PopupMenu& menu, Context c)
     // round 169j: chat, following the host, permissions during the session
     const auto unread = c.live.unreadChat();
     menu.addItem (tr ("Session chat...") + (unread > 0 ? " (" + juce::String (unread) + ")" : juce::String()), active, false, [c] { showChat (c.live); });
+    // round 190zz-C (I-liveChat c5fa7c): the chats kept on this computer, also after the session
+    menu.addItem (tr ("Saved chats..."), hasSavedChats(), false, [] { showSavedChats(); });
     if (! c.live.isHost())
         menu.addItem (tr ("Follow the host's transport"), active, c.live.isFollowingTransport(), [c] { c.live.setFollowTransport (! c.live.isFollowingTransport()); });
     else
@@ -180,7 +183,7 @@ void showInvite (Context c)
     if (auto* e = w->getTextEditor ("code"))
     {
         e->setReadOnly (true);
-        e->setFont (font (16.0f, true));
+        e->setFont (font (px (16.0f), true)); // (round 191d, NOTES-SWEEP C7: follows Text size)
         e->setJustification (juce::Justification::centred);
     }
     w->addButton (tr ("Copy"), 1, juce::KeyPress (juce::KeyPress::returnKey));
@@ -229,7 +232,7 @@ std::unique_ptr<juce::AlertWindow> makeRejoinDialog (const juce::String& hostNam
 
 std::unique_ptr<juce::AlertWindow> makeMediaLimitDialog (const juce::String& name, juce::int64 used, juce::int64 limit)
 {
-    auto size = [] (juce::int64 bytes) { return juce::String::fromUTF8 (lynx::live::mediaSize (bytes).c_str()); };
+    auto size = [] (juce::int64 bytes) { return lynx::utf8text::toJuce (lynx::live::mediaSize (bytes)); };
     auto w = std::make_unique<ui::dialog::Alert> (
         tr ("Live session"),
         tr ("{0} has sent {1} of audio files into this session; the limit for one guest is {2}. Their newest files are waiting on their computer.",
@@ -266,7 +269,7 @@ void offerResume (Context c)
                                           if (r != 1)
                                               return LiveSessionManager::discardGuestJournal (guestJournal, o.relay);
                                           if (! c.live.resumeGuest (guestJournal, o))
-                                              warn (tr ("Go back into the live session"), tr ("The live session could not be resumed."));
+                                              warn (tr ("Go back into the live session"), tr ("The live session could not be resumed. Start or join it again in File › Online session."));
                                       }),
                                       true);
         return;
@@ -284,7 +287,7 @@ void offerResume (Context c)
             {
                 o.projectFile = juce::File(); // (the journal knows the project)
                 if (! c.live.resumeHost (journal, o))
-                    warn (tr ("Resume live session"), tr ("The live session could not be resumed."));
+                    warn (tr ("Resume live session"), tr ("The live session could not be resumed. Start or join it again in File › Online session."));
                 return;
             }
             LiveSessionManager::discardJournal (journal, o.relay);
@@ -312,7 +315,7 @@ void attach (LiveSessionManager& live)
             return juce::AlertWindow::showMessageBoxAsync (
                 juce::MessageBoxIconType::InfoIcon, tr ("Live session"),
                 tr ("This live session has moved {0} of audio files, its limit. New audio files are not sent any more; everything else goes on.",
-                    { juce::String::fromUTF8 (lynx::live::mediaSize (limit.limit).c_str()) })
+                    { lynx::utf8text::toJuce (lynx::live::mediaSize (limit.limit)) })
                     + " " + tr ("For a big project, File > Online session > Send project... sends everything in one package."));
         auto w = makeMediaLimitDialog (limit.name, limit.used, limit.limit);
         w.release()->enterModalState (true, juce::ModalCallbackFunction::create ([answer = limit.answer] (int r) {

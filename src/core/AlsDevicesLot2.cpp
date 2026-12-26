@@ -182,6 +182,7 @@ double filterQOfResonance (double resonance, bool legacy) noexcept
 float filterTypeValue (int type) noexcept { return ((float) std::clamp (type, 0, 2) + 0.5f) / 3.0f; }
 float filterCutoffValue (double hz) noexcept { return logValue (hz, 20.0, 20000.0); }
 float filterQValue (double q) noexcept { return logValue (q, 0.5, 12.0); }
+float filterQValueLive (double q) noexcept { return logValue (q, 0.5, 48.0); }
 float lofiRateValue (double hz) noexcept
 {
     const auto hold = 44100.0 / std::clamp (hz, 1.0, 44100.0); // samples held
@@ -286,6 +287,9 @@ bool delayToEchoform (const Element& device, const Context& context, Translated&
     auto& p = out.slot.params;
     const Put put { device, out };
     p[mode] = modeValue (Mode::clean);
+    // round 190xx: Age 0 (a new Echoform's 50 % is the Clean mode's steep low pass at 5.3 kHz; Live's Delay has none:
+    // 190cw r21 bw 6 at 16 kHz, Live -19.1 dB, LYNX -108.6 before, -19.1 at age 0)
+    p[age] = 0.0f;
     const auto pingPong = manualBool (device, "DelayLine_PingPong", false);
     p[style] = styleValue (pingPong ? Style::pingPong : Style::dual);
     // each side: Sync + one of 1, 2, 3, 4, 5, 6, 8, 16 sixteenths with an offset of up to a third, or a time in seconds
@@ -306,8 +310,10 @@ bool delayToEchoform (const Element& device, const Context& context, Translated&
     p[freeze] = onOff (manualBool (device, "Freeze", false));
     if (manualBool (device, "Filter_On", false))
     {
+        // round 190xx: Echoform's Live filter (hidden liveFilter): the cuts as Live's 2nd-order Butterworth pair at their
+        // labelled Hz (before: one-pole cuts, the high cut at about half its label; listed)
         echoBandPass (out, manual (device, "Filter_Frequency", 1000.0), manual (device, "Filter_Bandwidth", 8.0));
-        out.notes.approximated.push_back ("filter (the band-pass as a low cut and a high cut)");
+        p[liveFilter] = 1.0f;
     }
     else
     {
@@ -529,24 +535,20 @@ bool autoFilterToFilter (const Element& device, Translated& out)
     // resonance → Q [MEASURED 190cz: both tags are cookbook biquads at the cutoff, Q = 0.5 + 2x / (1 − x); low, high and
     // band pass share it; Q does not depend on the cutoff]
     const auto legacy = ! newer;
-    put (newer ? "Filter_Resonance" : "Resonance", 2, [legacy] (double r) { return filterQValue (filterQOfResonance (r, legacy)); }, 0.0);
+    // round 190xx: the Filter's Live law (hidden filterLiveLaw): Q up to 48, the band pass peaking at Q, the Output gain
+    p[filterLiveLaw] = 1.0f;
+    put (newer ? "Filter_Resonance" : "Resonance", 2, [legacy] (double r) { return filterQValueLive (filterQOfResonance (r, legacy)); }, 0.0);
     if (newer)
         put ("DryWet", 3, [] (double v) { return unit (v); }, 1.0);
     else
         p[3] = 1.0f;
-    const auto resonance = manual (device, newer ? "Filter_Resonance" : "Resonance", 0.0);
-    const auto q = filterQOfResonance (resonance, legacy);
-    if (q > 12.005)
-        out.notes.approximated.push_back (text ("resonance %.2f as Q 12 (Live: Q %.1f; the Filter reaches 12)", resonance, q));
-    // the band pass: Live's peaks at its Q (the cookbook "constant skirt" form, +7.92 dB at 0.5), the Filter's at 0 dB
-    // [MEASURED 190cz a07 / b07]
-    if (type == 2)
-        out.notes.approximated.push_back (text ("band pass %.1f dB lower (Live's band pass peaks at its Q, the Filter's at 0 dB)", dbOfGain (std::min (q, 12.0))));
-    // Output [MEASURED 190cw r18, 190cz a05: a linear gain, 0.5 = −6.02 dB, 0.25 = −12.04 dB at every frequency; DATA: 1
-    // in every saved device]
-    const auto outputGain = newer ? manual (device, "Output", 1.0) : 1.0;
-    if (std::abs (outputGain - 1.0) > 1.0e-3)
-        out.notes.dropped.push_back (text ("output gain %.1f dB", dbOfGain (outputGain)));
+    // the band pass: Live's peaks at its Q (the cookbook "constant skirt" form, +7.92 dB at 0.5) [MEASURED 190cz a07 / b07]:
+    // the law's band pass. Output [MEASURED 190cw r18, 190cz a05: a linear gain, 0.5 = −6.02 dB, 0.25 = −12.04 dB at every
+    // frequency; DATA: 1 in every saved device; 0 … 2 assumed]: the law's gain, Output / 2
+    if (newer)
+        put ("Output", filterLiveGain, [] (double v) { return (float) std::clamp (v * 0.5, 0.0, 1.0); }, 1.0);
+    else
+        p[filterLiveGain] = 0.5f;
     // (190ed) the LFO, the envelope follower and its side chain: autoFilterModulation (lot 3) — a Peak Controller linked
     // to the cutoff, or the importer's line where no link can be made
     // (round 190fm) the drive and the circuit: autoFilterDrive (lot 4), after the modulation
@@ -573,12 +575,12 @@ const SaturatorFit& saturatorFit (int type) noexcept
     // residual errors in /mnt/e/lynx-work/als190cf/HANDOFF.md § Round 190da]
     static constexpr SaturatorFit fits[8] {
         { "Analog Clip", 2, 0, 0.5, 0.2 },   // transistor
-        { "Soft Sine", 2, 0, 4.0, 0.2 },     // transistor
+        { "Soft Sine", 2, 0, 0.0, 0.0, 1 },  // round 190y3: Live's own curve (Ember's hidden liveCurve); before: transistor +4 / +0.2
         { "Bass Shaper", 1, 0, -1.5, 0.1 },  // tape
-        { "Medium Curve", 2, 0, 7.5, 0.1 },  // transistor
+        { "Medium Curve", 2, 0, 0.0, 0.0, 3 }, // round 190y3: Live's own curve; before: transistor +7.5 / +0.1
         { "Hard Curve", 1, 0, 17.0, 0.2 },   // tape
-        { "Sinoid Fold", 0, 26, -6.5, 9.9 }, // the Wavefold character
-        { "Digital Clip", 2, 0, 0.0, 0.0 },  // transistor, as before (no fit beat it in every number)
+        { "Sinoid Fold", 2, 0, 0.0, 0.0, 2 }, // round 190y3: Live's own curve; before: the Wavefold character −6.5 / +9.9
+        { "Digital Clip", 2, 0, 0.0, 0.0, 4 }, // round 190y3: Live's own curve; before: transistor
         { "Waveshaper", 1, 0, 2.0, -2.0 },   // tape
     };
     return fits[std::clamp (type, 0, 7)];
@@ -595,7 +597,13 @@ bool saturatorToEmber (const Element& device, Translated& out)
     // Type [DATA 0 … 7; the order seen in Live 12.4's menu, round 190cw]: the Ember curve and the drive / output offsets
     // that fit Live's curve best (saturatorFit)
     const auto type = std::clamp ((int) manual (device, "Type", 0), 0, 7);
-    const auto& fit = saturatorFit (type);
+    auto fit = saturatorFit (type);
+    // round 190ym: Waveshaper with the device's default Ws values (the only ones measured, live190cz x70 / x71) runs
+    // Live's own curve (liveCurve 5); other Ws values keep the tape fit, noted as approximated
+    const auto near = [&device] (const char* name, double v) { return std::abs (manual (device, name, v) - v) < 1.0e-4; };
+    if (type == 7 && near ("WsDrive", 1.0) && near ("WsLin", 0.5) && near ("WsCurve", 0.05) && near ("WsDamp", 0.0)
+        && near ("WsDepth", 0.0) && near ("WsPeriod", 0.0))
+        fit = SaturatorFit { "Waveshaper", 2, 0, 0.0, 0.0, 5 };
     static const char* const styleNames[4] { "tube", "tape", "transistor", "fuzz" };
     p[style] = (float) fit.style / (float) (styles - 1);
     // round 190fj: the fits above were made on the Classic tape curve (Bass Shaper, Hard Curve); the measured magnetic
@@ -603,8 +611,13 @@ bool saturatorToEmber (const Element& device, Translated& out)
     p[(std::size_t) mixsuite::ember::law] = 0.0f;
     if (fit.character > 0)
         p[(std::size_t) characterParam (0)] = (float) fit.character / (float) characters;
-    out.notes.approximated.push_back (std::string ("curve ") + fit.name + " as Ember's "
-                                      + (fit.character > 0 ? std::string (characterName (fit.character)) + " character" : std::string (styleNames[fit.style])));
+    // round 190y3 (live-rows §6): the memoryless curves identified exactly on Live's renders run as they are (Ember's
+    // hidden liveCurve); not a translation note then (Live's HQ off / Ember's oversampling stays the only difference)
+    if (fit.liveCurve > 0)
+        p[(std::size_t) liveCurve] = liveCurveValue (fit.liveCurve);
+    else
+        out.notes.approximated.push_back (std::string ("curve ") + fit.name + " as Ember's "
+                                          + (fit.character > 0 ? std::string (characterName (fit.character)) + " character" : std::string (styleNames[fit.style])));
     // Drive [DATA −36 … 36 dB; MEASURED 190cz: a gain in dB before the curve] + the type's offset → Ember's drive (0 …
     // 36 dB); what is under 0 dB is its input gain
     const auto driveDb = manual (device, "PreDrive", 0.0) + fit.driveDb;
@@ -838,8 +851,9 @@ bool autoPanToAutoPan (const Element& device, const Context& context, Translated
         return false;
     // Phase [DATA 0 … 360°]: the right channel's LFO against the left's. 180° is a panner; near 0° / 360° both sides
     // move together (a tremolo), which LYNX's Auto-pan cannot do: the device then stays untranslated
-    const auto phase = manual (device, "Lfo/Phase", 180.0);
-    if (std::abs (phase - 180.0) > 1.0)
+    // (round 191h-A) a phase from 90° to 270° pans (listed when not 180°); nearer 0° the caller makes a tremolo
+    const auto phase = std::fmod (std::abs (manual (device, "Lfo/Phase", 180.0)), 360.0);
+    if (phase < 90.0 || phase > 270.0)
         return false;
     out.slot = makeEffectSlot (EffectKind::autoPan);
     auto& p = out.slot.params;
@@ -863,6 +877,8 @@ bool autoPanToAutoPan (const Element& device, const Context& context, Translated
     p[2] = 0.0f;
     p[3] = 0.5f;
     out.notes.approximated.push_back ("LFO shape (Auto-pan moves in a triangle)");
+    if (std::abs (phase - 180.0) > 1.0)
+        out.notes.approximated.push_back (text ("the sides %.0f° apart as a pan (180°)", phase));
     if (manual (device, "Lfo/Offset", 0.0) > 0.5)
         out.notes.dropped.push_back ("LFO offset");
     if ((int) manual (device, "Lfo/StereoMode", 0) != 0)
@@ -892,6 +908,34 @@ bool reduxToLofi (const Element& device, Translated& out)
         out.notes.dropped.push_back ("quantiser shape / DC shift");
     if (device.boolean ("EnablePreFilter", false) || device.boolean ("EnablePostFilter", false))
         out.notes.dropped.push_back ("pre / post filter");
+    return true;
+}
+
+// Live's legacy Redux (round 190zp; the Core Library's "Legacy/Redux Legacy" presets of Live 12.4 hold SampleResMode,
+// SampleResRough, SampleResSoft, BitDepthOn, BitDepth): Downsample divides the rate by a factor, a whole one in Hard mode
+// (SampleResMode on, 1 … 200) or one with fractions in Soft mode (1 … 20); Bit Reduction (off by default) to 1 … 16 bits.
+// Lo-fi holds whole samples (44100 / n Hz) and goes down to 5 bits. Legacy Redux has no dry/wet: fully wet.
+bool reduxLegacyToLofi (const Element& device, Translated& out)
+{
+    if (! has (device, "SampleResMode") || ! has (device, "BitDepth"))
+        return false;
+    out.slot = makeEffectSlot (EffectKind::lofi);
+    const auto hard = manualBool (device, "SampleResMode", true);
+    const auto factorName = std::string (hard ? "SampleResRough" : "SampleResSoft");
+    const auto rateOf = [] (double factor) { return lofiRateValue (44100.0 / std::max (1.0, factor)); };
+    const Put put { device, out };
+    put (factorName, 0, rateOf, 1.0);
+    const auto bitsOn = manualBool (device, "BitDepthOn", false);
+    if (bitsOn)
+        put ("BitDepth", 1, [] (double bits) { return lofiBitsValue (bits); }, 16.0);
+    else
+        out.slot.params[1] = lofiBitsValue (16.0);
+    out.slot.params[2] = 1.0f;
+    const auto factor = manual (device, factorName, 1.0);
+    if (! hard && std::abs (factor - std::round (factor)) > 1.0e-3)
+        out.notes.approximated.push_back (text ("Soft downsample %.2f (Lo-fi holds whole samples: 44100 / n Hz)", factor));
+    if (bitsOn && manual (device, "BitDepth", 16.0) < 5.0)
+        out.notes.approximated.push_back (text ("%.0f bits (Lo-fi: down to 5 bits)", manual (device, "BitDepth", 16.0)));
     return true;
 }
 

@@ -16,11 +16,25 @@
 <pre><code>chmod +x LYNX-*.AppImage
 ./LYNX-*.AppImage</code></pre>
 <p><code>./install.sh</code> instala o LYNX SHARE para o seu usuário em <code>~/.local</code>, com uma entrada de menu. <code>./install.sh --uninstall</code> o remove.</p>
+<h3 id="lynx-share-does-not-finish-starting">O LYNX SHARE não termina de iniciar</h3>
+<p>Se uma inicialização termina antes de a janela estar pronta (uma falha, um travamento, ou o sistema encerrou o programa), a próxima inicialização é uma <strong>inicialização segura</strong>. O LYNX SHARE faz isso sozinho. Você não precisa fazer nada, e a inicialização depois da segura é uma normal.</p>
+<p>Uma inicialização segura pula o que uma inicialização lê da última sessão e dos seus plugins:</p>
+<ul><li>o projeto de inicialização: abre em seu lugar um projeto padrão vazio. Um arquivo que você deu na linha de comando abre sem os plugins de terceiros dele;</li><li>a página inicial;</li><li>a posição e o tamanho salvos da janela principal, e o layout dos painéis. Os dois arquivos são mantidos, renomeados para <code>main-window (before safe start).txt</code> e <code>workspace (before safe start).txt</code> na <a href="/wiki/install/">pasta de configurações</a>, e não são lidos;</li><li>a busca de plugins na inicialização e o carregamento de plugins LV2 dentro do programa.</li></ul>
+<p>Um aviso chamado <code>Início seguro</code> informa isso. Seus projetos e as outras configurações não são tocados.</p>
+<p>Se você quer uma inicialização segura de propósito, por exemplo para descobrir qual plugin impede uma inicialização, execute:</p>
+<pre><code>LYNX.exe --safe-mode</code></pre>
+<p>A opção é a mesma em todos os sistemas. Veja <a href="/wiki/command-line/">Linha de comando</a>.</p>
+<h3 id="the-safe-start-does-not-finish-either">A inicialização segura também não termina</h3>
+<p>Se uma inicialização segura também para cedo, a próxima é uma <strong>inicialização limpa</strong>. O LYNX SHARE move os arquivos de configurações para uma pasta chamada <code>Settings before the clean start &lt;date&gt;</code> dentro da pasta de configurações, e inicia como num computador novo. Nada é apagado. Seu idioma, a configuração inicial concluída, o histórico de falhas, suas cópias de segurança e seus projetos ficam onde estavam.</p>
+<p>A mensagem diz que as duas últimas inicializações não terminaram. Para achar o arquivo que causou isso, copie arquivos de volta da pasta nova um de cada vez e inicie o LYNX SHARE depois de cada um. Se uma inicialização limpa ainda não funcionar, <a href="#report-a-problem">relate o problema</a> e anexe os arquivos de falha.</p>
+<h3 id="a-project-that-keeps-lynx-share-from-opening">Um projeto que impede o LYNX SHARE de abrir</h3>
+<p>Se é um projeto só que trava, use <code>Arquivo › Abrir sem plugins de terceiros...</code>. Cada plugin mantém as suas configurações. Veja <a href="/wiki/plugins/">Plugins</a>.</p>
 <h2 id="sound">Som</h2>
 <h3 id="no-sound-or-the-wrong-audio-device">Sem som, ou o dispositivo de áudio errado</h3>
 <ol><li>Abra <code>Opções › Configurações de áudio...</code>.</li><li>Escolha um driver.</li><li>Escolha um dispositivo de saída.</li></ol>
 <div class="tablewrap"><table><thead><tr><th>Sistema</th><th>Drivers</th></tr></thead><tbody><tr><td>Windows</td><td>Windows Audio (WASAPI), DirectSound, ASIO e o driver LYNX ASIO embutido</td></tr><tr><td>macOS</td><td>Core Audio</td></tr><tr><td>Linux</td><td>PipeWire (nativo), JACK e ALSA. Na primeira execução, o LYNX SHARE abre o primeiro deles que tiver dispositivos</td></tr></tbody></table></div>
 <p>ASIO é um modelo de driver do Windows e existe só no Windows. <code>Opções › Assistente de configuração (idioma, áudio, pastas de plugins)...</code> também testa o dispositivo de áudio. Veja <a href="/wiki/audio-setup/">Configuração de áudio</a>.</p>
+<p>O ASIO4ALL guarda uma escolha de dispositivos própria para cada programa, pelo caminho do programa. Uma instalação nova do LYNX SHARE, ou uma versão nova em outra pasta, pode começar num dispositivo que o próprio ASIO4ALL escolheu, muitas vezes não a sua interface. Se você não ouvir nada com o ASIO4ALL, clique em <code>Configurações do driver...</code> e ligue sua interface lá (e desligue os outros dispositivos).</p>
 <h3 id="linux-the-sound-breaks-up">Linux: o som falha</h3>
 <p>A thread de áudio deve rodar com prioridade de tempo real.</p>
 <ol><li>Abra <code>Opções › Configurações de áudio...</code> e leia <code>Estado</code>. Ele mostra se a thread obteve prioridade de tempo real.</li><li>Se não obteve, instale o rtkit (<code>sudo apt install rtkit</code>, <code>sudo dnf install rtkit</code> ou <code>sudo pacman -S rtkit</code>), ou entre no grupo <code>áudio</code> com um limite de tempo real, como nas configurações de JACK.</li><li>Saia da sessão e entre de novo.</li></ol>
@@ -58,4 +72,4 @@
 <h2 id="good-to-know">Bom saber</h2>
 <ul><li>Depois de uma falha, cópias de segurança do seu projeto ficam na pasta de salvamento automático do LYNX SHARE.</li><li>Quando um plugin esteve envolvido na falha, a pergunta oferece rodar esse plugin em um processo separado daqui em diante.</li><li>A pasta de configurações é <code>%APPDATA%\LYNX</code> no Windows, <code>~/Library/Application Support/LYNX</code> no macOS e <code>~/.config/LYNX</code> no Linux.</li></ul>
 <h2 id="related">Veja também</h2>
-<ul><li><a href="/wiki/audio-setup/">Configuração de áudio</a></li><li><a href="/wiki/plugins/">Plugins de terceiros</a></li><li><a href="/wiki/install/">Instalação</a></li><li><a href="/faq/">FAQ</a></li><li><a href="/why/#crash">Proteção contra falhas</a></li></ul>
+<ul><li><a href="/wiki/audio-setup/">Configuração de áudio</a></li><li><a href="/wiki/plugins/">Plugins de terceiros</a></li><li><a href="/wiki/install/">Instalação</a></li><li><a href="/faq/">FAQ</a></li><li><a href="/why/#crash">Proteção contra falhas</a></li><li><a href="/wiki/performance-tips/">Dicas de desempenho</a></li><li><a href="/wiki/support/">Apoie o projeto</a></li></ul>

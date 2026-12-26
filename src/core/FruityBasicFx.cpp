@@ -1,4 +1,5 @@
 #include "core/FruityBasicFx.h"
+#include "core/FxSleep.h"
 
 // Fruity PanOMatic, Fruity Balance and Fruity Blood Overdrive, exact engines (docs/analise/REA_rodada58.md).
 // Clean-room: written from the behaviour, formulas and data layouts described there; nothing of Image-Line's code or
@@ -367,10 +368,13 @@ std::string sendParamText (int param, float v01)
 
 std::string bloodOverdriveParamText (int param, float v01)
 {
+    // round 190y9: FL's own hint text (FL 2026, the knob's hint bar: "Pre band: 0.8813", "Post gain: -0.6932"): the raw
+    // value over 10000 with four decimals, Post gain one less (raw 10000 = 0.0000, its default)
     char t[32];
     if (param == 3)
         return v01 >= 0.5f ? "On" : "Off";
-    std::snprintf (t, sizeof (t), "%.0f%%", std::clamp ((double) v01, 0.0, 1.0) * 100.0);
+    const auto raw = (int) std::lround (std::clamp ((double) v01, 0.0, 1.0) * 10000.0);
+    std::snprintf (t, sizeof (t), "%.4f", (param == 5 ? raw - 10000 : raw) / 10000.0);
     return t;
 }
 
@@ -702,6 +706,12 @@ float BloodOverdriveEngine::channel (float* st, float x) noexcept
     return y;
 }
 
+void BloodOverdriveEngine::rest (int n) noexcept
+{
+    for (int i = 0; i < n; ++i)
+        smooth();
+}
+
 void BloodOverdriveEngine::process (float* left, float* right, int n) noexcept
 {
     for (int i = 0; i < n; ++i)
@@ -742,6 +752,14 @@ public:
             engine.prepare (rate);
             engine.set (panOMaticFromParams (params.data()));
             engine.prime();
+            if (engineRev >= 19)
+            {
+                // round 190yz (EffectSlot::engineRev 19): FL's mixer has run the plug-in for one 512-frame call on
+                // silence when the song starts: the LFO (and the gain ramps after it) begin one call further on. FL's
+                // render test "Fruity PanOMatic.flp": LYNX's left / right gain curve was FL's 512 samples late
+                float zl[engineBlock] {}, zr[engineBlock] {};
+                engine.process (zl, zr, engineBlock);
+            }
             ready = true;
         }
         else
@@ -754,27 +772,37 @@ public:
         }
     }
 
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
+
 private:
     PanOMaticEngine engine;
     int rate = 44100;
+    int engineRev = 0;
     bool ready = false;
 };
 
 class BalanceEffect final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     void prepare (double sampleRate) noexcept override
     {
+        restGuard.prepare (sampleRate); // round 190yf
         rate = (int) std::lround (sampleRate);
         ready = false;
     }
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         if (ready)
             engine.flush();
     }
     void process (float* left, float* right, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, left, right, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         engine.set (balanceFromParams (params.data()));
         if (! ready)
         {
@@ -855,10 +883,23 @@ public:
     {
         rate = (int) std::lround (sampleRate);
         ready = false;
+        restGuard.prepare (sampleRate); // round 190zk
+        restGuard.rested();             // (the next block, never skipped, starts the engine afresh)
     }
-    void reset() noexcept override {} // the plugin has no flush: its filters keep their state
+    void reset() noexcept override { restGuard.reset(); } // the plugin has no flush: its filters keep their state
+    // Round 190zk (exact sleep, core/FxSleep.h): with zeros in, the state-variable filter, the shaper's taps and the
+    // two output one-poles of a clean engine hold +0 (each step ends in + +0 or × a gain >= 0, and the shaper's table
+    // gives +0 at 0), so only the four control smoothers move — for seconds when one heads for 0 — and a skipped block
+    // runs them (BloodOverdriveEngine::rest). reset() keeps the filters: clean only when new or after prepare()
+    // (FreshOnly + rested()).
     void process (float* left, float* right, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, left, right, n, params, 0.0);
+        if (restPass.skip())
+        {
+            engine.rest (n);
+            return;
+        }
         const auto s = bloodOverdriveFromParams (params.data());
         if (! ready)
         {
@@ -879,6 +920,7 @@ private:
     std::array<int, 6> current {};
     int rate = 44100;
     bool ready = false;
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190zk
 };
 } // namespace
 

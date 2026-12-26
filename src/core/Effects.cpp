@@ -10,6 +10,7 @@
 #include "core/EchoSuite.h"
 #include "core/LynxTune.h"
 #include "core/PeakShapes.h"
+#include "core/LiveAutoFilter.h"
 #include "core/LynxVerbs.h"
 #include "core/LimiterLaw.h"
 
@@ -67,6 +68,8 @@
 #include "core/ControlSurface.h"
 
 #include "core/HardwareInsert.h"
+#include "core/SurroundPanner.h"
+#include "core/FxSleep.h"
 
 #include <algorithm>
 #include <atomic>
@@ -169,9 +172,12 @@ double tailOf (const Biquad& b) noexcept { return biquadTailSamples (b.a1, b.a2,
 
 class Eq final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         lastParams.fill (-1.0f); // force recalculation
         reset();
@@ -179,12 +185,16 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         for (auto& b : bands)
             b.reset();
     }
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (params != lastParams)
         {
             lastParams = params;
@@ -224,6 +234,8 @@ private:
 
 class Compressor final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     // `initial` (may be null): the slot's parameters, so the voicing's latency is known after prepare(), before the
     // first block (issue #113: a Patcher plans its delay compensation right after building its nodes)
@@ -235,6 +247,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         vintage.prepare (sr);
         ren.prepare (sr);
@@ -246,6 +259,7 @@ public:
     }
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         envelopeDb = 0.0f;
         inPower = outPower = 0.0f;
         autoGain = 1.0f;
@@ -289,6 +303,9 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (params[(std::size_t) compressorApiLaw] >= 0.5f)
         {
             // round 190mm (dyn): the VCA bus compressor law (core/BusComp2500.h; set only by the API-2500 translator)
@@ -433,106 +450,152 @@ public:
             return;
         }
         latency.store (0, std::memory_order_relaxed);
-        // round 190gp: its declared tail — the output is the input times a gain (silence in, silence out); what settles
-        // is the envelope, which falls with the release until it snaps to 0 (under 1e-4 dB of a reduction under 200 dB:
-        // 15 time constants), and the output limiter's gain (50 ms). Auto gain follows its powers for seconds: the
-        // fixed hold then.
+        // (round 190ys: the settings below depend on the parameters and the rate alone: worked out again only when one of
+        // them changed, the same values. A tempo automation splits blocks at FL's ticks, and every piece came here)
+        if (! basicKept || basicRate != sampleRate || std::memcmp (basicFrom.data(), params.data(), sizeof (EffectParams)) != 0)
         {
-            const auto releaseSamples = (params[13] >= 0.5f ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001 * sampleRate;
-            const auto limitSamples = params[12] >= 0.5f ? 0.05 * sampleRate : 0.0;
-            tail = params[5] >= 0.5f ? -1 : tailOf (16.0 * std::max (releaseSamples, limitSamples) + 64.0);
+            basic = basicSettings (params);
+            basicKept = true;
+            basicRate = sampleRate;
+            basicFrom = params;
         }
-        // "Auto gain" (round 107): the long-term level stays where it was (slow in/out power match, ±12 dB), so the
-        // compressor shapes the dynamics without making the track quieter. Used where its settings are a guess (a
-        // substitute for a missing plugin, whose own makeup gain is unknown).
-        const auto levelMatch = params[5] >= 0.5f;
-        const auto powerCoeff = (float) std::exp (-1.0 / (1.5 * sampleRate));
-        const auto gainCoeff = (float) std::exp (-1.0 / (0.05 * sampleRate));
-        const bool rc = params[13] >= 0.5f; // round 150: the RComp ranges (ratio below 1 = upward expansion)
-        const auto threshold = compThresholdDb (params[0]);
-        const auto ratio = rc ? rcRatio (params[14]) : compRatio (params[1]);
-        const auto attack = (float) std::exp (-1.0 / ((rc ? rcAttackMs (params[16]) : compAttackMs (params[2])) * 0.001 * sampleRate));
-        const auto release = (float) std::exp (-1.0 / ((rc ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001 * sampleRate));
-        const auto makeup = dbToGain (rc ? rcGainDb (params[15]) : compMakeupDb (params[4]));
-        const bool expand = ratio < 1.0f;
-        const auto slope = expand ? 1.0f / ratio - 1.0f : 1.0f - 1.0f / ratio; // dB of change per dB over the threshold
-        const auto thresholdGain = dbToGain (threshold);
-        // round 190ar: the classic voicing's FET law (off by default: nothing changes for existing projects). Measured
-        // black-box on FET-style compressors' tone-burst probes: a 5 dB knee, and a recovery that is not one time
-        // constant — deep reduction comes back fast, the last decibels slowly. Per second the reduction G (dB) falls by
-        // G / tail + G² / (10 dB · release), tail = the release time (at most 2.7 s): the classic exponential for
-        // small reductions, 2 × as fast at 10 dB, 3 × at 20 dB.
-        const bool fet = params[19] >= 0.5f && ! expand;
-        const auto fetReleaseS = (rc ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001;
-        const auto fetTail = (float) (1.0 / (std::min (fetReleaseS, 2.7) * sampleRate));
-        const auto fetDeep = (float) (1.0 / (10.0 * fetReleaseS * sampleRate));
+        tail = basic.tail;
+        const auto levelMatch = basic.levelMatch;
+        const auto powerCoeff = basic.powerCoeff;
+        const auto gainCoeff = basic.gainCoeff;
+        const auto threshold = basic.threshold;
+        const auto attack = basic.attack;
+        const auto release = basic.release;
+        const auto makeup = basic.makeup;
+        const bool expand = basic.expand;
+        const auto slope = basic.slope;
+        const auto thresholdGain = basic.thresholdGain;
+        const bool fet = basic.fet;
+        const auto fetTail = basic.fetTail;
+        const auto fetDeep = basic.fetDeep;
         constexpr float fetKnee = 5.0f;
-        const auto fetKneeGain = dbToGain (threshold - 0.5f * fetKnee);
+        const auto fetKneeGain = basic.fetKneeGain;
         const auto sidechain = useSidechain;
         useSidechain = false;
         float peakIn = 0.0f, peakOut = 0.0f, maxGr = 0.0f;
-        // round 129: parallel mix (dry with the compressed signal) and a trim after it (±18 dB); older projects load
-        // 100 % / 0 dB
-        const auto wetMix = std::clamp (params[6], 0.0f, 1.0f);
-        const auto trim = dbToGain (-18.0f + 36.0f * std::clamp (params[7], 0.0f, 1.0f));
+        const auto wetMix = basic.wetMix, dryMix = 1.0f - wetMix;
+        const auto trim = basic.trim;
 
-        for (int i = 0; i < n; ++i)
+        // (round 191e: per 64 samples, the same operations on the same values in the same order.
+        // - At rest (the envelope at 0, no peak of the chunk over the knee, level match off, finite coefficients, no
+        //   sidechain) the envelope stays exactly 0 (0 + release · 0) and the gain is `makeup` at every sample: applied
+        //   straight away, without the detector.
+        // - Otherwise each sample's gain is worked out first (the detector, the envelope and the two maths calls, log10f
+        //   and powf), then applied, with the input and output peaks, in a loop with no call. In one loop every value
+        //   live across the calls was saved and loaded around each of them: with GCC 13 and link-time optimisation (the
+        //   Linux release's build) 12 instructions per sample more than 0.1.34's, perfbench inserts50@256 only 0.2 % under
+        //   0.1.34.
+        // The output peak comes from the applying loops when the output limiter is off and is read after it when it is
+        // on, as before.)
+        constexpr int gainChunk = 64;
+        float gains[gainChunk];
+        const auto kneeGain = fet ? fetKneeGain : thresholdGain;
+        // (a rest stays at 0 only with finite coefficients: a NaN one turns the envelope into NaN, as before)
+        const auto restKeeps = ! levelMatch && ! sidechain && std::isfinite (release) && std::isfinite (fetTail) && std::isfinite (fetDeep);
+        for (int at = 0; at < n; at += gainChunk)
         {
-            peakIn = std::max (peakIn, std::max (std::abs (l[i]), std::abs (r[i])));
-            // linked stereo peak detector, "hard knee" curve; below the threshold the log is not needed.
-            // With sidechain, the detector listens to the other track (kick ducking)
-            const auto peak = sidechain ? (sideL != nullptr ? std::max (std::abs (sideL[i]), std::abs (sideR[i])) : 0.0f)
-                                        : std::max (std::abs (l[i]), std::abs (r[i]));
-            float reductionDb;
-            if (fet)
+            const auto end = std::min (n, at + gainChunk);
+            if (restKeeps && envelopeDb == 0.0f)
             {
-                reductionDb = 0.0f;
-                if (peak > fetKneeGain)
+                auto anyOver = false;
+                for (int i = at; i < end; ++i)
+                    if (std::max (std::abs (l[i]), std::abs (r[i])) > kneeGain)
+                    {
+                        anyOver = true;
+                        break;
+                    }
+                if (! anyOver) // at rest
                 {
-                    const auto over = gainToDb (peak) - threshold;
-                    reductionDb = slope * (over >= 0.5f * fetKnee ? over : (over + 0.5f * fetKnee) * (over + 0.5f * fetKnee) / (2.0f * fetKnee));
+                    envelopeDb = 0.0f; // (a -0 becomes +0 at the first sample)
+                    for (int i = at; i < end; ++i)
+                    {
+                        const auto inL = l[i], inR = r[i];
+                        peakIn = std::max (peakIn, std::max (std::abs (inL), std::abs (inR)));
+                        const auto outL = (inL * makeup * wetMix + inL * dryMix) * trim;
+                        const auto outR = (inR * makeup * wetMix + inR * dryMix) * trim;
+                        l[i] = outL;
+                        r[i] = outR;
+                        peakOut = std::max (peakOut, std::max (std::abs (outL), std::abs (outR)));
+                    }
+                    maxGr = std::max (maxGr, envelopeDb);
+                    continue;
                 }
-                if (reductionDb > envelopeDb)
-                    envelopeDb = reductionDb + attack * (envelopeDb - reductionDb);
+            }
+            for (int i = at; i < end; ++i)
+            {
+                // linked stereo peak detector, "hard knee" curve; below the threshold the log is not needed.
+                // With sidechain, the detector listens to the other track (kick ducking)
+                const auto peak = sidechain ? (sideL != nullptr ? std::max (std::abs (sideL[i]), std::abs (sideR[i])) : 0.0f)
+                                            : std::max (std::abs (l[i]), std::abs (r[i]));
+                float reductionDb;
+                if (fet)
+                {
+                    reductionDb = 0.0f;
+                    if (peak > fetKneeGain)
+                    {
+                        const auto over = gainToDb (peak) - threshold;
+                        reductionDb = slope * (over >= 0.5f * fetKnee ? over : (over + 0.5f * fetKnee) * (over + 0.5f * fetKnee) / (2.0f * fetKnee));
+                    }
+                    if (reductionDb > envelopeDb)
+                        envelopeDb = reductionDb + attack * (envelopeDb - reductionDb);
+                    else
+                        envelopeDb = std::max (reductionDb, envelopeDb - envelopeDb * (fetTail + envelopeDb * fetDeep));
+                }
                 else
-                    envelopeDb = std::max (reductionDb, envelopeDb - envelopeDb * (fetTail + envelopeDb * fetDeep));
+                {
+                    reductionDb = peak > thresholdGain ? (gainToDb (peak) - threshold) * slope : 0.0f; // the change (≥ 0)
+
+                    // the envelope rises with the attack and falls with the release
+                    const auto coeff = reductionDb > envelopeDb ? attack : release;
+                    envelopeDb = reductionDb + coeff * (envelopeDb - reductionDb);
+                }
+
+                if (envelopeDb < 1.0e-4f)
+                    envelopeDb = 0.0f; // no audible reduction: skip the pow
+
+                auto gain = envelopeDb > 0.0f ? dbToGain (expand ? envelopeDb : -envelopeDb) * makeup : makeup;
+
+                if (levelMatch)
+                {
+                    const auto in = 0.5f * (l[i] * l[i] + r[i] * r[i]);
+                    inPower = in + powerCoeff * (inPower - in);
+                    const auto out = in * gain * gain;
+                    outPower = out + powerCoeff * (outPower - out);
+                    // follow only while there is signal (silence keeps the last match)
+                    const auto target = inPower > 1.0e-8f && outPower > 1.0e-12f ? std::clamp (std::sqrt (inPower / outPower), 0.25f, 4.0f) : autoGain;
+                    autoGain = target + gainCoeff * (autoGain - target);
+                    gain *= autoGain;
+                }
+
+                gains[i - at] = gain;
+                maxGr = std::max (maxGr, envelopeDb);
             }
-            else
+            for (int i = at; i < end; ++i)
             {
-                reductionDb = peak > thresholdGain ? (gainToDb (peak) - threshold) * slope : 0.0f; // the change (≥ 0)
-
-                // the envelope rises with the attack and falls with the release
-                const auto coeff = reductionDb > envelopeDb ? attack : release;
-                envelopeDb = reductionDb + coeff * (envelopeDb - reductionDb);
+                const auto inL = l[i], inR = r[i];
+                peakIn = std::max (peakIn, std::max (std::abs (inL), std::abs (inR)));
+                const auto gain = gains[i - at];
+                const auto outL = (inL * gain * wetMix + inL * dryMix) * trim;
+                const auto outR = (inR * gain * wetMix + inR * dryMix) * trim;
+                l[i] = outL;
+                r[i] = outR;
+                peakOut = std::max (peakOut, std::max (std::abs (outL), std::abs (outR)));
             }
-
-            if (envelopeDb < 1.0e-4f)
-                envelopeDb = 0.0f; // no audible reduction: skip the pow
-
-            auto gain = envelopeDb > 0.0f ? dbToGain (expand ? envelopeDb : -envelopeDb) * makeup : makeup;
-
-            if (levelMatch)
-            {
-                const auto in = 0.5f * (l[i] * l[i] + r[i] * r[i]);
-                inPower = in + powerCoeff * (inPower - in);
-                const auto out = in * gain * gain;
-                outPower = out + powerCoeff * (outPower - out);
-                // follow only while there is signal (silence keeps the last match)
-                const auto target = inPower > 1.0e-8f && outPower > 1.0e-12f ? std::clamp (std::sqrt (inPower / outPower), 0.25f, 4.0f) : autoGain;
-                autoGain = target + gainCoeff * (autoGain - target);
-                gain *= autoGain;
-            }
-
-            l[i] = (l[i] * gain * wetMix + l[i] * (1.0f - wetMix)) * trim;
-            r[i] = (r[i] * gain * wetMix + r[i] * (1.0f - wetMix)) * trim;
-            maxGr = std::max (maxGr, envelopeDb);
         }
         if (params[12] >= 0.5f)
+        {
             outputLimit (l, r, n);
+            peakOut = 0.0f;
+            for (int i = 0; i < n; ++i)
+                peakOut = std::max (peakOut, std::max (std::abs (l[i]), std::abs (r[i])));
+        }
         else
             meterLimit.store (0.0f, std::memory_order_relaxed);
-        for (int i = 0; i < n; ++i)
-            peakOut = std::max (peakOut, std::max (std::abs (l[i]), std::abs (r[i])));
         meterGr.store (std::clamp ((expand ? 0.0f : maxGr) / 30.0f, 0.0f, 1.0f), std::memory_order_relaxed);
         meterChange.store (expand ? maxGr : -maxGr, std::memory_order_relaxed); // round 152: signed (the expansion's boost > 0)
         meterIn.store (std::min (peakIn, 1.0f), std::memory_order_relaxed);
@@ -541,6 +604,7 @@ public:
 
     void setSidechain (const float* left, const float* right) noexcept override
     {
+        restGuard.side (0, left, right); // round 190yf
         sideL = left;
         sideR = right;
         useSidechain = true;
@@ -549,6 +613,63 @@ public:
     int tailSamples() const noexcept override { return tail; }
 
 private:
+    // the classic voicing's settings for these parameters at this rate (round 190ys: kept between blocks, process())
+    struct BasicSettings
+    {
+        int tail = -1;
+        bool levelMatch = false, expand = false, fet = false;
+        float powerCoeff = 0.0f, gainCoeff = 0.0f, threshold = 0.0f, attack = 0.0f, release = 0.0f, makeup = 1.0f, slope = 0.0f,
+              thresholdGain = 1.0f, fetTail = 0.0f, fetDeep = 0.0f, fetKneeGain = 1.0f, wetMix = 1.0f, trim = 1.0f;
+    };
+    BasicSettings basicSettings (const EffectParams& params) const noexcept
+    {
+        BasicSettings b;
+        // round 190gp: its declared tail — the output is the input times a gain (silence in, silence out); what settles
+        // is the envelope, which falls with the release until it snaps to 0 (under 1e-4 dB of a reduction under 200 dB:
+        // 15 time constants), and the output limiter's gain (50 ms). Auto gain follows its powers for seconds: the
+        // fixed hold then.
+        {
+            const auto releaseSamples = (params[13] >= 0.5f ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001 * sampleRate;
+            const auto limitSamples = params[12] >= 0.5f ? 0.05 * sampleRate : 0.0;
+            b.tail = params[5] >= 0.5f ? -1 : tailOf (16.0 * std::max (releaseSamples, limitSamples) + 64.0);
+        }
+        // "Auto gain" (round 107): the long-term level stays where it was (slow in/out power match, ±12 dB), so the
+        // compressor shapes the dynamics without making the track quieter. Used where its settings are a guess (a
+        // substitute for a missing plugin, whose own makeup gain is unknown).
+        b.levelMatch = params[5] >= 0.5f;
+        b.powerCoeff = (float) std::exp (-1.0 / (1.5 * sampleRate));
+        b.gainCoeff = (float) std::exp (-1.0 / (0.05 * sampleRate));
+        const bool rc = params[13] >= 0.5f; // round 150: the RComp ranges (ratio below 1 = upward expansion)
+        b.threshold = compThresholdDb (params[0]);
+        const auto ratio = rc ? rcRatio (params[14]) : compRatio (params[1]);
+        b.attack = (float) std::exp (-1.0 / ((rc ? rcAttackMs (params[16]) : compAttackMs (params[2])) * 0.001 * sampleRate));
+        b.release = (float) std::exp (-1.0 / ((rc ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001 * sampleRate));
+        b.makeup = dbToGain (rc ? rcGainDb (params[15]) : compMakeupDb (params[4]));
+        b.expand = ratio < 1.0f;
+        b.slope = b.expand ? 1.0f / ratio - 1.0f : 1.0f - 1.0f / ratio; // dB of change per dB over the threshold
+        b.thresholdGain = dbToGain (b.threshold);
+        // round 190ar: the classic voicing's FET law (off by default: nothing changes for existing projects). Measured
+        // black-box on FET-style compressors' tone-burst probes: a 5 dB knee, and a recovery that is not one time
+        // constant — deep reduction comes back fast, the last decibels slowly. Per second the reduction G (dB) falls by
+        // G / tail + G² / (10 dB · release), tail = the release time (at most 2.7 s): the classic exponential for
+        // small reductions, 2 × as fast at 10 dB, 3 × at 20 dB.
+        b.fet = params[19] >= 0.5f && ! b.expand;
+        const auto fetReleaseS = (rc ? rcReleaseMs (params[17]) : compReleaseMs (params[3])) * 0.001;
+        b.fetTail = (float) (1.0 / (std::min (fetReleaseS, 2.7) * sampleRate));
+        b.fetDeep = (float) (1.0 / (10.0 * fetReleaseS * sampleRate));
+        constexpr float fetKnee = 5.0f;
+        b.fetKneeGain = dbToGain (b.threshold - 0.5f * fetKnee);
+        // round 129: parallel mix (dry with the compressed signal) and a trim after it (±18 dB); older projects load
+        // 100 % / 0 dB
+        b.wetMix = std::clamp (params[6], 0.0f, 1.0f);
+        b.trim = dbToGain (-18.0f + 36.0f * std::clamp (params[7], 0.0f, 1.0f));
+        return b;
+    }
+    BasicSettings basic;
+    bool basicKept = false;
+    double basicRate = 0.0;
+    EffectParams basicFrom {};
+
     // round 190mm: the Renaissance Channel's EQ — up to four bands of sections from Facet's Waves design law, redesigned
     // when their parameters change; transposed direct form II per channel
     void channelDesign (const EffectParams& params) noexcept
@@ -713,6 +834,8 @@ int delayGlideChunk (double& cur, double target, double glideK, const float* buf
 
 class Delay final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     static constexpr double maxSeconds = 3.0;
     // Round 190ie (issue #185): a tempo change glides the delay to its new length in this time, as FL's Fruity Delay 3
@@ -729,6 +852,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         glideK = 1.0 - std::pow (0.01, 1.0 / (glideSeconds * sr));
         reset();
@@ -736,6 +860,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         std::fill (buffer[0].begin(), buffer[0].end(), 0.0f);
         std::fill (buffer[1].begin(), buffer[1].end(), 0.0f);
         damp[0] = damp[1] = 0.0f;
@@ -745,6 +870,11 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& params, double bpm) noexcept override
     {
+        if (current != restTarget)
+            restGuard.wake(); // round 190yf: a tempo glide still moving (it can outlast the hold) keeps the delay awake
+        fxsleep::Pass restPass (restGuard, l, r, n, params, bpm); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         const auto index = delayIndex (params[0]);
         const auto beats = delayDivisions[(std::size_t) index];
         const auto seconds = std::min (maxSeconds - 0.01, beats * 60.0 / std::max (bpm, 20.0));
@@ -759,6 +889,7 @@ public:
         // tempo change glides (the renderer steps the tempo at every block of a tempo clip: each step was a jump of
         // the read position, a click at the block rate that the feedback kept)
         const auto target = (double) delaySamples;
+        restTarget = target;
         if (! settled || index != lastIndex)
             current = target;
         settled = true;
@@ -909,6 +1040,7 @@ public:
 private:
     double sampleRate = 44100.0;
     double glideK = 1.0;
+    double restTarget = 0.0; // round 190yf: the glide's last target (FxSleep)
     double current = 0.0; // the length read now (samples), gliding toward the tempo's
     int lastIndex = -1;
     bool settled = false;
@@ -944,6 +1076,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         lastLowCut = lastHighCut = -1.0f;
         const auto scale = sr / 44100.0;
@@ -964,6 +1097,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         for (auto& side : combs)
             for (auto& c : side)
             {
@@ -986,6 +1120,15 @@ public:
     }
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (! restPass.skip())
+            render (l, r, n, params);
+    }
+
+private:
+    // round 190yf: the block itself, apart from the sleep test (in process() its loops cost 3 % more instructions)
+    void render (float* l, float* r, int n, const EffectParams& params) noexcept
     {
         const auto feedback = 0.7f + params[0] * 0.28f; // room size
         const auto damping = params[1] * 0.4f;
@@ -1146,6 +1289,7 @@ private:
     float lastLowCut = -1.0f, lastHighCut = -1.0f;
     std::vector<float> predelayBuffer;
     int predelayWrite = 0;
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h (last: the reverb's own members keep their places)
 };
 // ---------------------------------------------------------------------------
 // Lookahead limiter: gain starts dropping before the peak arrives (1.5 ms delay,
@@ -1153,6 +1297,8 @@ private:
 
 class Limiter final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     static constexpr double lookaheadSeconds = 0.0015;
 
@@ -1177,6 +1323,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         // (never past the delay line: it holds 1.5 ms at 192 kHz, and a device above that rate wrote past its end —
         // issue #134: the default project has this limiter on its Master)
@@ -1196,6 +1343,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         std::fill (delay[0].begin(), delay[0].end(), 0.0f);
         std::fill (delay[1].begin(), delay[1].end(), 0.0f);
         position = 0;
@@ -1214,6 +1362,9 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (limiterlaw::isL2 (params[(std::size_t) limiterlaw::lawParam]))
         {
             processL2 (l, r, n, params);
@@ -1461,11 +1612,16 @@ private:
 
 // ---------------------------------------------------------------------------
 
-class Filter final : public Effect
+// (round 190zv-A: not final, its members protected: LiveFilter below plays Live's law at revision 24)
+class Filter : public Effect
 {
+protected:
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         last.fill (-1.0f);
         reset();
@@ -1473,17 +1629,27 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         biquad.reset();
         second.reset();
     }
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
-        if (params[0] != last[0] || params[1] != last[1] || params[2] != last[2] || params[4] != last[4])
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
+        if (params[0] != last[0] || params[1] != last[1] || params[2] != last[2] || params[4] != last[4]
+            || params[filterLiveLaw] != last[filterLiveLaw])
         {
             const auto wasSteep = filterSteep (last[4]);
             last = params;
-            const auto q = filterQ (params[2]);
+            // round 190xx: Live's Auto Filter law (hidden [filterLiveLaw], set only by its translator): Q 0.5 … 48 where
+            // the Filter stops at 12 (Live's resonance 1.0 is Q 35.8), and its band pass is the cookbook "constant skirt"
+            // one, peaking at Q [MEASURED 190cz a07 / b07: Live = this Filter × Q, residual −92 / −99 dB]
+            live = params[filterLiveLaw] >= 0.5f;
+            const auto q = live ? (double) logRange (params[2], 0.5f, 48.0f) : (double) filterQ (params[2]);
+            skirt = live && filterType (params[0]) == 2 ? (float) q : 1.0f;
             biquad.filter (sampleRate, filterType (params[0]), filterHz (params[1]), q);
             steep = filterSteep (params[4]);
             if (steep)
@@ -1496,6 +1662,20 @@ public:
         }
 
         const auto mix = params[3];
+        if (live)
+        {
+            // (Live's law) the band pass's peak and the Output knob [MEASURED 190cw r18, 190cz a05: a linear gain, 0.25 =
+            // −12.04 dB at every frequency] after the mix ([filterLiveGain] = Output / 2)
+            const auto out = 2.0f * params[filterLiveGain];
+            for (int i = 0; i < n; ++i)
+            {
+                const auto wl = steep ? second.process (biquad.process (l[i], 0), 0) : biquad.process (l[i], 0);
+                const auto wr = steep ? second.process (biquad.process (r[i], 1), 1) : biquad.process (r[i], 1);
+                l[i] = (l[i] + (skirt * (float) wl - l[i]) * mix) * out;
+                r[i] = (r[i] + (skirt * (float) wr - r[i]) * mix) * out;
+            }
+            return;
+        }
 
         if (steep)
         {
@@ -1516,34 +1696,170 @@ public:
 
     int tailSamples() const noexcept override { return tail; }
 
-private:
+protected:
     double sampleRate = 44100.0;
     Biquad biquad, second;
-    bool steep = false;
+    bool steep = false, live = false;
+    float skirt = 1.0f;
     EffectParams last {};
     int tail = -1;
 };
 
-// ---------------------------------------------------------------------------
-
-class Distortion final : public Effect
+// Round 190zv-A (EffectSlot::engineRev 24): a Filter in Live's Auto Filter law (hidden [filterLiveLaw], set only by its
+// translator) is made as this one (makeEffectOfSlot), so every other Filter runs the code above and costs what it did. From
+// revision 24 it runs a state-variable filter (core/LiveAutoFilter.h: the same response as the biquad at a fixed cutoff,
+// Live's own behaviour while it moves) and a cutoff that moved since the block before glides there sample by sample (in the
+// cutoff's own log scale) across this block, as Live's filter moves under its LFO and envelope follower. Below 24: the
+// Filter above, bit for bit.
+class LiveFilter final : public Filter
 {
 public:
     void prepare (double sr) noexcept override
     {
+        Filter::prepare (sr);
+        liveSet = false;
+    }
+    void reset() noexcept override
+    {
+        Filter::reset();
+        svf.reset();
+        svf2.reset();
+    }
+    void setEngineRev (int rev) noexcept override
+    {
+        if ((rev >= 24) != (engineRev >= 24))
+        {
+            last.fill (-1.0f); // (the next block sets the filter up by the revision's law)
+            liveSet = false;
+        }
+        engineRev = rev;
+    }
+
+    void process (float* l, float* r, int n, const EffectParams& params, double bpm) noexcept override
+    {
+        if (engineRev < 24 || params[filterLiveLaw] < 0.5f)
+        {
+            Filter::process (l, r, n, params, bpm);
+            return;
+        }
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // asleep in silence, bit for bit (as the Filter)
+        if (restPass.skip())
+        {
+            glideFrom = params[1]; // (asleep, the cutoff wakes where its link has it)
+            return;
+        }
+        if (params[0] != last[0] || params[2] != last[2] || params[4] != last[4] || params[filterLiveLaw] != last[filterLiveLaw] || ! liveSet)
+        {
+            const auto wasSteep = liveSet && filterSteep (last[4]);
+            type = filterType (params[0]);
+            q = (double) logRange (params[2], 0.5f, 48.0f);
+            skirt = type == 2 ? (float) q : 1.0f;
+            steep = filterSteep (params[4]);
+            svf.set (sampleRate, filterHz (params[1]), q);
+            svf2.set (sampleRate, filterHz (params[1]), filterSecondStageQ (q));
+            if (steep && ! wasSteep)
+                svf2.reset();
+            if (! liveSet)
+                glideFrom = params[1];
+            liveSet = true;
+            last[1] = -1.0f; // (the tail below)
+        }
+        if (params[1] != last[1])
+        {
+            biquad.filter (sampleRate, type, filterHz (params[1]), q); // (only the tail's length reads it)
+            if (steep)
+                second.filter (sampleRate, type, filterHz (params[1]), filterSecondStageQ (q));
+            tail = tailOf (tailOf (biquad) + (steep ? tailOf (second) : 0.0));
+        }
+        last = params;
+        const auto from = (double) glideFrom, to = (double) params[1];
+        glideFrom = params[1];
+        const auto moving = from != to;
+        const auto mix = params[3];
+        const auto out = 2.0f * params[filterLiveGain];
+        for (int i = 0; i < n; ++i)
+        {
+            if (moving)
+            {
+                const auto hz = 20.0 * std::pow (1000.0, std::clamp (liveaf::glide (from, to, i, n), 0.0, 1.0)); // (filterHz's scale)
+                svf.setCutoff (sampleRate, hz);
+                if (steep)
+                    svf2.setCutoff (sampleRate, hz);
+            }
+            const auto wl = steep ? svf2.process (svf.process (l[i], 0, type), 0, type) : svf.process (l[i], 0, type);
+            const auto wr = steep ? svf2.process (svf.process (r[i], 1, type), 1, type) : svf.process (r[i], 1, type);
+            l[i] = (l[i] + (skirt * (float) wl - l[i]) * mix) * out;
+            r[i] = (r[i] + (skirt * (float) wr - r[i]) * mix) * out;
+        }
+    }
+
+private:
+    liveaf::Svf svf, svf2;
+    float glideFrom = 0.0f;
+    bool liveSet = false;
+    int type = 0, engineRev = 0;
+    double q = 0.707;
+};
+
+// ---------------------------------------------------------------------------
+
+// Round 190yu (EffectSlot::engineRev 18): a second-order low pass whose magnitude follows the analog prototype
+// 1 / (1 + s/(Q w) + (s/w)^2) at any sample rate, after M. Vicanek's "Matched Second Order Digital Filters" (2016): the
+// poles by the impulse-invariant map, the zeros chosen so the magnitude matches the prototype's at DC, at Nyquist and at
+// the cutoff (at a quarter of the rate when the cutoff is above it, so a cutoff near Nyquist does not overshoot). The
+// cookbook's bilinear form squeezes the response towards Nyquist, so the same tone setting sounded darker at 44.1 kHz
+// than at 96 kHz (Distortion's default 7.6 kHz tone: −17.8 / −16.4 / −12.4 dB at 14.5 kHz at 44.1 / 48 / 96 kHz, the
+// analog −11.5); this one stays within 0.5 dB of itself across the rates below 15 kHz.
+static void matchedLowPass (Biquad& f, double sr, double hz, double q) noexcept
+{
+    constexpr double pi = 3.141592653589793;
+    hz = std::clamp (hz, 1.0, 0.49 * sr);
+    const auto w0 = 2.0 * pi * hz / sr, z = 0.5 / q;
+    const auto e = std::exp (-z * w0);
+    const auto a1 = -2.0 * e * (z <= 1.0 ? std::cos (std::sqrt (1.0 - z * z) * w0) : std::cosh (std::sqrt (z * z - 1.0) * w0));
+    const auto a2 = e * e;
+    const auto A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2), A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2), A2 = -4.0 * a2;
+    const auto analog2 = [hz, q] (double f) { const auto x = f / hz; return 1.0 / ((1.0 - x * x) * (1.0 - x * x) + x * x / (q * q)); };
+    const auto fm = std::min (hz, 0.25 * sr), sm = std::sin (pi * fm / sr);
+    const auto p1 = sm * sm, p0 = 1.0 - p1, p2 = 4.0 * p0 * p1;
+    const auto B0 = A0, B1 = A1 * analog2 (0.5 * sr);
+    const auto B2 = ((A0 * p0 + A1 * p1 + A2 * p2) * analog2 (fm) - B0 * p0 - B1 * p1) / p2;
+    const auto W = 0.5 * (std::sqrt (B0) + std::sqrt (B1));
+    const auto b0 = 0.5 * (W + std::sqrt (std::max (W * W + B2, 0.0)));
+    f.set (b0, 0.5 * (std::sqrt (B0) - std::sqrt (B1)), -B2 / (4.0 * b0), 1.0, a1, a2);
+}
+
+class Distortion final : public Effect
+{
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
+public:
+    void prepare (double sr) noexcept override
+    {
+        restGuard.prepare (sr); // round 190yf
         sampleRate = sr;
         lastTone = -1.0f;
         reset();
     }
 
-    void reset() noexcept override { tone.reset(); }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        tone.reset();
+    }
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (params[1] != lastTone)
         {
             lastTone = params[1];
-            tone.filter (sampleRate, 0, distortionToneHz (params[1]), 0.707);
+            if (engineRev >= 18) // round 190yu: the same tone at every sample rate (matchedLowPass)
+                matchedLowPass (tone, sampleRate, distortionToneHz (params[1]), 0.707);
+            else
+                tone.filter (sampleRate, 0, distortionToneHz (params[1]), 0.707);
             tail = tailOf (tailOf (tone)); // (round 190gp: the shaper has no memory; the tone filter rings out)
         }
 
@@ -1563,12 +1879,19 @@ public:
     }
 
     int tailSamples() const noexcept override { return tail; }
+    void setEngineRev (int rev) noexcept override
+    {
+        if (rev != engineRev)
+            lastTone = -1.0f; // (the tone filter is designed again by the revision's law)
+        engineRev = rev;
+    }
 
 private:
     double sampleRate = 44100.0;
     Biquad tone;
     float lastTone = -1.0f;
     int tail = -1;
+    int engineRev = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1590,6 +1913,7 @@ public:
     {
         sampleRate = sr;
         length = (int) std::min<std::size_t> (buffer[0].size(), (std::size_t) (maxSeconds * sr) + 4);
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -1599,10 +1923,26 @@ public:
         std::fill (buffer[1].begin(), buffer[1].end(), 0.0f);
         write = 0;
         phase = 0.0;
+        restGuard.reset(); // round 190zk
     }
 
-    void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
+    void process (float* l, float* r, int n, const EffectParams& params, double bpm) noexcept override
     {
+        // Round 190zk (M-nativeCpu ee81a1): asleep in silence, bit for bit (core/FxSleep.h). At rest the line holds +0.0f
+        // and every output is +0.0f; only the write position and the LFO phase move, stepped here as the loop steps them.
+        fxsleep::Pass restPass (restGuard, l, r, n, params, bpm);
+        if (restPass.skip())
+        {
+            const auto skipStep = chorusRateHz (params[0]) / sampleRate;
+            for (int i = 0; i < n; ++i)
+            {
+                phase += skipStep;
+                if (phase >= 1.0)
+                    phase -= 1.0;
+            }
+            write = (int) (((std::int64_t) write + n) % length);
+            return;
+        }
         const auto rate = chorusRateHz (params[0]);
         const auto depth = chorusDepthMs (params[1]) * 0.001 * sampleRate;
         const auto mix = params[2];
@@ -1642,6 +1982,7 @@ public:
     }
 
 private:
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
     double sampleRate = 44100.0;
     std::array<std::vector<float>, 2> buffer;
     int length = 1, write = 0;
@@ -1725,6 +2066,7 @@ public:
         sampleRate = sr;
         if (! flMode)
             lastParams.fill (-1.0f);
+        bandsValid = outputValid = false; // (round 190zq: the bands' filters follow the rate)
         fl.prepare (sr);
         publishLatency();
         reset();
@@ -1748,7 +2090,7 @@ public:
         if (peq::flLaw (params))
         {
             // FL's Parametric EQ 2 / Parametric EQ, exact (core/ParametricEqFl.h)
-            if (params != lastParams || ! flMode)
+            if (paramsDiffer (params, lastParams) || ! flMode)
             {
                 lastParams = params;
                 flMode = true;
@@ -1766,35 +2108,56 @@ public:
             publishLatency();
         }
 
-        if (params != lastParams)
+        if (paramsDiffer (params, lastParams))
         {
             lastParams = params;
             active = 0;
 
+            // round 190zq (automation pieces, M-lowBuffer): a band is worked out again only when one of its own five
+            // parameters moved (its coefficients depend on nothing else but the rate): an automated knob, which changes
+            // every piece, no longer recomputes the other six bands' filters, tails and pow / sin / cos each call. The
+            // same numbers as before for every band, the same order, the same tail sum.
             for (int b = 0; b < peq::bands; ++b)
             {
-                std::array<Biquad, 4> fresh;
-                const auto count = bandStages (params, b, sampleRate, fresh);
-
-                // keep the state of filters that remain (no click when turning a knob)
-                for (int s = 0; s < count; ++s)
+                auto& used = bandParams[(std::size_t) b];
+                const std::array<float, 5> now { params[(std::size_t) peq::param (b, 0)], params[(std::size_t) peq::param (b, 1)],
+                                                 params[(std::size_t) peq::param (b, 2)], params[(std::size_t) peq::param (b, 3)],
+                                                 params[(std::size_t) (peq::slopeParam + b)] };
+                if (now != used || ! bandsValid)
                 {
-                    auto& stage = stages[(std::size_t) b][(std::size_t) s];
-                    stage.b0 = fresh[(std::size_t) s].b0; stage.b1 = fresh[(std::size_t) s].b1; stage.b2 = fresh[(std::size_t) s].b2;
-                    stage.a1 = fresh[(std::size_t) s].a1; stage.a2 = fresh[(std::size_t) s].a2;
+                    used = now;
+                    std::array<Biquad, 4> fresh;
+                    const auto count = bandStages (params, b, sampleRate, fresh);
+                    bandCount[(std::size_t) b] = count;
+
+                    // keep the state of filters that remain (no click when turning a knob)
+                    for (int s = 0; s < count; ++s)
+                    {
+                        auto& stage = stages[(std::size_t) b][(std::size_t) s];
+                        stage.b0 = fresh[(std::size_t) s].b0; stage.b1 = fresh[(std::size_t) s].b1; stage.b2 = fresh[(std::size_t) s].b2;
+                        stage.a1 = fresh[(std::size_t) s].a1; stage.a2 = fresh[(std::size_t) s].a2;
+                        stageTail[(std::size_t) b][(std::size_t) s] = tailOf (stage);
+                    }
+
+                    for (int s = count; s < 4; ++s)
+                        stages[(std::size_t) b][(std::size_t) s].reset();
                 }
 
-                for (int s = count; s < 4; ++s)
-                    stages[(std::size_t) b][(std::size_t) s].reset();
-
-                for (int s = 0; s < count; ++s)
+                for (int s = 0; s < bandCount[(std::size_t) b]; ++s)
                     order[(std::size_t) active++] = &stages[(std::size_t) b][(std::size_t) s];
             }
+            bandsValid = true;
 
-            output = (float) std::pow (10.0, peq::gainDb (params[peq::outputParam]) / 20.0);
+            if (params[peq::outputParam] != outputParamUsed || ! outputValid)
+            {
+                outputParamUsed = params[peq::outputParam];
+                outputValid = true;
+                output = (float) std::pow (10.0, peq::gainDb (params[peq::outputParam]) / 20.0);
+            }
             double samples = 0.0; // (round 190gp: its sections in a row; FL's engines keep the fixed hold)
-            for (int k = 0; k < active; ++k)
-                samples += tailOf (*order[(std::size_t) k]);
+            for (int b = 0; b < peq::bands; ++b)
+                for (int s = 0; s < bandCount[(std::size_t) b]; ++s)
+                    samples += stageTail[(std::size_t) b][(std::size_t) s];
             tail = tailOf (samples);
         }
 
@@ -1855,6 +2218,13 @@ private:
     int active = 0;
     float output = 1.0f;
     EffectParams lastParams {};
+    // round 190zq: what each band's stages were worked out from (its five parameters), their count and tails, and the
+    // output knob behind `output` (invalid after prepare(): everything is worked out on the next call)
+    std::array<std::array<float, 5>, peq::bands> bandParams {};
+    std::array<int, peq::bands> bandCount {};
+    std::array<std::array<double, 4>, peq::bands> stageTail {};
+    bool bandsValid = false, outputValid = false;
+    float outputParamUsed = 0.0f;
     peqfl::Engine fl;
     bool flMode = false;
     std::atomic<int> latency { 0 }; // (publishLatency)
@@ -1886,9 +2256,17 @@ public:
     void prepare (double sr) noexcept override { sampleRate = sr; }
     void reset() noexcept override { gain = 1.0f; }
     void setSongPosition (double ticks) noexcept override { tick = ticks; }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
 
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
+        // Round 190yu (EffectSlot::engineRev 18): a step boundary that the position reaches exactly (at 120 bpm and 48 kHz
+        // every 6000 samples) was decided by the last bits of the position, which a host block starting elsewhere sums
+        // differently (the song position the host sends, or this effect's own per-block tick, against the per-sample
+        // sum): the step moved by one sample with the host's block size (ESR −67 dB between blocks 32 / 100 and 512).
+        // From 18 a position within a millionth of a step of the boundary counts as past it, so every block size
+        // switches at the same sample. A slot of an earlier revision keeps the old comparison.
+        const auto edge = engineRev >= 18 ? 1.0e-6 : 0.0;
         const auto mix = std::clamp (p[gate::mixParam], 0.0f, 1.0f);
         const auto up = (float) (1.0 - std::exp (-1.0 / (std::max (0.05, gate::attackMs (p[gate::attackParam])) * 0.001 * sampleRate)));
         const auto down = (float) (1.0 - std::exp (-1.0 / (std::max (0.05, gate::releaseMs (p[gate::releaseParam])) * 0.001 * sampleRate)));
@@ -1896,9 +2274,13 @@ public:
         const auto bar = 4.0 * ppq;
         auto position = std::fmod (std::max (0.0, tick), bar);
 
+        static_assert ((gate::steps & (gate::steps - 1)) == 0, "the revision-18 step wraps with a mask");
+        const auto stepsPerTick = (double) gate::steps / bar;
         for (int i = 0; i < n; ++i)
         {
-            const auto step = std::clamp ((int) (position / bar * gate::steps), 0, gate::steps - 1);
+            // (from 18: just short of the bar's end is the next bar's first step, hence the wrap)
+            const auto step = edge > 0.0 ? (int) (position * stepsPerTick + edge) & (gate::steps - 1)
+                                         : std::clamp ((int) (position / bar * gate::steps), 0, gate::steps - 1);
             const auto target = 1.0f - mix + mix * std::clamp (p[(std::size_t) step], 0.0f, 1.0f);
             gain += (target - gain) * (target > gain ? up : down);
             l[i] *= gain;
@@ -1913,6 +2295,7 @@ public:
 private:
     double sampleRate = 44100.0, tick = 0.0;
     float gain = 1.0f;
+    int engineRev = 0;
 };
 
 // Real-time pitch shift: two read heads on a delay line whose delay varies as a sawtooth
@@ -1930,7 +2313,8 @@ class PitchShift final : public Effect
 public:
     static constexpr double maxSeconds = 0.13;
 
-    PitchShift()
+    // (round 190wv: the slot's Window, so the delay it reports is known before the first block, as the Fruity Limiter's)
+    explicit PitchShift (float windowParam = 0.4f) : initialWindow (windowParam)
     {
         const auto size = (std::size_t) (maxSeconds * maxSampleRate) + 8;
         buffer[0].assign (size, 0.0f);
@@ -1941,7 +2325,10 @@ public:
     {
         sampleRate = sr;
         length = (int) std::min<std::size_t> (buffer[0].size(), (std::size_t) (maxSeconds * sr) + 8);
+        restGuard.prepare (sr); // round 190zk
         reset();
+        if (reportsLatency) // (the slot's Window as made; its automation moves it with the blocks)
+            latency.store (latencyFor (std::min (pitch::windowMs (initialWindow) * 0.001 * sampleRate, (double) length - 4.0)), std::memory_order_relaxed);
     }
 
     void reset() noexcept override
@@ -1950,7 +2337,14 @@ public:
         std::fill (buffer[1].begin(), buffer[1].end(), 0.0f);
         write = 0;
         phase = 0.0;
+        restGuard.reset(); // round 190zk
     }
+
+    // Round 190wv (W4, E-pdc): the two heads sweep a delay of 1 … 1 + window samples under a sine-shaped crossfade, so the
+    // sound comes out 1 + window / 2 samples late on average (1441 at 48 kHz with the default 60 ms window, measured by
+    // fxprobe): reported to PDC from slot engine revision 6 on (a project saved before keeps it unreported, as it played)
+    void setEngineRev (int rev) noexcept override { reportsLatency = rev >= 6; }
+    int latencySamples() const noexcept override { return latency.load (std::memory_order_relaxed); }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
@@ -1958,6 +2352,21 @@ public:
         const auto mix = std::clamp (p[2], 0.0f, 1.0f);
         const auto window = std::min (pitch::windowMs (p[3]) * 0.001 * sampleRate, (double) length - 4.0);
         const auto step = (1.0 - ratio) / window; // the delay grows (pitch down) or shrinks (pitch up)
+        if (reportsLatency)
+            latency.store (latencyFor (window), std::memory_order_relaxed);
+        // Round 190zk (M-nativeCpu ee81a1): asleep in silence, bit for bit (core/FxSleep.h). At rest the line holds +0.0f
+        // and every output is +0.0f; only the heads' phase and the write position move, stepped as the loop steps them.
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip())
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                phase += step;
+                phase -= std::floor (phase);
+            }
+            write = (int) (((std::int64_t) write + n) % length);
+            return;
+        }
 
         for (int i = 0; i < n; ++i)
         {
@@ -1995,9 +2404,15 @@ private:
         return b[(std::size_t) i0] + (b[(std::size_t) i1] - b[(std::size_t) i0]) * frac;
     }
 
+    static int latencyFor (double window) noexcept { return (int) std::lround (1.0 + 0.5 * window); }
+
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
     std::array<std::vector<float>, 2> buffer;
     double sampleRate = 44100.0, phase = 0.0;
     int length = 1, write = 0;
+    bool reportsLatency = false;
+    float initialWindow = 0.4f;
+    std::atomic<int> latency { 0 };
 };
 
 // Frequency shifter: the analytic signal (quadrature pair from two chains of 2nd-order allpasses
@@ -2180,13 +2595,25 @@ double valueAt (const EffectParams& p, double u) noexcept
 
 class RhythmGain final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
-    void prepare (double sr) noexcept override { sampleRate = sr; }
-    void reset() noexcept override {}
+    void prepare (double sr) noexcept override
+    {
+        restGuard.prepare (sr); // round 190yf
+        sampleRate = sr;
+    }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+    }
     void setSongPosition (double ticks) noexcept override { beats = ticks / 960.0; }
 
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         const auto period = std::max (1e-3, (double) p[0] * 64.0);
         const auto step = std::max (bpm, 1.0) / 60.0 / sampleRate;
         if (p[38] > 0.5f) // control only: the value becomes a live automation source, audio passes through untouched
@@ -2271,14 +2698,18 @@ namespace
 {
 class Squeeze final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         rate = (float) (sr / 44100.0);
         reset();
     }
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         for (auto& f : filters)
             f.low = f.band = 0.0f;
         counterA = counterB = 0.0f;
@@ -2288,6 +2719,9 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         bool changed = false;
         for (std::size_t i = 0; i < 12; ++i)
             if (p[i] != last[i])
@@ -2420,6 +2854,7 @@ public:
     void prepare (double sr) noexcept override { sampleRate = sr; rhythm.prepare (sr); dcA = (float) std::exp (-2.0 * 3.14159265358979323846 * 8.0 / sr); }
     void reset() noexcept override { rhythm.reset(); lfo = 0.0; smooth = 0.0; dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.0f; }
     void setSongPosition (double ticks) noexcept override { beats = ticks / 960.0; }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
 
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
@@ -2485,6 +2920,12 @@ public:
         const auto depth = 2.0 * p[1] - 1.0, fixed = 2.0 * p[3] - 1.0;
         const auto step = std::max (bpm, 1.0) / 60.0 / sampleRate / period;
         auto phase = 0.75 + p[2] + beats / period;
+        // Round 190yu (EffectSlot::engineRev 18): the FL source's wave follows the song position the host sends before
+        // each block; a host that sends none (an offline render of the slot alone, fxrender) restarted the wave at every
+        // block (ESR −33 dB between block sizes). From 18 the position also moves on by the block's length here, so such
+        // a host hears the wave run on; the mixer sends the position before every block, so a song plays as before.
+        if (engineRev >= 18)
+            beats += (double) n * std::max (bpm, 1.0) / 60.0 / sampleRate;
         {
             const auto f = phase + step * n - std::floor (phase + step * n);
             current = (float) ((f < 0.5 ? 1.0 - 4.0 * f : -3.0 + 4.0 * f) + 1.0) * 0.5f; // wave in 0..1
@@ -2633,6 +3074,7 @@ private:
     std::atomic<float> position { 0.5f }, peakIn { 0.0f }, peakOut { 0.0f };
     rhythmpan::Engine rhythm; // round 136
     rhythmpan::Settings rhythmSet;
+    int engineRev = 0;
 };
 
 // Vocoder = FL's Fruity Vocoder, exact engine (core/FruityVocoder.h, REA_rodada70; laws first read in REA_rodada20
@@ -2659,6 +3101,8 @@ int raw (float v, int control)
 
 class Vocoder final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     explicit Vocoder (const std::vector<std::uint8_t>& state)
     {
@@ -2669,14 +3113,22 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        restGuard.prepare (sr); // round 190yf
         engine.prepare (sr);
         reset();
     }
 
-    void reset() noexcept override { engine.reset(); }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        engine.reset();
+    }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         bool changed = false;
         for (std::size_t i = 0; i < 16; ++i)
             if (p[i] != last[i])
@@ -2728,12 +3180,14 @@ public:
 
     void setSidechain (const float* left, const float* right) noexcept override
     {
+        restGuard.side (0, left, right); // round 190yf
         side[0] = { left, right };
         useSide[0] = true;
     }
 
     void setSidechain2 (const float* left, const float* right) noexcept override
     {
+        restGuard.side (1, left, right); // round 190yf
         side[1] = { left, right };
         useSide[1] = true;
     }
@@ -2803,13 +3257,20 @@ public:
             latency.store ((*initial)[29] > 0.5f ? 257 : 9, std::memory_order_relaxed); // (pitcher::Pitcher::latency())
     }
 
-    void prepare (double sr) noexcept override { dsp.prepare (sr); }
+    void prepare (double sr) noexcept override
+    {
+        dsp.prepare (sr);
+        restGuard.prepare (sr); // round 190zk
+    }
     void reset() noexcept override
     {
         dsp.reset();
         dsp.allNotesOff();
         sounding = {};
+        primed = false;
+        restGuard.reset(); // round 190zk
     }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
     // round 190oa (DP-81): the editor's input / output pitch strips, 1 + the pitch class (1 … 13 from C; 0 = none, as an
     // unpublished meter reads)
     float controlOutput (int output) const noexcept override { return 1.0f + (output == 0 ? dsp.inputClass() : output == 1 ? dsp.outputClass() : -1.0f); }
@@ -2830,11 +3291,31 @@ public:
     void midiNote (int key, int velocity, int) noexcept override
     {
         if (portRouting)
+        {
             dsp.noteOn (key, velocity);
+            restGuard.wake(); // round 190zk
+        }
     }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        // Round 190zk (B-PitchCorrection): asleep in silence, bit for bit (core/FxSleep.h). Asleep, the Pitcher's
+        // positions move as n samples of silence would move them (pitcher::Pitcher::skipRest); a change of the held notes or
+        // the routing, or a Pitcher not at rest, runs the block.
+        {
+            const auto routedNow = p[(std::size_t) pcorr::portRoutingParam] > 0.5f;
+            NoteMask heldNow {};
+            for (int c = 0; ! routedNow && held != nullptr && c < heldCount; ++c)
+                heldNow[0] |= held[c][0], heldNow[1] |= held[c][1];
+            if (routedNow != portRouting || (! routedNow && heldNow != sounding) || ! primed || ! dsp.atRest())
+                restGuard.wake();
+        }
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip())
+        {
+            dsp.skipRest (n);
+            return;
+        }
         const auto routed = p[(std::size_t) pcorr::portRoutingParam] > 0.5f;
         if (routed != portRouting)
         {
@@ -2881,17 +3362,36 @@ public:
         q.vel = on (37);
         for (int j = 0; j < 4; ++j)
             q.voicePan[(std::size_t) j] = p[(std::size_t) (38 + j)];
+        // Round 190ym (EffectSlot::engineRev 10): FL's render runs a fresh Pitcher on one 256-sample block of silence
+        // before the song's first sample; the detector's N-sample frames and the delay line's write position start
+        // 256 samples on, which sets every correction step and splice instant (FL's render test nulls at the 16-bit
+        // floor with it, −23 dB without)
+        if (! primed)
+        {
+            primed = true;
+            if (engineRev >= 10)
+            {
+                std::array<float, preRoll> zl {}, zr {};
+                dsp.process (zl.data(), zr.data(), preRoll, q);
+            }
+        }
         dsp.process (l, r, n, q);
         latency.store (dsp.latency(), std::memory_order_relaxed);
     }
 
     // The DSP's own delay: 9 samples on the plain path, 257 on the formant path (its pass-through delay; voiced
-    // PSOLA grains are placed about one period + 70 samples back). FL's reported PDC latency is not confirmed.
-    int latencySamples() const noexcept override { return latency.load (std::memory_order_relaxed); }
+    // PSOLA grains are placed about one period + 70 samples back). Round 190ym (engineRev 10): FL's Pitcher reports
+    // no latency to FL's PDC (its DLL never sends the host's latency call; FL's render of the render test starts 9
+    // samples late and nulls only untrimmed), so a slot of revision 10 reports none either; older slots keep 9 / 257.
+    int latencySamples() const noexcept override { return engineRev >= 10 ? 0 : latency.load (std::memory_order_relaxed); }
 
 private:
+    static constexpr int preRoll = 256; // FL's render pre-roll (one block)
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
     pitcher::Pitcher dsp;
     std::atomic<int> latency { 9 };
+    int engineRev = 0;
+    bool primed = false;
     const NoteMask* held = nullptr;
     int heldCount = 0;
     NoteMask sounding {};
@@ -2901,16 +3401,42 @@ private:
 class LoFi final : public Effect
 {
 public:
-    void prepare (double) noexcept override { reset(); }
+    void prepare (double sr) noexcept override
+    {
+        restGuard.prepare (sr); // round 190zk
+        reset();
+    }
     void reset() noexcept override
     {
         held[0] = held[1] = 0.0f;
         countdown = 0;
+        restGuard.reset(); // round 190zk
     }
 
     void process (float* l, float* r, int n, const EffectParams& params, double) noexcept override
     {
         const auto hold = lofi::holdSamples (params[0]);
+        // Round 190zk (M-nativeCpu ee81a1): asleep in silence, bit for bit (core/FxSleep.h). At rest both held values are
+        // the quantised +0.0f and the output is +0.0f; only the hold countdown moves (a new hold every `hold` samples).
+        fxsleep::Pass restPass (restGuard, l, r, n, params, 0.0);
+        if (restPass.skip())
+        {
+            if (hold >= 1)
+            {
+                // the loop's steps: --countdown <= 0 → hold (from 1 or below the next step gives `hold`)
+                auto c = std::max (countdown, 1);
+                if (n < c)
+                    c -= n;
+                else
+                    c = hold - (int) (((std::int64_t) n - c) % hold);
+                countdown = c;
+            }
+            else
+                for (int i = 0; i < n; ++i)
+                    if (--countdown <= 0)
+                        countdown = hold;
+            return;
+        }
         const auto step = (float) (2.0 / lofi::levels (params[1]));
         const auto mix = params[2];
         auto quantize = [step] (float x) { return step * std::floor (x / step + 0.5f); };
@@ -2929,6 +3455,7 @@ public:
     }
 
 private:
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
     float held[2] {};
     int countdown = 0;
 };
@@ -2939,6 +3466,7 @@ public:
     void prepare (double sr) noexcept override
     {
         sampleRate = sr;
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -2947,6 +3475,7 @@ public:
         for (auto& c : chains)
             c = {};
         phase = 0.0;
+        restGuard.reset(); // round 190zk
     }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
@@ -2955,6 +3484,18 @@ public:
         const auto mix = std::clamp (p[1], 0.0f, 1.0f);
         const auto spread = std::clamp (p[2], 0.0f, 1.0f);
         const auto step = shift / sampleRate;
+        // Round 190zk (M-nativeCpu ee81a1): asleep in silence, bit for bit (core/FxSleep.h). At rest the allpass chains hold
+        // +0.0f and every output is +0.0f; only the oscillator's phase moves, stepped as the loop steps it.
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip())
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                phase += step;
+                phase -= std::floor (phase);
+            }
+            return;
+        }
 
         for (int i = 0; i < n; ++i)
         {
@@ -3010,6 +3551,7 @@ private:
         }
     };
 
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
     std::array<Chain, 2> chains {};
     double sampleRate = 44100.0, phase = 0.0;
 };
@@ -3042,13 +3584,22 @@ public:
             }
         for (auto& buffer : scratch)
             buffer.assign ((std::size_t) capacity, 0.0f);
+        flMobileRack = slot.flOrigin.plugin == "FL Studio Mobile Rack FX";
     }
+
+    // round 190yu (pocket/NOTES.md): FL's mixer runs a plug-in on silence for a few blocks before a render starts
+    // (1024…2304 samples, 190ym's D2), and inside "FL Studio Mobile Rack FX" the modules' LFOs, glides and delay lines run
+    // through it. FL's /R renders of the factory presets null against the Pocket engines after 2048 samples of silence
+    // (Wow & Flutter −85 dB in both FL runs, Flanger / Tremolo / Spreader likewise); an FL import of that plug-in
+    // (engine revision 18 on) runs the same silence through its chain once, after it is prepared, while stopped
+    void setEngineRev (int rev) noexcept override { preRoll = preRollDue = flMobileRack && rev >= 18; }
 
     void prepare (double sr) noexcept override
     {
         for (auto& b : branches)
             for (auto& c : b.chain)
                 c.effect->prepare (sr);
+        preRollDue = preRoll;
     }
 
     void reset() noexcept override
@@ -3060,6 +3611,7 @@ public:
 
     void setSongPosition (double ticks) noexcept override
     {
+        songTicks = ticks;
         for (auto& b : branches)
             for (auto& c : b.chain)
                 c.effect->setSongPosition (ticks);
@@ -3067,6 +3619,7 @@ public:
 
     void setPlaying (bool playing) noexcept override
     {
+        isPlaying = playing;
         for (auto& b : branches)
             for (auto& c : b.chain)
                 c.effect->setPlaying (playing);
@@ -3089,6 +3642,8 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams&, double bpm) noexcept override
     {
+        if (preRollDue)
+            runPreRoll (bpm);
         for (int done = 0; done < n; done += capacity)
             processPiece (l + done, r + done, std::min (capacity, n - done), bpm);
     }
@@ -3120,7 +3675,50 @@ private:
         float gain = 1.0f;
     };
 
-    void processPiece (float* l, float* r, int n, double bpm) noexcept
+    // (round 190yu) FL's start-up silence: 8 blocks of 256 samples, the transport stopped at the song position the
+    // first block is given, then that block's playing state again. FL's start-up run is its own timing (FL's renders
+    // of one project show 256…2304 samples between launches); per module LYNX takes what FL's renders of the factory
+    // presets show: 2048 (Wow & Flutter, Tremolo, Spreader, the Flanger's LFO), the last 256 only for Chorus and
+    // Autoduck and for the Flanger's tape (its LFO 2048: −81 dB; its tape too: −26 dB, an error dying over 8000 samples)
+    static int preRollBlocksSkipped (EffectKind kind) noexcept
+    {
+        return kind == EffectKind::pocketChorus || kind == EffectKind::pocketAutoduck ? 7 : 0;
+    }
+    static int preRollClearBlock (EffectKind kind) noexcept // (the Flanger's reset clears its tape, not its LFO)
+    {
+        return kind == EffectKind::pocketFlanger ? 7 : -1;
+    }
+    void runPreRoll (double bpm) noexcept
+    {
+        preRollDue = false;
+        constexpr int blocks = 8, block = 256;
+        const auto playing = isPlaying;
+        for (auto& b : branches)
+            for (auto& c : b.chain)
+                c.effect->setPlaying (false);
+        std::array<float, block> zl {}, zr {};
+        for (int k = 0; k < blocks; ++k)
+        {
+            for (auto& b : branches)
+                for (auto& c : b.chain)
+                {
+                    if (preRollClearBlock (c.slot.kind) == k)
+                        c.effect->reset();
+                    c.effect->setSongPosition (songTicks);
+                }
+            zl.fill (0.0f), zr.fill (0.0f);
+            processPiece (zl.data(), zr.data(), block, bpm, k);
+        }
+        for (auto& b : branches)
+            for (auto& c : b.chain)
+            {
+                c.effect->setSongPosition (songTicks);
+                c.effect->setPlaying (playing);
+            }
+    }
+
+    // preRollBlock >= 0: a block of the start-up silence (a child that sits it out passes it on)
+    void processPiece (float* l, float* r, int n, double bpm, int preRollBlock = -1) noexcept
     {
         auto* inL = scratch[0].data();
         auto* inR = scratch[1].data();
@@ -3153,6 +3751,8 @@ private:
             {
                 if (! c.slot.enabled || c.slot.mix <= 0.0f)
                     continue;
+                if (preRollBlock >= 0 && preRollBlock < preRollBlocksSkipped (c.slot.kind))
+                    continue;
                 const auto partial = c.slot.mix < 0.999f;
                 if (partial)
                 {
@@ -3181,13 +3781,16 @@ private:
     std::vector<Branch> branches;
     std::vector<EffectLink> links;
     std::array<std::vector<float>, 8> scratch;
+    bool flMobileRack = false, preRoll = false, preRollDue = false, isPlaying = false; // (round 190yu)
+    double songTicks = 0.0;
 };
 
 // Peak Controller (REA_rodada17 §5): audio passes straight through. Detector with instant attack (block peak)
 // and LINEAR decay in musical time: (10001^(D/128) − 1)·0.0192 per quarter note. Peak output =
 // base + a·shape(p) with a = ±0.4·(6^(|A|/256) − 1) and FL's tension; output 0 = Peak + LFO, 1 = Peak,
 // 2 = LFO (its LFO is not generated yet: the LFO base is used). Parameters = FL raw values, normalized.
-class PeakController final : public Effect
+// (round 190zv-A: not final, its members protected: LivePeakController below plays Live's Auto Filter law)
+class PeakController : public Effect
 {
     // FL's Fruity Peak Controller (REA_rodada17 §5, REA_rodada168r §4): the peak detector (instantaneous attack, linear
     // decay per quarter note), its base / amount / tension, and the LFO (base, amount, tension, speed in quarter notes,
@@ -3206,11 +3809,13 @@ public:
     void setPlaying (bool on) noexcept override { playing = on; }
 
     // shaped value of x (0…1) with FL's tension t (raw −128…128): the X-Y curve, divided back by k
-    static double tension (double x, double t) noexcept
+    static double tension (double x, double t) noexcept { return tension (x, t, tensionK (t)); }
+    // (round 190zk: its k, which depends on t alone, kept while the knob stays)
+    static double tensionK (double t) noexcept { return std::abs (t) < 1e-9 ? 0.0 : (std::pow (1001.0, std::abs (t) / 128.0) - 1.0) * 0.1; }
+    static double tension (double x, double t, double k) noexcept
     {
         if (std::abs (t) < 1e-9)
             return x;
-        const auto k = (std::pow (1001.0, std::abs (t) / 128.0) - 1.0) * 0.1;
         const auto y = t > 0.0 ? k - (std::pow (k + 1.0, 1.0 - x) - 1.0) : std::pow (k + 1.0, x) - 1.0;
         return y / k;
     }
@@ -3243,25 +3848,57 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
-        const auto amountRaw = (std::clamp ((double) p[1], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
-        const auto tensionRaw = (std::clamp ((double) p[2], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
-        const auto decayRaw = 5.0 + 123.0 * std::clamp ((double) p[3], 0.0, 1.0);
-        const auto perBeat = (std::pow (10001.0, decayRaw / 128.0) - 1.0) * 0.0192;
+        // round 190zk (B-PeakController): the knobs' curves (pow) only when a knob moved; the same values as before
+        if (! derivedKnown || p[1] != knob[0] || p[2] != knob[1] || p[3] != knob[2] || p[5] != knob[3] || p[6] != knob[4] || p[7] != knob[5])
+        {
+            knob = { p[1], p[2], p[3], p[5], p[6], p[7] };
+            derivedKnown = ! std::isnan (p[1]) && ! std::isnan (p[2]) && ! std::isnan (p[3]) && ! std::isnan (p[5]) && ! std::isnan (p[6]) && ! std::isnan (p[7]);
+            const auto amountRaw = (std::clamp ((double) p[1], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
+            dTensionRaw = (std::clamp ((double) p[2], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
+            dTensionK = tensionK (dTensionRaw);
+            const auto decayRaw = 5.0 + 123.0 * std::clamp ((double) p[3], 0.0, 1.0);
+            dPerBeat = (std::pow (10001.0, decayRaw / 128.0) - 1.0) * 0.0192;
+            dAmount = (amountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (amountRaw) / 256.0) - 1.0) * 0.4;
+            const auto lfoAmountRaw = (std::clamp ((double) p[5], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
+            dLfoTension = (std::clamp ((double) p[6], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
+            dLfoTensionK = tensionK (dLfoTension);
+            dPeriod = periodBeats (200.0 + std::clamp ((double) p[7], 0.0, 1.0) * 65336.0);
+            dLfoAmount = (lfoAmountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (lfoAmountRaw) / 256.0) - 1.0) * 0.2;
+        }
+        const auto tensionRaw = dTensionRaw;
+        const auto perBeat = dPerBeat;
         const auto beats = std::max (1.0, bpm) / 60.0 * n / sampleRate;
 
         float blockPeak = 0.0f;
-        for (int i = 0; i < n; ++i)
+        int first = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        // round 190zk: four at a time. MAXPS keeps its second operand where a value is NaN, as std::max keeps the peak so
+        // far; the largest of the same values, whatever the order (|x| is never −0)
+        {
+            const auto mask = _mm_castsi128_ps (_mm_set1_epi32 (0x7fffffff));
+            auto acc = _mm_setzero_ps();
+            for (; first + 4 <= n; first += 4)
+            {
+                acc = _mm_max_ps (_mm_and_ps (_mm_loadu_ps (l + first), mask), acc);
+                acc = _mm_max_ps (_mm_and_ps (_mm_loadu_ps (r + first), mask), acc);
+            }
+            alignas (16) float lanes[4];
+            _mm_store_ps (lanes, acc);
+            for (const auto v : lanes)
+                blockPeak = std::max (blockPeak, v);
+        }
+#endif
+        for (int i = first; i < n; ++i)
             blockPeak = std::max ({ blockPeak, std::abs (l[i]), std::abs (r[i]) });
         detector = std::max (0.0, detector - perBeat * beats);
         detector = std::max (detector, (double) blockPeak);
 
-        const auto amount = (amountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (amountRaw) / 256.0) - 1.0) * 0.4;
-        const auto peak = std::clamp (p[0] + amount * tension (detector, tensionRaw), 0.0, 1.0);
+        const auto amount = dAmount;
+        const auto peak = std::clamp (p[0] + amount * tension (detector, tensionRaw, dTensionK), 0.0, 1.0);
 
         // the LFO
-        const auto lfoAmountRaw = (std::clamp ((double) p[5], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
-        const auto lfoTension = (std::clamp ((double) p[6], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
-        const auto period = periodBeats (200.0 + std::clamp ((double) p[7], 0.0, 1.0) * 65336.0);
+        const auto lfoTension = dLfoTension;
+        const auto period = dPeriod;
         const auto shape = std::clamp ((int) std::lround (p[8] * 4.0f), 0, 4);
         const auto phaseOffset = std::clamp ((double) p[9], 0.0, 1.0);
         double cycles = 0.0;
@@ -3276,12 +3913,12 @@ public:
         if (playing)
             songBeats += beats;
         const auto whole = std::floor (cycles);
-        const auto lfoAmount = (lfoAmountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (lfoAmountRaw) / 256.0) - 1.0) * 0.2;
+        const auto lfoAmount = dLfoAmount;
         // round 190kl (issue #197): LYNX's extra shapes (core/PeakShapes.h) when one is picked; none = FL's shape, as before
         const auto extra = peakshapes::idOf (p[peakshapes::extraShapeParam]);
         const auto shaped = extra != 0 ? peakshapes::wave (extra, cycles - whole, (std::uint32_t) (std::int64_t) whole)
                                        : wave (shape, cycles - whole, (std::uint32_t) (std::int64_t) whole);
-        const auto lfo = std::clamp (p[4] + lfoAmount * tension (shaped, lfoTension), 0.0, 1.0);
+        const auto lfo = std::clamp (p[4] + lfoAmount * tension (shaped, lfoTension, dLfoTensionK), 0.0, 1.0);
 
         // outputs 0 = peak + LFO, 1 = peak, 2 = LFO; Ramp: at most 1/8 of the range per host tick (96 per quarter note)
         const double targets[3] { std::min (1.0, peak + lfo), peak, lfo };
@@ -3306,26 +3943,145 @@ public:
     bool controlSent (int output) const noexcept override { return rev < 3 || out[(std::size_t) std::clamp (output, 0, 2)] >= 0.0f; }
     void setEngineRev (int r) noexcept override { rev = r; }
 
-private:
+protected:
     double sampleRate = 44100.0, detector = 0.0, songBeats = 0.0, freePhase = 0.0;
     int rev = 0;
     bool playing = false;
     float out[3] { -1.0f, -1.0f, -1.0f };
+    // round 190zk: the knobs (1, 2, 3, 5, 6, 7) the derived values were worked out from
+    bool derivedKnown = false;
+    std::array<float, 6> knob {};
+    double dTensionRaw = 0.0, dTensionK = 0.0, dPerBeat = 0.0, dAmount = 0.0, dLfoTension = 0.0, dLfoTensionK = 0.0, dPeriod = 1.0, dLfoAmount = 0.0;
+};
+
+// Round 190zv-A (EffectSlot::engineRev 24, hidden law [liveaf::lawParam] set only by the Auto Filter translator; made by
+// makeEffectOfSlot only for such a slot, so every other Peak Controller runs the code above and costs what it did): Live's
+// Auto Filter modulation. A link's value reaches the Filter one block later, and the Filter glides to it across that block
+// (LiveFilter): so the outputs stand for the end of the NEXT block (this block's length taken for it). The envelope
+// follower runs per sample (attack / release one-pole, then the smoother; the value the smoother will have reached by
+// then, its input held); the LFO is read at that time, on the legacy device's 100-sample grid or, for AutoFilter2, as it
+// is. Base, amounts, tensions, speed, shape, phase, Ramp and Mute keep their meaning. Below 24: the Peak Controller above.
+class LivePeakController final : public PeakController
+{
+public:
+    void reset() noexcept override
+    {
+        PeakController::reset();
+        follower.reset();
+        freeSamples = 0.0;
+    }
+
+    void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
+    {
+        const auto law = rev >= 24 ? liveaf::lawOf (p[liveaf::lawParam]) : 0;
+        if (law == liveaf::none)
+        {
+            PeakController::process (l, r, n, p, bpm);
+            return;
+        }
+        // (the knobs' derived values, as PeakController::process works them out)
+        if (! derivedKnown || p[1] != knob[0] || p[2] != knob[1] || p[3] != knob[2] || p[5] != knob[3] || p[6] != knob[4] || p[7] != knob[5])
+        {
+            knob = { p[1], p[2], p[3], p[5], p[6], p[7] };
+            derivedKnown = ! std::isnan (p[1]) && ! std::isnan (p[2]) && ! std::isnan (p[3]) && ! std::isnan (p[5]) && ! std::isnan (p[6]) && ! std::isnan (p[7]);
+            const auto amountRaw = (std::clamp ((double) p[1], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
+            dTensionRaw = (std::clamp ((double) p[2], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
+            dTensionK = tensionK (dTensionRaw);
+            const auto decayRaw = 5.0 + 123.0 * std::clamp ((double) p[3], 0.0, 1.0);
+            dPerBeat = (std::pow (10001.0, decayRaw / 128.0) - 1.0) * 0.0192;
+            dAmount = (amountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (amountRaw) / 256.0) - 1.0) * 0.4;
+            const auto lfoAmountRaw = (std::clamp ((double) p[5], 0.0, 1.0) * 2.0 - 1.0) * 256.0;
+            dLfoTension = (std::clamp ((double) p[6], 0.0, 1.0) * 2.0 - 1.0) * 128.0;
+            dLfoTensionK = tensionK (dLfoTension);
+            dPeriod = periodBeats (200.0 + std::clamp ((double) p[7], 0.0, 1.0) * 65336.0);
+            dLfoAmount = (lfoAmountRaw < 0.0 ? -1.0 : 1.0) * (std::pow (6.0, std::abs (lfoAmountRaw) / 256.0) - 1.0) * 0.2;
+        }
+        const auto beats = std::max (1.0, bpm) / 60.0 * n / sampleRate;
+        const auto legacy = law != liveaf::autoFilter2;
+        const auto attackMs = liveaf::secondsOf (p[liveaf::attackParam]) * 1000.0, releaseMs = liveaf::secondsOf (p[liveaf::releaseParam]) * 1000.0;
+        if (law != followerLaw || attackMs != followerAttack || releaseMs != followerRelease || sampleRate != followerRate)
+        {
+            followerLaw = law;
+            followerAttack = attackMs;
+            followerRelease = releaseMs;
+            followerRate = sampleRate;
+            follower.set (attackMs, releaseMs, legacy ? liveaf::legacySmoothMs : liveaf::af2SmoothMs, sampleRate);
+        }
+        follower.process (l, r, n);
+        const auto level = follower.predict (n);
+        const auto peak = std::clamp (p[0] + dAmount * tension (level, dTensionRaw, dTensionK), 0.0, 1.0);
+
+        // the LFO at the last sample of the next block, in samples from the song's start (or from the start, stopped)
+        const auto samplesPerBeat = sampleRate * 60.0 / std::max (1.0, bpm);
+        const auto start = playing ? songBeats * samplesPerBeat : freeSamples;
+        const auto at = start + 2.0 * n - 1.0;
+        if (playing)
+            songBeats += beats;
+        else
+            freeSamples += n;
+        const auto periodSamples = std::max (1.0, dPeriod * samplesPerBeat);
+        const auto shape = std::clamp ((int) std::lround (p[8] * 4.0f), 0, 4);
+        const auto phaseOffset = std::clamp ((double) p[9], 0.0, 1.0);
+        const auto extra = peakshapes::idOf (p[peakshapes::extraShapeParam]);
+        const auto wave01 = [&] (double m) noexcept {
+            const auto cycles = m / periodSamples + phaseOffset;
+            const auto whole = std::floor (cycles);
+            return extra != 0 ? peakshapes::wave (extra, cycles - whole, (std::uint32_t) (std::int64_t) whole)
+                              : wave (shape, cycles - whole, (std::uint32_t) (std::int64_t) whole);
+        };
+        double shaped = 0.0;
+        if (! legacy)
+            shaped = wave01 (at);
+        else
+            shaped = liveaf::legacyLfo (wave01, at, sampleRate, law == liveaf::legacySynced || shape == 3 ? liveaf::leadLate48 : liveaf::leadFree48);
+        const auto lfo = std::clamp (p[4] + dLfoAmount * tension (shaped, dLfoTension, dLfoTensionK), 0.0, 1.0);
+
+        const double targets[3] { std::min (1.0, peak + lfo), peak, lfo };
+        const auto ramp = p[11] >= 0.5f;
+        const auto step = (float) (beats * 96.0 * 0.125);
+        for (int o = 0; o < 3; ++o)
+        {
+            const auto t = (float) targets[o];
+            out[o] = ! ramp || out[o] < 0.0f ? t : std::clamp (t, out[o] - step, out[o] + step);
+        }
+        if (p[10] >= 0.5f) // Mute
+        {
+            std::fill (l, l + n, 0.0f);
+            std::fill (r, r + n, 0.0f);
+        }
+    }
+
+private:
+    liveaf::Follower follower;
+    int followerLaw = -1;
+    double followerAttack = -1.0, followerRelease = -1.0, followerRate = -1.0, freeSamples = 0.0;
 };
 
 class Utility final : public Effect
 {
 public:
-    void prepare (double) noexcept override {}
-    void reset() noexcept override {}
+    void prepare (double sr) noexcept override
+    {
+        sampleRate = sr > 0.0 ? sr : 44100.0;
+        reset();
+    }
+    void reset() noexcept override { bassOn = false; }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
-        if (p[0] != lastGainParam) // pow only when the parameter changes (Patchers have dozens of utilities)
+        if (p[0] != lastGainParam || p[6] != lastWideParam) // pow only when the parameter changes (Patchers have dozens of utilities)
         {
             lastGainParam = p[0];
-            cachedGain = p[0] <= 0.0f ? 0.0f : std::pow (10.0f, utilityGainDb (p[0]) / 20.0f); // at the bottom = mute
+            lastWideParam = p[6];
+            // round 190ym: + the hidden gain beyond ±24 dB that only the Live Utility translator sets (utilityWideDb)
+            cachedGain = p[0] <= 0.0f ? 0.0f : std::pow (10.0f, (utilityGainDb (p[0]) + utilityWideDb (p[6])) / 20.0f); // at the bottom = mute
         }
+        if (utilstage::stageUsed (p)) // round 190yz: Live Utility's controls (Effects.h, namespace utilstage)
+        {
+            processStage (l, r, n, p);
+            return;
+        }
+        bassOn = false; // (the bass filter starts clear when the stage comes back)
         const auto gain = cachedGain;
         const auto pan = std::clamp (p[1] * 2.0f - 1.0f, -1.0f, 1.0f);
         const auto gl = gain * (pan > 0.0f ? 1.0f - pan : 1.0f); // balance: lowers the opposite side
@@ -3363,7 +4119,78 @@ public:
     int tailSamples() const noexcept override { return 0; } // (round 190gp: no memory)
 
 private:
-    float lastGainParam = -1.0f, cachedGain = 1.0f;
+    // Round 190yz: the matrix, then Live's Phase L / R, Width (mid / side), Bass Mono (the side through a 24 dB / octave
+    // Linkwitz-Riley high-pass: mono below the frequency, the mid untouched), the balance (LYNX's or Live's law), the gain
+    [[gnu::noinline]] void processStage (float* l, float* r, int n, const EffectParams& p) noexcept // (out of the plain path)
+    {
+        const auto gain = cachedGain;
+        const auto pan = std::clamp (p[1] * 2.0f - 1.0f, -1.0f, 1.0f);
+        float bl = pan > 0.0f ? 1.0f - pan : 1.0f, br = pan < 0.0f ? 1.0f + pan : 1.0f;
+        if (p[(std::size_t) utilstage::liveBalance] >= 0.5f)
+        {
+            const auto [a, b] = utilstage::liveBalanceGains ((double) pan);
+            bl = (float) a, br = (float) b;
+        }
+        const auto gl = gain * bl, gr = gain * br;
+        const auto ll = utilityMatrix (p[2]), rl = utilityMatrix (p[3]), lr = utilityMatrix (p[4]), rr = utilityMatrix (p[5]);
+        const auto sl = p[(std::size_t) utilstage::phaseL] >= 0.5f ? -1.0f : 1.0f, sr = p[(std::size_t) utilstage::phaseR] >= 0.5f ? -1.0f : 1.0f;
+        const auto w = (float) utilstage::widthOf (p[(std::size_t) utilstage::width]);
+        const bool bass = p[(std::size_t) utilstage::bassMono] >= 0.5f;
+        if (bass)
+        {
+            const auto hz = utilstage::bassHzOf (p[(std::size_t) utilstage::bassHz]);
+            if (! bassOn || hz != bassHz)
+                designBass (hz, ! bassOn);
+            bassOn = true;
+        }
+        else
+            bassOn = false;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto a = l[i], b = r[i];
+            const auto x = (ll * a + rl * b) * sl, y = (lr * a + rr * b) * sr;
+            const auto m = 0.5f * (x + y);
+            auto s = 0.5f * (x - y) * w;
+            if (bass)
+                s = hp[1].run (hp[0].run (s));
+            l[i] = (m + s) * gl;
+            r[i] = (m - s) * gr;
+        }
+    }
+    // two second-order Butterworth high-passes (Q 1/√2, the RBJ cookbook's), one after the other: Linkwitz-Riley 24 dB
+    struct Section
+    {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+        float run (float x) noexcept
+        {
+            const auto y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            return y;
+        }
+    };
+    void designBass (double hz, bool clear) noexcept
+    {
+        bassHz = hz;
+        const auto w0 = 2.0 * 3.14159265358979323846 * std::clamp (hz, 10.0, 0.45 * sampleRate) / sampleRate;
+        const auto c = std::cos (w0), alpha = std::sin (w0) / (2.0 * 0.7071067811865476);
+        const auto a0 = 1.0 + alpha;
+        for (auto& h : hp)
+        {
+            h.b0 = (float) ((1.0 + c) * 0.5 / a0);
+            h.b1 = (float) (-(1.0 + c) / a0);
+            h.b2 = h.b0;
+            h.a1 = (float) (-2.0 * c / a0);
+            h.a2 = (float) ((1.0 - alpha) / a0);
+            if (clear)
+                h.z1 = h.z2 = 0.0f;
+        }
+    }
+
+    float lastGainParam = -1.0f, lastWideParam = -1.0f, cachedGain = 1.0f;
+    double sampleRate = 44100.0, bassHz = -1.0; // (round 190yz)
+    bool bassOn = false;
+    std::array<Section, 2> hp {};
 };
 } // namespace
 
@@ -3952,6 +4779,12 @@ const EffectInfo& effectInfoOf (EffectKind kind)
         case EffectKind::timeprism: return mixsuite::timeprismInfo();
         case EffectKind::harmonia: return mixsuite::harmoniaInfo();
         case EffectKind::diptych: return mixsuite::diptychInfo(); // round 190vk
+        case EffectKind::surroundPanner: // round 190ya (issue #289, core/SurroundPanner.h)
+        {
+            static const EffectInfo info { "Surround Panner", { { "Azimuth", 0.5f }, { "Spread", 0.0f }, { "LFE", 0.0f },
+                                                                { "Level", surround::panner::levelDefault }, { "Layout", 0.0f }, { "Send to", 0.0f } } };
+            return info;
+        }
         case EffectKind::pocketAutoduck:
         {
             static const EffectInfo info { "Pocket Autoduck", { { "Ducking", 0.501f }, { "Attack", 0.1f }, { "Curve", 0.501f }, { "Time", 1.0f },
@@ -4375,6 +5208,23 @@ const EffectInfo& effectInfoOf (EffectKind kind)
 
 std::string formatEffectParam (EffectKind kind, int param, float v, double bpm, const EffectParams& context)
 {
+    if (kind == EffectKind::filter && param == 2 && context[(std::size_t) filterLiveLaw] >= 0.5f) // round 190xx: Live's Q range
+    {
+        char text[32];
+        std::snprintf (text, sizeof (text), "Q %.2f", logRange (v, 0.5f, 48.0f));
+        return text;
+    }
+    if (kind == EffectKind::flFrequencyShifter && param == 2) // round 190yz: the Frequency text follows Range and Type
+        return fsfl::paramText (param, v, context.data());
+    if (kind == EffectKind::utility && param == 1 && context[(std::size_t) utilstage::liveBalance] >= 0.5f) // round 190yz: Live's balance
+    {
+        const auto pan = (int) std::lround ((std::clamp (v, 0.0f, 1.0f) * 2.0f - 1.0f) * 50.0f);
+        if (pan == 0)
+            return "C";
+        char text[16];
+        std::snprintf (text, sizeof (text), "%d%s", std::abs (pan), pan < 0 ? "L" : "R");
+        return text;
+    }
     if (kind == EffectKind::pocketCompressor && param == 4) // round 189h: FLM's Level reads 20 dB less with Auto gain on
         return pocket::compressorLevelText (v, context[6] >= 0.5f);
     if (kind == EffectKind::ridgeStrip && param == mixsuite::ridge::driveAmount) // round tp172c6: the model's own dial
@@ -4595,6 +5445,12 @@ std::string formatEffectParam (EffectKind kind, int param, float v, double bpm)
                     return "center";
                 std::snprintf (text, sizeof (text), "%.0f%% %s", std::abs (pan) * 100.0f, pan < 0.0f ? "L" : "R");
             }
+            else if (param == utilstage::width) // round 190yz: Live Utility's controls (v: the knob's 0 … 1)
+                std::snprintf (text, sizeof (text), "%.0f %%", utilstage::widthOfKnob (v) * 100.0);
+            else if (param == utilstage::bassHz)
+                std::snprintf (text, sizeof (text), "%.0f Hz", utilstage::bassHzOfKnob (v));
+            else if (param >= utilstage::phaseL && param <= utilstage::liveBalance)
+                return v >= 0.5f ? "On" : "Off";
             else
                 std::snprintf (text, sizeof (text), "%.2f", utilityMatrix (v));
             return text;
@@ -4714,13 +5570,27 @@ std::string formatEffectParam (EffectKind kind, int param, float v, double bpm)
         case EffectKind::vintagePhaser:
             switch (param)
             {
-                case 0: case 1: case 4: std::snprintf (text, sizeof (text), "%.0f Hz", 1.25 * std::pow (2.0, 14.0 * v)); break;
+                // round 190yl: FL's hint texts (FL 2026 hover, 190y9 raw/vp_hints.png: "87.24 Hz", "Feedback: 74.3%", "Speed:
+                // 0.340 Hz", "Mix: 75% Dry / 25% Wet", "Noise: -∞", "Tension: 0.0%"); Speed by the DSP's law at Rate 1 / Rate 2's
+                // defaults (0.025 Hz × 6000^v). Feedback / Tension: round 190yu's 99·v below (FL's value-text routine)
+                case 0: case 1: case 4: std::snprintf (text, sizeof (text), "%.2f Hz", 1.25 * std::pow (2.0, 14.0 * v)); break;
+                case 6: std::snprintf (text, sizeof (text), "%.3f Hz", 0.025 * std::pow (6000.0, (double) v)); break;
+                case 21: std::snprintf (text, sizeof (text), "%.0f%% Dry / %.0f%% Wet", (1.0f - v) * 100.0f, v * 100.0f); break;
+                case 22:
+                    if (v <= 0.0f)
+                        return "-\xe2\x88\x9e"; // (−∞)
+                    std::snprintf (text, sizeof (text), "%.1f dB", 20.0 * std::log10 (std::pow (10.0, v * 2.5 - 4.5) * 0.35)); break;
                 case 3: case 5: case 7: case 12: case 13: case 17: case 23: case 24: case 33: case 35: return v >= 0.5f ? "on" : "off";
                 case 8: return v >= 0.5f ? "sine" : "triangle";
                 case 25: std::snprintf (text, sizeof (text), "%.1f dB", 30.0f * v); break;
                 case 26: std::snprintf (text, sizeof (text), "%.0f Hz", 50.0f + 600.0f * v); break;
                 case 27: case 28: std::snprintf (text, sizeof (text), "%.0f Hz", 195.0f * v * v * v + 5.0f); break;
                 case 34: std::snprintf (text, sizeof (text), "%+.1f dB", 30.0f * v - 15.0f); break;
+                // Round 190yu: FL's hint law (front end's value-text routine, Vintage Phaser_x64.dll 0x6eb7f0): Feedback and
+                // Tension read 99·v, the delay mix / feedback and the two depth controls 100·v, all with one decimal
+                // ("Feedback: 74.3%" at raw 4500 of 6000; halves round up as in FL, not to even as printf does).
+                case 2: case 9: std::snprintf (text, sizeof (text), "%.1f%%", std::floor (990.0 * v + 0.5) / 10.0); break;
+                case 14: case 18: case 31: case 32: std::snprintf (text, sizeof (text), "%.1f%%", std::floor (1000.0 * v + 0.5) / 10.0); break;
                 default: std::snprintf (text, sizeof (text), "%.0f%%", v * 100.0f); break;
             }
             return text;
@@ -4894,6 +5764,28 @@ std::string formatEffectParam (EffectKind kind, int param, float v, double bpm)
         case EffectKind::harmonia:
         case EffectKind::diptych:
             return mixsuite::paramText (kind, param, v);
+        case EffectKind::surroundPanner: // round 190ya (issue #289)
+        {
+            namespace sp = surround::panner;
+            char text[48];
+            switch (param)
+            {
+                case sp::azimuth: std::snprintf (text, sizeof text, "%+.0f\xc2\xb0", (double) sp::azimuthDegrees (v)); return text;
+                case sp::spread: std::snprintf (text, sizeof text, "%.0f %%", (double) (100.0f * v)); return text;
+                case sp::lfe: return v <= 0.0f ? std::string ("Off") : (std::snprintf (text, sizeof text, "%.1f dB", 20.0 * std::log10 ((double) v)), std::string (text));
+                case sp::level: std::snprintf (text, sizeof text, "%+.1f dB", (double) (v * 36.0f - 24.0f)); return text;
+                case sp::layout: return surround::layoutName (sp::layoutChannels (v));
+                case sp::sendTo:
+                {
+                    const auto first = sp::firstInsert (v);
+                    if (first == 0)
+                        return "Master";
+                    std::snprintf (text, sizeof text, "Insert %d", first);
+                    return text;
+                }
+                default: return {};
+            }
+        }
         case EffectKind::lynxTune:
             return lynxtune::paramText (param, v);
         case EffectKind::fruityPhaser:
@@ -5170,11 +6062,25 @@ struct HiddenParam
 };
 const HiddenParam kHiddenWithControl[] {
     { EffectKind::ridgeStrip, (int) mixsuite::ridge::h32, "32C voicing" }, // round 190le
+    // round 190zj: Prism Multiband's Live EQ Three face (DynamicsSuite.h, dyn::prism::eqThreeFace)
+    { EffectKind::prismMultiband, dyn::prism::eqThreeFace, "EQ Three face" },
+    { EffectKind::prismMultiband, dyn::prism::eqThreeKill0, "Low kill" },
+    { EffectKind::prismMultiband, dyn::prism::eqThreeKill0 + 1, "Mid kill" },
+    { EffectKind::prismMultiband, dyn::prism::eqThreeKill0 + 2, "High kill" },
+    // round 190yz: Live Utility's controls on LYNX's Utility (Effects.h, namespace utilstage)
+    { EffectKind::utility, utilstage::phaseL, "Phase L" },
+    { EffectKind::utility, utilstage::phaseR, "Phase R" },
+    { EffectKind::utility, utilstage::bassMono, "Bass Mono" },
+    { EffectKind::utility, utilstage::liveBalance, "Live balance" },
+    { EffectKind::utility, utilstage::width, "Width" },
+    { EffectKind::utility, utilstage::bassHz, "Bass Mono freq" },
 };
 } // namespace
 
 int hiddenEffectParamIndex (EffectKind kind, const char* name) noexcept
 {
+    if (kind == EffectKind::facetEq) // round 191k-6: the band's own dynamics
+        return facet::hiddenParamIndex (name);
     if (name != nullptr)
         for (const auto& h : kHiddenWithControl)
             if (h.kind == kind && std::strcmp (h.name, name) == 0)
@@ -5184,6 +6090,8 @@ int hiddenEffectParamIndex (EffectKind kind, const char* name) noexcept
 
 const char* hiddenEffectParamName (EffectKind kind, int index) noexcept
 {
+    if (kind == EffectKind::facetEq) // round 191k-6
+        return facet::hiddenParamName (index);
     for (const auto& h : kHiddenWithControl)
         if (h.kind == kind && h.index == index)
             return h.name;
@@ -5483,6 +6391,12 @@ std::unique_ptr<Effect> makeEffectOfSlot (const EffectSlot& slot)
         return vocodex::make (slot.state, slot.params); // (round 190pt: liveControls)
     if (slot.kind == EffectKind::xyzController && slot.params[(std::size_t) xy::flInputCurves] >= 0.5f)
         return xy::makeEffectWithCurves (slot); // (round 190pt: FL's input curves from the state)
+    // round 190zv-A: Live's Auto Filter law (hidden, set only by its translator) in its own classes, so no other Filter or
+    // Peak Controller pays for its test
+    if (slot.kind == EffectKind::filter && slot.params[(std::size_t) filterLiveLaw] >= 0.5f)
+        return std::make_unique<LiveFilter>();
+    if (slot.kind == EffectKind::peakController && liveaf::lawOf (slot.params[(std::size_t) liveaf::lawParam]) != liveaf::none)
+        return std::make_unique<LivePeakController>();
     if (slot.kind == EffectKind::maximus)
         return maximusfx::make (slot.state, slot.engineRev);
     if (slot.kind == EffectKind::multibandDelay)
@@ -5539,6 +6453,8 @@ std::unique_ptr<Effect> makeEffectOfSlot (const EffectSlot& slot)
         return fldyn::makeLimiter (&slot.params);
     if (slot.kind == EffectKind::fruityCompressor) // its reported look-ahead known before the first block
         return fldyn::makeCompressor (&slot.params);
+    if (slot.kind == EffectKind::pitchShift) // (round 190wv: its reported delay known before the first block)
+        return std::make_unique<PitchShift> (slot.params.size() > 3 ? slot.params[3] : 0.4f);
     if (slot.kind == EffectKind::hyperChorus)
         return hyperchorusfx::make (hyperchorusfx::instanceOf (slot.state));
     if (slot.kind == EffectKind::vintageChorus)
@@ -5645,6 +6561,7 @@ std::unique_ptr<Effect> makeEffect (EffectKind kind)
         case EffectKind::timeprism:
         case EffectKind::harmonia:
         case EffectKind::diptych: return mixsuite::make (kind); // LYNX's own mixing suite (REA_rodada96)
+        case EffectKind::surroundPanner: return std::make_unique<surround::PannerEffect>(); // round 190ya (issue #289)
         case EffectKind::rackMixer: return rack::makeChainMixer(); // a rack chain's mixer (round 183c)
         case EffectKind::edison: return std::make_unique<edisonfx::Processor>(); // without its slot: nothing to play (round 190cd)
         case EffectKind::lynxTune: return lynxtune::make(); // LYNX's own pitch corrector (REA_rodada95)

@@ -1,3 +1,5 @@
+#include "core/NoteFinePitch.h"
+#include "core/SafeLimits.h"
 #include "core/FlCurve.h"
 #include "core/Utf8Path.h"
 #include "core/StepSlide.h"
@@ -11,6 +13,7 @@
 
 #include "core/Fpc.h"
 #include "core/FruitySlicer.h"
+#include "core/FruitySlicer2.h" // round 190zk-C
 
 #include "core/Dvs.h"
 #include "core/FlExtraFx.h"
@@ -38,6 +41,7 @@
 #include "core/DrumSynthLive.h"
 #include "core/KeyRegions.h"
 #include "core/Gms.h"
+#include "core/FlGeneratorRanges.h"
 #include "core/Harmless.h"
 #include "core/Morphine.h"
 #include "core/BassDrum.h"
@@ -91,6 +95,7 @@
 #include <cstring>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <ctime>
@@ -299,12 +304,84 @@ std::string canonicalFlEffectName (const std::string& name)
     return name;
 }
 
+// Round 190yw (issue #510): the raw ranges of the rest of FL's own effects whose parameters LYNX maps (FlEffects'
+// effectParamFromFl), so that their pattern events (0xDF, the Piano roll's event lanes: a slot's knobs edited there) and
+// song-start values (0xD8) reach the effect instead of "value scale not known". [EXEC] FL Studio 2026's own DLLs
+// (Plugins/Fruity/Effects/<name>/<name>_x64.dll) through round 190pr's harness hm.exe: ProcessParam with REC_FromMIDI
+// (flags 0x21) at 0 and 2^30, each read back with REC_GetValue (flags 2) = the minimum and the maximum
+// (/mnt/e/lynx-work/formats2035_190yw/rea/hm/fx/*.txt). Parameters that read back the 2^30 itself (EQUO's bands,
+// Distructor's per-module settings) or 0…0 are left out (no integer scale), as is Hardcore (its DLL faults in the harness).
+static std::optional<std::pair<int, int>> flEffectRawRange190yw (const std::string& plugin, int k)
+{
+    using Ranges = std::vector<std::pair<int, int>>;
+    static const std::vector<std::pair<const char*, Ranges>> table = {
+        { "Fruity Compressor", { { -600, 0 }, { 4, 300 }, { -300, 300 }, { 0, 4000 }, { 1, 4000 }, { 0, 7 } } },
+        { "Fruity Soft Clipper", { { 1, 127 }, { 0, 160 } } },
+        { "Fruity Blood Overdrive", { { 0, 10000 }, { 0, 10000 }, { 0, 10000 }, { 0, 1 }, { 0, 10000 }, { 0, 10000 } } },
+        { "Fruity Send", { { -128, 128 }, { 0, 320 }, { 0, 256 } } },
+        { "Fruity Formula Controller", { { 0, 65536 }, { 0, 65536 }, { 0, 65536 } } },
+        { "Fruity X-Y-Z Controller", { { 0, 65536 }, { 0, 65536 }, { 0, 65536 }, { 0, 4096 }, { 0, 4096 }, { 0, 4096 } } },
+        { "EQUO", { { -12000, 12000 }, { -128, 128 }, { 0, 7000 }, { 0, 1024 }, { 0, 256 } } },
+        { "Fruity Chorus", { { 0, 1024 }, { 0, 5000 }, { 0, 1024 }, { 0, 5000 }, { 0, 5000 }, { 0, 5000 }, { 0, 1024 }, { 0, 1024 },
+                             { 0, 1024 }, { 0, 100 }, { 0, 5000 }, { 0, 1024 } } },
+        { "Hyper Chorus", { { 0, 1000 }, { 0, 1000 }, { 0, 1000 }, { 0, 1000 }, { 0, 1000 }, { 0, 1000 }, { 0, 1 }, { 7140, 22000 },
+                            { 120, 10900 }, { 0, 1000 }, { 0, 1000 } } },
+        { "Vintage Chorus", { { 0, 2 }, { 0, 1 }, { 1, 245760 }, { 0, 1 }, { 0, 6000 }, { 0, 6000 }, { 0, 6000 }, { 0, 6000 }, { 0, 1 },
+                              { 0, 1 }, { 0, 6000 }, { 0, 6000 }, { 0, 6000 }, { 0, 6000 }, { 0, 1 }, { 0, 1 }, { 0, 6000 } } },
+        { "Fruity Stereo Shaper", { { -25600, 25600 }, { -25600, 25600 }, { -25600, 25600 }, { -25600, 25600 }, { -4096, 4096 }, { -4096, 4096 } } },
+        { "Fruity Stereo Enhancer", { { -128, 128 }, { 0, 320 }, { -96, 96 }, { -512, 512 }, { 0, 1 }, { 0, 2 } } },
+        { "Transient Processor", { { 0, 160 }, { 0, 160 }, { 0, 160 }, { 0, 160 }, { 0, 2 }, { 0, 2 }, { 0, 160 }, { 0, 160 }, { 0, 1 } } },
+        { "Spreader", { { 0, 10000 }, { -10000, 10000 }, { 1000, 1000000 }, { 0, 1 }, { 0, 1 } } },
+        { "Fruity Delay Bank", { { 0, 128 }, { 0, 128 }, { 0, 128 }, { 0, 128 }, { -128, 128 }, { -160, 160 }, { 0, 65536 }, { 0, 65536 }, { 0, 256 } } },
+        { "Fruity Multiband Compressor", { { 0, 65536 }, { 0, 1 }, { 0, 1 }, { 0, 2 }, { 20, 20000 }, { 0, 65536 }, { 0, 65536 }, { 0, 65536 },
+                                           { 1, 1000 }, { 100, 10000 }, { 0, 65536 }, { 0, 2 }, { 20, 20000 }, { 20, 20000 }, { 0, 65536 },
+                                           { 0, 65536 }, { 0, 65536 }, { 1, 1000 }, { 100, 10000 }, { 0, 65536 }, { 0, 2 }, { 20, 20000 },
+                                           { 0, 65536 }, { 0, 65536 }, { 0, 65536 }, { 1, 1000 }, { 100, 10000 }, { 0, 65536 } } },
+        { "Fruity Fast Dist", { { 64, 192 }, { 1, 10 }, { 0, 1 }, { 0, 128 }, { 0, 128 } } },
+        { "Fruity Flangus", { { 1, 9 }, { 0, 1024 }, { 0, 1024 }, { 0, 128 }, { 0, 128 }, { -128, 128 }, { -128, 128 }, { -128, 128 } } },
+        { "Fruity Flanger", { { 0, 1024 }, { 0, 5000 }, { 0, 5000 }, { 0, 360 }, { 0, 5000 }, { 0, 1024 }, { 0, 100 }, { 0, 1024 }, { 0, 1024 },
+                              { 0, 5000 }, { 0, 5000 }, { 0, 5000 } } },
+        { "Fruity Phaser", { { 0, 5000 }, { 0, 1000 }, { 0, 1000 }, { 0, 1024 }, { 0, 1024 }, { 0, 22 }, { 0, 1000 }, { 0, 1024 }, { 0, 5000 } } },
+        { "Fruity Squeeze", { { 0, 160 }, { 0, 128 }, { 1, 32768 }, { 0, 1 }, { 0, 4 }, { 0, 65536 }, { 0, 65536 }, { 0, 1 }, { 0, 3 },
+                              { 0, 44100 }, { 0, 44100 }, { 0, 65536 } } },
+        { "Pitch Shifter", { { -1200, 1200 }, { -1200, 1200 }, { 0, 2 }, { 0, 2400 }, { 2000, 15000 }, { 100, 500 }, { 0, 100 }, { 0, 100 },
+                             { 1, 768 }, { 0, 100 }, { 0, 3 }, { 0, 65536 }, { 0, 3 } } },
+        { "Vintage Phaser", { { 125, 2048000 }, { 125, 2048000 }, { 0, 6000 }, { 0, 1 }, { 125, 2048000 }, { 0, 1 }, { 1, 245760 }, { 0, 1 },
+                              { 0, 1 }, { 0, 6000 }, { 0, 6000 }, { 0, 6000 }, { 0, 1 }, { 0, 1 }, { 0, 6000 }, { 0, 6000 }, { 1, 768 },
+                              { 0, 1 }, { 0, 6000 }, { 3200, 204800 }, { 2000, 204800 }, { 0, 100 }, { 0, 1 }, { 0, 6000 }, { 0, 1 },
+                              { 0, 6000 }, { 5000, 650000 }, { 2000, 80000 }, { 2000, 80000 }, { 25, 150000 }, { 25, 150000 },
+                              { 0, 6000 }, { 0, 6000 }, { 0, 1 }, { 5000, 650000 }, { 0, 1 } } },
+    };
+    if (k < 0)
+        return std::nullopt;
+    // Distructor: each of its four modules' knobs 1…3 (FL parameters 49m + 36…38) run 0…10000
+    if (plugin == "Distructor")
+        return k < 4 * 49 && k % 49 >= 36 && k % 49 <= 38 ? std::optional { std::pair { 0, 10000 } } : std::nullopt;
+    // Multiband Delay's twelve global controls (FL parameters 384…395)
+    if (plugin == "Multiband Delay")
+    {
+        static constexpr std::pair<int, int> global[12] { { -6000, 6000 }, { 0, 1 }, { 0, 6000 }, { 0, 6000 }, { 0, 2 }, { 0, 1 },
+                                                          { 0, 7000 }, { -128, 128 }, { 0, 1 }, { 0, 1 }, { 1000, 100000 }, { 0, 2 } };
+        return k >= 384 && k < 396 ? std::optional { global[k - 384] } : std::nullopt;
+    }
+    for (const auto& [name, ranges] : table)
+        if (plugin == name)
+            return k < (int) ranges.size() ? std::optional { ranges[(std::size_t) k] } : std::nullopt;
+    return std::nullopt;
+}
+
 // Range of an FL parameter's raw value (what FL's parameter setter stores and what pattern events 0xDF / 0xD8 hold),
 // so that (raw − lo) / (hi − lo) is FL's normalised value, the one automation clips carry (REA_rodada85 §2).
 // `plugin` = the FL plugin of the target slot or channel. Unknown ranges: no value.
 std::optional<std::pair<int, int>> flRawRange (flp::ControlId id, const std::string& plugin)
 {
     const auto p = id.param();
+
+    // round 190zh: the global controls FL's setter maps on their knobs' ranges (FLEngine 0x1046a70)
+    if (id.raw == flp::ControlId::mainSwing)
+        return std::pair { 0, 128 };
+    if (id.raw == flp::ControlId::mainPitch)
+        return std::pair { -1200, 1200 };
 
     if (id.isChannel())
     {
@@ -327,8 +404,15 @@ std::optional<std::pair<int, int>> flRawRange (flp::ControlId id, const std::str
             return std::pair { 0, 16000 };
         if (p == flp::ControlId::mixerPan)
             return std::pair { -6400, 6400 };
+        if (p == flp::ControlId::mixerStereo) // (round 190zc: ±64, as the project's own value is read)
+            return std::pair { -64, 64 };
         if (p == 0x1F01) // slot dry/wet
             return std::pair { 0, 12800 };
+        if (p == flp::ControlId::mixerSlotOn) // (round 190zh: the slot's switch)
+            return std::pair { 0, 1 };
+        // round 190zh: the track EQ (REA_rodada6 §1.1): gains −1800…1800, frequencies and widths 0…65536
+        if (p >= flp::ControlId::mixerEqBase && p < flp::ControlId::mixerEqBase + 24 && (p - flp::ControlId::mixerEqBase) % 8 < 3)
+            return (p - flp::ControlId::mixerEqBase) / 8 == 0 ? std::pair { -1800, 1800 } : std::pair { 0, 65536 };
         // issue #253 (round 190oq): a route's level (0x2000 + destination, 0 = Master), on the fader's 0…16000 like the
         // static route levels read below
         if (p >= flp::ControlId::mixerSendBase && p < flp::ControlId::mixerSendBase + maxMixerTracks)
@@ -403,6 +487,8 @@ std::optional<std::pair<int, int>> flRawRange (flp::ControlId id, const std::str
         for (const auto& r : table)
             if (plugin == r.plugin && k < (int) r.ranges.size())
                 return r.ranges[(std::size_t) k];
+        if (const auto measured = flEffectRawRange190yw (plugin, k))
+            return measured;
     }
     // Round 190py: Love Philter's raw ranges are the exact engine's own (core/LovePhilter.h, REA_rodada16 §2.4: the global
     // controls and the 12 automatable fields of each of its 8 units); its DLL does not run in the parameter harness
@@ -442,7 +528,34 @@ std::optional<std::pair<int, int>> flRawRange (flp::ControlId id, const std::str
         static constexpr int low[3] { 0, -128, -24 }, high[3] { 160, 128, 24 };
         return k <= 2 ? std::pair { low[k], high[k] } : std::pair { 0, 512 };
     }
+    // Round 190zb (issue #510, the generators): Ogun's 0…48 are LYNX's Ogun table's own numbers and raw ranges (the DLL's
+    // GetName / ProcessParam [EXEC, core/FlGeneratorRanges.h]: the same names in the same order, and the same ranges but
+    // "Delay feedback mode", 0…2 in FL, which LYNX's table keeps as 0…3: its raw integer is the same either way); FL's
+    // 49… (the articulators) are other controls in LYNX's numbering. Then the measured ranges of Sytrus' other parameters,
+    // MiniSynth, Toxic Biohazard, GMS and DirectWave.
+    if (id.isChannel() && plugin == "Ogun" && k >= 0 && k <= 48)
+        if (const auto* e = findEngineParam (ogunEngineParams(), k); e != nullptr && e->high > e->low)
+            return std::pair { (int) std::lround (e->low), (int) std::lround (e->high) };
+    if (id.isChannel())
+        if (const auto measured = flgen::rawRange (plugin, k))
+            return measured;
     return std::nullopt;
+}
+
+// Round 190yr (issue #510): FL keeps a hosted plugin's parameter (Fruity Wrapper: VST2 / VST3 / CLAP) in pattern events
+// (0xDF) and song-start values (0xD8) as the float bits of its 0…1 value [DATA: FL 2026.1.7 saves of Surge XT (VST3)
+// recorded in round 190mx, parameter 319 "A Filter 1 Cutoff": the last event, 0x3E967A34 = 0.29390109, is the saved
+// state's cutoff −21.792858 st on Surge's −60…70 (0.2939011); the song-start value 0x3EF81F82 = 63/130 = 3 st. Every
+// value of the user projects and demos read as a float in 0…1: e.g. Menagerie's wrapped VST2 slots 0x3F800000 = 1.0 and
+// 0x3D300000 = 11/256]. LYNX's own .flp export writes these values over 0…65536 (FlpExport rawValue): as floats they would
+// be denormals (bits 1…0x7FFFFF), which a 0…1 value of FL's never is, so those are read on that scale.
+float flHostedParamValue (std::int32_t raw) noexcept
+{
+    if (raw > 0 && raw < 0x00800000)
+        return std::clamp ((float) raw / 65536.0f, 0.0f, 1.0f);
+    float v = 0.0f;
+    std::memcpy (&v, &raw, sizeof v);
+    return std::isfinite (v) ? std::clamp (v, 0.0f, 1.0f) : 0.0f;
 }
 
 AutomationTarget automationTargetFor (flp::ControlId id, const std::map<int, int>& channelMap, int mixerTracks)
@@ -452,6 +565,17 @@ AutomationTarget automationTargetFor (flp::ControlId id, const std::map<int, int
     if (id.isTempo())
     {
         t.kind = AutomationTargetKind::tempo;
+        return t;
+    }
+    // round 190zh (a324c5): the main swing and the master pitch (their clips played nothing)
+    if (id.raw == flp::ControlId::mainSwing)
+    {
+        t.kind = AutomationTargetKind::swing;
+        return t;
+    }
+    if (id.raw == flp::ControlId::mainPitch)
+    {
+        t.kind = AutomationTargetKind::masterPitch;
         return t;
     }
 
@@ -498,10 +622,24 @@ AutomationTarget automationTargetFor (flp::ControlId id, const std::map<int, int
             t.kind = AutomationTargetKind::effectMix;
             t.slot = id.slot();
         }
+        else if (p == flp::ControlId::mixerSlotOn) // round 190zh (a324c5): the slot's on / off switch (its clips played nothing)
+        {
+            t.kind = AutomationTargetKind::effectEnabled;
+            t.slot = id.slot();
+        }
+        // round 190zh (a324c5): the track EQ's gains, frequencies and widths (0x1FD0 + quantity · 8 + band; FL ignores the
+        // slot field here, REA_rodada6 §1.1)
+        else if (p >= flp::ControlId::mixerEqBase && p < flp::ControlId::mixerEqBase + 24 && (p - flp::ControlId::mixerEqBase) % 8 < 3)
+        {
+            t.kind = AutomationTargetKind::mixerEq;
+            t.param = fltarget::eqParam ((p - flp::ControlId::mixerEqBase) / 8, (p - flp::ControlId::mixerEqBase) % 8);
+        }
         else if (p == flp::ControlId::mixerVolume)
             t.kind = AutomationTargetKind::mixerVolume;
         else if (p == flp::ControlId::mixerPan)
             t.kind = AutomationTargetKind::mixerPan;
+        else if (p == flp::ControlId::mixerStereo) // round 190zc (a324c5): the stereo separation knob (its clips played nothing)
+            t.kind = AutomationTargetKind::mixerStereo;
         // issue #253 (round 190oq): FL's send levels ("To <insert>" / "To Master" knobs, 0x2000 + destination; the same
         // control ids the project's static route levels use) were left without a target, so their clips played nothing
         else if (p >= flp::ControlId::mixerSendBase && p < flp::ControlId::mixerSendBase + mixerTracks)
@@ -636,6 +774,109 @@ float filterEnvelopeOctaves (int modX, int type, int amount)
     const auto from = std::clamp (channelFilterHz (type, x), 20.0, 20000.0);
     const auto to = std::clamp (channelFilterHz (type, x + amount / 128.0), 20.0, 20000.0);
     return (float) std::log2 (to / from);
+}
+
+namespace
+{
+// Mod X (0…256) whose cutoff is `hz` for FL's filter `type` (channelFilterHz rises with x: bisection)
+int modXForHz (int type, double hz)
+{
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 40; ++i)
+    {
+        const auto mid = (lo + hi) * 0.5;
+        (std::clamp (channelFilterHz (type, mid), 20.0, 20000.0) < hz ? lo : hi) = mid;
+    }
+    return (int) std::clamp (std::lround (hi * 256.0), 0L, 256L);
+}
+
+// the amount (−128…128) whose cutoff shift from Mod X is nearest to `octaves`
+int amountForOctaves (int modX, int type, float octaves)
+{
+    auto best = 0;
+    auto bestErr = std::abs (octaves);
+    for (int a = -128; a <= 128; ++a)
+        if (const auto err = std::abs (filterEnvelopeOctaves (modX, type, a) - octaves); err < bestErr)
+            best = a, bestErr = err;
+    return best;
+}
+} // namespace
+
+flvoice::Settings flVoiceFromLynxSampler (const SamplerSettings& s)
+{
+    auto out = flvoice::read ({}); // the plugins' defaults
+    auto& vol = out.articulators[flvoice::volume];
+    // the volume envelope: LYNX's ADSR at its defaults (no attack, no decay, full sustain, no release) plays the whole
+    // sample, as FL's Sampler with its envelope off; anything else is FL's envelope on, with no hold and no tensions
+    if (s.attack > 0.0f || s.decay > 0.0f || s.sustain < 1.0f || s.release > 0.0f)
+    {
+        vol.envelope = true;
+        vol.delay = 100;
+        vol.attack = flpexport::envelopeTimeValue (s.attack);
+        vol.hold = 100;
+        vol.decay = flpexport::envelopeTimeValue (s.decay);
+        vol.sustain = (std::int32_t) std::lround (std::clamp (s.sustain, 0.0f, 1.0f) * 128.0f);
+        vol.release = flpexport::envelopeTimeValue (s.release);
+        vol.attackTension = vol.decayTension = vol.releaseTension = 0;
+    }
+    // the filter: open low-pass without resonance = FL's default (Fast LP, Mod X 100 %); else FL's 12 dB filter of that kind
+    const auto filtered = s.cutoff < 19500.0f || s.resonance > 0.0f || s.filterType != 0;
+    if (filtered)
+    {
+        out.filterType = std::clamp (s.filterType, 0, 3) + 1; // LP, BP, HP, BS
+        out.modX = modXForHz (out.filterType, std::clamp ((double) s.cutoff, 20.0, 20000.0));
+        // the import's resonance law for those filters, inverted: resonance = (2 − 1/q) / 1.9, q = (51^(0.625 y) − 1)·0.4 + 0.1
+        const auto q = 1.0 / std::max (1.0e-6, 2.0 - std::clamp ((double) s.resonance, 0.0, 1.0) * 1.9);
+        const auto y = q <= 0.1 ? 0.0 : std::log ((q - 0.1) / 0.4 + 1.0) / (0.625 * std::log (51.0));
+        out.modY = (int) std::clamp (std::lround (std::clamp (y, 0.0, 1.0) * 256.0), 0L, 256L);
+    }
+    // the cutoff and pitch envelopes
+    const auto envelope = [] (flvoice::Articulator& a, const ModEnvelope& m, std::int32_t amount) {
+        if (m.amount == 0.0f || amount == 0)
+            return;
+        a.envelope = true;
+        a.delay = 100;
+        a.attack = flpexport::envelopeTimeValue (m.attack);
+        a.hold = flpexport::envelopeTimeValue (m.hold);
+        a.decay = flpexport::envelopeTimeValue (m.decay);
+        a.sustain = (std::int32_t) std::lround (std::clamp (m.sustain, 0.0f, 1.0f) * 128.0f);
+        a.release = flpexport::envelopeTimeValue (m.release);
+        a.amount = amount;
+    };
+    envelope (out.articulators[flvoice::cutoff], s.filterEnv, amountForOctaves (out.modX, out.filterType, s.filterEnv.amount));
+    envelope (out.articulators[flvoice::pitch], s.pitchEnv, (std::int32_t) std::clamp (std::lround (s.pitchEnv.amount * 100.0f), -2400L, 2400L));
+    // the LFOs (pan, volume, cutoff, pitch: LYNX's four)
+    const auto lfo = [] (flvoice::Articulator& a, const ChannelLfo& l, std::int32_t amount) {
+        if (l.amount == 0.0f || amount == 0)
+            return;
+        const auto time = [&l] (float t) { return flpexport::envelopeTimeValue (l.sync ? t * 0.5 : t); }; // (synced: beats, FL's knob reads 2 per unit)
+        a.lfoAmount = amount;
+        a.lfoSpeed = time (l.period);
+        a.lfoShape = std::clamp (l.shape, 0, 2);
+        a.lfoDelay = time (l.delay);
+        a.lfoAttack = time (l.attack);
+        a.setFlag (2, l.sync);
+        a.setFlag (0x20, l.global);
+    };
+    lfo (out.articulators[flvoice::pan], s.lfo[lfoPan], (std::int32_t) std::clamp (std::lround (s.lfo[lfoPan].amount * 64.0f), -64L, 64L));
+    lfo (out.articulators[flvoice::volume], s.lfo[lfoVolume], (std::int32_t) std::clamp (std::lround (s.lfo[lfoVolume].amount * 128.0f), -128L, 128L));
+    lfo (out.articulators[flvoice::cutoff], s.lfo[lfoCutoff], amountForOctaves (out.modX, out.filterType, s.lfo[lfoCutoff].amount));
+    lfo (out.articulators[flvoice::pitch], s.lfo[lfoPitch], (std::int32_t) std::clamp (std::lround (s.lfo[lfoPitch].amount * 100.0f), -2400L, 2400L));
+    return out;
+}
+
+std::vector<std::int32_t> flChannelFromVoice (const flvoice::Settings& v, bool triangular)
+{
+    std::vector<std::uint8_t> block;
+    flvoice::write (block, v);
+    std::vector<std::int32_t> out (90, 0);
+    std::memcpy (out.data(), block.data(), 85 * 4);
+    std::memcpy (&out[85], block.data() + 0x15c, 4);
+    std::memcpy (&out[86], block.data() + 0x160, 4);
+    std::memcpy (&out[87], block.data() + 0x168, 4);
+    out[88] = 96;
+    out[89] = triangular ? 2 : 0;
+    return out;
 }
 
 void synthFilterFromChannel (int modX, int modY, int type, float& cutoffHz, float& resonance, int& mode)
@@ -1011,17 +1252,17 @@ std::vector<std::uint8_t> wrappedFruityState (const ForeignPlugin& plugin)
         return true;
     };
 
-    // Fruity Phaser (REA_rodada105_phaser): the nine floats over the native ranges, except the stage count, which the
-    // old plugin kept over 0…23 stages (FL's render test: an untouched instance saves 8/23 for the native 8 stages =
-    // raw 7) [DATA; only the defaults were seen, the other values' mapping is not confirmed]
+    // Fruity Phaser (REA_rodada105_phaser): the nine floats over the native ranges, the stage count included. FL hands a
+    // wrapped VST's floats to the native plugin as MIDI-scaled values (ProcessParam's from-MIDI flag: raw = min +
+    // Round(v · (max − min))), so the render test's untouched 8/23 becomes raw round(7.65) = 8 = 9 stages, not 7
+    // (round 190ym: FL's render of that test nulls at the 16-bit floor with 9 stages, −36.8 dB on its own; 8 stages −12.7)
     if (name == "fruity phaser" && state.params.size() >= (std::size_t) phaserfx::params)
     {
         phaserfx::State s {};
         for (int k = 0; k < phaserfx::params; ++k)
         {
             const auto v = (double) std::clamp (state.params[(std::size_t) k], 0.0f, 1.0f);
-            s[(std::size_t) k] = k == 5 ? std::clamp ((int) std::lround (v * 23.0) - 1, 0, phaserfx::rawMax[5])
-                                        : (int) std::lround (v * phaserfx::rawMax[(std::size_t) k]);
+            s[(std::size_t) k] = (int) std::lround (v * phaserfx::rawMax[(std::size_t) k]);
         }
         return phaserfx::serialize (s);
     }
@@ -1079,13 +1320,18 @@ static int flPatcherParam (const PatchNode& node, const std::string& flPlugin, i
         return node.channel.instrument == InstrumentKind::plugin ? p : -1;
     if (node.effect.kind == EffectKind::plugin)
         return p;
-    if (const auto map = effectParamFromFl (canonicalFlEffectName (flPlugin), p))
+    if (const auto map = effectParamFromFl (canonicalFlEffectName (flPlugin), p, node.effect))
         return map->param;
     return -1;
 }
 
 Song importFlp (const flp::Project& input, const FlpImportOptions& options)
 {
+    // round 190yb: Patchers inside Patchers come back here; a damaged file could nest them until the stack ran out
+    // (real projects nest a few levels; each level is a large frame, so the limit is far below saferead::maxNesting)
+    const saferead::RecursionGuard nesting (16);
+    if (nesting.tooDeep())
+        throw flp::Error (saferead::damaged ("Patchers nested too deeply"));
     // Patcher used as an instrument: the channel becomes the main generator inside it (REA_rodada14 §1)
     std::optional<flp::Project> unpacked;
     for (std::size_t i = 0; i < input.channels.size(); ++i)
@@ -1215,6 +1461,8 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
         channelMap[c.index] = (int) song.channels.size();
 
         ChannelDef def;
+        if (options.channelRev > 0) // (round 191g-C: tests / lab tools)
+            def.engineRev = options.channelRev;
         def.name = c.name.empty() ? "Channel " + std::to_string (c.index + 1) : c.name;
         sampleUser = (c.type == flp::ChannelType::audioClip ? "Audio clip: " : "") + def.name;
         def.instrument = guessInstrument (def.name, c.type);
@@ -1279,7 +1527,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
         if (c.hasLevels)
         {
             def.volume = std::clamp (c.volume / 12800.0f, 0.0f, 1.0f); // same curve (channelGain)
-            def.pan = std::clamp ((c.pan - 6400) / 6400.0f, -1.0f, 1.0f);
+            def.pan = std::clamp (((float) c.pan - 6400.0f) / 6400.0f, -1.0f, 1.0f); // (190yb: no int overflow on damaged files)
             def.sampler.pitch = std::clamp (c.pitchCents / 100.0f, -24.0f, 24.0f);
         }
 
@@ -1535,6 +1783,10 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
         // Slicex: its own engine on FL's state (round 190l, core/SlicexInstrument.h); the sampler on the slices below
         // stays as the fallback
         const auto slicexExact = lowercase (c.pluginName) == "slicex" && slicex::importChannel (def, c.pluginState, existing, options.saveEmbedded);
+        // Round 190zk-C: Fruity Slicer 2 on LYNX's Fruity Slicer engine (core/FruitySlicer2.h; what it approximates goes to the report)
+        std::vector<std::string> slicer2Notes;
+        const auto slicer2 = lowercase (c.pluginName) == "fruity slicer 2"
+                             && fslicer2::importChannel (def, c.pluginState, existing, options.saveEmbedded, options.sampleFrames, &slicer2Notes);
 
         // Fruity Slicer / Slicex: sampler with the slices (slice i plays on key 60 + i, at the sample's pitch)
         {
@@ -1713,11 +1965,12 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                         found.push_back (std::move (pad));
                 }
 
-                // One FPC channel (round 190q) when it plays what the pad channels play: every pad on the channel's own
-                // mixer insert (a pad with an output offset needs its own insert: those kits keep a channel per pad)
-                const auto oneInsert = std::all_of (found.begin(), found.end(), [] (const DrumPad& pad) { return pad.mixerOffset == 0; });
+                // One FPC channel (round 190q), as in FL. Round 190wp: also a kit whose pads have output offsets (FL's
+                // "Multi audio output" kits): the FPC engine sends those pads to the inserts after the channel's own
+                // (FpcInstrument's extra outputs) and nulls with FL's renders (808 multi out −84 dB, Rock lite −53 dB),
+                // where the old channel per pad played them through the Sampler 1–6 dB off (W1 A-FPC)
                 const auto kit = fpc::read (c.pluginState);
-                if (kit && ! options.fpcAsPads && (options.fpcAsChannel || (! found.empty() && oneInsert)))
+                if (kit && ! options.fpcAsPads && (options.fpcAsChannel || ! found.empty()))
                 {
                     def.instrument = InstrumentKind::fpc;
                     def.plugin = {};
@@ -2490,7 +2743,10 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
         // every instrument track as one) on the .flm importer's engines: the rack's instrument on this channel, the
         // rack's level, pan and effects on an insert of their own in front of the channel's FL insert (placed below,
         // once the mixer exists). FL's channel settings stay FL's. What LYNX cannot rebuild keeps the stand-in (listed).
-        const auto flmRack = c.type == flp::ChannelType::instrument && c.pluginName == "FL Studio Mobile Rack" && ! c.pluginState.empty();
+        // Round 190zv: also the "FL Studio Mobile" generator (the whole app; its state is a whole FLM project whose one
+        // instrument channel plays FL's notes: FlmImport importFlmAppState), on the same path
+        const auto flmApp = c.type == flp::ChannelType::instrument && c.pluginName == "FL Studio Mobile" && ! c.pluginState.empty();
+        const auto flmRack = flmApp || (c.type == flp::ChannelType::instrument && c.pluginName == "FL Studio Mobile Rack" && ! c.pluginState.empty());
         std::vector<ChannelDef> flmRackChildren; // round 190jv: a rack's instruments, pushed right after this channel
         if (flmRack)
         {
@@ -2498,10 +2754,13 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
             flmOptions.common = options;
             flmOptions.resourceRoot = flmResourceRootIn (options.roots.factoryData);
             flmOptions.userResourceRoots = options.flmResourceRoots;
+            flmOptions.insideFl = true; // (round 191k-A)
             std::string why;
             // the rack's instrument on FL's channel: the engine and its settings, FL's channel settings on top
             // (round 190jv: also each instrument of a rack with several, on a copy of FL's channel)
-            const auto onFlChannel = [] (ChannelDef& to, const ChannelDef& r) {
+            // (round 191g-C: whether the module's arpeggiator is taken at engineRev 28)
+            const auto moduleArp = flmThreeOscArpConverts (c.pluginState, flmApp);
+            const auto onFlChannel = [moduleArp] (ChannelDef& to, const ChannelDef& r) {
                 to.instrument = r.instrument;
                 to.pluginState = r.pluginState;
                 to.modelParams = r.modelParams;
@@ -2540,9 +2799,61 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                     to.volume = (float) std::clamp (std::log (10.0 * std::max (0.0, gain) + 1.0) / std::log (11.0), 0.0, 1.0);
                 }
                 to.pan = std::clamp (to.pan + r.pan, -1.0f, 1.0f);
+                // Round 191g-C (A-3xOsc:6.0, ChannelDef::engineRev 28; FL 2026's renders of FL Studio Mobile's 3x Osc inside
+                // FL, round folder flr/x3): the module plays its own arpeggiator, velocity / key tracking and echo inside the
+                // plugin, so they apply to FL's notes as well (FL: velocity -> pan 0.8 pans velocity 10 / 64 / 127 to
+                // -9.2 / -0.9 / +8.1 dB R-L; LYNX before: centred). FL's channel keeps its own where it sets one. The arp
+                // only where it converts closer to FL (flmThreeOscArpConverts: not with a named chord or range 0).
+                if (to.engineRev >= 28)
+                {
+                    if (moduleArp && ! to.arp.enabled() && r.arp.enabled())
+                        to.arp = r.arp;
+                    const auto neutral = [] (const NoteTracking& t) { return t.pan == 0.0f && t.modX == 0.0f && t.modY == 0.0f; };
+                    if (neutral (to.misc.velocity) && ! neutral (r.misc.velocity))
+                        to.misc.velocity = r.misc.velocity;
+                    if (neutral (to.misc.key) && ! neutral (r.misc.key))
+                        to.misc.key = r.misc.key;
+                    if (! to.misc.echo.enabled() && r.misc.echo.enabled())
+                        to.misc.echo = r.misc.echo;
+                    to.misc.mono = to.misc.mono || r.misc.mono;
+                }
+                // Round 191k-A (ChannelDef::engineRev 32; FL 2026's renders of round 191k-A, flr/keep/vp_*): the module's
+                // velocity -> pan is FLM's own law, linear in the velocity and not clamped at ±1 (FL: amount 1.0 pans
+                // velocity 10 / 127 to −29.9 / +19.6 dB R-L), kept with the tracking it came with; below 32, FL's desktop law
+                if (to.engineRev < 32)
+                    to.misc.velocity.flmPan = to.misc.velocity.flmMid = 0.0f;
+                // (round 191k-A: Free Run, LYNX's version-15 3x Osc state, at 32 on; below, version 14 as before)
+                if (to.engineRev < 32 && to.instrument == InstrumentKind::threeosc && to.pluginState.size() == 464 && to.pluginState[0] == 15)
+                {
+                    auto st = to.pluginState.vec();
+                    st.resize (460);
+                    st[0] = 14;
+                    to.pluginState = std::move (st);
+                }
             };
-            if (auto rack = importFlmRackState (c.pluginState, flmOptions, song.bpm, def.name, &why); rack && ! rack->children.empty())
+            // Round 191a-B (A-FLFLStudioMobile, A-GMSynthFLM; ChannelDef::engineRev 24): FL hands a native generator its
+            // channel volume and pan only as two events (MIDI volume, MIDI pan). The "FL Studio Mobile Rack" plugin turns
+            // them into its output gain (V / 127 and a constant-power pan, −5.09 dB at FL's defaults); the "FL Studio
+            // Mobile" app plugin keeps them and never reads them: it plays the app's master at unity whatever FL's channel
+            // volume or pan (REA of both FL 2026 plugins, /mnt/e/lynx-work/engine035k_191a/b/REA-FLM.md). So the app's
+            // channel plays at 0 dB, centred (FL's 78 % had made LYNX 5.1 dB quieter than FL on every synth); the app's own
+            // rack, send and master levels stay as imported. Below revision 24: FL's channel volume and pan, as before.
+            const auto appAtUnity = [flmApp] (ChannelDef& to) {
+                if (flmApp && to.engineRev >= 24)
+                {
+                    to.volume = 1.0f; // (LYNX's channel curve: (11^1 − 1) / 10 = 1)
+                    to.pan = 0.0f;
+                    // (FL's Levels adjustment reaches a native generator through the same two values [INFERRED: FL folds
+                    // it into the channel's volume / pan]: also not heard; Mod X / Y stay)
+                    to.misc.levels.volume = 1.0f;
+                    to.misc.levels.pan = 0.0f;
+                }
+            };
+            if (auto rack = flmApp ? importFlmAppState (c.pluginState, flmOptions, song.bpm, def.name, &why)
+                                   : importFlmRackState (c.pluginState, flmOptions, song.bpm, def.name, &why);
+                rack && ! rack->children.empty())
             {
+                appAtUnity (def);
                 // round 190jv (FLM_FORMAT §8.2): several instruments. Every one of them plays every note inside its key
                 // range, as in a .flm: the channel becomes a Layer at 0 dB, centred, unpitched (it only hands its notes
                 // on), and each child is the rack's instrument on FL's channel exactly as a one-instrument rack would be
@@ -2585,10 +2896,11 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 if (! rack->noteEffects.empty())
                     flmRackNoteFx.push_back ({ (int) song.channels.size(), std::move (rack->noteEffects) });
                 if (options.report != nullptr)
-                    ++options.report->converted["FL Studio Mobile Rack"];
+                    ++options.report->converted[flmApp ? "FL Studio Mobile" : "FL Studio Mobile Rack"];
             }
             else if (rack)
             {
+                appAtUnity (def);
                 onFlChannel (def, rack->channel);
                 if (rack->insertUsed)
                 {
@@ -2598,7 +2910,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 if (! rack->noteEffects.empty()) // round 190jv
                     flmRackNoteFx.push_back ({ (int) song.channels.size(), std::move (rack->noteEffects) });
                 if (options.report != nullptr)
-                    ++options.report->converted["FL Studio Mobile Rack"];
+                    ++options.report->converted[flmApp ? "FL Studio Mobile" : "FL Studio Mobile Rack"];
             }
             else if (options.report != nullptr)
                 ++options.report->unsupported[why + "; played with a LYNX SHARE synth preset"];
@@ -2612,6 +2924,13 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
 
             if (plugin.empty())
                 r.missingSamples += ! c.samplePath.empty() && def.samplePath.empty() ? 1 : 0;
+            else if (slicer2) // (round 190zk-C)
+            {
+                std::string what = "Fruity Slicer 2 (played by LYNX's Fruity Slicer";
+                for (std::size_t k = 0; k < slicer2Notes.size(); ++k)
+                    what += (k == 0 ? "; approximated: " : ", ") + slicer2Notes[k];
+                ++r.approximated[what + ")"];
+            }
             else if (plugin == "3x osc" || ((plugin == "directwave" || plugin == "fl keys") && ! def.zones.empty())
                      || ((plugin == "fruity slicer" || plugin == "slicex") && ! def.samplePath.empty())
                      || (plugin == "fpc" && ! drumKits.empty() && drumKits.back().first == (int) song.channels.size()))
@@ -2895,6 +3214,9 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
     // Sidechain" on bus 1 and 4 is track 81, named "7 Sidechain"; issue #112: "Master"), REA round 182e
     int patcherSidechain = -1;
     patcherFromFl = [&] (const std::vector<std::uint8_t>& state, const flp::Channel* asChannel) -> std::optional<PatcherDoc> {
+        const saferead::RecursionGuard nesting (16); // (round 190yb: a Patcher effect inside a Patcher effect ...)
+        if (nesting.tooDeep())
+            throw flp::Error (saferead::damaged ("Patchers nested too deeply"));
         const auto graph = parsePatcher (state);
         if (! graph)
             return std::nullopt;
@@ -3079,7 +3401,8 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 w.fromPort = src->node < 0 ? (src->index > 0 ? 1 : 0) : std::max (0, src->index);
                 if (src->node < 0 && src->index > 0)
                     patcherSidechain = src->index;
-                w.toPort = dst->node < 0 ? std::max (0, dst->index) : std::min (1, std::max (0, dst->index));
+                // (an output pin's bus: at most one per insert; round 190yb, a damaged bus number grew the list unbounded)
+                w.toPort = dst->node < 0 ? std::clamp (dst->index, 0, maxMixerTracks) : std::min (1, std::max (0, dst->index));
                 if (w.to == patchToHost && w.toPort > 0) // an extra output: "Insert N" names its insert
                 {
                     while ((int) doc.outputTracks.size() < w.toPort)
@@ -3170,7 +3493,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 }
                 else if (target.effect.kind == EffectKind::plugin)
                     w.toPort = dst->index;
-                else if (const auto map = effectParamFromFl (canonicalFlEffectName (flTarget.plugin), dst->index))
+                else if (const auto map = effectParamFromFl (canonicalFlEffectName (flTarget.plugin), dst->index, target.effect))
                 {
                     w.toPort = map->param;
                     if (map->convert)
@@ -3220,7 +3543,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
             const auto& flTarget = graph->nodes[(std::size_t) port->node];
             if (target.generator ? target.channel.instrument == InstrumentKind::plugin : target.effect.kind == EffectKind::plugin)
                 p.param = port->index;
-            else if (const auto map = target.generator ? std::nullopt : effectParamFromFl (canonicalFlEffectName (flTarget.plugin), port->index))
+            else if (const auto map = target.generator ? std::nullopt : effectParamFromFl (canonicalFlEffectName (flTarget.plugin), port->index, target.effect))
             {
                 p.param = map->param;
                 if (map->convert)
@@ -3868,7 +4191,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
             note.key = n.key; // FL and MIDI use the same numbering; only the octave name differs
             note.velocity = std::clamp (n.velocity / 128.0f, 0.0f, 1.0f);
             note.pan = std::clamp ((n.pan - 64) / 64.0f, -1.0f, 1.0f);
-            note.finePitch = (float) std::clamp ((int) n.finePitch - 120, -120, 120);
+            note.finePitch = finepitch::ofFlByte (n.finePitch); // (issue #540: FL's byte is 10 cents a step)
             note.muted = n.muted();
             note.slide = n.slide();
             note.porta = n.porta();
@@ -3952,6 +4275,21 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 target.param = id.param() == 2 ? 110 : 111;
             }
 
+        // Round 190zb (issue #510): a desktop GMS names its parameters by its own state floats P[i] (core/ModelParamsSynths.cpp),
+        // not by FL's ProcessParam numbers: FL's k becomes LYNX's i (core/FlGeneratorRanges.h, the DLL's state scan); one
+        // LYNX has no such control for is not reproduced (before, FL's k was kept and moved P[k], e.g. FL's filter cutoff 32
+        // moved the first LFO's shape). ChannelDef::engineRev 19 tells the .flp export to translate back.
+        if (target.kind == AutomationTargetKind::channelParam && target.param != channelPitchParam && target.param >= 0
+            && target.param < 0x1000 && target.index >= 0 && target.index < (int) song.channels.size()
+            && song.channels[(std::size_t) target.index].instrument == InstrumentKind::gms)
+        {
+            const auto i = flgen::gmsFromFl (target.param);
+            if (i >= 0)
+                target.param = i;
+            else
+                target.kind = AutomationTargetKind::none;
+        }
+
         // FL Soundfont Player → LYNX Soundfont: FL's P index and scale → LYNX's parameter (REA_rodada158 §1)
         if (target.kind == AutomationTargetKind::channelParam && target.param != channelPitchParam && target.index >= 0
             && target.index < (int) song.channels.size() && song.channels[(std::size_t) target.index].instrument == InstrumentKind::soundfont)
@@ -3984,7 +4322,9 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 target.kind = AutomationTargetKind::none;
         }
 
-        if (target.kind == AutomationTargetKind::effectParam || target.kind == AutomationTargetKind::effectMix)
+        // (round 190zh: the slot's switch too)
+        if (target.kind == AutomationTargetKind::effectParam || target.kind == AutomationTargetKind::effectMix
+            || target.kind == AutomationTargetKind::effectEnabled)
         {
             const auto found = effectSlotMap.find ({ target.index, target.slot });
             if (found == effectSlotMap.end())
@@ -3993,6 +4333,21 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
             {
                 target.slot = found->second.first;
                 const auto& fx = song.mixer[(std::size_t) target.index].effects[(std::size_t) target.slot];
+                // round 190zh: a slot LYNX plays as several devices (a Patcher chain, a converted Love Philter) has no one
+                // switch: its clip stays unbound, as before, and the report says so
+                if (target.kind == AutomationTargetKind::effectEnabled)
+                {
+                    auto devices = (int) song.mixer[(std::size_t) target.index].effects.size() - target.slot;
+                    for (const auto& [key, value] : effectSlotMap)
+                        if (key.first == target.index && value.first > target.slot)
+                            devices = std::min (devices, value.first - target.slot);
+                    if (devices > 1)
+                    {
+                        target.kind = AutomationTargetKind::none;
+                        if (options.report != nullptr)
+                            ++options.report->notReproduced["Automation clips: the on / off switch of a slot played as several devices"];
+                    }
+                }
 
                 if (target.kind == AutomationTargetKind::effectParam && found->second.second == "Fruity Love Philter"
                     && fx.kind != EffectKind::lovePhilter)
@@ -4050,7 +4405,7 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                 }
                 else if (target.kind == AutomationTargetKind::effectParam && fx.kind != EffectKind::plugin)
                 {
-                    if (const auto mapped = effectParamFromFl (found->second.second, target.param))
+                    if (const auto mapped = effectParamFromFl (found->second.second, target.param, fx))
                     {
                         target.param = mapped->param;
                         valueMap = mapped->convert;
@@ -4108,6 +4463,24 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
             {
                 note ("target not reproduced" + (plugin.empty() ? std::string() : " (" + plugin + ")"));
                 return {};
+            }
+            // Round 190yr (issue #510): a parameter of a plugin hosted in Fruity Wrapper (VST2 / VST3 / CLAP) holds the
+            // float bits of its 0…1 value, not an integer over a range (flHostedParamValue). Only where LYNX hosts that
+            // plugin: FL's own effects that old FL saved as VST2s become LYNX's built-in effects and keep their own path.
+            if (plugin == "Fruity Wrapper" && id.param() >= flp::ControlId::pluginParamBase)
+            {
+                const auto hosted =
+                    target.kind == AutomationTargetKind::channelParam
+                        ? target.param != channelPitchParam && target.index >= 0 && target.index < (int) song.channels.size()
+                              && song.channels[(std::size_t) target.index].plugin.foreign.format != ForeignPlugin::Format::none
+                        : target.kind == AutomationTargetKind::effectParam && target.index >= 0 && target.index < (int) song.mixer.size()
+                              && target.slot >= 0 && target.slot < (int) song.mixer[(std::size_t) target.index].effects.size()
+                              && song.mixer[(std::size_t) target.index].effects[(std::size_t) target.slot].kind == EffectKind::plugin;
+                if (hosted)
+                    return [valueMap] (std::int32_t raw) {
+                        const auto v = flHostedParamValue (raw);
+                        return valueMap ? std::clamp (valueMap (v), 0.0f, 1.0f) : v;
+                    };
             }
             auto range = flRawRange (id, plugin);
             // the PITCH knob (round 190py): FL's cents −4800 … 4800 (held within the channel's ±range when played)
@@ -4172,6 +4545,11 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
         // 0xD8: values FL resets when the song starts — the targets' own values before any pattern event
         for (const auto& c : project.initControls)
         {
+            // Round 190zb (issue #510): a generator's MIDI controller parameter (FL's 4096 + CC, 4224 the channel pressure)
+            // with the value 2^31 - 1 is FL's "no value" (Secret Agent's FLEX and DirectWave: the only such entries in the
+            // demos, both 0x7FFFFFFF); nothing to set and nothing lost
+            if (c.id.isChannel() && c.id.param() >= flp::ControlId::pluginParamBase + 0x1000 && c.value == std::numeric_limits<std::int32_t>::max())
+                continue;
             AutomationTarget target;
             if (const auto convert = convertor (c.id, target))
             {
@@ -4207,6 +4585,21 @@ Song importFlp (const flp::Project& input, const FlpImportOptions& options)
                             break;
                         }
                 }
+                // ... and round 190zf (issue #510's song-start values, 190zb's decision 1): every other Sytrus parameter FL's
+                // ProcessParam takes (FL's k, its measured raw range) into the int of the state it lives in, found by a walk
+                // of the state (sytrus::setFlParam). FL hands these values to the plugin before the song plays, so the state
+                // FL plays from has them. (FL's demos save each such value equal to the state's own: no demo changes.)
+                else if (target.kind == AutomationTargetKind::channelParam && target.index >= 0 && target.index < (int) song.channels.size()
+                         && song.channels[(std::size_t) target.index].instrument == InstrumentKind::sytrus && target.param >= 0
+                         && target.param < 0x1000)
+                    if (const auto range = flgen::rawRange ("Sytrus", target.param))
+                    {
+                        auto& state = song.channels[(std::size_t) target.index].pluginState;
+                        const auto raw = std::clamp ((int) c.value, range->first, range->second);
+                        if (sytrus::flParamValue (state, target.param) != std::optional<int> (raw)
+                            && sytrus::setFlParam (state.edit(), target.param, raw) && options.report != nullptr)
+                            ++options.report->converted["Sytrus: song-start value of a parameter"];
+                    }
                 const auto value = convert (c.value);
                 if (target.kind == AutomationTargetKind::tempo)
                     initialTempo = value; // (applied at the end: the audio clips' millisecond offsets use the file's tempo)

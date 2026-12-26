@@ -14,20 +14,28 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <optional>
 #include <vector>
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include "core/TrackerGrid.h"
+#include "ui/MenuKey.h" // (round 190yv, K-a11yKeyboard 4d044a)
 
 namespace lynx
 {
 class AudioEngine;
 
-class TrackerComponent final : public juce::Component, private juce::ChangeListener, private juce::ScrollBar::Listener
+// round 190zg-b: a Tracker key-map action from the command palette: the focused Tracker, else the one used last while it shows
+bool trackerKeyAction (const std::string& actionId);
+
+class TrackerComponent final : public juce::Component, public ui::ContextMenuTarget, private juce::ChangeListener, private juce::ScrollBar::Listener
 {
 public:
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key: the cursor's track menu (its header's right-click menu)
+    // at that header; false with no track
+    bool openContextMenuFromKeyboard() override;
     // compact: the Simple dock's tab (no pattern box, no side panel)
     explicit TrackerComponent (AudioEngine& engine, bool compact = false);
     ~TrackerComponent() override;
@@ -53,8 +61,13 @@ public:
     tracker::Cursor cursorForCheck() const noexcept { return cursor; }
     void setSelectionForCheck (const tracker::Cursor& from, const tracker::Cursor& to);
     void setEditForCheck (bool on);
+    juce::String hintForCheck() const; // round 190zc-W (C-tracker 5611d9): the hint bar's first line
     bool keyForCheck (const juce::KeyPress& key) { return keyPressed (key); }
     void setPlayRowForSnapshot (std::int64_t row);
+    // round 190yv (C-tracker 15fb3c): the row hover as a mouse at `slot` rows from the top of the view would set it (-1: none),
+    // and the song row it tints now (-1: none)
+    void setHoverForCheck (int slot);
+    std::int64_t hoveredRowForCheck() const;
     const tracker::Layout& layoutForCheck() const noexcept { return layout; }
     double paintBenchMs (int frames);
     double paintRowsBenchMs (int frames); // a playhead step: two rows
@@ -90,6 +103,10 @@ public:
     void paint (juce::Graphics& g) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress& key) override;
+    // round 190zg-b (C-tracker 0ab5c1): a "tracker.*" key-map action (core/KeyMap.cpp, context tracker); false when there is
+    // nothing to act on. lastActive: the Tracker clicked or typed in last (the command palette's target when none has focus).
+    bool runKeyAction (const std::string& actionId);
+    static inline TrackerComponent* lastActive = nullptr;
     bool keyStateChanged (bool isKeyDown) override;
     void mouseDown (const juce::MouseEvent& e) override;
     void mouseDrag (const juce::MouseEvent& e) override;
@@ -113,6 +130,7 @@ private:
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void scrollBarMoved (juce::ScrollBar*, double) override;
+    void showTrackMenu (int track); // the header's menu: groups, a note column more (round 190yv: the keyboard's too)
     friend struct Impl;
 };
 

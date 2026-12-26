@@ -1,6 +1,8 @@
 #include "engine/SandboxWorker.h"
 
 #include <map>
+#include <thread>
+#include <vector>
 #include <optional>
 
 #include <juce_gui_extra/juce_gui_extra.h>
@@ -8,6 +10,7 @@
 #include "core/Denormals.h"
 #include "platform/NativeEmbed.h"
 #include "platform/PowerThrottling.h"
+#include "engine/OwnActivity.h"
 #include "engine/PluginSandbox.h"
 #include "engine/SandboxShared.h"
 #include "engine/TimedParameters.h"
@@ -175,6 +178,42 @@ void applyFloatMode() noexcept
 
 class SandboxWorker;
 
+// Round 191p: while the message thread makes a plugin and loads its state, this says twice a second in the shared block what
+// the process does (alone) or what that thread does (other plugins run in the process too), so LYNX can tell a plugin that
+// still loads from one that hangs (PluginSandbox.cpp createSandboxedPlugin). Made on the thread that opens the plugin.
+class OpenReporter
+{
+public:
+    OpenReporter (SharedBlock& b, bool alone)
+        : thread ([this, &b, alone] {
+              for (;;)
+              {
+                  auto a = alone ? ownActivity() : scanpolicy::ChildActivity {};
+                  if (! alone)
+                      a.cpuMs = opener.ms();
+                  b.activityCpuMs = (std::uint32_t) a.cpuMs;
+                  b.activityReadKb = (std::uint32_t) (a.readBytes / 1024);
+                  b.activityFaults = (std::uint32_t) a.faults;
+                  b.activityWindows = (std::uint32_t) a.windows;
+                  ++b.activityBeat;
+                  if (done.wait (500))
+                      return;
+              }
+          })
+    {
+    }
+    ~OpenReporter()
+    {
+        done.signal();
+        thread.join();
+    }
+
+private:
+    ThreadCpuClock opener;
+    juce::WaitableEvent done { true };
+    std::thread thread;
+};
+
 // One plugin of the process (round 190jg: a sandbox process may host several, Bitwig-style groups: per vendor or all
 // plugins together). Each has its own shared block and doorbells and its own audio thread, so plugins of one group
 // run as independently as in separate processes; only a crash takes the whole group.
@@ -195,7 +234,7 @@ public:
         plugin.reset();
     }
 
-    juce::ValueTree open (const juce::ValueTree& message);
+    juce::ValueTree open (const juce::ValueTree& message, bool alone); // (alone: no other plugin runs in the process)
     void handle (const juce::ValueTree& message);
 
 private:
@@ -219,11 +258,19 @@ private:
     void process() noexcept
     {
         if (hang) // only in the timeout test
-            Thread::sleep (3000);
+            for (int i = 0; i < 300 && ! threadShouldExit(); ++i) // (longer than LYNX waits for a late block, round 191p)
+                Thread::sleep (100);
+        // round 190yb: the parent prepared the plugin at another rate (an export at another rate than the device's)
+        if (const auto rate = shared->sampleRate; rate >= 1000.0 && rate <= 768000.0 && rate != sampleRate)
+        {
+            sampleRate = rate;
+            plugin->releaseResources();
+            sandboxhost::prepare (*plugin, sampleRate, blockSize);
+        }
         if (shared->mode == 1 || shared->mode == 2)
         {
             plugin->setNonRealtime (shared->mode == 2);
-            sandboxhost::prepare (*plugin, sampleRate, blockSize); // (a VST3 takes the process mode when it is set up)
+            prepareInBlock(); // (a VST3 takes the process mode when it is set up)
         }
         if (shared->resetFirst != 0)
             plugin->reset();
@@ -241,13 +288,10 @@ private:
                 midiBuffer.addEvent (e.bytes, e.size, juce::jlimit (0, juce::jmax (0, frames - 1), (int) e.offset));
         }
 
-        float* pointers[SharedBlock::maxChannels];
+        // (pointers: the block's channels, then the spare ones of a plugin whose buses could not be fitted, #478)
         for (int c = 0; c < channels; ++c)
-        {
-            pointers[c] = shared->audio[c];
-            if (c >= shared->channels)
-                std::memset (shared->audio[c], 0, sizeof (float) * (std::size_t) frames);
-        }
+            if (c >= shared->channels || c >= SharedBlock::maxChannels)
+                std::memset (pointers[(std::size_t) c], 0, sizeof (float) * (std::size_t) frames);
         // round 190jg: the parent's timed parameter changes, for the plugin's host (engine/TimedParameters.h)
         const auto timed = juce::jlimit (0, SharedBlock::maxTimed, (int) shared->timedCount);
         for (int k = 0; k < timed; ++k)
@@ -260,11 +304,13 @@ private:
         juce::lynxTimedParamIndices = timedIndices.data();
         juce::lynxTimedParamOffsets = timedOffsets.data();
         juce::lynxTimedParamValues = timedValues.data();
+        const auto started = juce::Time::getHighResolutionTicks(); // (round 190zx: SharedBlock::childMs)
         if (frames > 0)
         {
-            juce::AudioBuffer<float> buffer (pointers, channels, frames);
+            juce::AudioBuffer<float> buffer (pointers.data(), channels, frames);
             plugin->processBlock (buffer, midiBuffer);
         }
+        shared->childMs = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - started) * 1000.0;
         juce::lynxTimedParamCount = 0;
         // (rollup 0.1.30) what the plugin sent out, for the parent's buffer
         int outCount = 0;
@@ -286,6 +332,39 @@ private:
     // the plugin's play head: the parent's position for the block being processed (only read inside processBlock)
     juce::Optional<PositionInfo> getPosition() const override { return shared != nullptr ? readTransport (shared->transport) : juce::Optional<PositionInfo>(); }
 
+    // PluginHost's preparation, then issue #478's guard: a plugin with more channels than the shared block has its extra
+    // buses switched off (it plays the channels that fit; before, the child died on its first block)
+    void prepareInBlock()
+    {
+        sandboxhost::prepare (*plugin, sampleRate, blockSize);
+        auto layout = plugin->getBusesLayout();
+        if (fitBusesToBlock (layout))
+        {
+            auto mainOnly = layout;
+            for (auto* buses : { &mainOnly.outputBuses, &mainOnly.inputBuses })
+                for (int i = 1; i < buses->size(); ++i)
+                    buses->getReference (i) = juce::AudioChannelSet::disabled();
+            if (plugin->setBusesLayout (layout) || plugin->setBusesLayout (mainOnly))
+                plugin->prepareToPlay (sampleRate, blockSize);
+            trace ("child: buses fitted to the block, " + juce::String (plugin->getTotalNumInputChannels()) + " in / "
+                   + juce::String (plugin->getTotalNumOutputChannels()) + " out");
+        }
+        updateChannels();
+    }
+
+    // the buffer's channels: the block's, and spare ones past it when the plugin refused to drop buses (it then gets
+    // valid memory for every channel it processes, which LYNX does not hear)
+    void updateChannels()
+    {
+        channels = juce::jmax (2, plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels());
+        spare.resize ((std::size_t) juce::jmax (0, channels - SharedBlock::maxChannels));
+        for (auto& s : spare)
+            s.assign ((std::size_t) SharedBlock::maxFrames, 0.0f);
+        pointers.resize ((std::size_t) channels);
+        for (int c = 0; c < channels; ++c)
+            pointers[(std::size_t) c] = c < SharedBlock::maxChannels ? shared->audio[c] : spare[(std::size_t) (c - SharedBlock::maxChannels)].data();
+    }
+
     void parameterValueChanged (int index, float value) override { changed.push (index, value); }
     void parameterGestureChanged (int, bool) override {}
 
@@ -297,6 +376,8 @@ private:
     SharedBlock* shared = nullptr;
     int blockSize = 512, channels = 2;
     double sampleRate = 44100.0;
+    std::vector<float*> pointers;
+    std::vector<std::vector<float>> spare;
     std::atomic<bool> hang { false };
     juce::MidiBuffer midiBuffer;
     ParamQueue changed;
@@ -339,7 +420,7 @@ private:
         if (message.hasType ("open"))
         {
             auto created = std::make_unique<SandboxSlot> (*this, slot);
-            auto answer = created->open (message);
+            auto answer = created->open (message, slots.empty());
             if ((bool) answer["ok"])
                 slots[slot] = std::move (created);
             reply (message, answer);
@@ -385,6 +466,8 @@ void SandboxSlot::handle (const juce::ValueTree& message)
     }
     else if (message.hasType ("hang"))
         hang = true;
+    else if (message.hasType ("hasEditor")) // (round 190zs: asked once, when a window needs it)
+        worker.reply (message, juce::ValueTree ("editor").setProperty ("has", plugin != nullptr && plugin->hasEditor(), nullptr));
     else if (message.hasType ("showEditor") && plugin != nullptr && plugin->hasEditor())
     {
         // FL's wrapper Settings › GUI (round 190oh, P3), as in LYNX's own process (ui/PluginWindow.cpp): "DPI aware" off
@@ -398,9 +481,10 @@ void SandboxSlot::handle (const juce::ValueTree& message)
         std::optional<juce::ScopedDPIAwarenessDisabler> dpi;
         if (unaware)
             dpi.emplace();
+        const auto title = message["title"].toString(); // (round 190zs, #521: LYNX's "<plugin> - <insert> (slot N)")
         if (window == nullptr)
         {
-            window = std::make_unique<SandboxWindow> (plugin->getName());
+            window = std::make_unique<SandboxWindow> (title.isNotEmpty() ? title : plugin->getName());
             window->onUnusedKey = [this] (const juce::KeyPress& key) {
                 worker.send (juce::ValueTree ("key").setProperty ("code", key.getKeyCode(), nullptr)
                                                     .setProperty ("mods", key.getModifiers().getRawFlags(), nullptr)
@@ -417,14 +501,22 @@ void SandboxSlot::handle (const juce::ValueTree& message)
         if (! window->isOnDesktop())
             window->addToDesktop(); // (the native window exists before it is shown: its owner is set first)
         window->setAlwaysOnTop (! window->setOwner ((juce::int64) message["owner"]));
+        if (title.isNotEmpty())
+            window->setName (title);
         window->setVisible (true);
         window->toFront (true);
+        // round 190zs (#521): the title written again once the window is shown (a window manager that read it before it
+        // was there gets a property change)
+        if (auto* peer = window->getPeer())
+            peer->setTitle (window->getName());
     }
+    else if (message.hasType ("title") && window != nullptr && message["title"].toString().isNotEmpty())
+        window->setName (message["title"].toString());
     else if (message.hasType ("hideEditor") && window != nullptr)
         window->setVisible (false);
 }
 
-juce::ValueTree SandboxSlot::open (const juce::ValueTree& message)
+juce::ValueTree SandboxSlot::open (const juce::ValueTree& message, bool alone)
 {
     juce::ValueTree reply ("opened");
     auto fail = [&] (const juce::String& why) {
@@ -436,6 +528,7 @@ juce::ValueTree SandboxSlot::open (const juce::ValueTree& message)
     if (! channel.open (base))
         return fail ("shared memory unavailable");
     shared = channel.block();
+    const OpenReporter reporter (*shared, alone); // (round 191p: until the plugin is open)
 
     juce::PluginDescription description;
     const auto xml = juce::parseXML (message["description"].toString());
@@ -446,24 +539,30 @@ juce::ValueTree SandboxSlot::open (const juce::ValueTree& message)
     blockSize = juce::jlimit (16, SharedBlock::maxFrames, (int) message["blockSize"]);
     juce::String error;
     applyFloatMode();
+    trace ("child: open " + description.name); // (round 190zs, follow-up 5a: where an instance's open goes)
     plugin = sandboxhost::open (description, sampleRate, blockSize, error);
+    trace ("child: made");
     if (plugin == nullptr)
         return fail (error.isEmpty() ? juce::String ("the plugin failed to open") : error);
 
     plugin->setPlayHead (this); // the host's position of each block (SharedBlock::transport)
-    sandboxhost::prepare (*plugin, sampleRate, blockSize);
+    prepareInBlock();
+    trace ("child: prepared");
     if (const auto state = message["state"].toString(); state.isNotEmpty())
     {
         juce::MemoryBlock block;
         if (block.fromBase64Encoding (state))
             plugin->setStateInformation (block.getData(), (int) block.getSize());
+        updateChannels(); // (a state may change the plugin's buses)
     }
 
     reply.setProperty ("ins", plugin->getTotalNumInputChannels(), nullptr);
     reply.setProperty ("outs", plugin->getTotalNumOutputChannels(), nullptr);
     reply.setProperty ("midiIn", plugin->acceptsMidi(), nullptr);
     reply.setProperty ("midiOut", plugin->producesMidi(), nullptr);
-    reply.setProperty ("editor", plugin->hasEditor(), nullptr);
+    // round 190zs (follow-up 5a): not asked of a VST3 here (JUCE makes and destroys its editor view to answer): the
+    // parent asks "hasEditor" when a window needs it
+    reply.setProperty ("editor", description.pluginFormatName == "VST3" ? -1 : (int) plugin->hasEditor(), nullptr);
     reply.setProperty ("tail", plugin->getTailLengthSeconds(), nullptr);
     reply.setProperty ("latency", plugin->getLatencySamples(), nullptr);
    #if LYNX_POSIX_SANDBOX
@@ -471,7 +570,9 @@ juce::ValueTree SandboxSlot::open (const juce::ValueTree& message)
    #elif JUCE_WINDOWS
     reply.setProperty ("pid", (int) GetCurrentProcessId(), nullptr);
    #endif
+    trace ("child: state set");
     reply.setProperty ("state", juce::String (sandboxhost::captureState (*plugin)), nullptr);
+    trace ("child: state captured");
 
     juce::ValueTree params ("params");
     const auto& list = plugin->getParameters();
@@ -494,9 +595,9 @@ juce::ValueTree SandboxSlot::open (const juce::ValueTree& message)
     }
     reply.appendChild (params, nullptr);
 
-    channels = juce::jmin (SharedBlock::maxChannels, juce::jmax (2, plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels()));
     midiBuffer.ensureSize (8192);
     startThread (juce::Thread::Priority::highest);
+    trace ("child: parameters listed, audio thread started");
     reply.setProperty ("ok", true, nullptr);
     return reply;
 }
@@ -508,11 +609,35 @@ std::unique_ptr<SandboxWorker>& worker()
 }
 } // namespace
 
+// (tests, round 191o: LYNX_TEST_HOST_PRINTS=<file> makes the process print 200 KB to stdout and stderr, as a plugin that
+// reports a lot does, then write the file: it is there only when printing did not stop the process)
+static void printAsATest()
+{
+    const auto path = juce::SystemStats::getEnvironmentVariable ("LYNX_TEST_HOST_PRINTS", {});
+    if (path.isEmpty())
+        return;
+    const auto line = juce::String::repeatedString ("x", 1023) + "\n";
+    juce::int64 printed = 0;
+    for (int i = 0; i < 200; ++i)
+    {
+       #if JUCE_WINDOWS
+        DWORD wrote = 0;
+        if (const auto out = GetStdHandle (i % 2 == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE); out != nullptr && out != INVALID_HANDLE_VALUE)
+            WriteFile (out, line.toRawUTF8(), 1024, &wrote, nullptr);
+        printed += wrote;
+       #else
+        printed += juce::jmax ((ssize_t) 0, ::write (i % 2 == 0 ? STDOUT_FILENO : STDERR_FILENO, line.toRawUTF8(), 1024));
+       #endif
+    }
+    juce::File (path).replaceWithText (juce::String (printed));
+}
+
 bool runPluginSandboxWorker (const juce::String& commandLine)
 {
     if (! commandLine.contains (pluginSandboxId))
         return false;
     trace ("child: " + commandLine);
+    printAsATest();
     // (macOS: kept out of the Dock and ⌘Tab by initialise()'s first call, platform/HelperDock.h, issue #385; it replaces
     // the TransformProcessType to a UI element that was here, which the launch's finishing could undo)
     worker() = std::make_unique<SandboxWorker>();

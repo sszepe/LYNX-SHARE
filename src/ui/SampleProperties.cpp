@@ -1,4 +1,5 @@
 #include "ui/SampleProperties.h"
+#include "engine/SafeText.h"
 
 #include <cmath>
 #include <cstdio>
@@ -148,7 +149,7 @@ public:
         auto& lf = getLookAndFeel();
         lf.drawButtonBackground (g, *this, findColour (getToggleState() ? buttonOnColourId : buttonColourId), over, down);
         g.setFont (theme::font (theme::type::small));
-        g.setColour (findColour (textColourOffId).withMultipliedAlpha (isEnabled() ? 1.0f : 0.45f));
+        g.setColour (findColour (textColourOffId).withMultipliedAlpha (isEnabled() ? 1.0f : theme::colour::disabledAlpha));
         g.drawFittedText (getButtonText(), getLocalBounds().reduced (2, 0), juce::Justification::centred, 1, 1.0f);
     }
 };
@@ -169,11 +170,11 @@ public:
         label (titleLabel, tr ("Title"), 0, 71, 30, 23);
         label (commentsLabel, tr ("Comments"), 0, 38, 56, 56);
         label (fileNameLabel, tr ("Filename"), 0, 47, 143, 47);
-        edit (nameEdit, 0, 101, 31, 360, 20, juce::String::fromUTF8 (form.name.c_str()));
-        edit (commentsEdit, 0, 101, 59, 360, 77, juce::String::fromUTF8 (form.comments.c_str()));
+        edit (nameEdit, 0, 101, 31, 360, 20, lynx::utf8text::toJuce (form.name));
+        edit (commentsEdit, 0, 101, 59, 360, 77, lynx::utf8text::toJuce (form.comments));
         commentsEdit.setMultiLine (true, true);
         commentsEdit.setReturnKeyStartsNewLine (true);
-        edit (fileNameEdit, 0, 101, 144, 360, 20, juce::String::fromUTF8 (form.fileName.c_str()));
+        edit (fileNameEdit, 0, 101, 144, 360, 20, lynx::utf8text::toJuce (form.fileName));
 
         // Format
         label (rateLabel, tr ("Samplerate (Hz)"), 1, 11, 30, 83);

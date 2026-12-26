@@ -1,15 +1,15 @@
 ---
-source: 686cbe39d7
+source: fbeb7f84ed
 ---
 ![El diseño de lanzamiento de clips: una cuadrícula de clips y escenas a la izquierda, el Selector y la Playlist a la derecha](/assets/img/cliplaunch.webp)
 
-`Ver › Estilo de diseño` tiene tres entradas: `Diseño Patrón (predeterminado)`, `Diseño de lanzamiento de clips` y `Diseño simple`. La misma opción está en `Opciones › Configuración general`, bajo Diseño. La elección se conserva al cerrar el programa. La primera vez que arranca LYNX SHARE, una tarjeta de bienvenida pregunta de dónde vienes y elige el diseño que encaja.
+Cambia con el botón de diseño junto a los menús o con `Ver › Diseño`, la primera fila del menú Ver, que muestra el diseño en uso (por ejemplo, `Diseño: Patrón`). Ambos ofrecen `Patrón (FL Studio)`, `Lanzamiento de clips (Ableton Live)` y `Simple (BandLab)`. La misma opción está en `Opciones › Configuración general`, bajo Diseño. La elección se conserva al cerrar el programa. La primera vez que arranca LYNX SHARE, una tarjeta de bienvenida pregunta de dónde vienes y elige el diseño que encaja.
 
 El diseño Patrón, el predeterminado, funciona como FL Studio: el Channel Rack, los patrones, el Piano Roll, la Playlist y el Mixer. El diseño de lanzamiento de clips, al estilo de Ableton Live, añade una cuadrícula de clips con escenas junto a la Playlist, un mezclador de sesión y las vistas de clip y de dispositivo; los patrones y el Channel Rack siguen disponibles. El diseño simple mezcla el estilo accesible de una sola ventana de BandLab con la forma de trabajar de FL Studio Mobile: pistas y línea de tiempo, loops, pads y grabación rápida. Al cambiar solo se mueven las ventanas: el proyecto sigue siendo el mismo.
 
 ## Lanzar clips en la cuadrícula
 
-1. Elige `Ver › Estilo de diseño › Diseño de lanzamiento de clips`. La cuadrícula de clips aparece junto a la Playlist.
+1. Elige `Ver › Diseño › Lanzamiento de clips (Ableton Live)`. La cuadrícula de clips aparece junto a la Playlist.
 2. Haz clic derecho en una ranura vacía, elige `Poner un patrón aquí` y selecciona un patrón. Con doble clic en una ranura vacía se pone allí el patrón actual.
 3. Haz clic en el triángulo a la izquierda del clip para lanzarlo. Si el transporte está detenido, arranca.
 4. Haz clic en el triángulo de una escena, en la columna `Escenas`, para lanzar todos los clips de esa fila.
@@ -39,7 +39,7 @@ Haz clic derecho en un clip para ver sus ajustes.
 | `Modo de lanzamiento` | `Disparo`, `Gate`, `Alternar` o `Repetir` |
 | `Legato (mantener la posición)` | El clip toma la posición de reproducción del clip que sonaba antes en esa pista |
 | `Bucle` | Activado: el clip se repite. Desactivado: suena una vez y luego la pista se detiene |
-| `Acción siguiente` | Qué ocurre tras el clip: dos acciones con una probabilidad cada una, y el tiempo tras el cual actúan |
+| `Acción de seguimiento` | Qué ocurre tras el clip: dos acciones con una probabilidad cada una, y el tiempo tras el cual actúan |
 | `Crear cadena de acciones siguientes` | Con varios clips seleccionados: cada uno suena una vez y pasa al siguiente, y el último salta de nuevo al primero, como en Ableton Live |
 | `Delete` | Vacía la ranura |
 
@@ -64,13 +64,13 @@ Cuando abres un set de Live, sus clips y escenas de Session pasan a la cuadrícu
 
 ## El diseño simple
 
-`Ver › Estilo de diseño › Diseño simple` es una sola ventana con las pistas y la línea de tiempo, al estilo de BandLab y FL Studio Mobile, y va bien para una primera canción. `Ver › Panel de la pista` muestra bajo la línea de tiempo un panel para la pista seleccionada, con las pestañas `Efectos`, `Instrumento`, `Teclado` y `Editor`. En este diseño, el menú `Ayuda` tiene `Tour de la primera canción` y `Pantalla de bienvenida...`, que ofrece una primera canción en siete pasos, una canción de demostración o un proyecto vacío. Mira [Diseño Simple](/wiki/simple-layout/).
+`Ver › Diseño › Simple (BandLab)` es una sola ventana con las pistas y la línea de tiempo, al estilo de BandLab y FL Studio Mobile, y va bien para una primera canción. `Ver › Panel de la pista` muestra bajo la línea de tiempo un panel para la pista seleccionada, con las pestañas `Efectos`, `Instrumento`, `Teclado` y `Editor`. En este diseño, el menú `Ayuda` tiene `Tour de la primera canción` y `Pantalla de bienvenida...`, que ofrece una primera canción en siete pasos, una canción de demostración o un proyecto vacío. Mira [Diseño Simple](/wiki/simple-layout/).
 
 `Letra`, `Notas` y `Igualar a la referencia...` en el menú `Ver`, y `Voz limpia` en el menú de un insert del Mixer, están en todos los diseños. En el diseño simple, `Voz limpia` también está en el menú de una pista.
 
 ## Volver atrás
 
-Elige `Ver › Estilo de diseño › Diseño Patrón (predeterminado)`. Vuelve el diseño de ventana que tenías en el diseño Patrón, y los carriles de automatización recuperan el ajuste que tenían antes. Los clips de la cuadrícula se quedan en el proyecto.
+Elige `Ver › Diseño › Patrón (FL Studio)`. Vuelve el diseño de ventana que tenías en el diseño Patrón, y los carriles de automatización recuperan el ajuste que tenían antes. Los clips de la cuadrícula se quedan en el proyecto.
 
 ## Conviene saber
 

@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "core/Effects.h"
+#include "core/FxSleep.h"
 
 namespace lynx::visualfx
 {
@@ -35,15 +36,40 @@ void Capture::reserve (std::size_t frames)
     overflow = false;
 }
 
+namespace
+{
+// whether frame n - 1 of both channels is +0.0f, every bit (n > 0)
+inline bool lastFrameZero (const float* left, const float* right, int n) noexcept
+{
+    std::uint32_t a, b;
+    std::memcpy (&a, left + n - 1, 4);
+    std::memcpy (&b, right + n - 1, 4);
+    return (a | b) == 0;
+}
+} // namespace
+
 void Tap::write (const float* left, const float* right, int n) noexcept
 {
     const auto at = count.load (std::memory_order_relaxed);
+    // round 190zk (B-Tuner / B-Visualizer / B-WaveCandy, silence): once the ring holds only +0.0f (its last tapSize
+    // frames were +0.0f, every bit), a block of +0.0f frames would write the values it already holds: only the count
+    // moves, so a reader gets the same frames. (The test stops at the first 32 frames with another bit: a block with
+    // sound pays a few instructions.)
+    // (round 190zt: a block whose last frame has a bit set is not all zeros: no scan, so a block with sound pays one test
+    // instead of the scan's first 32 frames, ~100 instructions per call (nativebench signal / automation rows))
+    const bool zero = n > 0 && lastFrameZero (left, right, n) && fxsleep::enabled() && fxsleep::zeros (left, right, n);
+    if (zero && zeroRun >= (std::uint64_t) tapSize)
+    {
+        count.store (at + (std::uint64_t) n, std::memory_order_release);
+        return;
+    }
     for (int i = 0; i < n; ++i)
     {
         const auto k = (std::size_t) ((at + (std::uint64_t) i) & (std::uint64_t) (tapSize - 1));
         l[k].store (left[i], std::memory_order_relaxed);
         r[k].store (right[i], std::memory_order_relaxed);
     }
+    zeroRun = zero ? zeroRun + (std::uint64_t) n : 0;
     count.store (at + (std::uint64_t) n, std::memory_order_release);
 }
 

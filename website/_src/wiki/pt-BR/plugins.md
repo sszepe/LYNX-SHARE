@@ -1,5 +1,6 @@
 ---
-source: d0d9cb802d
+source: 62388954ca
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![A parte de baixo do Gerenciador de plugins, com a nota de que cada arquivo de plugin é examinado em um processo separado](/assets/img/wiki/plugin-manager-scan.webp)
 
@@ -24,7 +25,7 @@ Na primeira execução, o LYNX SHARE examina as pastas de plugins em segundo pla
 
 O VST2 não é hospedado no macOS. No Linux, plugins do Windows funcionam por meio do [yabridge](https://github.com/robbert-vdh/yabridge) e do Wine, que você mesmo instala: adicione a pasta que o yabridge sincroniza como pasta de plugins.
 
-Scripts JSFX, o formato de efeitos e instrumentos do REAPER, rodam em todos os sistemas: o LYNX SHARE vem com 31 scripts gratuitos (do chokehold, licença MIT), no Browser em `Banco de plugins › Efeitos › JSFX` e `Banco de plugins › Geradores › JSFX` e no seletor de plugins. Scripts em `Documents/LYNX/JSFX` e na pasta Effects do REAPER também são encontrados, e `Configurações › Arquivos › Pastas de JSFX` adiciona mais pastas. O LYNX SHARE mostra os sliders de um script num painel próprio; um script que desenha a própria tela mostra só os sliders.
+Scripts JSFX, o formato de efeitos e instrumentos do REAPER, rodam em todos os sistemas: o LYNX SHARE vem com 31 scripts gratuitos (do chokehold, licença MIT), no Browser em `Banco de plugins › Efeitos › JSFX` e `Banco de plugins › Geradores › JSFX` e no seletor de plugins. Scripts em `Documents/LYNX/JSFX` e na pasta Effects do REAPER também são encontrados, e `Configurações › Arquivos › Pastas de JSFX` adiciona mais pastas. O LYNX SHARE mostra os sliders de um script em um painel próprio. A seção `@gfx`, a parte de um script que desenha os próprios gráficos (medidores, curvas, teclados), não é desenhada: um script assim ainda toca, mas você o ajusta apenas pelos sliders.
 
 ## O Gerenciador de plugins
 
@@ -64,7 +65,7 @@ Por padrão, um plugin roda dentro do LYNX SHARE, então um plugin que trava pod
 
 Se um plugin assim trava ou para de responder, ele é silenciado, uma mensagem aparece e o LYNX SHARE continua rodando. `Recarregar` nessa mensagem inicia o plugin de novo com as configurações do último salvamento ou backup, sem reabrir o projeto. O editor do plugin abre em uma janela própria e não pode ser acoplado nem fixado.
 
-Para fazer isso com um plugin só, use `Rodar em um processo separado` ou `Sempre rodar <plugin> em um processo separado` no menu wrapper da janela do plugin. Quando o editor de um plugin trava, a mensagem que aparece oferece também a segunda opção.
+Para fazer isso com um plugin só, use `Rodar em um processo separado` ou `Sempre rodar <plugin> em um processo separado` no menu do wrapper da janela do plugin. Quando o editor de um plugin trava, a mensagem que aparece oferece também a segunda opção.
 
 Isso funciona no Windows e no Linux, e no macOS desde a 0.1.25.
 
@@ -72,7 +73,7 @@ Um plugin que trava dentro do LYNX SHARE é desligado, e a mensagem dele também
 
 ## Plugins de 32 bits (só no Windows)
 
-No Windows, plugins VST2 e VST3 de 32 bits rodam por uma ponte (`LYNX-bridge32.exe`). A ponte não acrescenta latência. Um plugin que trava nela para sozinho enquanto o LYNX SHARE continua tocando. O editor de um plugin em ponte abre em uma janela própria e não pode ser acoplado nem fixado. Quando há uma build de 32 bits e uma de 64 bits do mesmo plugin instaladas, `Tamanho em bits` em `Configurações do wrapper`, na janela do plugin, escolhe qual delas carrega.
+No Windows, plugins VST2 e VST3 de 32 bits rodam por uma ponte (`LYNX-bridge32.exe`). A ponte não acrescenta latência. O custo por bloco é pequeno: num PC de teste, cerca de 0,02 a 0,03 ms a mais por bloco de 256 amostras do que no próprio processo do LYNX SHARE, o mesmo que um plugin de 64 bits rodando em um processo separado. Um plugin que trava nela para sozinho enquanto o LYNX SHARE continua tocando. O editor de um plugin em ponte abre em uma janela própria e não pode ser acoplado nem fixado. Quando há uma build de 32 bits e uma de 64 bits do mesmo plugin instaladas, `Tamanho em bits` em `Opções do plugin`, na janela do plugin, escolhe qual delas carrega.
 
 ## Monitor de desempenho de plugins
 
@@ -90,15 +91,15 @@ No Windows, plugins VST2 e VST3 de 32 bits rodam por uma ponte (`LYNX-bridge32.e
 
 ## Enviar as saídas de um instrumento para inserts separados
 
-Um plugin de instrumento com várias saídas pode tocar cada uma em um insert próprio do Mixer. Na janela do plugin, clique em `Configurações do wrapper` e depois na aba `Processamento`. Em `Conexões`, cada saída tem uma luz que a liga ou desliga e um número: em quantos inserts depois do insert do próprio canal ela toca. `Mapear saídas automaticamente` dá a cada saída o insert seguinte, e `Restaurar` volta ao padrão.
+Um plugin de instrumento com várias saídas pode tocar cada uma em um insert próprio do Mixer. Na janela do plugin, clique em `Opções do plugin` e depois na aba `Processamento`. Em `Conexões`, cada saída tem uma luz que a liga ou desliga e um número: em quantos inserts depois do insert do próprio canal ela toca. `Mapear saídas automaticamente` dá a cada saída o insert seguinte, e `Restaurar` volta ao padrão.
 
 ## Plugins do próprio FL Studio
 
 Os plugins nativos do FL Studio, como Sytrus, Harmor e Patcher, rodam só dentro do FL Studio. Para usá-los no LYNX SHARE, use a versão em plugin do FL Studio que vem com ele. No Windows ela é instalada como `FL Studio VSTi` e `FL Studio VSTi (Multi)` em `C:\Program Files\Common Files\VST2`. No macOS é um Audio Unit.
 
 1. Procure plugins. Os dois aparecem como instrumentos com o fabricante Image-Line. A primeira varredura pode demorar, porque o FL Studio inteiro inicia dentro do plugin.
-2. Adicione o `FL Studio VSTi` a um canal e abra a janela dele. Clique no logo do FL Studio para abrir a janela do próprio FL Studio, com o Channel Rack, o Mixer e o browser.
-3. No Channel Rack do FL Studio, adicione um instrumento. Um plugin novo do FL Studio começa com um Sampler vazio e não faz som até você adicionar um. As notas do LYNX SHARE tocam o canal selecionado no Channel Rack do FL Studio.
+2. Adicione o `FL Studio VSTi` a um canal e abra a janela dele. Clique no logo do FL Studio para abrir a janela do próprio FL Studio, com o Channel rack, o Mixer e o browser.
+3. No Channel rack do FL Studio, adicione um instrumento. Um plugin novo do FL Studio começa com um Sampler vazio e não faz som até você adicionar um. As notas do LYNX SHARE tocam o canal selecionado no Channel rack do FL Studio.
 4. Os patterns do próprio FL Studio tocam quando o LYNX SHARE toca, no andamento do LYNX SHARE.
 
 O que você monta dentro do FL Studio é salvo com o projeto do LYNX SHARE. O `FL Studio VSTi (Multi)` tem 16 saídas estéreo, que podem tocar em inserts separados (veja a seção acima). A sua licença do FL Studio decide quais plugins do FL funcionam dentro dele. O LYNX SHARE não carrega sozinho os arquivos de plugin do FL Studio.
@@ -109,7 +110,7 @@ Se o plugin do FL Studio aparecer como `Falhou ao carregar`, clique nele com o b
 
 Os efeitos e instrumentos do próprio LYNX SHARE, como Facet EQ, Apex Limiter, LYNX Tune e LYNX Model, também vêm como plugins para outras DAWs. Eles são um download separado e opcional na [página de releases](https://github.com/Ka1-S/LYNX-SHARE/releases): `LYNX-Plugins-<version>` para Windows, macOS e Linux.
 
-- Todos os plugins estão num só arquivo CLAP, `LYNX Plugins.clap`. Uma lista curta vem também como VST3 e, no Linux, como LV2.
+- Todos os plugins estão em um só arquivo CLAP, `LYNX Plugins.clap`. Uma lista curta vem também como VST3 e, no Linux, como LV2.
 - Instrumentos do pacote: LYNX FM10, LYNX Model, LYNX Fourfold, LYNX Wavecoil e LYNX Duoloom.
 - No Windows, baixe `LYNX-Plugins-<version>-win-x64.7z` (cerca de 20 MB). O `.zip` (cerca de 190 MB) tem os mesmos arquivos.
 - Rode o script de instalação do arquivo (`install.cmd` no Windows, `install.sh` no macOS e no Linux) e examine os plugins de novo na sua DAW.
@@ -141,7 +142,7 @@ Se um efeito não está instalado de jeito nenhum, um efeito do LYNX SHARE com a
 - O monitor mede só enquanto a janela dele está aberta.
 - Enquanto a janela de um plugin tem o foco, uma tecla que o plugin não usa toca o teclado de piano de digitação. No Windows, com o botão de teclado do cabeçalho da janela desligado, o LYNX SHARE trata as teclas antes do plugin, atalhos inclusive.
 - O menu de parâmetros de um plugin VST3 começa com os itens do LYNX SHARE, como `Criar clipe de automação`. Veja [Automação](/wiki/automation/).
-- `MPE` em `MIDI`, nas `Configurações do wrapper` de um plugin, envia cada nota em seu próprio canal MIDI. Veja [Controladores MIDI](/wiki/midi-controllers/).
+- `MPE` em `MIDI`, nas `Opções do plugin` de um plugin, envia cada nota em seu próprio canal MIDI. Veja [Controladores MIDI](/wiki/midi-controllers/).
 - Instrumentos ausentes ainda não são substituídos. Um plugin de instrumento ausente vira um sintetizador embutido, escolhido pelo nome do canal.
 
 ## Veja também

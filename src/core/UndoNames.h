@@ -18,6 +18,10 @@
 
 #include "core/LayoutStyle.h"
 
+#ifndef TR_NOOP
+ #define TR_NOOP(text) text // marks a literal for translation (tools/i18n_keys.py scans core too)
+#endif
+
 namespace lynx::undonames
 {
 enum class Action : std::uint16_t
@@ -34,6 +38,7 @@ enum class Action : std::uint16_t
     noteAdd, noteMove, noteResize, noteDelete, noteTranspose, noteShift, noteVelocity, noteVelocityUp, noteVelocityDown,
     noteQuantize, noteProperties, noteMute, notePaste, noteEdit,
     noteQuantizeFull, noteChop, noteGlue, noteRandomize, noteClone, // (round 190td, capture F5 / F1d)
+    noteLegato, noteRotate, // (round 190yl, C-pianoRoll 7f56bb: the Tools menu's steps)
     // Channel rack steps and pattern events
     stepEdit, eventEdit,
     // patterns
@@ -53,6 +58,19 @@ enum class Action : std::uint16_t
     tempo, swing, timeSignature, masterPitch, projectInfo, songMode,
     // FL's legacy pattern blocks, comping
     blocksEdit, compEdit,
+    // round 190y0 (issue #426): range (razor) edits on chosen tracks, core/RangeEdit.h
+    rangeDelete, rangeCut, rangePaste, rangeMove, rangeCopy, rangeDuplicate, rangeSplit,
+    rangeStretch, // (round 190y2: Alt+drag of a range's edge)
+    // round 190yl (C-clipGrid 7ac41c): the Clip-launch grid's own edits (Live's Session View words)
+    clipCut, clipDuplicate, clipColour, trackDuplicate, trackInsertMidi, sceneInsert, sceneDuplicate, sceneDelete, sceneCapture,
+    sceneEdit,
+    // round 190yl (audit B7: lyrics fd8531, video tracks 38df29, chord pads 7ae5c0, tracker 47a05c, notes 283d6c): LYNX's
+    // own panels' steps (FL and Live have no such panel: their names are in each app's form, FL's lowercase "verb object",
+    // Live's "Change X" / its own Group Tracks, Ungroup Tracks, Split)
+    lyricsEdit, lyricsPosition, notesEdit, chordPads, trackerView, trackerGroup, trackerUngroup,
+    videoTrackAdd, videoTrackDelete, videoTrackEdit, videoClipAdd, videoClipEdit, videoClipSplit, videoClipDelete, videoSettings,
+    // round 190yv (C-controlMenu f0e1ec): a control's value menu › Reset / Return to Default, Paste value (ui/ValueControl.cpp)
+    valueReset, valuePaste,
     edit,  // anything else
     start, // the History's first row (FL: "Last reset")
     count
@@ -62,6 +80,9 @@ struct Names
 {
     const char* fl;   // FL 2026, lowercase as its Edit menu shows it; may hold {0}
     const char* live; // Live 12, as its Edit menu shows it; may hold {0}; nullptr: LYNX's name
+    // round 190y0: LYNX's own name (English, translated by the UI) when the step's action names it better than what
+    // changed does (describeChange would say "Edit clips" for a range edit); nullptr: describeChange's
+    const char* lynx = nullptr;
 };
 
 // The names of an action. {0} stands for ChangeLabel::arg where the name has it (FL: "knob tweak ({0} - Volume)").
@@ -122,6 +143,10 @@ constexpr Names names (Action a) noexcept
         case Action::noteGlue: return { "piano roll glue", "Consolidate" };                    // c (190td F5) |
         case Action::noteRandomize: return { "piano roll randomize", "Change Note(s)" };       // c (190td F5) |
         case Action::noteClone: return { "piano roll clone note", "Duplicate" };               // c (190td F1d) | c (190td L1: Ctrl+D on notes)
+        // round 190yl (C-pianoRoll 7f56bb): FL's Tools › Quick legato and the rotate tools ("legato", "rotate" in FL's pool);
+        // Live's Clip › Legato; Live has no rotate in its MIDI editor: LYNX's name there
+        case Action::noteLegato: return { "legato", "Legato", "Legato" };                         // p | (Live's command name)
+        case Action::noteRotate: return { "rotate", "Recombine", "Rotate notes" };               // p | (Live 12's Recombine tool rotates)
         case Action::noteEdit: return { "piano roll edit note", "Change Note(s)" };
         case Action::stepEdit: return { "step seq edit", "Draw Notes" };                      // c (C2) | c (190td L1)
         case Action::eventEdit: return { "event edit", "Change Envelope" };                   // p |
@@ -190,6 +215,54 @@ constexpr Names names (Action a) noexcept
         case Action::songMode: return { "pattern/song mode", "Change Value" };
         case Action::blocksEdit: return { "pattern", "Change Value" };                             // p |
         case Action::compEdit: return { "playlist", "Drop Clip(s)" };                              // p |
+        // round 190y0 (issue #426): range (razor) edits. FL has none (a LYNX extra in its layout): FL's Playlist wording
+        // ("playlist delete clip", "playlist paste"). Live: round 190y2 captured a time selection over four tracks in Live
+        // 12's Arrangement (Patience demo, its Undo History, raw/l04-l10): Delete, Ctrl+D, Ctrl+E, Ctrl+X, Ctrl+V and a
+        // drag / Ctrl+drag of the selected clips
+        case Action::rangeDelete: return { "playlist delete range", "Delete Clip(s)", TR_NOOP ("Delete range") };      // | c (190y2 l04)
+        case Action::rangeCut: return { "playlist cut range", "Cut Clip(s)", TR_NOOP ("Cut range") };                  // | c (190y2 l07)
+        case Action::rangePaste: return { "playlist paste range", "Paste Clip(s)", TR_NOOP ("Paste range") };          // | c (190y2 l08)
+        case Action::rangeMove: return { "playlist move range", "Drop Clip(s)", TR_NOOP ("Move range") };              // | c (190y2 l09)
+        case Action::rangeCopy: return { "playlist copy range", "Drop Clip(s)", TR_NOOP ("Copy range") };              // | c (190y2 l10)
+        case Action::rangeDuplicate: return { "playlist duplicate range", "Duplicate Clip(s)", TR_NOOP ("Duplicate range") }; // | c (190y2 l05)
+        case Action::rangeSplit: return { "playlist split range", "Split", TR_NOOP ("Split at the range's edges") };   // | c (190y2 l06)
+        // (round 190y2) Live's Arrangement has no stretch of a time selection (no edge handles: the Clip-launch layout
+        // offers none); its clip length change is the closest name
+        case Action::rangeStretch: return { "playlist stretch range", "Change Clip Length", TR_NOOP ("Stretch range") }; // | c form (190td F5)
+        // round 190yl (C-clipGrid 7ac41c): the clip grid (Session View) edits. Live 12 captured in rounds 190tb / 190td
+        // (CAPTURES.md L1, L4: "Duplicate Clip(s)", "Set Clip Color", "Insert MIDI Track", "Insert Scene"; "Cut Clip(s)" 190y2
+        // l07); the scene names Live was not seen giving take its menu wording in the form of its other names. FL has no
+        // clip launcher: its Playlist words of the same edits
+        case Action::clipCut: return { "playlist cut", "Cut Clip(s)" };                         // | c (190y2 l07)
+        case Action::clipDuplicate: return { "playlist duplicate clip", "Duplicate Clip(s)" };  // | c (190td L1 m1mc)
+        case Action::clipColour: return { "edit properties", "Set Clip Color" };                 // p | c (190td)
+        case Action::trackDuplicate: return { "clone playlist track(s)", "Duplicate Track(s)" };
+        case Action::trackInsertMidi: return { "insert playlist track(s)", "Insert MIDI Track" }; // p | c (190td L1 w8mm)
+        case Action::sceneInsert: return { "add playlist arrangement", "Insert Scene" };        // | c (190td L1 w123m)
+        case Action::sceneDuplicate: return { "clone playlist arrangement", "Duplicate Scene(s)" };
+        case Action::sceneDelete: return { "delete playlist arrangement", "Delete Scene(s)" };
+        case Action::sceneCapture: return { "add playlist arrangement", "Capture and Insert Scene" }; // | Live's menu item
+        case Action::sceneEdit: return { "rename playlist arrangement", "Change Value" };           // | c form (L4.3)
+        case Action::lyricsEdit: return { "edit lyrics", "Change Lyrics", TR_NOOP ("Lyrics") };
+        case Action::lyricsPosition: return { "lyrics position", "Change Lyric Position", TR_NOOP ("Lyric position") };
+        case Action::notesEdit: return { "edit notes", "Change Notes", TR_NOOP ("@notes window: Notes") }; // (round 190zp: the memo window, not musical notes)
+        case Action::chordPads: return { "edit chord pads", "Change Chord Pads", TR_NOOP ("Chord pads") };
+        case Action::trackerView: return { "tracker view", "Change Tracker View", TR_NOOP ("Tracker view") };
+        case Action::trackerGroup: return { "group tracker tracks", "Group Tracks", TR_NOOP ("Group tracks") };
+        case Action::trackerUngroup: return { "ungroup tracker tracks", "Ungroup Tracks", TR_NOOP ("Ungroup tracks") };
+        case Action::videoTrackAdd: return { "add video track", "Insert Video Track", TR_NOOP ("Add a video track") };
+        case Action::videoTrackDelete: return { "delete video track", "Delete Video Track", TR_NOOP ("Delete video track") };
+        case Action::videoTrackEdit: return { "edit video track", "Change Video Track", TR_NOOP ("Video track") };
+        case Action::videoClipAdd: return { "add video clip", "Insert Video Clip", TR_NOOP ("Add video clip") };
+        case Action::videoClipEdit: return { "edit video clip", "Change Video Clip", TR_NOOP ("Edit video clip") };
+        case Action::videoClipSplit: return { "split video clip", "Split", TR_NOOP ("Split video clip") };
+        case Action::videoClipDelete: return { "delete video clip", "Delete Video Clip", TR_NOOP ("Delete video clip") };
+        case Action::videoSettings: return { "video settings", "Change Video Settings", TR_NOOP ("Video settings") };
+        // round 190yv (C-controlMenu f0e1ec): a control's value menu (an edit its caller names keeps that name). FL names every
+        // control change "knob tweak" (as channelEdit; its menu's Reset and Paste value are such changes); Live's Return to
+        // Default and a paste change the parameter: its generic name
+        case Action::valueReset: return { "knob tweak", "Change Value", TR_NOOP ("Reset to default") }; // p |
+        case Action::valuePaste: return { "knob tweak", "Change Value", TR_NOOP ("Paste value") };      // p |
         case Action::start: return { "last reset", nullptr };                                     // c (A8 History) | (Live has no list)
     }
     return { "edit", "Change Value" };

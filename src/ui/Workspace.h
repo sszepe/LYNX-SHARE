@@ -34,6 +34,7 @@ public:
     // `content` is not owned (it must outlive the workspace).
     void setContent (Panel panel, juce::Component& content, const juce::String& title, Icon icon);
     void setTitle (Panel panel, const juce::String& title);
+    juce::String getTitle (Panel panel) const; // (round 190xw)
     void setTitleTooltip (Panel panel, const juce::String& tooltip);
     // A control shown in the title bar after the title (not owned), e.g. the Channel Rack's swing knob.
     void setTitleAccessory (Panel panel, juce::Component* accessory, int width);
@@ -80,7 +81,9 @@ public:
 
     // Persistence of the current layout in the user settings (off for --snapshot).
     void setPersistent (bool shouldPersist);
-    void saveState();
+    // round 190wv (W4 P3): the layout file is written off the message thread (safewrite::replaceWithTextLater, ~0.3 s
+    // later); saveState (true) waits until it is on disk (shut-down)
+    void saveState (bool wait = false);
 
     // True while one of the detached windows is the active window.
     bool isDetachedWindowActive() const;
@@ -97,6 +100,9 @@ public:
     std::function<void (Panel, const juce::MouseEvent&, const juce::MouseWheelDetails&)> onTitleWheel;
     std::function<void (Panel, const juce::MouseEvent&)> onTitleRightClick;
     std::function<void()> onDefaultLayout;
+    // Round 190ye (ledger C-pluginPicker 3c044b): a middle click on the empty workspace; FL 2026 opens its Plugin picker
+    // there (190ye raw/f17; a middle click on the empty Playlist grid opens nothing, raw/f15)
+    std::function<void()> onMiddleClick;
     // Adds the panel's own items to its options menu (the button at the left of its title bar).
     std::function<void (Panel, juce::PopupMenu&)> onPanelMenu;
     // round 190qx: which "How to use this..." guide a panel's menu offers (the Clip-launch / Simple layouts show other views
@@ -116,6 +122,7 @@ public:
     void paint (juce::Graphics& g) override;
     void resized() override;
     void mouseDoubleClick (const juce::MouseEvent& e) override; // round 190so (#305): the empty workspace shows the Playlist
+    void mouseDown (const juce::MouseEvent& e) override; // round 190ye: FL's middle click on the empty workspace (onMiddleClick)
     void childrenChanged() override; // (round 190jy: an editor drawn here put in front by toFront)
 
     // used by the frames
@@ -147,6 +154,8 @@ public:
     void removeDockedFrame (juce::Component& frame);
     // A place for a new docked frame of that size: cascading from the top-left of the desktop's free area.
     juce::Rectangle<int> placeForDockedFrame (int width, int height) const;
+    // Round 191t: every docked window shown fits the desktop now (ui/WindowOwner.h fitDockedWindow); resized() calls it
+    void fitDockedWindows();
 
     // Round 190jy (queue item 44; core/DockStack.h editorsAbove): a docked LYNX editor window drawn by the main window
     // itself, a child component of the desktop at `bounds`, kept in the stacking order of the native panels and docked

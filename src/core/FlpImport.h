@@ -7,6 +7,7 @@
 
 #include "core/MissingFiles.h"
 #include "core/Song.h"
+#include "core/FlVoiceSettings.h"
 #include "flp/Flp.h"
 
 namespace lynx
@@ -40,6 +41,7 @@ struct FlpImportReport
     std::map<std::string, int> droppedEffects; // effects with no equivalent (removed from the mixer)
     std::map<std::string, int> partialEffects; // effects kept but approximated or partly reproduced (still in the mixer)
     int missingSamples = 0;
+    int undecodableSamples = 0; // (round 190yh) found but not decodable: they play silent (each also a notReproduced line)
     int relocatedSamples = 0; // found on this PC at another place than the project saved (core/FlPluginDb.h)
     std::vector<MissingFile> missingFiles; // the samples not found, with the channels/effects that use them (core/MissingFiles.h)
     std::vector<std::pair<std::string, std::string>> relocatedFiles; // saved path → the copy found elsewhere on this PC
@@ -72,6 +74,11 @@ struct FlpImportOptions
     bool fpcAsPads = false;       // FPC → one sampler channel per pad (the import before round 190q) instead of one FPC channel
     bool fpcAsChannel = false;    // FPC → always one FPC channel, also a kit with pads on other inserts or without a sample
                                   // (a kit preset loaded onto a channel: natives::channelFromPresetFile)
+
+    // Round 191g-C (tests, lab tools; not saved): the ChannelDef::engineRev the imported channels start at (0 = the
+    // default). The import's own revision-gated choices (e.g. the FL Studio Mobile app channel's module settings, 28) read
+    // it, so a lab render can show a revision before it becomes the default.
+    int channelRev = 0;
 };
 
 // Converts an FL Studio project to our model. Sampler channels whose
@@ -107,6 +114,16 @@ void synthFilterFromChannel (int modX, int modY, int type, float& cutoffHz, floa
 
 // Octaves the FL cutoff envelope (amount ±128 in Mod X units) shifts from the channel's Mod X.
 float filterEnvelopeOctaves (int modX, int type, int amount);
+
+// Round 191v: FL's Envelope / instrument page on a LYNX Sampler that does not run FL's voice yet (SamplerSettings::flChannel
+// empty): its own volume envelope (attack, decay, sustain, release), filter, cutoff / pitch envelopes and LFOs written as
+// FL's five articulators, Mod X / Mod Y and filter type — the inverse of the import's mapping above, so a page that shows
+// them and is then edited keeps what the channel did. What LYNX has at its defaults stays at the plugins' defaults (FL's
+// own new Sampler: envelopes off, the volume record's flag 4 and release tension -101, Mod X 100 %, Fast LP).
+flvoice::Settings flVoiceFromLynxSampler (const SamplerSettings& s);
+// The 90 values of SamplerSettings::flChannel for `v` (five 17-value records, Mod X, Mod Y, the type, PPQ 96, the pan law:
+// 2 = triangular, else 0)
+std::vector<std::int32_t> flChannelFromVoice (const flvoice::Settings& v, bool triangular);
 
 // A pad of an FL drum sampler (FPC and similar) that becomes its own channel.
 struct DrumPad
@@ -154,6 +171,10 @@ std::vector<std::uint8_t> wrappedFruityState (const ForeignPlugin& plugin);
 // normalised value is (raw - lo) / (hi - lo). `plugin` = the FL plugin of the target slot or channel; nullopt = unknown.
 // (Round 190rm: also the .flp export's, which wrote every plugin parameter's song-start value on 0..65536.)
 std::optional<std::pair<int, int>> flRawRange (flp::ControlId id, const std::string& plugin);
+
+// The 0…1 value of a hosted plugin's parameter (Fruity Wrapper) in a pattern event 0xDF / song-start value 0xD8: FL
+// writes the float's bits (round 190yr, issue #510); LYNX's older exports' 0…65536 integers are read on that scale.
+float flHostedParamValue (std::int32_t raw) noexcept;
 
 // Our target for an FL controlID (channel/mixer). `channelMap` = FL channel -> ours.
 AutomationTarget automationTargetFor (flp::ControlId id, const std::map<int, int>& channelMap, int mixerTracks);

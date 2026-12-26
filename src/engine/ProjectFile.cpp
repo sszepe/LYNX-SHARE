@@ -1,6 +1,13 @@
 #include "engine/ProjectFile.h"
+#include "core/FlpExport.h"
+#include "core/NoteFinePitch.h"
+
+#include <cstring>
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "ui/I18n.h"
 #include "engine/SafeWrite.h"
+#include "core/Utf8Clean.h" // (round 190wc, audit B4-1)
 #include "core/AutomationModes.h" // round 190pa (P21)
 #include "core/Sections.h"
 #include "core/ChordLane.h"
@@ -40,8 +47,11 @@
 #include "core/PluginSubstitutes.h"
 #include "core/ProjectKey.h"
 #include "core/ProjectSafety.h"
+#include "core/CrashReport.h" // round 190wx: repairUtf8
 #include "core/RemotePlugins.h"
+#include "core/RowGrid.h" // round 190y6 (issue #451)
 #include "core/SessionOps.h"
+#include "core/Surround.h"
 #include "engine/Text.h"
 
 namespace lynx::ProjectFile
@@ -201,7 +211,14 @@ InstrumentKind instrumentFromId (const juce::String& id)
     return InstrumentKind::synth;
 }
 
-juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+// (round 190wc, audit B4-1: every text the project writes is valid UTF-8, a bad piece U+FFFD; core/Utf8Clean.h)
+juce::String str (const std::string& s)
+{
+    if (utf8clean::isValid (s))
+        return lynx::utf8text::toJuce (s);
+    const auto clean = utf8clean::valid (s);
+    return lynx::utf8text::toJuce (clean);
+}
 
 const char* effectId (EffectKind k)
 {
@@ -321,6 +338,7 @@ const char* effectId (EffectKind k)
         case EffectKind::timeprism: return "timeprism"; // round 190ko
         case EffectKind::harmonia: return "harmonia"; // round 190ko
         case EffectKind::diptych: return "diptych"; // round 190vk
+        case EffectKind::surroundPanner: return "surroundPanner"; // round 190ya (issue #289)
         case EffectKind::lynxTune: return "lynxTune";
         case EffectKind::fruityPhaser: return "fruityPhaser";
         case EffectKind::epochVerb: return "epochVerb";
@@ -531,13 +549,44 @@ std::optional<EffectSlot> effectFromVar (const juce::var& e);
 juce::var flOriginToVar (const FlOrigin& origin)
 {
     auto o = std::make_unique<juce::DynamicObject>();
-    o->setProperty ("plugin", juce::String::fromUTF8 (origin.plugin.c_str()));
+    o->setProperty ("plugin", str (origin.plugin));
     if (! origin.state.empty())
         o->setProperty ("state", juce::Base64::toBase64 (origin.state.data(), origin.state.size()));
     o->setProperty ("print", juce::String::toHexString ((juce::int64) origin.fingerprint));
     if (origin.trialSaved) // (issue #282: FL's trial mark of the plugin)
         o->setProperty ("trial", true);
     return juce::var (o.release());
+}
+
+// The Live device an imported effect came from (round 190xe, .als export): {device (gzip + base64 of its XML), print}
+juce::var liveOriginToVar (const LiveOrigin& origin)
+{
+    auto o = std::make_unique<juce::DynamicObject>();
+    juce::MemoryOutputStream packed;
+    {
+        juce::GZIPCompressorOutputStream zip (packed, 9);
+        zip.write (origin.xml().data(), origin.xml().size());
+    }
+    o->setProperty ("device", juce::Base64::toBase64 (packed.getData(), packed.getDataSize()));
+    o->setProperty ("print", juce::String::toHexString ((juce::int64) origin.fingerprint));
+    return juce::var (o.release());
+}
+
+LiveOrigin liveOriginFromVar (const juce::var& v)
+{
+    LiveOrigin origin;
+    if (! v.isObject())
+        return origin;
+    juce::MemoryOutputStream packed;
+    if (! juce::Base64::convertFromBase64 (packed, v["device"].toString()) || packed.getDataSize() == 0)
+        return origin;
+    juce::MemoryInputStream in (packed.getData(), packed.getDataSize(), false);
+    juce::GZIPDecompressorInputStream unzip (&in, false, juce::GZIPDecompressorInputStream::zlibFormat); // (as liveOriginToVar writes it)
+    juce::MemoryOutputStream xml;
+    xml.writeFromInputStream (unzip, 64 * 1024 * 1024);
+    origin.device = std::make_shared<const std::string> ((const char*) xml.getData(), xml.getDataSize());
+    origin.fingerprint = (std::uint64_t) v["print"].toString().getHexValue64();
+    return origin;
 }
 
 FlOrigin flOriginFromVar (const juce::var& v)
@@ -907,7 +956,7 @@ juce::var patcherToVar (const PatcherDoc& doc)
         juce::Array<juce::var> controls;
         for (const auto& c : doc.surface)
         {
-            juce::Array<juce::var> control { (int) c.kind, juce::String::fromUTF8 (c.name.c_str()), c.value, c.valueY, c.x, c.y };
+            juce::Array<juce::var> control { (int) c.kind, str (c.name), c.value, c.valueY, c.x, c.y };
             if (c.size != 1.0f || c.midi != SurfaceControl::Midi::none)
                 control.add (c.size);
             if (c.midi != SurfaceControl::Midi::none) // a Dashboard control's MIDI (round 165): type, number, low, high
@@ -1234,6 +1283,10 @@ juce::var effectToVar (const EffectSlot& slot)
         e->setProperty ("sidechain", slot.sidechain);
     if (slot.sidechain2 >= 0)
         e->setProperty ("sidechain2", slot.sidechain2);
+    if (slot.sideTap != EffectSlot::SideTap::postMixer) // round 190zu-C: Live's Pre FX / Post FX sidechain tap (else FL's)
+        e->setProperty ("sideTap", slot.sideTap == EffectSlot::SideTap::preFx ? "preFx" : "postFx");
+    if (slot.sideMono) // round 190zu-C: the sidechain summed to mono
+        e->setProperty ("sideMono", true);
     if (slot.sendTracks[0] > 0) // a Transmitter's transient / sustain sends (round 167b)
         e->setProperty ("sendTransient", slot.sendTracks[0]);
     if (slot.sendTracks[1] > 0)
@@ -1244,6 +1297,8 @@ juce::var effectToVar (const EffectSlot& slot)
         e->setProperty ("sample", str (slot.samplePath));
     if (! slot.flOrigin.empty()) // the FL effect it was imported from (round 171e)
         e->setProperty ("flOrigin", flOriginToVar (slot.flOrigin));
+    if (! slot.liveOrigin.empty()) // the Live device it was imported from (round 190xe)
+        e->setProperty ("liveOrigin", liveOriginToVar (slot.liveOrigin));
     if (! slot.presetName.empty()) // the editor's preset name and A/B compare (round 129)
         e->setProperty ("preset", str (slot.presetName));
     if (! slot.title.empty()) // (round 190tc: FL's own name for the slot, its "Plugin name" box)
@@ -1343,6 +1398,9 @@ std::optional<EffectSlot> effectFromVar (const juce::var& e)
         slot.substituteFor = pluginFromVar (e["substituteFor"]);
     slot.sidechain = juce::jlimit (-1, maxMixerTracks - 1, (int) e.getProperty ("sidechain", -1));
     slot.sidechain2 = juce::jlimit (-1, maxMixerTracks - 1, (int) e.getProperty ("sidechain2", -1));
+    if (const auto tap = e.getProperty ("sideTap", "").toString(); tap.isNotEmpty()) // (round 190zu-C)
+        slot.sideTap = tap == "preFx" ? EffectSlot::SideTap::preFx : tap == "postFx" ? EffectSlot::SideTap::postFx : EffectSlot::SideTap::postMixer;
+    slot.sideMono = (bool) e.getProperty ("sideMono", false);
     slot.sendTracks[0] = juce::jlimit (0, maxMixerTracks - 1, (int) e.getProperty ("sendTransient", 0));
     slot.sendTracks[1] = juce::jlimit (0, maxMixerTracks - 1, (int) e.getProperty ("sendSustain", 0));
     slot.samplePath = e.getProperty ("sample", "").toString().toStdString();
@@ -1364,6 +1422,8 @@ std::optional<EffectSlot> effectFromVar (const juce::var& e)
     }
     if (e.hasProperty ("flOrigin"))
         slot.flOrigin = flOriginFromVar (e["flOrigin"]);
+    if (e.hasProperty ("liveOrigin"))
+        slot.liveOrigin = liveOriginFromVar (e["liveOrigin"]);
 
     if (auto* branches = e["branches"].getArray())
         for (const auto& b : *branches)
@@ -1431,7 +1491,7 @@ std::optional<EffectKind> effectFromId (const juce::String& id)
                     EffectKind::scratcher, EffectKind::transmitter, EffectKind::flEmphasis, EffectKind::flTransporter,
                     EffectKind::kilnChannel, EffectKind::fretChannel, EffectKind::shellChannel, EffectKind::strikeShaper, EffectKind::rackMixer,
                     EffectKind::edison, EffectKind::anvilBus, EffectKind::corrode, EffectKind::soundboard, EffectKind::platter, EffectKind::timeprism, EffectKind::harmonia,
-                    EffectKind::diptych })
+                    EffectKind::diptych, EffectKind::surroundPanner })
         if (id == effectId (k))
             return k;
 
@@ -1455,6 +1515,11 @@ const char* targetKindName (AutomationTargetKind k)
         case AutomationTargetKind::channelAdjust: return "channelAdjust";
         case AutomationTargetKind::crossfader: return "crossfader";
         case AutomationTargetKind::modulatorMacro: return "modulatorMacro"; // (round 190ox)
+        case AutomationTargetKind::mixerStereo: return "mixerStereo";       // (round 190zc)
+        case AutomationTargetKind::effectEnabled: return "effectEnabled";   // (round 190zh)
+        case AutomationTargetKind::mixerEq: return "mixerEq";               // (round 190zh)
+        case AutomationTargetKind::masterPitch: return "masterPitch";       // (round 190zh)
+        case AutomationTargetKind::swing: return "swing";                   // (round 190zh)
         case AutomationTargetKind::none: break;
     }
     return "none";
@@ -1466,7 +1531,8 @@ AutomationTargetKind targetKindFromName (const juce::String& name)
                     AutomationTargetKind::mixerVolume, AutomationTargetKind::mixerPan, AutomationTargetKind::effectParam,
                     AutomationTargetKind::tempo, AutomationTargetKind::effectMix, AutomationTargetKind::mixerSend,
                     AutomationTargetKind::vcaLevel, AutomationTargetKind::channelAdjust, AutomationTargetKind::crossfader,
-                    AutomationTargetKind::modulatorMacro })
+                    AutomationTargetKind::modulatorMacro, AutomationTargetKind::mixerStereo, AutomationTargetKind::effectEnabled,
+                    AutomationTargetKind::mixerEq, AutomationTargetKind::masterPitch, AutomationTargetKind::swing })
         if (name == targetKindName (k))
             return k;
 
@@ -2098,7 +2164,7 @@ juce::var channelToVar (const ChannelDef& c)
     {
         auto* labels = new juce::DynamicObject();
         for (const auto& [key, label] : c.keyLabels)
-            labels->setProperty (juce::String (key), juce::String::fromUTF8 (label.c_str()));
+            labels->setProperty (juce::String (key), str (label));
         o->setProperty ("keyLabels", juce::var (labels));
     }
     if (c.arp.enabled())
@@ -2133,6 +2199,8 @@ juce::var channelToVar (const ChannelDef& c)
                                                             m.echo.timeBeats, m.echo.pingPong, m.echo.fat });
         misc->setProperty ("velocityTracking", juce::Array<juce::var> { m.velocity.mid, m.velocity.pan, m.velocity.modX, m.velocity.modY });
         misc->setProperty ("keyTracking", juce::Array<juce::var> { m.key.mid, m.key.pan, m.key.modX, m.key.modY });
+        if (m.velocity.flmPan != 0.0f) // (round 191k-A: FLM's velocity -> pan law; only when set)
+            misc->setProperty ("velocityTrackingFlm", juce::Array<juce::var> { m.velocity.flmPan, m.velocity.flmMid });
         misc->setProperty ("pitchRange", m.pitchRange);
         misc->setProperty ("mainPitch", m.mainPitch);
         misc->setProperty ("rootNote", m.rootNote);
@@ -2160,12 +2228,18 @@ juce::var channelToVar (const ChannelDef& c)
         o->setProperty ("editorScale", c.editorScale);
     if (c.followChords != 0) // round 190pf: the channel's notes follow the Chord lane (absent = off, as every project before)
         o->setProperty ("followChords", (int) c.followChords);
+    if (c.stepTicks != 0) // round 190y6 (issue #451): the row's own step length in the Channel rack (absent = FL's 1/16)
+        o->setProperty ("stepTicks", c.stepTicks);
+    if (c.mp3Gapless) // round 190yw: the channel's MP3 sample plays gapless (absent = FL's timing, as every project before)
+        o->setProperty ("mp3Gapless", true);
         if (c.flWrapperFlags >= 0)
             o->setProperty ("flWrapperFlags", c.flWrapperFlags);
         if (c.smartDisable) // (round 190ok: FL's generator smart disable; absent = off, as every project before it)
             o->setProperty ("smartDisable", true);
     if (! c.flOrigin.empty()) // the FL generator it was imported from (round 171e)
         o->setProperty ("flOrigin", flOriginToVar (c.flOrigin));
+    if (! c.liveOrigin.empty()) // the Live instrument it was imported from (round 190xe)
+        o->setProperty ("liveOrigin", liveOriginToVar (c.liveOrigin));
     if (c.loopStarterPattern >= 0) // FL's Loop Starter (round 168b): [pattern, slot, category, locked]
         o->setProperty ("loopStarter", juce::Array<juce::var> { c.loopStarterPattern, str (c.loopStarterSlot), str (c.loopStarterCategory), c.loopStarterLocked });
     if (c.simplePad.index >= 0) // round 190fo: a Simple Sampler track's pad: [index, mode, tone, release, group, colour]
@@ -2253,6 +2327,13 @@ juce::var channelToVar (const ChannelDef& c)
 
         writeEnvelopes (*synth, c.synth.filterEnv, c.synth.pitchEnv);
         writeLfos (*synth, c.synth.lfo);
+        if (c.synth.flVoiceOn) // (round 191v: FL's voice page; absent = off, as every project before)
+        {
+            juce::Array<juce::var> fl;
+            for (auto v : c.synth.flVoice)
+                fl.add ((int) v);
+            synth->setProperty ("flVoice", fl);
+        }
         o->setProperty ("synthSettings", juce::var (synth.release()));
     }
 
@@ -2281,6 +2362,8 @@ juce::var channelToVar (const ChannelDef& c)
             juce::Array<juce::var> list;
             for (const auto v : warpmodes::toList (c.sampler.warpModes))
                 list.add (v);
+            if (c.sampler.warpModes.complexTransients) // (round 190yt: the twelfth number, only when on)
+                list.add (1.0);
             sampler->setProperty ("warpModes", list);
         }
         if (! c.sampler.warp.empty()) // warp markers (round 175a, M1): [seconds, beats] pairs
@@ -2337,6 +2420,8 @@ juce::var channelToVar (const ChannelDef& c)
             sampler->setProperty ("useLoopPoints", false);
         if (c.sampler.flVelocityLaw)
             sampler->setProperty ("flVelocityLaw", true);
+        if (c.sampler.liveVelVol >= 0.0f) // round 190xx
+            sampler->setProperty ("liveVelVol", (double) c.sampler.liveVelVol);
         if (c.sampler.clipNoteLegacy) // round 190lq: an audio clip channel's notes on LYNX's pre-0.1.30 law
             sampler->setProperty ("clipNoteLegacy", true);
         if (c.sampler.declickMode != 0)
@@ -2377,6 +2462,8 @@ juce::var channelToVar (const ChannelDef& c)
             for (auto v : c.sampler.flChannel)
                 fl.add ((int) v);
             sampler->setProperty ("flChannel", fl);
+            if (c.sampler.flVoiceLynxLevels)
+                sampler->setProperty ("flVoiceLynxLevels", true); // (round 191v; absent = false: FL's own levels)
         }
         writeEnvelopes (*sampler, c.sampler.filterEnv, c.sampler.pitchEnv);
         writeLfos (*sampler, c.sampler.lfo);
@@ -2412,6 +2499,23 @@ juce::var channelToVar (const ChannelDef& c)
     }
     if (c.deactivated) // round 190op (P4): written only when on
         o->setProperty ("deactivated", true);
+    if (c.velocityFx.on) // round 191k-7: Live's Velocity as the channel's note-effect slot (absent = none, every project before)
+    {
+        const auto& v = c.velocityFx;
+        auto f = std::make_unique<juce::DynamicObject>();
+        if (! v.enabled)
+            f->setProperty ("off", true);
+        f->setProperty ("drive", v.drive);
+        f->setProperty ("compand", v.compand);
+        f->setProperty ("random", v.random);
+        f->setProperty ("outHi", v.outHi);
+        f->setProperty ("outLow", v.outLow);
+        f->setProperty ("range", v.range);
+        f->setProperty ("lowest", v.lowest);
+        f->setProperty ("mode", v.mode);
+        f->setProperty ("operation", v.operation);
+        o->setProperty ("velocityFx", juce::var (f.release()));
+    }
 
     return juce::var (o.release());
 }
@@ -2511,8 +2615,14 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
     def.flWrapperFlags = (int) c.getProperty ("flWrapperFlags", -1);
     def.smartDisable = (bool) c.getProperty ("smartDisable", false); // (round 190ok)
     def.followChords = (std::uint8_t) juce::jlimit (0, 2, (int) c.getProperty ("followChords", 0)); // (round 190pf)
+    // round 190y6 (issue #451): the row's step length; a value LYNX cannot use reads as FL's step
+    if (const auto ticks = (int) c.getProperty ("stepTicks", 0); ticks >= rowgrid::minTicks && ticks <= rowgrid::maxTicks && ticks != ticksPerStep)
+        def.stepTicks = ticks;
+    def.mp3Gapless = (bool) c.getProperty ("mp3Gapless", false); // (round 190yw)
     if (c.hasProperty ("flOrigin"))
         def.flOrigin = flOriginFromVar (c["flOrigin"]);
+    if (c.hasProperty ("liveOrigin"))
+        def.liveOrigin = liveOriginFromVar (c["liveOrigin"]);
     if (const auto& from = c["receiveFrom"]; from.isArray() && from.size() >= 2)
     {
         def.receiveFrom = from[0].toString().toStdString();
@@ -2581,6 +2691,11 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
         };
         tracking (misc["velocityTracking"], m.velocity);
         tracking (misc["keyTracking"], m.key);
+        if (const auto& f = misc["velocityTrackingFlm"]; f.isArray() && f.size() >= 2) // (round 191k-A)
+        {
+            m.velocity.flmPan = juce::jlimit (-2.0f, 2.0f, (float) (double) f[0]);
+            m.velocity.flmMid = juce::jlimit (0.0f, 1.0f, (float) (double) f[1]);
+        }
         m.pitchRange = juce::jlimit (0, 48, (int) misc.getProperty ("pitchRange", 2));
         m.mainPitch = (bool) misc.getProperty ("mainPitch", true);
         m.rootNote = juce::jlimit (0, 127, (int) misc.getProperty ("rootNote", 60));
@@ -2673,6 +2788,12 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
 
         readEnvelopes (s, def.synth.filterEnv, def.synth.pitchEnv);
         readLfos (s, def.synth.lfo);
+        if (auto* fl = s["flVoice"].getArray(); fl != nullptr && fl->size() == (int) def.synth.flVoice.size())
+        {
+            def.synth.flVoiceOn = true;
+            for (int i = 0; i < fl->size(); ++i)
+                def.synth.flVoice[(std::size_t) i] = (std::int32_t) (int) (*fl)[i];
+        }
     }
 
     if (const auto& s = c["samplerSettings"]; s.isObject())
@@ -2744,6 +2865,7 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
         }
         def.sampler.useLoopPoints = (bool) s.getProperty ("useLoopPoints", true);
         def.sampler.flVelocityLaw = (bool) s.getProperty ("flVelocityLaw", false);
+        def.sampler.liveVelVol = s.hasProperty ("liveVelVol") ? juce::jlimit (0.0f, 1.0f, (float) (double) s.getProperty ("liveVelVol", -1.0)) : -1.0f;
         def.sampler.clipNoteLegacy = (bool) s.getProperty ("clipNoteLegacy", false);
         def.sampler.declickMode = juce::jlimit (0, 5, (int) s.getProperty ("declickMode", 0));
         def.sampler.stretchMul = juce::jlimit (-20000, 20000, (int) s.getProperty ("stretchMul", 0));
@@ -2769,6 +2891,7 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
         if (auto* fl = s["flChannel"].getArray(); fl != nullptr && (fl->size() == 89 || fl->size() == 90))
             for (const auto& v : *fl)
                 def.sampler.flChannel.push_back ((std::int32_t) (int) v);
+        def.sampler.flVoiceLynxLevels = ! def.sampler.flChannel.empty() && (bool) s.getProperty ("flVoiceLynxLevels", false);
 
         if (const auto& filter = s["filter"]; filter.isArray() && filter.size() >= 2)
         {
@@ -2805,6 +2928,21 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
             def.freeze.levels = juce::String (key) == "levelsFreeze";
         }
     def.deactivated = (bool) c.getProperty ("deactivated", false); // round 190op (P4)
+    if (const auto& f = c["velocityFx"]; f.isObject()) // round 191k-7
+    {
+        auto& v = def.velocityFx;
+        v.on = true;
+        v.enabled = ! (bool) f.getProperty ("off", false);
+        v.drive = juce::jlimit (-1.0f, 1.0f, (float) f.getProperty ("drive", 0.0));
+        v.compand = juce::jlimit (-1.0f, 1.0f, (float) f.getProperty ("compand", 0.0));
+        v.random = juce::jlimit (0.0f, 64.0f, (float) f.getProperty ("random", 0.0));
+        v.outHi = juce::jlimit (1, 127, (int) f.getProperty ("outHi", 127));
+        v.outLow = juce::jlimit (1, 127, (int) f.getProperty ("outLow", 1));
+        v.range = juce::jlimit (0, 127, (int) f.getProperty ("range", 127));
+        v.lowest = juce::jlimit (0, 127, (int) f.getProperty ("lowest", 1));
+        v.mode = juce::jlimit (0, 2, (int) f.getProperty ("mode", 0));
+        v.operation = juce::jlimit (0, 2, (int) f.getProperty ("operation", 0));
+    }
     // projects saved before round 168l: an FL engine's (or another generator's) Mono / Porta, imported from FL, was
     // only in the LYNX Synth's settings (the Mono box came from FL's Mono flag or a Max of 1; a Max of 1 is not Mono)
     if (const auto& misc = c["misc"]; def.instrument != InstrumentKind::synth && ! misc.hasProperty ("mono") && ! misc.hasProperty ("porta"))
@@ -2813,6 +2951,7 @@ ChannelDef channelFromVar (const juce::var& c, const Song& song)
         def.misc.porta = def.instrument == InstrumentKind::sampler ? def.sampler.porta : def.synth.porta;
         def.misc.portaBeats = def.instrument == InstrumentKind::sampler ? def.sampler.portaBeats : def.synth.portaBeats;
     }
+    flpexport::fillThreeOscState (def); // (issue #544: saved without a state by 0.1.34 and older; it sounds the same)
     return def;
 }
 
@@ -2838,6 +2977,8 @@ juce::var mixerTrackToVar (const MixerTrack& t)
         o->setProperty ("separator", true);
     if (t.folded)
         o->setProperty ("folded", true);
+    if (t.spacerAfter) // issue #503 (round 190yv): a visual spacer right of the strip, written only when there is one
+        o->setProperty ("spacerAfter", true);
     if (t.deactivated) // round 190op (P4)
         o->setProperty ("deactivated", true);
     if (! t.effectsOn) // round 190to (item 96): FL's per-insert effects switch, written only when off
@@ -2884,7 +3025,7 @@ juce::var mixerTrackToVar (const MixerTrack& t)
     if (t.crossfade != CrossfadeAssign::none)
         o->setProperty ("crossfade", t.crossfade == CrossfadeAssign::a ? "A" : "B");
     if (! t.recordTo.empty())
-        o->setProperty ("recordTo", juce::String::fromUTF8 (t.recordTo.c_str()));
+        o->setProperty ("recordTo", str (t.recordTo));
     if (t.recordSource != RecordSource::postEq) // round 168x: FL's "Record" position (Post EQ, FL's default, not written)
         o->setProperty ("recordSource", (int) t.recordSource);
     if (t.recordDryToo)
@@ -2902,6 +3043,11 @@ juce::var mixerTrackToVar (const MixerTrack& t)
         o->setProperty ("output", t.outputChannel);
         if (t.outputMode != OutputMode::stereo)
             o->setProperty ("outputMode", t.outputMode == OutputMode::monoSum ? "mono" : t.outputMode == OutputMode::monoLeft ? "left" : "right");
+    }
+    if (t.masterChannel >= 0) // issue #289 (round 190ya): the route to the Master lands on Master channel k (+ the mode)
+    {
+        o->setProperty ("masterChannel", t.masterChannel);
+        o->setProperty ("masterMode", t.masterMode == OutputMode::stereo ? "stereo" : t.masterMode == OutputMode::monoLeft ? "left" : t.masterMode == OutputMode::monoRight ? "right" : "mono");
     }
     if (! (t.eq == TrackEq {})) // [gains dB, frequencies Hz, widths 0..1] of the 3 bands
         o->setProperty ("eq", juce::Array<juce::var> { t.eq.gainDb[0], t.eq.gainDb[1], t.eq.gainDb[2], t.eq.hz[0], t.eq.hz[1], t.eq.hz[2],
@@ -2930,7 +3076,7 @@ juce::var mixerTrackToVar (const MixerTrack& t)
     {
         juce::Array<juce::var> lost;
         for (const auto& l : t.lostSends)
-            lost.add (juce::Array<juce::var> { juce::String::fromUTF8 (l.to.c_str()), projectNumber (l.level, 10000.0f) });
+            lost.add (juce::Array<juce::var> { str (l.to), projectNumber (l.level, 10000.0f) });
         o->setProperty ("lostSends", lost);
     }
 
@@ -2941,6 +3087,8 @@ juce::var mixerTrackToVar (const MixerTrack& t)
 
     if (! effects.isEmpty())
         o->setProperty ("effects", effects);
+    if (t.splitPan) // round 190zp-B (287434): Live's Split Stereo Pan Mode, written only when on
+        o->setProperty ("splitPan", juce::Array<juce::var> { projectNumber (t.panLeft, 10000.0f), projectNumber (t.panRight, 10000.0f) });
     if (t.slotRows > 0) // the effect slot rows shown, when not FL's 10 (PR #260, round 190qf; FL 2026.2)
         o->setProperty ("slotRows", juce::jlimit (1, maxEffectSlots, t.slotRows));
     if (t.chainBlend < 1.0f) // the Simple workflow's Blend (round 190bu)
@@ -2971,6 +3119,7 @@ MixerTrack mixerTrackFromVar (const juce::var& t)
     track.threaded = (bool) t.getProperty ("threaded", true);
     track.separator = (bool) t.getProperty ("separator", false);
     track.folded = (bool) t.getProperty ("folded", false);
+    track.spacerAfter = (bool) t.getProperty ("spacerAfter", false); // issue #503 (round 190yv)
     track.deactivated = (bool) t.getProperty ("deactivated", false); // round 190op (P4)
     track.effectsOn = (bool) t.getProperty ("effectsOn", true);       // round 190to (item 96)
     track.dock = t["dock"].toString() == "left" ? MixerDock::left : t["dock"].toString() == "right" ? MixerDock::right : MixerDock::middle;
@@ -3006,6 +3155,12 @@ MixerTrack mixerTrackFromVar (const juce::var& t)
     track.compensateMasterLatency = (bool) t.getProperty ("compensateMaster", true);
     track.icon = juce::jlimit (0, 0xFFFF, (int) t.getProperty ("icon", 0));
     track.chainBlend = juce::jlimit (0.0f, 1.0f, (float) (double) t.getProperty ("chainBlend", 1.0));
+    if (const auto* split = t["splitPan"].getArray(); split != nullptr && split->size() >= 2) // round 190zp-B (287434)
+    {
+        track.splitPan = true;
+        track.panLeft = juce::jlimit (-1.0f, 1.0f, (float) (double) (*split)[0]);
+        track.panRight = juce::jlimit (-1.0f, 1.0f, (float) (double) (*split)[1]);
+    }
     if (const auto rows = (int) t.getProperty ("slotRows", 0); rows > 0 && rows != flEffectSlots) // (PR #260, round 190qf)
         track.slotRows = juce::jmin (rows, maxEffectSlots);
     track.chainPreset = t.getProperty ("chainPreset", "").toString().toStdString();
@@ -3017,6 +3172,13 @@ MixerTrack mixerTrackFromVar (const juce::var& t)
         track.outputMode = OutputMode::monoLeft;
     else if (mode == "right")
         track.outputMode = OutputMode::monoRight;
+    track.masterChannel = juce::jlimit (-1, 11, (int) t.getProperty ("masterChannel", -1)); // (issue #289, round 190ya)
+    if (const auto mode = t["masterMode"].toString(); mode == "stereo")
+        track.masterMode = OutputMode::stereo;
+    else if (mode == "left")
+        track.masterMode = OutputMode::monoLeft;
+    else if (mode == "right")
+        track.masterMode = OutputMode::monoRight;
 
     if (const auto& eq = t["eq"]; eq.isArray() && eq.size() == 9)
         for (std::size_t b = 0; b < 3; ++b)
@@ -3055,6 +3217,19 @@ MixerTrack mixerTrackFromVar (const juce::var& t)
     return track;
 }
 
+// Round 190wv: the tempo can move while the song plays (a tempo automation, a pattern's Tempo events): Song::tempoRev matters
+static bool tempoMovesIn (const Song& song)
+{
+    for (const auto& a : song.automations)
+        if (a.target.kind == AutomationTargetKind::tempo)
+            return true;
+    for (const auto& p : song.patterns)
+        for (const auto& lane : p.events)
+            if (lane.target.kind == AutomationTargetKind::tempo && ! lane.events.empty())
+                return true;
+    return false;
+}
+
 juce::String toJson (const Song& song, bool stampVersion)
 {
     auto root = std::make_unique<juce::DynamicObject>();
@@ -3071,9 +3246,13 @@ juce::String toJson (const Song& song, bool stampVersion)
         root->setProperty ("beatUnit", meterUnit (song.beatUnit));
     if (song.flAutomationPpq > 0) // (round 190tk: FL's automation timing, an imported FL project's PPQ; older files: LYNX's)
         root->setProperty ("flAutomationPpq", song.flAutomationPpq);
+    if (song.tempoRev > 0 && tempoMovesIn (song)) // (round 190wv: a moving tempo held per FL tick; older files: per audio block)
+        root->setProperty ("tempoRev", song.tempoRev);
 
     if (song.swing > 0.0f)
         root->setProperty ("swing", projectNumber (song.swing, 1000.0f));
+    if (song.swingEighths) // (issue #479, round 190yt: only when on, so every other file stays as it was)
+        root->setProperty ("swingEighths", true);
     if (song.chanceSeed != 0)
         root->setProperty ("chanceSeed", (juce::int64) song.chanceSeed);
     if (! song.channelGroups.empty())
@@ -3147,8 +3326,14 @@ juce::String toJson (const Song& song, bool stampVersion)
         root->setProperty ("mutedInsertsSkip", true);
     if (song.fastDeclick)
         root->setProperty ("fastDeclick", true);
+    if (song.panLawDb != 0) // round 190zu-C: a dB pan law after FL's two
+        root->setProperty ("panLawDb", juce::String (std::array<const char*, 5> { "", "-3", "-4.5", "-6", "0" }[std::min<std::size_t> (song.panLawDb, 4)]));
     if (song.panTriangular)
         root->setProperty ("panLaw", "triangular");
+    if (song.masterChannels != 2) // (issue #289, round 190ya: absent = stereo, as every project before)
+        root->setProperty ("masterChannels", song.masterChannels);
+    if (song.masterFoldDown)
+        root->setProperty ("masterFoldDown", true);
     if (song.flPluginLevels) // (round 190ad: absent = LYNX's own law, as every project saved before)
         root->setProperty ("pluginLevels", "fl");
     if (song.flTrialSaved) // (round 190qt: from an FL trial save; absent = registered / LYNX's own, older readers ignore it)
@@ -3165,7 +3350,7 @@ juce::String toJson (const Song& song, bool stampVersion)
     if (song.scaleHighlight != Song::ScaleHighlight {})
         root->setProperty ("scaleHighlight", juce::Array<juce::var> { song.scaleHighlight.scale, song.scaleHighlight.root });
     if (! song.dataFolder.empty())
-        root->setProperty ("dataFolder", juce::String::fromUTF8 (song.dataFolder.c_str()));
+        root->setProperty ("dataFolder", str (song.dataFolder));
     if (! song.keyboardChords.empty()) // round 190ds: the Chord pad's chord set, [root, quality, octave, [extensions]]
     {
         juce::Array<juce::var> chords;
@@ -3179,13 +3364,13 @@ juce::String toJson (const Song& song, bool stampVersion)
         root->setProperty ("keyboardChords", chords);
     }
     if (! song.midiGenerate.isDefault()) // round 190fm: the MIDI Tools generators' settings (core/MidiGenerateOptions.h)
-        root->setProperty ("midiGenerate", juce::String::fromUTF8 (midigen::encode (song.midiGenerate).c_str()));
+        root->setProperty ("midiGenerate", str (midigen::encode (song.midiGenerate)));
     if (! song.info.empty())
     {
         auto info = std::make_unique<juce::DynamicObject>();
         auto set = [&info] (const char* key, const std::string& value) {
             if (! value.empty())
-                info->setProperty (key, juce::String::fromUTF8 (value.c_str()));
+                info->setProperty (key, str (value));
         };
         set ("title", song.info.title);
         set ("author", song.info.author);
@@ -3553,7 +3738,7 @@ juce::String toJson (const Song& song, bool stampVersion)
         for (const auto& v : song.vcas)
         {
             auto o = std::make_unique<juce::DynamicObject>();
-            o->setProperty ("name", juce::String::fromUTF8 (v.name.c_str()));
+            o->setProperty ("name", str (v.name));
             if (v.colour != 0)
                 o->setProperty ("colour", juce::String::toHexString ((juce::int64) (v.colour & 0xFFFFFF)).paddedLeft ('0', 6));
             o->setProperty ("level", (double) v.level);
@@ -3607,7 +3792,7 @@ juce::String toJson (const Song& song, bool stampVersion)
             if (l.port >= 0)
                 o.setProperty ("port", l.port);
             if (! l.formula.empty())
-                o.setProperty ("formula", juce::String::fromUTF8 (l.formula.c_str()));
+                o.setProperty ("formula", str (l.formula));
             if (l.smooth)
                 o.setProperty ("smooth", true);
             if (l.smoothing != 469)
@@ -3616,6 +3801,8 @@ juce::String toJson (const Song& song, bool stampVersion)
                 o.setProperty ("omni", true);
             if (l.mode != 0) // FL's link Mode (round 190cs)
                 o.setProperty ("mode", l.mode);
+            if (l.encoding != 0) // round 190zb (LYNX extra): a 14-bit pair or an endless encoder
+                o.setProperty ("encoding", l.encoding);
             if (l.min != 0.0f || l.max != 1.0f) // the mapping range (round 190ef, Live's Min / Max)
             {
                 o.setProperty ("min", l.min);
@@ -3671,7 +3858,7 @@ juce::String toJson (const Song& song, bool stampVersion)
                     o->setProperty ("port", m.port);
             }
             o->setProperty ("action", (int) m.action);
-            if (m.action == RemoteAction::parameter)
+            if (m.action == RemoteAction::parameter || isRackCommand (m.action)) // (round 190yz: a rack command's rack)
                 o->setProperty ("target", juce::Array<juce::var> { targetKindName (m.target.kind), m.target.index, m.target.slot, m.target.param });
             if (m.track >= 0)
                 o->setProperty ("track", m.track);
@@ -3978,6 +4165,24 @@ juce::String toJson (const Song& song, bool stampVersion)
         if (! pinnedTracks.isEmpty())
             root->setProperty ("playlistTracksPinned", pinnedTracks);
 
+        // Live's linked tracks (round 190zp-B, audit 611380; core/LinkTracks.h): [[track, link group]...]; a project without
+        // any link has no such property (byte-identical to before)
+        juce::Array<juce::var> trackLinks;
+        for (std::size_t i = 0; i < song.playlistTracks.size(); ++i)
+            if (song.playlistTracks[i].linkGroup > 0)
+                trackLinks.add (juce::Array<juce::var> { (int) i, song.playlistTracks[i].linkGroup });
+        if (! trackLinks.isEmpty())
+            root->setProperty ("playlistTrackLinks", trackLinks);
+
+        // visual spacers (issue #503, round 190yr; core/TrackSpacers.h): the tracks with a band under them; a project without
+        // any has no such property
+        juce::Array<juce::var> spacerTracks;
+        for (std::size_t i = 0; i < song.playlistTracks.size(); ++i)
+            if (song.playlistTracks[i].spacerBelow)
+                spacerTracks.add ((int) i);
+        if (! spacerTracks.isEmpty())
+            root->setProperty ("playlistTrackSpacers", spacerTracks);
+
         // track notes (round 190tj, issue #358; the Notes window): [[track, text]...]; a project without any has no such property
         juce::Array<juce::var> trackNotes;
         for (std::size_t i = 0; i < song.playlistTracks.size(); ++i)
@@ -4134,18 +4339,28 @@ juce::String toJson (const Song& song, bool stampVersion)
     if (song.loopOff) // round 190cg: the loop switch (only when off: older versions loop the range, as before)
         root->setProperty ("loopOff", true);
     // round 190pa (P14): the range on chosen tracks, {from, to, tracks[, lane]}; none written without one
-    if (! song.trackRange.empty())
     {
-        auto* range = new juce::DynamicObject();
-        range->setProperty ("from", (juce::int64) song.trackRange.from);
-        range->setProperty ("to", (juce::int64) song.trackRange.to);
-        juce::Array<juce::var> tracks;
-        for (const auto t : song.trackRange.tracks)
-            tracks.add (t);
-        range->setProperty ("tracks", tracks);
-        if (song.trackRange.laneAutomation >= 0)
-            range->setProperty ("lane", song.trackRange.laneAutomation);
-        root->setProperty ("trackRange", juce::var (range));
+        const auto rangeVar = [] (const TrackRange& r) {
+            auto* range = new juce::DynamicObject();
+            range->setProperty ("from", (juce::int64) r.from);
+            range->setProperty ("to", (juce::int64) r.to);
+            juce::Array<juce::var> tracks;
+            for (const auto t : r.tracks)
+                tracks.add (t);
+            range->setProperty ("tracks", tracks);
+            if (r.laneAutomation >= 0)
+                range->setProperty ("lane", r.laneAutomation);
+            return juce::var (range);
+        };
+        if (! song.trackRange.empty())
+            root->setProperty ("trackRange", rangeVar (song.trackRange));
+        // round 190y2 (issue #426): the other ranges of the set, the same form; none written without them
+        juce::Array<juce::var> more;
+        for (const auto& r : song.moreRanges)
+            if (! r.empty())
+                more.add (rangeVar (r));
+        if (! more.isEmpty() && ! song.trackRange.empty())
+            root->setProperty ("moreRanges", more);
     }
     // round 190pa (P21): the automation write mode, only when not Read (FL's Record automation)
     if (song.automationWriteMode != 0)
@@ -4212,7 +4427,7 @@ namespace
 std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error, juce::String* savedBy, WindowLayout* layout)
 {
     juce::var root;
-    const auto parsed = juce::JSON::parse (json, root);
+    const auto parsed = lynx::safejson::parse (json, root);
 
     if (parsed.failed())
     {
@@ -4243,6 +4458,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
     song.beatUnit = meterUnit ((int) root.getProperty ("beatUnit", 4));
     song.flAutomationPpq = juce::jlimit (0, 960, (int) root.getProperty ("flAutomationPpq", 0)); // (round 190tk)
     song.swing = juce::jlimit (0.0f, 1.0f, (float) (double) root.getProperty ("swing", 0.0));
+    song.swingEighths = (bool) root.getProperty ("swingEighths", false); // (issue #479)
     song.chanceSeed = (std::uint32_t) (juce::int64) root.getProperty ("chanceSeed", 0);
     if (auto* groups = root["channelGroups"].getArray())
         for (const auto& name : *groups)
@@ -4297,6 +4513,10 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
     song.mutedInsertsSkip = (bool) root.getProperty ("mutedInsertsSkip", false); // (LYNX option, round 190y)
     song.fastDeclick = (bool) root.getProperty ("fastDeclick", false);
     song.panTriangular = root.getProperty ("panLaw", "circular").toString() == "triangular";
+    if (const auto law = root.getProperty ("panLawDb", "").toString(); law.isNotEmpty()) // (round 190zu-C)
+        song.panLawDb = law == "-3" ? 1 : law == "-4.5" ? 2 : law == "-6" ? 3 : law == "0" ? 4 : 0;
+    song.masterChannels = surround::layoutOf ((int) root.getProperty ("masterChannels", 2)); // (issue #289, round 190ya)
+    song.masterFoldDown = (bool) root.getProperty ("masterFoldDown", false);
     song.flPluginLevels = root.getProperty ("pluginLevels", "lynx").toString() == "fl";
     song.flTrialSaved = (bool) root.getProperty ("flTrialSaved", false); // (round 190qt)
     song.autoPdc = (bool) root.getProperty ("autoPdc", true);
@@ -4353,7 +4573,8 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
             Pattern pattern;
             pattern.name = p["name"].toString().toStdString();
             pattern.uid = uidFrom (p.getProperty ("uid", {}));
-            pattern.lengthTicks = (juce::int64) p.getProperty ("length", 0);
+            // (round 190wx: a damaged length, negative or about 9e18, is no length; 1e12 ticks is about 30 years)
+            pattern.lengthTicks = juce::jlimit<juce::int64> (0, 1000000000000LL, (juce::int64) p.getProperty ("length", 0));
 
             if (p.hasProperty ("colour"))
                 pattern.colour = 0xFF000000u | (std::uint32_t) p["colour"].toString().getHexValue32();
@@ -4410,7 +4631,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
                     if (n.size() >= 8)
                     {
                         note.pan = juce::jlimit (-1.0f, 1.0f, (float) (double) n[5]);
-                        note.finePitch = juce::jlimit (-120.0f, 120.0f, (float) (double) n[6]);
+                        note.finePitch = finepitch::clampCents ((float) (double) n[6]); // (±1200 since round 191z)
                         note.muted = (bool) n[7];
                         note.slide = n.size() >= 9 && (bool) n[8];
                         note.porta = n.size() >= 10 && (bool) n[9];
@@ -4712,6 +4933,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
             l.smoothing = juce::jlimit (-1024, 1024, (int) o["smoothing"]);
         l.omni = (bool) o["omni"];
         l.mode = juce::jlimit (0, 4, (int) o["mode"]); // (round 190cs)
+        l.encoding = juce::jlimit (0, 4, (int) o["encoding"]); // (round 190zb: 14-bit / endless, core/MidiLearnDetect.h)
         if (o.hasProperty ("min") || o.hasProperty ("max")) // (round 190ef)
         {
             l.min = juce::jlimit (0.0f, 1.0f, (float) (double) o.getProperty ("min", 0.0));
@@ -4747,7 +4969,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
                 continue;
             RemoteMapping m;
             const auto action = (int) o.getProperty ("action", -1);
-            if (action < 0 || action > (int) RemoteAction::punchOut) // (round 190kc: + the crossfader and relative strip; gap190og: + overdub, loop, punch)
+            if (action < 0 || action > (int) RemoteAction::rackVariationNew) // (round 190kc: + the crossfader and relative strip; gap190og: + overdub, loop, punch; 190yz: + the rack variation commands)
                 continue; // (an action a newer version added)
             m.action = (RemoteAction) action;
             if (o.hasProperty ("key"))
@@ -4770,7 +4992,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
             m.min = juce::jlimit (0.0f, 1.0f, (float) (double) o.getProperty ("min", 0.0));
             m.max = juce::jlimit (0.0f, 1.0f, (float) (double) o.getProperty ("max", 1.0));
             if ((m.source == RemoteMapping::Source::key && m.key == 0)
-                || (m.action == RemoteAction::parameter && m.target.kind == AutomationTargetKind::none))
+                || ((m.action == RemoteAction::parameter || isRackCommand (m.action)) && m.target.kind == AutomationTargetKind::none))
                 continue;
             song.remoteMappings.push_back (m);
         }
@@ -5161,6 +5383,26 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
                 song.playlistTracks[index].pinned = true;
             }
 
+    if (auto* trackLinks = root["playlistTrackLinks"].getArray()) // round 190zp-B (audit 611380: Live's Link Tracks)
+        for (const auto& t : *trackLinks)
+            if (t.isArray() && t.size() >= 2 && (int) t[0] >= 0 && (int) t[0] < 500 && (int) t[1] > 0)
+            {
+                const auto index = (std::size_t) (int) t[0];
+                if (song.playlistTracks.size() <= index)
+                    song.playlistTracks.resize (index + 1);
+                song.playlistTracks[index].linkGroup = juce::jlimit (1, 500, (int) t[1]);
+            }
+
+    if (auto* spacerTracks = root["playlistTrackSpacers"].getArray()) // issue #503 (round 190yr)
+        for (const auto& t : *spacerTracks)
+            if ((int) t >= 0 && (int) t < 500)
+            {
+                const auto index = (std::size_t) (int) t;
+                if (song.playlistTracks.size() <= index)
+                    song.playlistTracks.resize (index + 1);
+                song.playlistTracks[index].spacerBelow = true;
+            }
+
     if (auto* trackNotes = root["playlistTrackNotes"].getArray()) // round 190tj (issue #358): [[track, text]...]
         for (const auto& t : *trackNotes)
             if (t.isArray() && t.size() >= 2 && (int) t[0] >= 0 && (int) t[0] < 500)
@@ -5274,8 +5516,7 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
         song.loopEnd = juce::jmax<juce::int64> (song.loopStart, (juce::int64) loop[1]);
     }
     song.loopOff = (bool) root.getProperty ("loopOff", false);
-    if (const auto& range = root["trackRange"]; range.isObject()) // round 190pa (P14)
-    {
+    const auto readRange = [] (const juce::var& range) {
         TrackRange r;
         r.from = juce::jmax<juce::int64> (0, (juce::int64) range.getProperty ("from", 0));
         r.to = juce::jmax<juce::int64> (r.from, (juce::int64) range.getProperty ("to", 0));
@@ -5288,9 +5529,16 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
         r.laneAutomation = (int) range.getProperty ("lane", -1);
         if (r.laneAutomation < -1)
             r.laneAutomation = -1;
-        if (! r.empty())
+        return r;
+    };
+    if (const auto& range = root["trackRange"]; range.isObject()) // round 190pa (P14)
+        if (const auto r = readRange (range); ! r.empty())
             song.trackRange = r;
-    }
+    if (const auto* more = root["moreRanges"].getArray(); more != nullptr && ! song.trackRange.empty()) // round 190y2 (#426)
+        for (const auto& range : *more)
+            if (range.isObject())
+                if (const auto r = readRange (range); ! r.empty())
+                    song.moreRanges.push_back (r);
     song.automationWriteMode = (int) automodes::fromId (root.getProperty ("automationWriteMode", "read").toString().toStdString()); // round 190pa (P21)
     if (const auto& view = root["tempoView"]; view.isArray() && view.size() == 2 && (double) view[1] > (double) view[0])
     {
@@ -5400,6 +5648,11 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
         for (auto& c : song.channels)
             if (c.instrument == InstrumentKind::audioClip)
                 c.sampler.clipNoteLegacy = true;
+    // Round 190wv (W4 E-tempoMap): a file with a moving tempo and no "tempoRev" (saved before 0.1.35) holds it per audio
+    // block as it did; one whose tempo never moves has nothing to hear either way and gets FL's per-tick law (the key is
+    // written only with a moving tempo, so a song without one saves as before). Round 190xg: 2 = FL's tempo clip reading
+    // too (Song::tempoRev); a file saved with 1 keeps 1, one without a moving tempo gets the newest.
+    song.tempoRev = root.hasProperty ("tempoRev") ? juce::jlimit (0, Song::newestTempoRev, (int) root.getProperty ("tempoRev", Song::newestTempoRev)) : (tempoMovesIn (song) ? 0 : Song::newestTempoRev);
     return song;
 }
 } // namespace
@@ -5407,13 +5660,15 @@ std::optional<Song> fromJsonImpl (const juce::String& json, juce::String& error,
 juce::String withWindowLayout (const juce::String& json, const WindowLayout& layout)
 {
     const auto end = json.lastIndexOfChar ('}');
-    if ((layout.text.isEmpty() && layout.places.isVoid()) || end < 0)
+    if ((layout.text.isEmpty() && layout.places.isVoid() && layout.clipLaunchView < 0) || end < 0)
         return json;
     juce::String add;
     if (layout.text.isNotEmpty())
         add << ",\n  \"windowLayout\": " << juce::JSON::toString (juce::var (juce::Array<juce::var> { layout.style, layout.text }), true);
     if (! layout.places.isVoid()) // (round 190oa, DF-130)
         add << ",\n  \"windowPlaces\": " << juce::JSON::toString (layout.places, true);
+    if (layout.clipLaunchView >= 0 && layout.clipLaunchView <= 2) // (round 190xw)
+        add << ",\n  \"clipLaunchView\": \"" << (layout.clipLaunchView == 1 ? "session" : layout.clipLaunchView == 2 ? "arrangement" : "both") << "\"";
     return json.substring (0, end).trimEnd() + add + "\n" + json.substring (end);
 }
 
@@ -5426,12 +5681,23 @@ WindowLayout windowLayoutOf (const juce::var& root)
         layout.text = v[1].toString();
     }
     layout.places = root["windowPlaces"]; // (round 190oa, DF-130)
+    if (const auto view = root["clipLaunchView"].toString(); view.isNotEmpty()) // (round 190xw)
+        layout.clipLaunchView = view == "session" ? 1 : view == "arrangement" ? 2 : view == "both" ? 0 : -1;
     return layout;
 }
 
 bool save (const Song& song, const juce::File& file, juce::String& error)
 {
     return save (song, file, error, WindowLayout {});
+}
+
+bool readsBackAs (const juce::File& file, const juce::String& text)
+{
+    // (safewrite::writeText without a line-feed conversion writes the string's UTF-8 bytes as they are)
+    const auto* bytes = text.toRawUTF8();
+    const auto size = std::strlen (bytes);
+    juce::MemoryBlock written;
+    return file.loadFileAsData (written) && written.getSize() == size && (size == 0 || std::memcmp (written.getData(), bytes, size) == 0);
 }
 
 bool save (const Song& song, const juce::File& file, juce::String& error, const WindowLayout& layout)
@@ -5447,10 +5713,14 @@ bool save (const Song& song, const juce::File& file, juce::String& error, const 
         return false;
     }
 
-    // a save that "worked" on a full disk, a sync folder or a failing drive must not look like a save (D#92, round 180a)
-    if (file.loadFileAsString() != json)
+    // a save that "worked" on a full disk, a sync folder or a failing drive must not look like a save (D#92, round 180a).
+    // Round 190xd (audit W6 J-saveSafety, 190we B4-1): the bytes on disk against the bytes written. Comparing the file
+    // read back as text failed for every good save of a project whose text held a lone UTF-16 surrogate (an imported FL
+    // comment): decoding the file again changed that character, so the save said "could not be read back" after the
+    // file had already replaced the old one.
+    if (! readsBackAs (file, json))
     {
-        error = utf8 ("the saved file could not be read back correctly: ") + file.getFullPathName();
+        error = tr ("The saved file could not be read back correctly: {0}", { file.getFullPathName() });
         return false;
     }
 
@@ -5459,7 +5729,7 @@ bool save (const Song& song, const juce::File& file, juce::String& error, const 
 
 juce::File withProjectExtension (const juce::File& file)
 {
-    return file.getSiblingFile (juce::String::fromUTF8 (safety::withProjectExtension (file.getFileName().toStdString(), extension).c_str()));
+    return file.getSiblingFile (lynx::utf8text::toJuce (safety::withProjectExtension (file.getFileName().toStdString(), extension)));
 }
 
 std::optional<Song> load (const juce::File& file, juce::String& error, juce::String* savedBy)
@@ -5475,12 +5745,28 @@ std::optional<Song> load (const juce::File& file, juce::String& error, juce::Str
         return std::nullopt;
     }
 
-    auto song = fromJsonImpl (file.loadFileAsString(), error, savedBy, layout);
+    // round 190wx: no LYNX project is near 1 GB (its samples are files beside it); a file that is, or that asks for more
+    // memory than there is while it is read, is refused as damaged instead of ending LYNX
+    if (file.getSize() > (1ll << 30))
+    {
+        error = juce::String (saferead::damaged ("larger than 1 GB").c_str());
+        return std::nullopt;
+    }
+    std::optional<Song> song;
+    try
+    {
+        song = fromJsonImpl (file.loadFileAsString(), error, savedBy, layout);
+    }
+    catch (const std::bad_alloc&)
+    {
+        error = juce::String (saferead::damaged ("it asks for more memory than any project needs").c_str());
+        return std::nullopt;
+    }
 
     // samples saved relative to the project (a package) or moved along with it are found next to it (REA round 118)
     if (song)
         safety::resolveProjectSamples (*song, file.getParentDirectory().getFullPathName().toStdString(), [] (const std::string& path) {
-            return juce::File::isAbsolutePath (juce::String::fromUTF8 (path.c_str())) && juce::File (juce::String::fromUTF8 (path.c_str())).existsAsFile();
+            return juce::File::isAbsolutePath (lynx::utf8text::toJuce (path)) && juce::File (lynx::utf8text::toJuce (path)).existsAsFile();
         });
 
     return song;
@@ -5497,6 +5783,8 @@ juce::String mixerTrackStateToJson (const MixerTrack& track)
     state.inputChannel = -1;
     state.outputChannel = outputDefault;
     state.outputMode = OutputMode::stereo;
+    state.masterChannel = -1; // (round 190ya)
+    state.masterMode = OutputMode::monoSum;
     state.monitor = InputMonitor::automatic;
     state.muted = state.solo = false;
     state.standIns.clear(); // (renders of this project's parts)
@@ -5509,7 +5797,7 @@ juce::String mixerTrackStateToJson (const MixerTrack& track)
 
 std::optional<MixerTrack> mixerTrackStateFromJson (const juce::String& json, juce::String& error)
 {
-    const auto root = juce::JSON::parse (json);
+    const auto root = lynx::safejson::parse (json);
     if (root["format"].toString() != "lynx-mixer-track" || ! root["track"].isObject())
     {
         error = utf8 ("not a LYNX SHARE mixer track state");
@@ -5551,7 +5839,7 @@ std::vector<std::uint8_t> channelStateBytes (const ChannelDef& channel)
 
 std::optional<ChannelDef> channelFromStateBytes (const std::vector<std::uint8_t>& bytes)
 {
-    const auto root = juce::JSON::parse (juce::String::fromUTF8 ((const char*) bytes.data(), (int) bytes.size()));
+    const auto root = lynx::safejson::parse (juce::String::fromUTF8 ((const char*) bytes.data(), (int) bytes.size()));
     if (root["format"].toString() != "lynx-channel" || ! root["channel"].isObject())
         return std::nullopt;
     return channelFromVar (root["channel"], Song {});
@@ -5568,7 +5856,7 @@ std::vector<std::uint8_t> effectStateBytes (const EffectSlot& slot)
 
 std::optional<EffectSlot> effectFromStateBytes (const std::vector<std::uint8_t>& bytes)
 {
-    const auto root = juce::JSON::parse (juce::String::fromUTF8 ((const char*) bytes.data(), (int) bytes.size()));
+    const auto root = lynx::safejson::parse (juce::String::fromUTF8 ((const char*) bytes.data(), (int) bytes.size()));
     if (root["format"].toString() != "lynx-effect" || ! root["effect"].isObject())
         return std::nullopt;
     return effectFromVar (root["effect"]);

@@ -217,9 +217,20 @@
                     check ("new: no Next-3 card (the tour is the guide)", ui.next3ForSnapshot() == nullptr);
                     break;
                 case Choice::fl:
-                case Choice::live:
                     check (juce::String (e.name) + ": the project is not changed", song.channels.size() == makeNewProject().channels.size());
                     break;
+                case Choice::live:
+                {
+                    // round 190yl: since 190ye (X2) an untouched new song that enters the Clip-launch layout is Live 12's new
+                    // set (core/LiveNewSet.h: 1 MIDI, 2 MIDI, 3 Audio, 4 Audio + the A / B returns), no longer FL's project
+                    juce::StringArray names;
+                    for (const auto& t : song.playlistTracks)
+                        if (! t.name.empty())
+                            names.add (juce::String (t.name));
+                    check ("live: the new song is Live's new set (1 MIDI, 2 MIDI, 3 Audio, 4 Audio): " + names.joinIntoString (", "),
+                           names.size() >= 4 && names[0] == "1 MIDI" && names[1] == "2 MIDI" && names[2] == "3 Audio" && names[3] == "4 Audio");
+                    break;
+                }
                 default:
                     break;
             }
@@ -295,7 +306,8 @@
                 tour->hideWelcome();
             ui.updateOnboarding();
             settle();
-            check ("Simple: an empty song with its New-track card closed shows the hint", hintKind() == onboarding::EmptyHint::simple);
+            // (#341 / #473, round 190wm: the drop strip is its only hint now)
+            check ("Simple: an empty song with its New-track card closed shows only the drop strip", hintKind() == onboarding::EmptyHint::none);
             whole ("empty-simple");
             if (auto* hint = ui.emptyHintForSnapshot())
                 write (*hint, hint->getLocalBounds(), "empty-simple-card");
@@ -323,7 +335,7 @@
             for (juce::PopupMenu::MenuItemIterator it (helpMenu); it.next();)
                 items.add (it.getItem().text);
             check (juce::String ("Help has Welcome..., the first-song tour and Getting started in the ") + layoutstyle::id (style) + " layout",
-                   items.contains (tr ("Welcome...")) && items.contains (tr ("Getting started"))
+                   (items.contains (tr ("Welcome...")) || items.contains (tr ("Where are you coming from?..."))) && items.contains (tr ("Getting started"))
                        && (items.contains (tr ("First-song tour")) || items.contains (tr ("First-song tour (Simple layout)"))
                            || items.joinIntoString ("\n").contains (tr ("Continue the first-song tour (step {0} of {1})", { "1", juce::String (tour::stepCount) }).upToFirstOccurrenceOf ("(", false, false))));
             if (help >= 0)

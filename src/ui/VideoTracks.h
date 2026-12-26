@@ -40,6 +40,12 @@ void soundFileProblem (const juce::File& file, bool noDecoder);
 // Adds `file` as a clip at song time `songSeconds` on video track `track` (−1: the first track with room, a new
 // track when none has); one undo step. False when no decoder can read it (the user is told why).
 bool importVideo (AudioEngine& engine, const juce::File& file, double songSeconds, int track = -1);
+}
+// Round 190zc-W (C-videoTracks 763da0), checks: `answer` set = the video problem boxes are not shown, only recorded; the
+// last box's text ("[Locate ffmpeg] " first when it offers that), cleared by the call
+juce::String videoProblemBoxForCheck (std::function<int()> answer);
+namespace videotracks
+{
 // File › Import › Video file...: a file chooser, then importVideo at the play position
 void chooseAndImport (AudioEngine& engine, juce::Component* parent);
 // The window of video track `track` (opened / brought to front)
@@ -96,6 +102,10 @@ public:
     // Shot routes / tests (rollup 0.1.31 step 3, #193 flake): waits until every thumbnail strip asked for so far is made
     // (they come from a background thread). False when one is still being made after `timeoutMs`.
     static bool waitForThumbnails (int timeoutMs);
+    // round 191i (C-videoTracks 2da502): the header menu of video track `track` and the lane menu at clip `clip` (-1: an
+    // empty spot) and x, as built (checks; nothing opens)
+    juce::PopupMenu headerMenuForCheck (int track);
+    juce::PopupMenu laneMenuForCheck (int track, int clip, int x);
 
 private:
     void timerCallback() override;
@@ -111,6 +121,8 @@ private:
     int xOf (double songSeconds) const;
     void showMenu (const Hit& hit, juce::Point<int> at);
     void showHeaderMenu (int track);
+    juce::PopupMenu laneMenu (const Hit& hit, juce::Point<int> at); // (round 191i: builders of the two menus above)
+    juce::PopupMenu headerMenu (int track);
     void extractAudio (int track, int clip);
 
     AudioEngine& engine;

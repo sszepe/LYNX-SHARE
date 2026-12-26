@@ -1,4 +1,5 @@
 #include "ui/TrackerComponent.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +18,9 @@
 #include "engine/AudioEngine.h"
 #include "ui/FrameTicker.h"
 #include "ui/I18n.h"
+#include "ui/KeyText.h" // (round 190yv, C-tracker 0ab5c1)
 #include "ui/PaintAB.h"
+#include "ui/RowHover.h"
 #include "ui/ShortcutManager.h"
 #include "ui/TextCache.h"
 #include "ui/Theme.h"
@@ -146,8 +149,8 @@ struct TrackerComponent::Impl
     };
     std::unordered_map<PictureKey, Picture, PictureKeyHash> pictures;
     float picturesScale = 0.0f;
-    juce::Font picturesFont { juce::FontOptions {} };
-    juce::Font monoNow { juce::FontOptions {} }; // the grid's font (the paint's, once per paint)
+    juce::Font picturesFont = theme::monoFont (theme::type::body); // (round 190zp-a: set from monoNow before use)
+    juce::Font monoNow = theme::monoFont (theme::type::body); // the grid's font (the paint's, once per paint)
 
     const Picture& picture (const juce::String& text, juce::Colour colour, int height, float scale)
     {
@@ -202,7 +205,7 @@ struct TrackerComponent::Impl
         }
         auto& t = keyTexts[(std::size_t) key];
         if (t.isEmpty())
-            t = juce::String::fromUTF8 (keyText (key).c_str());
+            t = lynx::utf8text::toJuce (keyText (key));
         return t;
     }
     const juce::String& number (int value, int digits, bool inHex)
@@ -350,7 +353,25 @@ struct TrackerComponent::Impl
         : owner (o), engine (e), frames (o, [this] (double) { return frameStep(); }, 60.0)
     {
         preview.setSender ([this] (int channel, int key, float velocity, bool on) { engine.sendLiveNote (channel, key, velocity, on); });
+        // round 190yv (tracker 15fb3c): the row under the mouse, as LYNX's other lists. Kept as a place on screen (rows
+        // from the top of the view), so a wheel or the playhead's follow scrolling under a still mouse tints the row now there
+        rowHover.attach (
+            owner,
+            [this] (juce::Point<int> p) {
+                const auto rows = rowsArea();
+                if (! rows.contains (p))
+                    return -1;
+                const auto slot = (p.y - rows.getY()) / std::max (1, rowHeight);
+                return owner.firstRow + slot < owner.layout.rows ? slot : -1;
+            },
+            [this] (int slot) {
+                if (slot >= 0)
+                    owner.repaint (rowRect (owner.firstRow + slot));
+            });
     }
+
+    ui::RowHover rowHover; // (round 190yv: see the constructor)
+    std::int64_t hoveredRow() const { return rowHover.row() >= 0 ? owner.firstRow + rowHover.row() : (std::int64_t) -1; }
 
     const Song& song() const { return engine.getSong(); }
 
@@ -481,7 +502,7 @@ struct TrackerComponent::Impl
                 cx += cg.width + (int) cw;
                 tg.columns.push_back (cg);
             }
-            const auto nameWidth = (int) std::ceil (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::small, true), juce::String::fromUTF8 (l.tracks[(std::size_t) t].name.c_str()).substring (0, 14))) + 48;
+            const auto nameWidth = (int) std::ceil (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::small, true), lynx::utf8text::toJuce (l.tracks[(std::size_t) t].name).substring (0, 14))) + 48;
             tg.width = std::max (cx - x + 4, std::min (nameWidth + (l.tracks[(std::size_t) t].group ? 70 : 0), 240));
             x += tg.width;
             geom.push_back (std::move (tg));
@@ -555,7 +576,7 @@ struct TrackerComponent::Impl
             patternBox.clear (juce::dontSendNotification);
             for (int p = 0; p < (int) s.patterns.size(); ++p)
                 if (! s.patterns[(std::size_t) p].trackClip || p == patternIndex())
-                    patternBox.addItem (juce::String (p + 1) + "  " + juce::String::fromUTF8 (s.patterns[(std::size_t) p].name.c_str()), p + 1);
+                    patternBox.addItem (juce::String (p + 1) + "  " + lynx::utf8text::toJuce (s.patterns[(std::size_t) p].name), p + 1);
             patternBox.setSelectedId (patternIndex() + 1, juce::dontSendNotification);
         }
         rpbBox.setSelectedId (s.tracker.rowsPerBeat, juce::dontSendNotification);
@@ -821,7 +842,7 @@ struct TrackerComponent::Impl
             return;
         const auto s = selection();
         clipboard = tracker::copy (song().patterns[(std::size_t) p], owner.layout, s);
-        clipboardTextCopied = juce::String::fromUTF8 (clipboardText (song(), owner.layout, s, hex).c_str());
+        clipboardTextCopied = lynx::utf8text::toJuce (clipboardText (song(), owner.layout, s, hex));
         juce::SystemClipboard::copyTextToClipboard (clipboardTextCopied);
         if (cut)
         {
@@ -911,6 +932,11 @@ struct TrackerComponent::Impl
         const auto& l = owner.layout;
         g.setColour (rowColour (r, plain));
         g.fillRect (rr);
+        if (! plain && r == hoveredRow()) // round 190yv (15fb3c): a light tint: bg3 is already the bar rows' colour here
+        {
+            g.setColour (colour::textPrimary.withAlpha (0.04f));
+            g.fillRect (rr);
+        }
         const auto playing = ! plain && r == owner.playRow;
         if (! plain && r == owner.cursor.row && ! playing)
         {
@@ -1288,7 +1314,7 @@ struct TrackerComponent::Impl
     juce::String headerName (int t) const
     {
         const auto& track = owner.layout.tracks[(std::size_t) t];
-        auto name = juce::String::fromUTF8 (track.name.c_str());
+        auto name = lynx::utf8text::toJuce (track.name);
         if (track.group)
             name << " · " << tr ("group of {0}", { juce::String ((int) track.channels.size()) });
         return name;
@@ -1397,13 +1423,21 @@ struct TrackerComponent::Impl
     juce::String hintText() const
     {
         const auto& l = owner.layout;
-        const auto& c = owner.cursor;
         if (l.tracks.empty())
             return tr ("No notes in this pattern yet: select a channel in the Channel rack, turn Edit on and type notes");
+        if (editOn) // (round 190zc-W, 5611d9: the mode in words first)
+            return tr ("Edit on: typing writes into the pattern") + " · " + positionText();
+        return positionText();
+    }
+
+    juce::String positionText() const
+    {
+        const auto& l = owner.layout;
+        const auto& c = owner.cursor;
         const auto beat = c.row / std::max (1, l.rowsPerBeat), bar = c.row / std::max (1, l.rowsPerBar);
         auto text = tr ("Row {0} · bar {1} beat {2} · {3}", { numberText ((int) c.row, 2, hex), juce::String (bar + 1),
                                                                  juce::String (beat % std::max (1, l.rowsPerBar / std::max (1, l.rowsPerBeat)) + 1),
-                                                                 juce::String::fromUTF8 (l.tracks[(std::size_t) c.track].name.c_str()) })
+                                                                 lynx::utf8text::toJuce (l.tracks[(std::size_t) c.track].name) })
                     + " · " + fieldName (c.field) + ": ";
         const auto cell = cellAt (l, c.track, c.column, c.row);
         switch (c.field)
@@ -1411,7 +1445,7 @@ struct TrackerComponent::Impl
             case Field::note: text << (cell.kind == Cell::Kind::off ? tr ("OFF ends the note above here") : tr ("the key; 1 = OFF (the note above ends here)")); break;
             case Field::ins: text << tr ("the rack channel of the note (a track group)"); break;
             case Field::vol: text << tr ("velocity 00 to 7F"); break;
-            case Field::pan: text << tr ("pan 00 left, 40 centre, 80 right"); break;
+            case Field::pan: text << tr ("pan 00 left, 40 center, 80 right"); break;
             case Field::dly: text << tr ("ticks into the row (exact)"); break;
             case Field::fxLetter:
             case Field::fxValue:
@@ -1476,7 +1510,7 @@ TrackerComponent::TrackerComponent (AudioEngine& e, bool compactIn) : engine (e)
     i.rpbBox.onChange = [this] {
         const auto r = impl->rpbBox.getSelectedId();
         if (r > 0 && r != engine.getSong().tracker.rowsPerBeat)
-            engine.editSong ([r] (Song& s) { s.tracker.rowsPerBeat = r; });
+            engine.editSong (undonames::Action::trackerView, [r] (Song& s) { s.tracker.rowsPerBeat = r; });
     };
     addAndMakeVisible (i.rpbBox);
     setupLabel (i.highlightLabel);
@@ -1488,10 +1522,10 @@ TrackerComponent::TrackerComponent (AudioEngine& e, bool compactIn) : engine (e)
     i.octaveUp.onClick = [this] { octave = std::min (maxOctave, octave + 1); impl->settingsChanged(); };
     i.stepDown.onClick = [this] { editStep = std::max (0, editStep - 1); impl->settingsChanged(); };
     i.stepUp.onClick = [this] { editStep = std::min (maxEditStep, editStep + 1); impl->settingsChanged(); };
-    i.octaveDown.setTooltip (tr ("Octave down (Numpad /)"));
-    i.octaveUp.setTooltip (tr ("Octave up (Numpad *)"));
-    i.stepDown.setTooltip (tr ("Edit step down (Ctrl+Numpad /): rows the cursor moves after an entry"));
-    i.stepUp.setTooltip (tr ("Edit step up (Ctrl+Numpad *)"));
+    i.octaveDown.setTooltip (trKeys ("Octave down ({0})", { ui::keytext::action ("tracker.octaveDown") }));
+    i.octaveUp.setTooltip (trKeys ("Octave up ({0})", { ui::keytext::action ("tracker.octaveUp") }));
+    i.stepDown.setTooltip (trKeys ("Edit step down ({0}): rows the cursor moves after an entry", { ui::keytext::action ("tracker.editStepDown") }));
+    i.stepUp.setTooltip (trKeys ("Edit step up ({0})", { ui::keytext::action ("tracker.editStepUp") }));
     i.hexButton.setTooltip (tr ("Show the values in hexadecimal or decimal"));
     i.hexButton.onClick = [this] {
         hex = ! hex;
@@ -1505,7 +1539,7 @@ TrackerComponent::TrackerComponent (AudioEngine& e, bool compactIn) : engine (e)
     i.editButton.setComponentID (compact ? "simple.dock.tracker.edit" : "tracker.edit"); // (round 190pg: --demo)
     i.editButton.setClickingTogglesState (true);
     i.editButton.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent);
-    i.editButton.setTooltip (tr ("Edit (Ctrl+E here): the typing keys write notes at the cursor; off, they only play"));
+    i.editButton.setTooltip (trKeys ("Edit ({0} here): the typing keys write notes at the cursor; off, they only play", { ui::keytext::action ("tracker.edit") }));
     i.editButton.onClick = [this] {
         impl->editOn = impl->editButton.getToggleState();
         impl->endValueEntry();
@@ -1527,9 +1561,9 @@ TrackerComponent::TrackerComponent (AudioEngine& e, bool compactIn) : engine (e)
     i.columnsButton.onClick = [this] {
         juce::PopupMenu m;
         const auto& t = engine.getSong().tracker;
-        m.addItem (tr ("Pan"), true, t.showPan, [this] { engine.editSong ([] (Song& s) { s.tracker.showPan = ! s.tracker.showPan; }); });
-        m.addItem (tr ("Delay"), true, t.showDelay, [this] { engine.editSong ([] (Song& s) { s.tracker.showDelay = ! s.tracker.showDelay; }); });
-        m.addItem (tr ("Effects"), true, t.showFx, [this] { engine.editSong ([] (Song& s) { s.tracker.showFx = ! s.tracker.showFx; }); });
+        m.addItem (tr ("Pan"), true, t.showPan, [this] { engine.editSong (undonames::Action::trackerView, [] (Song& s) { s.tracker.showPan = ! s.tracker.showPan; }); });
+        m.addItem (tr ("Delay"), true, t.showDelay, [this] { engine.editSong (undonames::Action::trackerView, [] (Song& s) { s.tracker.showDelay = ! s.tracker.showDelay; }); });
+        m.addItem (tr ("Effects"), true, t.showFx, [this] { engine.editSong (undonames::Action::trackerView, [] (Song& s) { s.tracker.showFx = ! s.tracker.showFx; }); });
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&impl->columnsButton));
     };
     addAndMakeVisible (i.columnsButton);
@@ -1546,6 +1580,8 @@ TrackerComponent::TrackerComponent (AudioEngine& e, bool compactIn) : engine (e)
 
 TrackerComponent::~TrackerComponent()
 {
+    if (lastActive == this)
+        lastActive = nullptr;
     engine.removeChangeListener (this);
     impl->endValueEntry();
     impl->preview.releaseAll();
@@ -1719,7 +1755,8 @@ void TrackerComponent::paint (juce::Graphics& g)
         }
         const auto cached = i.useChunks && ui::paintCache() && wholePixels && lastRow > firstRow;
         // the rows painted straight over the chunks: the cursor's, the playhead's and the block's
-        const auto straight = [&] (std::int64_t r) { return r == playRow || r == cursor.row || (hasSel && r >= sel.row0 && r <= sel.row1); };
+        const auto hovered = i.hoveredRow(); // (round 190yv: the row under the mouse is painted straight too)
+        const auto straight = [&] (std::int64_t r) { return r == playRow || r == cursor.row || r == hovered || (hasSel && r >= sel.row0 && r <= sel.row1); };
         if (! cached)
         {
             // no cache: every row as before the cache (the backgrounds and numbers, the numbers' line, then the tracks)
@@ -1858,7 +1895,7 @@ void TrackerComponent::paint (juce::Graphics& g)
                 const auto barsValue = (double) c->length / (double) std::max<std::int64_t> (1, s.barTicks());
                 const auto bars = std::abs (barsValue - std::round (barsValue)) < 1.0e-9 ? juce::String ((int) std::lround (barsValue)) : juce::String (barsValue, 2);
                 textcache::drawText (pg, tr ("{0} bars", { bars }), row.removeFromRight (70).withTrimmedRight (6), juce::Justification::centredRight, false);
-                textcache::drawText (pg, juce::String::fromUTF8 (s.patterns[(std::size_t) c->pattern].name.c_str()), row, juce::Justification::centredLeft, true);
+                textcache::drawText (pg, lynx::utf8text::toJuce (s.patterns[(std::size_t) c->pattern].name), row, juce::Justification::centredLeft, true);
             }
             if ((int) clips.size() > listRows)
             {
@@ -1889,11 +1926,17 @@ void TrackerComponent::paint (juce::Graphics& g)
     {
         const auto area = i.hintArea();
         const auto text = i.hintText();
+        // round 190yv / 190zg-b (C-tracker 0ab5c1): the keys from the key map (the Tracker's actions and the play key), so a
+        // remap shows here; the note / value keys are the typing keyboard's and the tracker's own
+        const auto legend = trKeys ("Keys: Z-M / Q-P notes (the typing keyboard), 1 OFF, 0-9 A-F values, {1} clear, {2} / {3} rows, {4} next track, {5} / {6} transpose, {0} play",
+                                    { ui::keytext::action ("transport.playStop"), ui::keytext::action ("tracker.clear"), ui::keytext::action ("tracker.insertRow"),
+                                      ui::keytext::action ("tracker.deleteRow"), ui::keytext::action ("tracker.nextTrack"), ui::keytext::action ("tracker.transposeUp"),
+                                      ui::keytext::action ("tracker.transposeDown") });
         std::uint64_t signature = 0;
         if (wholePixels && i.useChunks && ui::paintCache())
         {
             signature = Impl::mix (Impl::mix (Impl::mix (Impl::mix ((std::uint64_t) area.getWidth(), (std::uint64_t) area.getHeight()), Impl::bits (scale)), text.hash()),
-                                   tr ("Keys: Z-M / Q-P notes (the typing keyboard), 1 OFF, 0-9 A-F values, Del clear, Insert / Backspace rows, Tab next track, Ctrl+Up/Down transpose, Space play").hash());
+                                   legend.hash());
             for (const auto& f : { font (type::small), font (type::caption) })
                 signature = Impl::mix (signature, f.toString().hash());
             for (auto c : { colour::bg3, colour::textPrimary, colour::textDisabled })
@@ -1909,16 +1952,27 @@ void TrackerComponent::paint (juce::Graphics& g)
             textcache::drawText (pg, text, hint.removeFromTop (17), juce::Justification::centredLeft, true);
             pg.setColour (colour::textDisabled);
             pg.setFont (font (type::caption));
-            textcache::drawText (pg, tr ("Keys: Z-M / Q-P notes (the typing keyboard), 1 OFF, 0-9 A-F values, Del clear, Insert / Backspace rows, Tab next track, Ctrl+Up/Down transpose, Space play"),
-                                 hint, juce::Justification::centredLeft, true);
+            textcache::drawText (pg, legend, hint, juce::Justification::centredLeft, true);
         });
+    }
+    // round 190zc-W (C-tracker 5611d9, UX-tracker-D03): Edit on shows on the grid itself (an accent frame), not only on
+    // the red button and the cursor's outline: typing writes into the pattern
+    if (i.editOn)
+    {
+        g.setColour (colour::accent);
+        g.drawRect (grid, 2);
     }
 }
 
 // ------------------------------------------------------------------------------------------------------------- keys
 bool TrackerComponent::keyPressed (const juce::KeyPress& key)
 {
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key: the cursor's track menu (in a tool window the main
+    // window never sees the key)
+    if (ui::isMenuKey (key))
+        return openContextMenuFromKeyboard();
     auto& i = *impl;
+    lastActive = this;
     i.refresh(); // (round 190rb: a key can come before the song's change message; the layout must be the song's)
     const auto& l = layout;
     const auto code = key.getKeyCode();
@@ -1928,39 +1982,18 @@ bool TrackerComponent::keyPressed (const juce::KeyPress& key)
     const auto alt = mods.isAltDown();
     const auto before = cursor;
 
-    // the editor's own toggles
-    if (ctrl && ! alt && (code == 'E' || code == 'e'))
-    {
-        i.editOn = ! i.editOn;
-        i.updateToolbar();
-        i.endValueEntry();
-        repaint();
-        return true;
-    }
-    if (code == juce::KeyPress::numberPadMultiply || code == juce::KeyPress::numberPadDivide)
-    {
-        const auto up = code == juce::KeyPress::numberPadMultiply;
-        if (ctrl)
-            editStep = std::clamp (editStep + (up ? 1 : -1), 0, maxEditStep);
-        else
-            octave = std::clamp (octave + (up ? 1 : -1), minOctave, maxOctave);
-        i.settingsChanged();
-        return true;
-    }
+    // round 190zg-b (ledger C-tracker 0ab5c1): the command keys are key-map actions of the Tracker (Settings › Manage shortcuts ›
+    // "Tracker", core/KeyMap.cpp); the legend and the menus show their keys. Moving the cursor and typing stay below.
+    if (const auto id = ui::keytext::map().find (chordFromKeyPress (key), keys::Context::tracker, false); ! id.empty())
+        if (const auto* a = keys::findAction (id); a != nullptr && a->context == keys::Context::tracker && runKeyAction (id))
+            return true;
     if (l.tracks.empty())
         return false;
 
     // moving
     if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)
     {
-        const auto dir = code == juce::KeyPress::upKey ? -1 : 1;
-        if (ctrl) // transpose the selection (or the note at the cursor): a semitone, Shift an octave
-        {
-            const auto s = i.selection();
-            i.edit ([&] (Pattern& p) { return tracker::transpose (p, l, s, -dir * (shift ? 12 : 1)); });
-            return true;
-        }
-        i.moveCursorRows (dir, shift);
+        i.moveCursorRows (code == juce::KeyPress::upKey ? -1 : 1, shift);
         return true;
     }
     if (code == juce::KeyPress::pageUpKey || code == juce::KeyPress::pageDownKey)
@@ -1973,84 +2006,11 @@ bool TrackerComponent::keyPressed (const juce::KeyPress& key)
         i.moveCursorRows (code == juce::KeyPress::homeKey ? -cursor.row : l.rows - 1 - cursor.row, shift);
         return true;
     }
-    if (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey)
+    if ((code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey) && ! alt)
     {
         i.endValueEntry();
-        if (alt) // a note column more / less on the cursor's track (for chords)
-        {
-            const auto& track = l.tracks[(std::size_t) cursor.track];
-            auto& extra = i.extraColumns[track.channels.front()];
-            extra = std::max (0, extra + (code == juce::KeyPress::rightKey ? 1 : -1));
-            i.refresh (true);
-            repaint();
-            return true;
-        }
         cursor = moveHorizontal (l, i.shown, cursor, code == juce::KeyPress::rightKey ? 1 : -1);
         i.cursorMoved (before, shift);
-        return true;
-    }
-    if (code == juce::KeyPress::tabKey)
-    {
-        i.endValueEntry();
-        cursor.track = std::clamp (cursor.track + (shift ? -1 : 1), 0, (int) l.tracks.size() - 1);
-        cursor.column = 0;
-        cursor.field = Field::note;
-        i.cursorMoved (before, false);
-        return true;
-    }
-    if (ctrl && (code == 'A' || code == 'a'))
-    {
-        anchor = cursor;
-        anchor.track = 0, anchor.column = 0, anchor.row = 0;
-        cursor.track = (int) l.tracks.size() - 1;
-        cursor.column = l.tracks.back().noteColumns - 1;
-        cursor.row = l.rows - 1;
-        hasSelection = true;
-        repaint();
-        return true;
-    }
-    if (ctrl && (code == 'C' || code == 'c' || code == 'X' || code == 'x'))
-    {
-        i.copySelection (code == 'X' || code == 'x');
-        return true;
-    }
-    if (ctrl && (code == 'V' || code == 'v'))
-    {
-        i.pasteHere();
-        return true;
-    }
-    if (ctrl && (code == 'I' || code == 'i'))
-    {
-        const auto s = i.selection();
-        i.edit ([&] (Pattern& p) { return interpolateVolume (p, l, s); });
-        return true;
-    }
-    if (code == juce::KeyPress::deleteKey && ! ctrl)
-    {
-        if (hasSelection)
-        {
-            const auto s = i.selection();
-            i.edit ([&] (Pattern& p) { return tracker::erase (p, l, s); });
-            hasSelection = false;
-            return true;
-        }
-        const auto c = cursor;
-        i.edit ([&] (Pattern& p) { return clearCell (p, l, c); });
-        if (i.editOn)
-            i.advance();
-        return true;
-    }
-    if (code == juce::KeyPress::insertKey && ! ctrl)
-    {
-        const auto c = cursor;
-        i.edit ([&] (Pattern& p) { return insertRow (p, l, c.track, c.row); });
-        return true;
-    }
-    if (code == juce::KeyPress::backspaceKey && ! ctrl && cursor.row > 0)
-    {
-        const auto c = cursor;
-        i.edit ([&] (Pattern& p) { return deleteRow (p, l, c.track, c.row - 1); });
-        i.moveCursorRows (-1);
         return true;
     }
     if (code == juce::KeyPress::escapeKey && hasSelection)
@@ -2108,10 +2068,139 @@ bool TrackerComponent::keyPressed (const juce::KeyPress& key)
     return false;
 }
 
+// round 190zg-b: the Tracker's key-map actions, the code its keys ran before (keyPressed); false when there is nothing to act on
+bool TrackerComponent::runKeyAction (const std::string& id)
+{
+    auto& i = *impl;
+    i.refresh();
+    const auto& l = layout;
+    auto is = [&id] (const char* name) { return id == name; };
+    if (is ("tracker.edit"))
+    {
+        i.editOn = ! i.editOn;
+        i.updateToolbar();
+        i.endValueEntry();
+        repaint();
+        return true;
+    }
+    if (is ("tracker.octaveUp") || is ("tracker.octaveDown") || is ("tracker.editStepUp") || is ("tracker.editStepDown"))
+    {
+        const auto up = is ("tracker.octaveUp") || is ("tracker.editStepUp");
+        if (is ("tracker.editStepUp") || is ("tracker.editStepDown"))
+            editStep = std::clamp (editStep + (up ? 1 : -1), 0, maxEditStep);
+        else
+            octave = std::clamp (octave + (up ? 1 : -1), minOctave, maxOctave);
+        i.settingsChanged();
+        return true;
+    }
+    if (l.tracks.empty())
+        return false;
+    const auto before = cursor;
+    if (is ("tracker.transposeUp") || is ("tracker.transposeDown") || is ("tracker.transposeOctaveUp") || is ("tracker.transposeOctaveDown"))
+    {
+        // the selection (or the note at the cursor): a semitone, or an octave
+        const auto up = is ("tracker.transposeUp") || is ("tracker.transposeOctaveUp");
+        const auto octaveStep = is ("tracker.transposeOctaveUp") || is ("tracker.transposeOctaveDown");
+        const auto s = i.selection();
+        i.edit ([&] (Pattern& p) { return tracker::transpose (p, l, s, (up ? 1 : -1) * (octaveStep ? 12 : 1)); });
+        return true;
+    }
+    if (is ("tracker.addColumn") || is ("tracker.removeColumn"))
+    {
+        // a note column more / less on the cursor's track (for chords)
+        i.endValueEntry();
+        const auto& track = l.tracks[(std::size_t) cursor.track];
+        auto& extra = i.extraColumns[track.channels.front()];
+        extra = std::max (0, extra + (is ("tracker.addColumn") ? 1 : -1));
+        i.refresh (true);
+        repaint();
+        return true;
+    }
+    if (is ("tracker.nextTrack") || is ("tracker.previousTrack"))
+    {
+        i.endValueEntry();
+        cursor.track = std::clamp (cursor.track + (is ("tracker.previousTrack") ? -1 : 1), 0, (int) l.tracks.size() - 1);
+        cursor.column = 0;
+        cursor.field = Field::note;
+        i.cursorMoved (before, false);
+        return true;
+    }
+    if (is ("tracker.selectAll"))
+    {
+        anchor = cursor;
+        anchor.track = 0, anchor.column = 0, anchor.row = 0;
+        cursor.track = (int) l.tracks.size() - 1;
+        cursor.column = l.tracks.back().noteColumns - 1;
+        cursor.row = l.rows - 1;
+        hasSelection = true;
+        repaint();
+        return true;
+    }
+    if (is ("tracker.copy") || is ("tracker.cut"))
+    {
+        i.copySelection (is ("tracker.cut"));
+        return true;
+    }
+    if (is ("tracker.paste"))
+    {
+        i.pasteHere();
+        return true;
+    }
+    if (is ("tracker.interpolate"))
+    {
+        const auto s = i.selection();
+        i.edit ([&] (Pattern& p) { return interpolateVolume (p, l, s); });
+        return true;
+    }
+    if (is ("tracker.clear"))
+    {
+        if (hasSelection)
+        {
+            const auto s = i.selection();
+            i.edit ([&] (Pattern& p) { return tracker::erase (p, l, s); });
+            hasSelection = false;
+            return true;
+        }
+        const auto c = cursor;
+        i.edit ([&] (Pattern& p) { return clearCell (p, l, c); });
+        if (i.editOn)
+            i.advance();
+        return true;
+    }
+    if (is ("tracker.insertRow"))
+    {
+        const auto c = cursor;
+        i.edit ([&] (Pattern& p) { return insertRow (p, l, c.track, c.row); });
+        return true;
+    }
+    if (is ("tracker.deleteRow"))
+    {
+        if (cursor.row <= 0)
+            return false;
+        const auto c = cursor;
+        i.edit ([&] (Pattern& p) { return deleteRow (p, l, c.track, c.row - 1); });
+        i.moveCursorRows (-1);
+        return true;
+    }
+    return false;
+}
+
+bool trackerKeyAction (const std::string& id)
+{
+    auto* target = TrackerComponent::lastActive;
+    if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
+        if (auto* t = dynamic_cast<TrackerComponent*> (focused) != nullptr ? dynamic_cast<TrackerComponent*> (focused) : focused->findParentComponentOfClass<TrackerComponent>())
+            target = t;
+    return target != nullptr && target->isShowing() && target->runKeyAction (id);
+}
+
 bool TrackerComponent::keyStateChanged (bool isKeyDown)
 {
     if (! isKeyDown)
         impl->preview.releaseAll();
+    // round 190yv (a11yKeyboard 4d044a): the Menu key comes only as a key state change (ui/MenuKey.h)
+    if (ui::menukey::appsKeyWentDown() && isKeyDown) // (asked on a release too: the edge detector must see it go up)
+        return openContextMenuFromKeyboard();
     return false;
 }
 
@@ -2138,6 +2227,7 @@ void TrackerComponent::mouseDown (const juce::MouseEvent& e)
 {
     auto& i = *impl;
     i.refresh(); // (round 190rb: as keyPressed)
+    lastActive = this;
     grabKeyboardFocus();
     const auto hit = i.hitAt (e.getPosition());
     if (hit.track < 0)
@@ -2146,7 +2236,7 @@ void TrackerComponent::mouseDown (const juce::MouseEvent& e)
     if (hit.header)
     {
         if (hit.mute)
-            engine.editSong ([channels = track.channels] (Song& s) {
+            engine.editSong (undonames::Action::channelMute, [channels = track.channels] (Song& s) {
                 bool allMuted = true;
                 for (auto c : channels)
                     allMuted = allMuted && c < (int) s.channels.size() && s.channels[(std::size_t) c].muted;
@@ -2163,48 +2253,7 @@ void TrackerComponent::mouseDown (const juce::MouseEvent& e)
                         s.channels[(std::size_t) c].muted = std::find (channels.begin(), channels.end(), c) == channels.end();
             });
         else if (e.mods.isPopupMenu())
-        {
-            // groups: this track with the next one, or apart again
-            juce::PopupMenu m;
-            const auto t = hit.track;
-            m.addItem (tr ("Group with the next track (one track, an Ins column)"), t + 1 < (int) layout.tracks.size(), false, [this, t] {
-                const auto& l = layout;
-                std::vector<std::uint64_t> uids;
-                for (auto k : { t, t + 1 })
-                    for (auto c : l.tracks[(std::size_t) k].channels)
-                        if (c < (int) engine.getSong().channels.size())
-                            uids.push_back (engine.getSong().channels[(std::size_t) c].uid);
-                const auto name = l.tracks[(std::size_t) t].name;
-                engine.editSong ([uids, name] (Song& s) {
-                    // the channels leave the groups they were in
-                    for (auto& g : s.tracker.groups)
-                        g.channels.erase (std::remove_if (g.channels.begin(), g.channels.end(), [&uids] (std::uint64_t u) {
-                            return std::find (uids.begin(), uids.end(), u) != uids.end();
-                        }), g.channels.end());
-                    s.tracker.groups.erase (std::remove_if (s.tracker.groups.begin(), s.tracker.groups.end(), [] (const TrackerGroup& g) { return g.channels.size() < 2; }),
-                                            s.tracker.groups.end());
-                    s.tracker.groups.push_back ({ name, uids });
-                });
-            });
-            m.addItem (tr ("Ungroup"), track.group, false, [this, channels = track.channels] {
-                std::vector<std::uint64_t> uids;
-                for (auto c : channels)
-                    if (c < (int) engine.getSong().channels.size())
-                        uids.push_back (engine.getSong().channels[(std::size_t) c].uid);
-                engine.editSong ([uids] (Song& s) {
-                    s.tracker.groups.erase (std::remove_if (s.tracker.groups.begin(), s.tracker.groups.end(), [&uids] (const TrackerGroup& g) {
-                        return ! g.channels.empty() && std::find (uids.begin(), uids.end(), g.channels.front()) != uids.end();
-                    }), s.tracker.groups.end());
-                });
-            });
-            m.addSeparator();
-            m.addItem (tr ("Add a note column (Alt+Right)"), [this, c = track.channels.front()] {
-                ++impl->extraColumns[c];
-                impl->refresh (true);
-                repaint();
-            });
-            m.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
-        }
+            showTrackMenu (hit.track); // (round 190yv, a11yKeyboard 4d044a: also opened from the keyboard)
         else if (! track.channels.empty())
             engine.setSelectedChannel (track.channels.front());
         return;
@@ -2228,6 +2277,73 @@ void TrackerComponent::mouseDown (const juce::MouseEvent& e)
         selecting = true;
     }
     repaint();
+}
+
+void TrackerComponent::showTrackMenu (int t)
+{
+    // groups: this track with the next one, or apart again
+    if (t < 0 || t >= (int) layout.tracks.size())
+        return;
+    const auto& track = layout.tracks[(std::size_t) t];
+    juce::PopupMenu m;
+    m.addItem (tr ("Group with the next track (one track, an Ins column)"), t + 1 < (int) layout.tracks.size(), false, [this, t] {
+        const auto& l = layout;
+        std::vector<std::uint64_t> uids;
+        for (auto k : { t, t + 1 })
+            for (auto c : l.tracks[(std::size_t) k].channels)
+                if (c < (int) engine.getSong().channels.size())
+                    uids.push_back (engine.getSong().channels[(std::size_t) c].uid);
+        const auto name = l.tracks[(std::size_t) t].name;
+        engine.editSong (undonames::Action::trackerGroup, [uids, name] (Song& s) {
+            // the channels leave the groups they were in
+            for (auto& g : s.tracker.groups)
+                g.channels.erase (std::remove_if (g.channels.begin(), g.channels.end(), [&uids] (std::uint64_t u) {
+                    return std::find (uids.begin(), uids.end(), u) != uids.end();
+                }), g.channels.end());
+            s.tracker.groups.erase (std::remove_if (s.tracker.groups.begin(), s.tracker.groups.end(), [] (const TrackerGroup& g) { return g.channels.size() < 2; }),
+                                    s.tracker.groups.end());
+            s.tracker.groups.push_back ({ name, uids });
+        });
+    });
+    m.addItem (tr ("Ungroup"), track.group, false, [this, channels = track.channels] {
+        std::vector<std::uint64_t> uids;
+        for (auto c : channels)
+            if (c < (int) engine.getSong().channels.size())
+                uids.push_back (engine.getSong().channels[(std::size_t) c].uid);
+        engine.editSong (undonames::Action::trackerUngroup, [uids] (Song& s) {
+            s.tracker.groups.erase (std::remove_if (s.tracker.groups.begin(), s.tracker.groups.end(), [&uids] (const TrackerGroup& g) {
+                return ! g.channels.empty() && std::find (uids.begin(), uids.end(), g.channels.front()) != uids.end();
+            }), s.tracker.groups.end());
+        });
+    });
+    m.addSeparator();
+    // round 190yv / 190zg-b (C-tracker 0ab5c1): the key in the menu's key column from the key map ("tracker.addColumn"), in the
+    // platform's names (⌥→ on a Mac)
+    const auto addKey = ui::keytext::action ("tracker.addColumn");
+    m.addItem (tr ("Add a note column") + (addKey.isEmpty() ? juce::String() : "\t" + addKey), ! track.channels.empty(), false,
+               [this, c = track.channels.empty() ? -1 : track.channels.front()] {
+                   if (c < 0)
+                       return;
+                   ++impl->extraColumns[c];
+                   impl->refresh (true);
+                   repaint();
+               });
+    // round 190yv (a11yKeyboard 4d044a): from the keyboard (Shift+F10 / Menu key) at the track's header, not the mouse
+    m.showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition()));
+}
+
+bool TrackerComponent::openContextMenuFromKeyboard()
+{
+    // round 190yv (a11yKeyboard 4d044a): the cursor's track menu (the header's right-click menu), at that header
+    impl->refresh();
+    if (cursor.track < 0 || cursor.track >= (int) layout.tracks.size() || cursor.track >= (int) impl->geom.size())
+        return false;
+    const auto grid = impl->gridArea();
+    const auto& g = impl->geom[(std::size_t) cursor.track];
+    const auto header = juce::Rectangle<int> (grid.getX() + g.x - scrollX, grid.getY(), g.width, headerHeight).getIntersection (grid);
+    const ui::menukey::ScopedAnchor anchor (ui::menukey::anchorFor (*this, header));
+    showTrackMenu (cursor.track);
+    return true;
 }
 
 void TrackerComponent::mouseDrag (const juce::MouseEvent& e)
@@ -2274,6 +2390,10 @@ void TrackerComponent::setCursorForCheck (const tracker::Cursor& c)
     impl->ensureVisible();
     repaint();
 }
+
+void TrackerComponent::setHoverForCheck (int slot) { impl->rowHover.setForCheck (slot); }
+juce::String TrackerComponent::hintForCheck() const { return impl->hintText(); }
+std::int64_t TrackerComponent::hoveredRowForCheck() const { return impl->hoveredRow(); }
 
 void TrackerComponent::setSelectionForCheck (const tracker::Cursor& from, const tracker::Cursor& to)
 {

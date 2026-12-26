@@ -1,5 +1,6 @@
 ---
-source: fa1e3176f6
+source: d48e28015d
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![La page Général de la fenêtre Réglages, avec les onglets de page en haut](/assets/img/wiki/settings-general.webp)
 
@@ -57,6 +58,7 @@ La fenêtre Réglages a huit pages : Audio, MIDI, Général, Thème, Fichiers, E
 | `Noms des notes`, `Touches noires` | Noms anglais, germaniques ou en solfège, avec dièses ou bémols |
 | `Style des plugins` | L'aspect des fenêtres des plugins intégrés : automatique, ou un seul style pour tous les plugins |
 | `Animations`, `Fréquence d'animation` | Les animations de l'interface, et la fréquence de mise à jour de la tête de lecture et des vumètres |
+| `Animation ralentie quand LYNX SHARE est en arrière-plan` | Windows et macOS : tant qu'un autre programme a le focus, la tête de lecture et les vumètres bougent au plus 30 fois par seconde (activé par défaut ; économise du CPU) |
 | `Dessiner avec le GPU (Direct2D)` | À désactiver si le pilote graphique plante ou si l'écran scintille |
 | Démarrage | Écran de démarrage, son de démarrage, et recherche de nouveaux plugins en arrière-plan à chaque démarrage |
 | Édition | Clavier de saisie vers piano, éditeurs de canal laissés ouverts, mémorisation du temps de positionnement, bouclage des clips de pattern étirés |
@@ -71,7 +73,8 @@ La fenêtre Réglages a huit pages : Audio, MIDI, Général, Thème, Fichiers, E
 | `Remplacer les plugins manquants par des équivalents LYNX SHARE` | Actif par défaut. Quand un projet utilise un plugin tiers qui n'est pas installé, le remplaçant de LYNX SHARE se charge avec des réglages équivalents quand il en existe un. Le projet garde le plugin d'origine et le réutilise dès qu'il est installé |
 | `Limiter le nombre d'éditeurs de plugins ouverts` | 25 fenêtres d'éditeur de plugin au plus restent ouvertes. Actif par défaut |
 | `Rapports de plantage` | Demander après un plantage ou un blocage (par défaut), toujours envoyer ou ne jamais envoyer |
-| `Rechercher automatiquement les mises à jour` | La recherche de mises à jour au démarrage, avec `Rechercher maintenant` |
+| `Rechercher automatiquement les mises à jour` | La recherche de mises à jour au démarrage, avec `Rechercher maintenant`. Quand la dernière recherche automatique a échoué, une ligne en dessous indique quand et pourquoi |
+| `Mode hors ligne (aucune connexion réseau)` | Pas de recherche de mises à jour, d'envoi de rapports de plantage, de téléchargement de modèles ni de session live, dès que vous l'activez et à chaque démarrage. Le titre de la fenêtre indique `(hors ligne)`, et les liens web sont copiés au lieu d'ouvrir votre navigateur. `LYNX_OFFLINE=1` ou `--offline` l'activent pour un seul lancement |
 
 ## Thème
 
@@ -96,7 +99,7 @@ La fenêtre Réglages a huit pages : Audio, MIDI, Général, Thème, Fichiers, E
 
 ## Extras LYNX
 
-`Options › Extras LYNX...`. Les ajouts propres à LYNX SHARE, en un seul endroit. Certains qui ne changent que l'apparence sont activés par défaut, ainsi que quelques petits ajouts : les fichiers MIDI déposés sur la Playlist deviennent des clips de pattern, la poignée de gain du clip reste visible, les nouveaux projets de la disposition Clip-launch ont une piste de mixage pour chaque piste, la liste Récents et une ligne par plugin dans les listes de plugins, l'aperçu MIDI, la complétion par Tab et les Téléchargements récents dans le Browser, et, dans la disposition Clip-launch, l'audio déposé suit le tempo. Deux de ceux qui sont activés changent le son : les clips de pattern étirés rejouent leur pattern et, dans la disposition Simple, une boucle déposée prend le tempo et la tonalité trouvés dans son audio. Les autres sont désactivés. **Comme FL** désactive tous les extras sauf deux que FL Studio a aussi : Échap ferme la fenêtre qui a le focus, et l'écran de démarrage. **Recommandé** remet chacun à sa valeur par défaut. Chaque interrupteur est le même réglage que dans le menu ou la page que sa ligne nomme, et la ligne de chacun de ceux activés par défaut le dit.
+`Options › Extras LYNX...`. Les ajouts propres à LYNX SHARE, en un seul endroit. Certains qui ne changent que l'apparence sont activés par défaut, ainsi que quelques petits ajouts : les fichiers MIDI déposés sur la Playlist deviennent des clips de pattern, la poignée de gain du clip reste visible, les nouveaux projets de la disposition Clip-launch ont une piste de mixage pour chaque piste, la liste Récents et une ligne par plugin dans les listes de plugins, l'aperçu MIDI, la complétion par Tab et les Téléchargements récents dans le Browser, et, dans la disposition Clip-launch, l'audio déposé suit le tempo. Deux de ceux qui sont activés changent le son : les clips de pattern étirés rejouent leur pattern et, dans la disposition Simple, une boucle déposée prend le tempo et la tonalité trouvés dans son audio. Les autres sont désactivés. **FL-exact** désactive tous les extras sauf deux que FL Studio a aussi : Échap ferme la fenêtre qui a le focus, et l'écran de démarrage. **Recommended** remet chacun à sa valeur par défaut. Chaque interrupteur est le même réglage que dans le menu ou la page que sa ligne nomme, et la ligne de chacun de ceux activés par défaut le dit.
 
 | Réglage | Ce qu'il fait |
 |---|---|
@@ -156,6 +159,38 @@ La fenêtre `Personnaliser` n'est pas une page des Réglages. Faites un clic dro
 ## Infos
 
 `Options › Infos du projet...`. Titre, auteur, genre, lien web et commentaires du projet, et `Afficher cette page à l'ouverture du projet`. Le bas indique quand le projet a été créé et le temps de travail.
+
+## Où LYNX garde ses caches
+
+LYNX SHARE garde une partie du travail sur le disque pour que la lecture ou l'ouverture suivante soit plus rapide. Ces fichiers peuvent être supprimés à tout moment. Ils sont refaits quand il le faut, et aucun projet n'en dépend, sauf un cas noté plus bas.
+
+| Quoi | Où | Taille |
+|---|---|---|
+| Copies étirées des samples (créées quand vous changez le tempo ou la hauteur) | Un dossier nommé `LYNX-cache` dans le dossier temporaire du système | Réduit aux 3/4 de 1 Go quand il dépasse 1 Go, les plus anciennes d'abord |
+| Copies décodées des samples qui ne sont pas en WAV, pour une lecture rapide | Le même dossier `LYNX-cache` | Réduit aux 3/4 de 2 Go quand il dépasse 2 Go, les plus anciennes d'abord |
+| Images de formes d'onde (`wavecache`) | Dossier de cache de LYNX SHARE (ci-dessous) | 600 fichiers au plus ; les plus anciens partent d'abord |
+| Images de plugins pour la liste des plugins (`plugin-thumbs`) | Dossier de cache de LYNX SHARE | Petite |
+| Son extrait d'une vidéo, M4A / AAC décodé en WAV, et bips ADR (`video-audio`, `adr`) | Dossier de cache de LYNX SHARE | Aucune limite |
+
+Le dossier de cache de LYNX SHARE est `~/.cache/LYNX` sous Linux (ou sous `$XDG_CACHE_HOME`), `~/Library/Caches/LYNX` sous macOS, et le dossier de réglages `LYNX` sous Windows (`%APPDATA%\LYNX`).
+
+Le nettoyage se fait une fois par session, en arrière-plan. Les fichiers temporaires restants du cache d'étirement qui ont plus d'une heure sont aussi supprimés.
+
+Faites attention à un cas : quand vous envoyez le son d'une vidéo vers la Playlist, le projet pointe vers le WAV extrait dans `video-audio`. Ne videz pas ce dossier tant qu'un projet l'utilise. `Fichier › Tout rassembler et enregistrer` copie ces fichiers dans le projet.
+
+## Nettoyer un projet
+
+Ces commandes suppriment des fichiers d'un projet, et elles demandent d'abord confirmation :
+
+| Commande | Ce qu'elle fait |
+|---|---|
+| `Fichier › Supprimer les enregistrements inutilisés et enregistrer...` | Supprime les prises de ce projet dans son dossier `Audio/Recorded` qu'aucun canal ni clip n'utilise, puis enregistre. Elles vont à la corbeille quand le système en a une. Enregistrez d'abord le projet. Quand vous fermez un projet qui a des prises qu'il n'utilisera pas, LYNX SHARE pose la même question |
+| `Outils › Macros › Purger les clips audio inutilisés` | Supprime les clips audio qui ne sont placés sur aucune piste de la Playlist |
+| `Fichier › Tout rassembler et enregistrer` | Copie dans le dossier du projet les fichiers qui viennent de l'extérieur, et enregistre |
+
+Les sauvegardes et les enregistrements automatiques sont dans le dossier `autosave` du dossier de réglages. LYNX SHARE les fait tourner tout seul.
+
+Si un enregistrement est interrompu, un fichier caché nommé comme `.<project>_temp<letters>.lynx` peut rester à côté du projet. C'est une copie partielle. Si le projet lui-même s'ouvre bien, vous pouvez le supprimer.
 
 ## Bon à savoir
 

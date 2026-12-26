@@ -21,7 +21,7 @@ No. LYNX SHARE is an independent program. Its default layout works the way FL St
 
 ## Does it open Ableton Live sets?
 
-Yes, sets saved by Live 11 and 12 (`.als`): tracks, clips, mixer settings, automation and VST2 or VST3 plugins. Racks and Drum Racks come in with their chains and macros, many of Live's own effects and instruments (EQ Eight, Compressor, Reverb, Auto Filter, Simpler, Drift and more) become LYNX SHARE's own, and the others are dropped and listed in the import report. See [Coming from Ableton Live](/wiki/coming-from-ableton/).
+Yes, sets saved by Live 11 and 12 (`.als`): tracks, clips, mixer settings, automation and VST2 or VST3 plugins. Racks and Drum Racks come in with their chains and macros, many of Live's own effects and instruments (EQ Eight, Compressor, Reverb, Auto Filter, Simpler, Drift and more) become LYNX SHARE's own, and the others are dropped and listed in the import report. Live's groove files (`.agr`) open in the Groove Pool. See [Coming from Ableton Live](/wiki/coming-from-ableton/).
 
 ## Does it open FL Studio Mobile projects?
 
@@ -49,7 +49,7 @@ The Windows executable is not code-signed yet, so SmartScreen may warn: click `M
 
 ## Does it send any data?
 
-There is no telemetry, analytics, account or license check. By itself LYNX SHARE makes one connection: a few seconds after start-up it asks GitHub for the newest version number, which you can switch off on the first start or in `Settings › General › Updates`. Everything else goes online only when you ask for it: a crash report you agree to send, the stem model download, or a live online session. The [privacy policy](https://github.com/Ka1-S/LYNX-SHARE/blob/main/PRIVACY.md) lists every address it contacts.
+There is no telemetry, analytics, account or license check. By itself LYNX SHARE makes one connection: a few seconds after start-up it asks GitHub for the newest version number, which you can switch off on the first start or in `Settings › General › Updates`. Everything else goes online only when you ask for it: a crash report you agree to send, the stem model download, or a live online session. LYNX only contacts github.com for the downloader of Get from a link once you installed it (GitHub and website builds only). The [privacy policy](https://github.com/Ka1-S/LYNX-SHARE/blob/main/PRIVACY.md) lists every address it contacts. The one exception you can choose is Count sessions (Settings › General › Crash reports, off by default): an anonymous count of how sessions end, with no ID.
 
 ## How do updates arrive?
 
@@ -65,7 +65,7 @@ Open an issue at [github.com/Ka1-S/LYNX-SHARE/issues](https://github.com/Ka1-S/L
 
 ## What are the three layouts?
 
-LYNX SHARE has three ways of working in one program, and `View › Layout style` switches between them at any time without changing the project. The Pattern layout, the default, is the FL Studio workflow: Channel rack, Piano roll, Playlist and Mixer. The Clip-launch layout, in the style of Ableton Live, adds a grid of clips and scenes, a Session mixer and the clip and device views. The Simple layout mixes BandLab's approachable one-window style with FL Studio Mobile's way of working: tracks and a timeline, loops, pads and quick recording, which makes it a good place for a first song. At the first start LYNX SHARE asks where you are coming from and opens the matching layout. See [Layouts](/wiki/layouts/) and [Simple layout](/wiki/simple-layout/).
+LYNX SHARE has three ways of working in one program, and `View › Layout` switches between them at any time without changing the project. The Pattern layout, the default, is the FL Studio workflow: Channel rack, Piano roll, Playlist and Mixer. The Clip-launch layout, in the style of Ableton Live, adds a grid of clips and scenes, a Session mixer and the clip and device views. The Simple layout mixes BandLab's approachable one-window style with FL Studio Mobile's way of working: tracks and a timeline, loops, pads and quick recording, which makes it a good place for a first song. At the first start LYNX SHARE asks where you are coming from and opens the matching layout. See [Layouts](/wiki/layouts/) and [Simple layout](/wiki/simple-layout/).
 
 ## Will an update change how my projects sound?
 
@@ -77,7 +77,7 @@ Yes, through the FL Studio plugin that comes with FL Studio. FL Studio installs 
 
 ## Does it open GarageBand, BandLab, LMMS, DAWproject or tracker files?
 
-Yes. `File › Open...` reads DAWproject files (`.dawproject`) with their tracks, folders, clips, automation, mixer and plugins, and can write them back. GarageBand projects (`.band`, from GarageBand 10 or GarageBand for iOS) and BandLab projects downloaded by Cakewalk or Sonar (`.blx`) open as Simple-layout tracks with their regions, tempo, key and mix; their instrument sounds are not stored in a readable form, so instrument tracks play LYNX SHARE's built-in synth and drums. Sampler instruments also open: DirectWave programs (`.dwp`, `.dwb`), `.gig` instruments, unprotected Kontakt `.nki` instruments and Kontakt's `.ncw` samples, and a SoundFont preset can open as a DirectWave program.
+Yes. `File › Open...` reads DAWproject files (`.dawproject`) with their tracks, folders, clips, automation, mixer and plugins, and can write them back. GarageBand projects (`.band`, from GarageBand 10 or GarageBand for iOS) and BandLab projects downloaded by Cakewalk or Sonar (`.blx`) open as Simple-layout tracks with their regions, tempo, key and mix; their instrument sounds are not stored in a readable form, so instrument tracks play LYNX SHARE's built-in synth and drums. Sampler instruments also open: DirectWave programs (`.dwp`, `.dwb`), `.gig` instruments, unprotected Kontakt `.nki` instruments, Decent Sampler presets (`.dspreset`), Logic EXS24 instruments (`.exs`) and Kontakt's `.ncw` samples, and a SoundFont preset can open as a DirectWave program.
 
 LMMS 1.2 and 1.3 projects (`.mmp`, `.mmpz`) open with their Song Editor tracks, patterns, the Beat/Bassline editor, sample tracks, automation and the FX mixer with its sends. TripleOscillator plays on 3x Osc, AudioFileProcessor on the Sampler, Kicker on LYNX Kick and Sf2 Player on LYNX Soundfont; other LMMS instruments and most LMMS effects are listed in the import report.
 
@@ -94,3 +94,21 @@ Yes. The LYNX plugin pack has 39 of LYNX SHARE's own effects and instruments, fr
 ## Can several people work on one project?
 
 Yes. `File › Online session` sends a project to a friend as one file with its samples, or starts a live session for up to four people who edit the same project at once, end-to-end encrypted. The host decides what each guest may change, and can share plugins with guests who do not have them. See [Online sessions](/wiki/online-sessions/) and the [tutorial](/learn/online-session/).
+
+## Does it work with a screen reader?
+
+Not yet. LYNX SHARE is not usable with a screen reader such as NVDA, Narrator or JAWS, today. VoiceOver on macOS has not been tested. On Linux no screen reader can reach LYNX SHARE at all yet: the toolkit it is built on does not talk to AT-SPI. We would rather say so than let you find out.
+
+What a screen reader can reach on Windows: some of the standard controls of the main window, such as buttons, check boxes, sliders and boxes. Fewer than half of them have a readable name; the others are announced by an internal identifier. The tool buttons report whether they are selected.
+
+What it cannot reach: the working content. The Channel rack rows, the Playlist clips, the Mixer strips, the Piano roll notes and most knobs are drawn by the program itself and are not described to the screen reader. LYNX SHARE also does not announce the transport, recording or errors. So a core task such as opening a project, picking a channel and hearing its name cannot be done with a screen reader. On Linux the toolkit LYNX SHARE uses has no screen-reader support yet, so Orca sees nothing.
+
+What may help meanwhile: `Help › Search actions...` finds a command by typing its name, and [Shortcuts](/wiki/shortcuts/) lists the keys. `Options › General settings...` has `Interface size` for low vision. This is not a replacement for screen-reader support.
+
+Naming the controls and describing the Channel rack and the Mixer is still to be done, so please do not count on it yet. If you work with a screen reader and want to help us test, open an [issue on GitHub](https://github.com/Ka1-S/LYNX-SHARE/issues/new/choose).
+
+## Why does Windows Firewall ask to let LYNX SHARE use the network?
+
+Most often a third-party plugin asks, not LYNX SHARE. Some plugins start a small network service of their own for their license or account; this was seen with PACE / iLok-protected plugins and with sonible's. The plugin runs inside LYNX SHARE, or inside the LYNX SHARE process that scans it, so Windows names LYNX SHARE.
+
+Choosing `Cancel` does not affect LYNX SHARE, but the plugin's own online features may then not work. LYNX SHARE's own remote-control port listens on this computer only (127.0.0.1). Ableton Link is the one feature of LYNX SHARE's own that uses your local network: when you switch it on, allow private networks so it finds other Link apps.

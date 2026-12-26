@@ -1,5 +1,6 @@
 ---
-source: cbd205f138
+source: a5e400b4e0
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![Ayarların MIDI sayfası: giriş aygıtları, master sync'li çıkış aygıtları ve harici sync](/assets/img/wiki/settings-midi.webp)
 
@@ -29,7 +30,7 @@ LYNX SHARE, notaları ve kontrolcü hareketlerini herhangi bir MIDI giriş aygı
 ## Bir knob'u bir kontrole bağlamak
 
 1. LYNX SHARE'de knob'a veya fader'a sağ tıklayın.
-2. `MIDI kontrolcüye bağla (kontrolcüde bir knob oynatın)` seçeneğini seçin.
+2. `Hızlı bağlantı: kontrolcüde bir knob oynatın (LYNX)` seçeneğini seçin.
 3. Donanımınızdaki knob'u veya fader'ı oynatın. Bağlantı kurulur.
 
 Bağlantı projeyle birlikte kaydedilir. Kaldırmak için kontrole yeniden sağ tıklayın ve `Kontrolcü bağlantısını kaldır` seçin. Menü öğesi kullanılan CC numarasını gösterir.
@@ -38,7 +39,7 @@ Bağlantı projeyle birlikte kaydedilir. Kaldırmak için kontrole yeniden sağ 
 |---|---|---|
 | `Kontrolcüye bağla...` | yok | Kontrol için `Uzaktan kontrol ayarları` penceresini açar; bağlantısını orada elle görür ve ayarlarsınız (aşağıda) |
 | `Genel bağlantıyı geçersiz kıl...` | yok | Her projede çalışan bir bağlantı kurar. Projede değil, ayarlarda saklanır |
-| `Genel bağlantıyı geçersiz kıl... (tüm projeler için: kontrolcüde bir knob oynatın)` | yok | Tek adımda genel bir bağlantı yapar: ardından donanım kontrolünü oynatın. Parantezsiz öğe bunun yerine `Genel bağlantı ayarları` penceresini açar |
+| `Hızlı genel bağlantı, tüm projeler için: kontrolcüde bir knob oynatın (LYNX)` | yok | Tek adımda genel bir bağlantı yapar: ardından donanım kontrolünü oynatın. `Genel bağlantıyı geçersiz kıl...` bunun yerine `Genel bağlantı ayarları` penceresini açar |
 | `Genel bağlantıyı kaldır` | yok | Onu yeniden kaldırır |
 | `Denetleyicilere çoklu bağlantı` | `Ctrl+J` | Açıkken, oynattığınız kontroller sırayla, sonra oynatacağınız donanım kontrolleriyle bağlanır. `Seçenekler` menüsündedir |
 | `Pickup (devralma modu)` | yok | MIDI sayfasında. Kontrolcü, bir parametreyi ancak şu anki değerine ulaştıktan sonra oynatır; böylece hiçbir şey sıçramaz |
@@ -49,7 +50,7 @@ MIDI sayfası bağlantıları `Bağlantılar (proje > genel)` altında listeler.
 
 ## Uzaktan kontrol ayarları
 
-`Kontrolcüye bağla...` FL Studio'daki gibi bu pencereyi açar. `Genel bağlantı ayarları` (`Genel bağlantıyı geçersiz kıl...` ile açılır) bağlantı listesi, `Omni`, dahili kontrolcü ve `Çakışmaları kaldır` dışında aynı alanlara sahiptir. MIDI sayfasındaki listede bir bağlantıya çift tıklamak da onu açar.
+`Kontrolcüye bağla...` FL Studio'daki gibi bu pencereyi açar. `Genel bağlantı ayarları` (`Genel bağlantıyı geçersiz kıl...` ile açılır) bağlantı listesi, `Omni`, dahili kontrolcü ve `Çakışmaları kaldır` dışında aynı alanlara sahiptir. MIDI sayfasındaki listede bir bağlantıya çift tıklamak da onu açar. Adı FL Studio'dan gelse de bu pencerenin `Seçenekler › Genel ayarlar...` içindeki `Uzaktan kontrol` bölümüyle ilgisi yoktur: o bölüm [Remote API](/wiki/remote-api/) özelliğini açar.
 
 | Ayar | Ne yapar |
 |---|---|
@@ -95,7 +96,7 @@ MPE ilk aşamadadır. Bir MPE kontrolcüsü her notayı kendi pitch bend'i, timb
 
 - Kaydedilen bir nota bunların her birinden tek değer tutar: bend'i ince pitch olarak, timbre'ı Mod X olarak ve en güçlü basıncı Mod Y olarak. Bir eğri değildir.
 - Dahili enstrümanlardan Sampler ve dahili synth bu değerleri izler.
-- Üçüncü taraf bir plugin, plugin penceresinin `Wrapper ayarları` bölümünde `MIDI` altındaki `MPE` açıkken MPE alır. Her nota o zaman kendi MIDI kanalından, 2 ile 16 arasında çıkar.
+- Üçüncü taraf bir plugin, plugin penceresinin `Plugin seçenekleri` bölümünde `MIDI` altındaki `MPE` açıkken MPE alır. Her nota o zaman kendi MIDI kanalından, 2 ile 16 arasında çıkar.
 - Henüz gerçek bir MPE kontrolcüsüyle denenmedi.
 
 ## MIDI Map Mode ve Key Map Mode
@@ -132,7 +133,7 @@ MPE ilk aşamadadır. Bir MPE kontrolcüsü her notayı kendi pitch bend'i, timb
 
 ## MIDI sync
 
-MIDI sayfasındaki `Çıkış aygıtları`, aktarımı donanıma ve diğer yazılımlara gönderir. Bir aygıt için `Master senkron gönder` kutusunu işaretleyin ve `MIDI clock` (Start, Continue, Stop ve Song Position Pointer ile) ya da MIDI Time Code seçin. `Ofset (ms)` pozitif değerle sync'i daha geç, negatif değerle daha erken gönderir. `All notes off gönder` bu mesajı başlatmada ve dışa aktarmadan sonra aygıta gönderir.
+MIDI sayfasındaki `Çıkış aygıtları`, aktarımı donanıma ve diğer yazılımlara gönderir. Bir aygıt için `Master senkron gönder` kutusunu işaretleyin ve `MIDI clock` (Start, Continue, Stop ve Song Position Pointer ile) ya da MIDI Time Code seçin. `Ofset (ms)` pozitif değerle sync'i daha geç, negatif değerle daha erken gönderir. `All notes off gönder` bu mesajı başlatmada ve export'tan sonra aygıta gönderir.
 
 `Harici clock senkronu` ters yönde çalışır: LYNX SHARE seçtiğiniz girişin MIDI clock'unu, tempo, Start, Continue, Stop ve Song Position Pointer ile birlikte izler. `Harici senkron ofseti (milisaniye)` pozitif değerle LYNX SHARE'i daha geç, negatif değerle daha erken çaldırır. `Durum` bir clock'un çalışıp çalışmadığını gösterir.
 
@@ -144,7 +145,7 @@ MIDI sayfasındaki `Çıkış aygıtları`, aktarımı donanıma ve diğer yazı
 - Bir plugin'e gönderilen MIDI CC, kanal aftertouch ve pitch bend, `MIDI kontrolcüyü otomatikleştir (CC, aftertouch, pitch bend)` ile otomatikleştirilebilir.
 - Pedalla tutulan bir nota, pedal kalkana kadar kaydedilir.
 - Bir otomasyon klibi, bir kontrolü kontrolcüden oynatırken onu geri almaz. Kontrol, çalma bir sonraki başladığında otomasyonunu yeniden izler.
-- `Uzaktan kontrol ayarları` içinde yapılan nota bağlantıları bir .flp dışa aktarımına yazılmaz.
+- `Uzaktan kontrol ayarları` içinde yapılan nota bağlantıları bir .flp export'una yazılmaz.
 - `Ctrl+M` ve `Ctrl+K` eşleme modlarını yalnızca Klip başlatma iş akışında başlatır. Map Mode'da henüz makro eşleme veya nota aralığı yoktur.
 
 ## İlgili sayfalar
@@ -154,3 +155,7 @@ MIDI sayfasındaki `Çıkış aygıtları`, aktarımı donanıma ve diğer yazı
 - [Channel Rack](/wiki/channel-rack/)
 - [Ayarlar](/wiki/settings/)
 - [Kısayollar](/wiki/shortcuts/)
+- [MPE: nota başına ifade](/wiki/mpe/)
+- [Donanımla senkron](/wiki/sync-with-hardware/)
+- [Dokunmatik ve gamepad](/wiki/touch-and-gamepad/)
+- [Donanım synth'i çalmak](/wiki/hardware-synth/)

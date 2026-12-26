@@ -29,10 +29,30 @@ struct StretchOptions
 {
     WarpModeSettings modes;
     double sourceBeats = 0.0;
+    // round 190zk-C: FL's Slice stretch (3) / Slice map (4) rendered as FL does (core/SliceStretch.h); 0 = not
+    int flSliceMode = 0;
+    // Round 190zq-C / 190zu-B: the channel's engine revision once it reaches stretchRev (stretchOptionsOf; 0 below it): the
+    // stretch laws of that revision read it (round 190zu-B: General's percussive law). stretchRev = the ChannelDef revision
+    // they landed with (23, 0.1.35); channels below it and FL imports stretch as before, bit for bit.
+    int engineRev = 0;
+    static constexpr int stretchRev = 23;
     bool operator== (const StretchOptions&) const = default;
 };
+// Round 191a-A (the coordinator's STRICT gate on round 190zu-B's General percussive law, 12-17: "no metric of any material
+// x phase group worse, or the law is switched off before release"): OFF. On 190zu-B's bank the law was better on every mean,
+// but the click probe's real-time transposition rows at 0.5x lost on |formant shift vs Rubber Band R3| (0.067 -> 0.097 st:
+// the levelled attacks lower the render's loudest frame towards R3's level, which lets one more frame into the audit's
+// formant comparison, gated 25 dB under the louder render); none of the variants that avoid it (expansion only, mild
+// compression, no level move at compression, 1.1…1.5x only; round 191a-A's HANDOFF) is free of other losses. Off, a
+// revision-23 channel's General stretch renders as revision 22's, bit for bit; true restores 190zu-B's law unchanged.
+inline constexpr bool generalPercussiveLaw = false;
 // The options a sampler's stretch uses (its warpModes and stretchBeats).
 StretchOptions stretchOptionsOf (const SamplerSettings& sampler);
+// Round 190zk-C: the same for a channel at engine revision `engineRev`: from 22 an FL project's Slice stretch / Slice map
+// (flStretchMode 3 / 4) is rendered by FL's slice law; before, LYNX's stand-in (the transients method) as it was. Round
+// 190zq-C: from StretchOptions::stretchRev on, the revision itself (StretchOptions::engineRev) — round 190zu-B: not for a
+// channel in one of FL's stretch modes (flStretchMode != 0: an .flp import, the FL pitch panel), which renders as before.
+StretchOptions stretchOptionsOf (const SamplerSettings& sampler, int engineRev);
 // The part of `options` that changes what `method` renders, as text for cache keys: empty when it renders as the
 // defaults do (so every key made before 190fm stays the same).
 std::string stretchOptionsKey (const StretchOptions& options, StretchMethod method);
@@ -188,6 +208,8 @@ namespace stretchdetail
 {
 // Exposed for the tests: attack positions (frames) found in a mono signal, strongest-first filtering already applied.
 std::vector<long> detectAttacks (const float* mono, long frames, double sampleRate, double minRiseDb);
+// Round 190zu-B: the attacks at several thresholds from one envelope (each set = detectAttacks at that threshold, bit for bit)
+std::vector<std::vector<long>> detectAttackSets (const float* mono, long frames, double sampleRate, const std::vector<double>& minRisesDb);
 // Where LYNX's Beats warp mode cuts the audio (round 175a, N4): the attacks, each moved to where it rises fastest.
 // `measured` false: the Classic law's cut, the start of the 10 ms window before the steepest rise (round 190gx)
 std::vector<long> beatsCuts (const float* mono, long frames, double sampleRate, bool measured = true);

@@ -1,4 +1,7 @@
 #include "core/FlInstall.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "ui/OpenLink.h" // round 190xr: links in offline mode
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "core/NativeEngines.h"
 #include "engine/FlStudio.h"
@@ -18,6 +21,10 @@
 #include "engine/PluginHost.h"
 #include "engine/JsfxFormat.h"
 #include "ui/I18n.h"
+#include "ui/LayoutWords.h" // round 191i (C-settings 6fa113): FL's name only in the Pattern layout
+#if LYNX_DOWNLOADER
+ #include "ui/Downloader.h" // round 190xa: Settings › Downloader (GitHub and site builds only)
+#endif
 #include "ui/NewProjectDialog.h" // round 190vm (issue #406: the templates folder)
 #include "ui/MissingFilesDialog.h"
 #include "ui/Theme.h"
@@ -29,12 +36,14 @@
 #include "core/LynxExtras.h"
 #include "core/RenderAhead.h"
 #include "core/Onboarding.h"
+#include "ui/MainComponent.h" // round 190yv (647559): restartForSettings (confirmDiscard)
+#include "platform/Package.h"
 
 namespace lynx
 {
 namespace
 {
-juce::String u8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String u8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 using namespace settingsui;
 
@@ -82,16 +91,50 @@ public:
         add (timeModeLabel);
         timeMode.addItem (tr ("Set as time division"), 1);
         timeMode.addItem (tr ("Set as time signature"), 2);
-        timeMode.setTooltip (tr ("Time division: FL Studio's original system (beats per bar, steps per beat). Time signature: traditional time signatures (numerator / denominator)."));
+        timeMode.setTooltip (layoutwords::fl (TR_NOOP ("Time division: FL Studio's original system (beats per bar, steps per beat). Time signature: traditional time signatures (numerator / denominator)."),
+                                              TR_NOOP ("Time division: beats per bar and steps per beat. Time signature: traditional time signatures (numerator / denominator).")));
         timeMode.onChange = [this] {
             edit ([on = timeMode.getSelectedId() == 2] (Song& s) { s.timeSignatureMode = on; });
             showTimeMode (timeMode.getSelectedId() == 2);
         };
         add (timeMode);
+        // Issue #504 (round 190yr): FL's Denominator combo in "Set as time signature" mode (TMIDIForm DenSelect, items 2 / 4 /
+        // 8 / 16; the steps per beat become 16 / denominator, REA_rodada168j E14c): the song meter's beatUnit (Meter, round
+        // 190fg: bars, the metronome and the plugins' play head follow it). Before, a read-only line
+        styleLabel (denominatorLabel, tr ("Denominator"));
+        add (denominatorLabel);
+        for (const auto d : { 2, 4, 8, 16 })
+            denominator.addItem (juce::String (d), d);
+        denominator.onChange = [this] {
+            if (const auto d = denominator.getSelectedId(); d > 0)
+            {
+                shownUnit = d;
+                edit ([d] (Song& s) { s.beatUnit = d; });
+                showTimeMode (timeMode.getSelectedId() == 2);
+            }
+        };
+        add (denominator);
+        // (the owner's decision on #504: BPM stays in quarter notes, as in FL Studio and Live; the beat the meter is felt in
+        // is said next to the list, e.g. 6/8 at 96 BPM: "dotted quarter = 64")
+        styleLabel (beatHint, {});
+        beatHint.setFont (theme::font (theme::type::small));
+        add (beatHint);
 
-        tempo.onValueChange = [this] { edit ([v = tempo.getValue()] (Song& s) { clipops::followTempo (s, v); }); };
-        beats.onValueChange = [this] { edit ([v = (int) beats.getValue()] (Song& s) { s.beatsPerBar = v; }); };
+        tempo.onValueChange = [this] {
+            edit ([v = tempo.getValue()] (Song& s) { clipops::followTempo (s, v); });
+            showBeatHint();
+        };
+        beats.onValueChange = [this] {
+            edit ([v = (int) beats.getValue()] (Song& s) { s.beatsPerBar = v; });
+            showBeatHint();
+        };
         swing.onValueChange = [this] { edit ([v = (float) (swing.getValue() / 100.0)] (Song& s) { s.swing = v; }); };
+        // issue #479 (round 190yt, LYNX extra; FL has none): the swing on eighths, for this project; off = FL's sixteenths
+        swingEighths.setButtonText (tr ("Swing on 8th notes (LYNX)"));
+        swingEighths.setTooltip (layoutwords::fl (TR_NOOP ("The swing moves the off-beat eighths (the \"and\" of each beat) instead of the off-beat sixteenths. Off, as in FL Studio: only sixteenths swing."),
+                                                  TR_NOOP ("The swing moves the off-beat eighths (the \"and\" of each beat) instead of the off-beat sixteenths. Off: only sixteenths swing.")));
+        swingEighths.onClick = [this] { edit ([on = swingEighths.getToggleState()] (Song& s) { s.swingEighths = on; }); };
+        add (swingEighths);
         pitch.onValueChange = [this] { edit ([v = (float) pitch.getValue()] (Song& s) { s.masterPitch = v; }); };
 
         for (auto* l : { &ppqText, &stepsText, &signatureText })
@@ -169,8 +212,25 @@ public:
         add (panLawLabel);
         panLaw.addItem (tr ("Circular"), 1);
         panLaw.addItem (tr ("Triangular"), 2);
-        panLaw.setTooltip (tr ("Circular: centre at 0 dB, +3 dB on the side panned to. Triangular: the louder side keeps its level. Mixer inserts and Sampler channels."));
-        panLaw.onChange = [this] { edit ([on = panLaw.getSelectedId() == 2] (Song& s) { s.panTriangular = on; }); };
+        // round 190zu-C (E-panLaws 822115): the dB laws after FL's two (REAPER / Pro Tools), for the Mixer only
+        panLaw.addSeparator();
+        panLaw.addItem (tr ("-3 dB (constant power)"), 3);
+        panLaw.addItem (tr ("-4.5 dB"), 4);
+        panLaw.addItem (tr ("-6 dB (linear)"), 5);
+        panLaw.addItem (tr ("0 dB (balance)"), 6);
+        panLaw.setTooltip (tr ("Circular: center at 0 dB, +3 dB on the side panned to. Triangular: the louder side keeps its level. Mixer inserts and Sampler channels.")
+                           + "\n" + tr ("The dB laws (LYNX, as REAPER and Pro Tools name them): the center's level against a side panned hard; Mixer inserts only."));
+        panLaw.onChange = [this] {
+            edit ([id = panLaw.getSelectedId()] (Song& s) {
+                if (id >= 3)
+                    s.panLawDb = (std::uint8_t) (id - 2);
+                else
+                {
+                    s.panLawDb = 0;
+                    s.panTriangular = id == 2;
+                }
+            });
+        };
         add (panLaw);
 
         // round 190qx: one-line tooltips where a control had neither a tooltip nor a note, and the words people type into
@@ -226,9 +286,23 @@ private:
         }
         row (tempoLabel, tempo);
         row (beatsLabel, beats);
+        if (denominator.isVisible()) // (issue #504: time-signature mode)
+        {
+            auto r = area.removeFromTop (28);
+            denominatorLabel.setBounds (r.removeFromLeft (150));
+            denominator.setBounds (r.removeFromLeft (120));
+            beatHint.setBounds (r.withTrimmedLeft (12));
+            area.removeFromTop (8);
+        }
         grooveTitle.setBounds (area.removeFromTop (28));
         area.removeFromTop (8);
         row (swingLabel, swing);
+        {
+            auto r = area.removeFromTop (26); // (issue #479: under the Swing knob, at its column)
+            r.removeFromLeft (150);
+            swingEighths.setBounds (r);
+            area.removeFromTop (4);
+        }
         row (pitchLabel, pitch);
         gridTitle.setBounds (area.removeFromTop (28));
         area.removeFromTop (6);
@@ -268,14 +342,16 @@ private:
         tempo.setValue (s.bpm, juce::dontSendNotification);
         beats.setValue (s.beatsPerBar, juce::dontSendNotification);
         shownUnit = meterUnit (s.beatUnit);
+        denominator.setSelectedId (juce::jlimit (2, 16, shownUnit), juce::dontSendNotification); // (FL's list starts at 2)
         swing.setValue (s.swing * 100.0, juce::dontSendNotification);
+        swingEighths.setToggleState (s.swingEighths, juce::dontSendNotification);
         pitch.setValue (s.masterPitch, juce::dontSendNotification);
         crossfades.setToggleState (s.autoCrossfades, juce::dontSendNotification);
         linkTracks.setToggleState (s.linkTracksToMixer, juce::dontSendNotification);
         compFade.setValue (s.compCrossfadeMs, juce::dontSendNotification);
         truncated.setToggleState (s.playTruncatedNotes, juce::dontSendNotification);
         fastDeclick.setToggleState (s.fastDeclick, juce::dontSendNotification);
-        panLaw.setSelectedId (s.panTriangular ? 2 : 1, juce::dontSendNotification);
+        panLaw.setSelectedId (s.panLawDb != 0 ? s.panLawDb + 2 : s.panTriangular ? 2 : 1, juce::dontSendNotification);
         timeMode.setSelectedId (s.timeSignatureMode ? 2 : 1, juce::dontSendNotification);
         showTimeMode (s.timeSignatureMode);
         loadClipFades();
@@ -287,7 +363,8 @@ private:
     void initClipFades()
     {
         using namespace fadedefaults;
-        styleLabel (clipFadesNote, tr ("Clip fades and crossfades (LYNX; FL Studio has none of these: with every switch off LYNX does what FL does)"));
+        styleLabel (clipFadesNote, layoutwords::fl (TR_NOOP ("Clip fades and crossfades (LYNX; FL Studio has none of these: with every switch off LYNX does what FL does)"),
+                                                   TR_NOOP ("Clip fades and crossfades (with every switch off, clips play without fades or crossfades)")));
         clipFadesNote.setFont (theme::font (theme::type::small, true));
         add (clipFadesNote);
         styleLabel (fadeLenLabel, tr ("Default fade"));
@@ -325,7 +402,7 @@ private:
         splitFades.setButtonText (tr ("A cut gives both pieces a fade at the cut (LYNX)"));
         for (auto* t : { &importedFades, &recordedFades, &splitFades })
             add (*t);
-        clipFadesDefault.setButtonText (tr ("FL's (no fades)"));
+        clipFadesDefault.setButtonText (layoutwords::fl (TR_NOOP ("FL's (no fades)"), TR_NOOP ("No fades")));
         add (clipFadesDefault);
 
         const auto changeFades = [this] (std::function<void (Defaults&)> change) {
@@ -349,25 +426,35 @@ private:
         const auto words = [] (juce::Component& c, const char* text) { c.getProperties().set ("lynxSearchText", text); };
         fadeLen.setTooltip (tr ("The fade the switches below give a clip's ends (double-click: 5 ms, REAPER's default)"));
         words (fadeLen, "fade length default fade in fade out declick");
-        fadeShape.setTooltip (tr ("S curve: FL's default fade curve. Straight: FL's straight fade"));
+        fadeShape.setTooltip (layoutwords::fl (TR_NOOP ("S curve: FL's default fade curve. Straight: FL's straight fade"), TR_NOOP ("S curve: the default fade curve. Straight: a straight fade")));
         xfadeLen.setTooltip (tr ("How far the two pieces of a cut overlap when a crossfade at a cut is chosen (double-click: 10 ms)"));
         words (xfadeLen, "crossfade length split overlap");
-        xfadeShape.setTooltip (tr ("S curve: FL's automatic crossfade (the two pieces add up to the uncut sound). Equal power: constant power, as a comp's switches"));
-        splitXfade.setTooltip (tr ("A cut makes the pieces overlap by the default crossfade: the right piece starts earlier (left), the left piece goes on longer (right), or half each. With Automatic crossfades on, an S curve crossfade is FL's automatic one"));
+        xfadeShape.setTooltip (layoutwords::fl (TR_NOOP ("S curve: FL's automatic crossfade (the two pieces add up to the uncut sound). Equal power: constant power, as a comp's switches"),
+                                                 TR_NOOP ("S curve: the automatic crossfade (the two pieces add up to the uncut sound). Equal power: constant power, as a comp's switches")));
+        splitXfade.setTooltip (layoutwords::fl (TR_NOOP ("A cut makes the pieces overlap by the default crossfade: the right piece starts earlier (left), the left piece goes on longer (right), or half each. With Automatic crossfades on, an S curve crossfade is FL's automatic one"),
+                                                 TR_NOOP ("A cut makes the pieces overlap by the default crossfade: the right piece starts earlier (left), the left piece goes on longer (right), or half each. With Automatic crossfades on, an S curve crossfade is the automatic one")));
         words (splitXfade, "split crossfade cut knife slice");
         importedFades.setTooltip (tr ("Also in Settings › LYNX extras"));
         words (importedFades, "import drop fade new audio clip");
         recordedFades.setTooltip (tr ("Also in Settings › LYNX extras"));
         words (recordedFades, "record take fade audio clip");
-        splitFades.setTooltip (tr ("Off: the pieces join seamlessly, as in FL Studio. Also in Settings › LYNX extras"));
+        splitFades.setTooltip (layoutwords::fl (TR_NOOP ("Off: the pieces join seamlessly, as in FL Studio. Also in Settings › LYNX extras"), TR_NOOP ("Off: the pieces join seamlessly. Also in Settings › LYNX extras")));
         words (splitFades, "split cut knife slice fade click");
-        clipFadesDefault.setTooltip (tr ("Every switch off and the lengths and shapes back to their defaults: LYNX does what FL Studio does"));
+        clipFadesDefault.setTooltip (layoutwords::fl (TR_NOOP ("Every switch off and the lengths and shapes back to their defaults: LYNX does what FL Studio does"),
+                                                       TR_NOOP ("Every switch off and the lengths and shapes back to their defaults")));
     }
 
     void layoutClipFades (juce::Rectangle<int>& area)
     {
         area.removeFromTop (6);
-        clipFadesNote.setBounds (area.removeFromTop (22).withTrimmedLeft (4));
+        {
+            // (round 190wt, audit W3: cut in 13 languages: two lines when one doesn't hold it)
+            const auto width = area.getWidth() - 4 - clipFadesNote.getBorderSize().getLeftAndRight();
+            const auto twoLines = juce::GlyphArrangement::getStringWidth (clipFadesNote.getFont(), clipFadesNote.getText()) > (float) width;
+            clipFadesNote.setJustificationType (juce::Justification::centredLeft);
+            clipFadesNote.setMinimumHorizontalScale (1.0f);
+            clipFadesNote.setBounds (area.removeFromTop (twoLines ? 36 : 22).withTrimmedLeft (4));
+        }
         const auto lengthRow = [&area] (juce::Label& l, juce::Slider& sl, juce::ComboBox& box) {
             auto r = area.removeFromTop (28).withTrimmedLeft (24);
             l.setBounds (r.removeFromLeft (150));
@@ -408,9 +495,36 @@ private:
     // beat (16 / denominator). Round 190fg: the song meter's own denominator (4 unless a scene, an .als, .flp or MIDI
     // file set another); the step grid stays sixteenths, so a beat of 6/8 is 2 steps
     int shownUnit = 4;
+    // Issue #504 (the owner's decision): in time-signature mode with a denominator other than 4, the note the meter is felt
+    // in and its tempo (BPM stays in quarter notes): /2 half note, /8 eighth note, /16 sixteenth note; 6/8, 9/8, 12/8 (and
+    // /16) are compound, felt in dotted quarters (dotted eighths)
+    void showBeatHint()
+    {
+        const auto unit = shownUnit;
+        const auto num = (int) beats.getValue();
+        const auto compound = (unit == 8 || unit == 16) && num > 3 && num % 3 == 0;
+        const auto shown = denominator.isVisible() && unit != 4 && unit > 0;
+        beatHint.setVisible (shown);
+        if (! shown)
+            return;
+        const auto quarters = compound ? 4.0 / unit * 3.0 : 4.0 / unit; // (the beat's length in quarter notes)
+        const auto rounded = std::round (tempo.getValue() / quarters * 100.0) / 100.0;
+        const auto name = compound ? (unit == 8 ? tr ("dotted quarter") : tr ("dotted eighth"))
+                          : unit == 2 ? tr ("half note") : unit == 8 ? tr ("eighth note") : tr ("sixteenth note");
+        beatHint.setText (layoutwords::fl (TR_NOOP ("BPM counts quarter notes, as in FL Studio: {0} = {1}"), TR_NOOP ("BPM counts quarter notes: {0} = {1}"),
+                              { name, juce::String (rounded, rounded == std::round (rounded) ? 0 : 2) }),
+                          juce::dontSendNotification);
+    }
+
     void showTimeMode (bool signature)
     {
         beatsLabel.setText (signature ? tr ("Numerator") : tr ("Beats per bar"), juce::dontSendNotification);
+        const auto wasShown = denominator.isVisible();
+        denominatorLabel.setVisible (signature);
+        denominator.setVisible (signature);
+        if (wasShown != signature)
+            resized();
+        showBeatHint();
         stepsText.setText (signature ? tr ("Denominator: {0} (the Channel Rack's step grid is {1} steps per beat).", { juce::String (shownUnit), juce::String (juce::jmax (1, 16 / shownUnit)) })
                                      : tr ("Steps per beat: {0} (the Channel Rack's step grid).", { juce::String (stepsPerBeat) }),
                            juce::dontSendNotification);
@@ -428,8 +542,10 @@ private:
     SectionTitle timeTitle { tr ("Time settings") }, grooveTitle { tr ("Groove and tuning") }, gridTitle { tr ("Timebase") },
         playlistTitle { tr ("Playlist") };
     juce::Label tempoLabel, beatsLabel, swingLabel, pitchLabel, ppqText, stepsText, signatureText, panLawLabel, timeModeLabel;
+    juce::Label denominatorLabel, beatHint; // issue #504 (round 190yr)
+    juce::ComboBox denominator;
     juce::Slider tempo, beats, swing, pitch;
-    juce::ToggleButton crossfades, crossfadesNew, linkTracks, linkTracksNew, truncated, fastDeclick;
+    juce::ToggleButton crossfades, crossfadesNew, linkTracks, linkTracksNew, truncated, fastDeclick, swingEighths;
     juce::Label compFadeLabel;
     juce::Slider compFade;
     juce::ComboBox panLaw, timeMode;
@@ -473,9 +589,7 @@ public:
         genreMenu.onClick = [this] { showGenres(); };
         add (genreMenu);
         openLink.onClick = [this] {
-            const juce::URL link (url.getText().trim());
-            if (url.getText().trim().isNotEmpty())
-                link.launchInDefaultBrowser();
+            lynx::openWebLink (url.getText().trim()); // (round 190xr: offline mode copies it instead)
         };
         add (openLink);
 
@@ -509,7 +623,7 @@ public:
         genreMenu.setTooltip (tr ("Pick a genre"));
         url.setTooltip (tr ("A web page for the song: your profile, a store or a video"));
         openLink.setTooltip (tr ("Opens the web link in your browser"));
-        comments.setTooltip (tr ("Notes about the project: lyrics, ideas, credits"));
+        comments.setTooltip (tr ("The same text as the Lyrics panel and Notes › Project.")); // (round 190zp, 190zc decision 4 a: one text, said where it shows)
         showOnOpen.setTooltip (tr ("This page opens by itself every time the project is opened"));
         for (auto* l : { &titleLabel, &authorLabel, &genreLabel, &urlLabel, &commentsLabel })
             l->getProperties().set ("lynxSearchText", "song info metadata project information");
@@ -742,11 +856,22 @@ private:
         const auto exists = ! check || juce::File (folders[row]).isDirectory();
         g.setFont (theme::font (theme::type::body));
         g.setColour (exists ? theme::colour::textPrimary : theme::colour::warning);
-        g.drawText (folders[row] + (exists ? juce::String() : "  (" + tr ("not found") + ")"), 10, 0, width - 20, height,
+        g.drawText (folders[row] + (exists ? juce::String() : "  (" + tr ("not found: remove it or choose it again") + ")"), 10, 0, width - 20, height,
                     juce::Justification::centredLeft, true);
     }
 
     void selectedRowsChanged (int) override { refresh(); }
+    // round 190zc (C-settings fa0196): a folder's right-click menu copies its path or shows it in the file manager
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
+    {
+        if (! e.mods.isPopupMenu() || ! juce::isPositiveAndBelow (row, folders.size()))
+            return;
+        juce::PopupMenu menu;
+        const auto path = folders[row];
+        menu.addItem (tr ("Copy path"), [path] { juce::SystemClipboard::copyTextToClipboard (path); });
+        menu.addItem (tr ("Show in the file manager"), juce::File (path).isDirectory(), false, [path] { juce::File (path).revealToUser(); });
+        menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+    }
 
     void refresh()
     {
@@ -849,7 +974,7 @@ public:
     }
 
 private:
-    static juce::String u8s (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+    static juce::String u8s (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
     // the installation in use: read on any thread, said on the message thread
     struct Found
@@ -977,7 +1102,7 @@ private:
             return;
         if (! setFlFolderSetting (folder))
         {
-            setStatus (tr ("The setting could not be saved."));
+            setStatus (tr ("The setting could not be saved. Check that the settings folder can be written, then try again."));
             return;
         }
         if (onChanged)
@@ -1087,7 +1212,7 @@ public:
         choose.onClick = [this] { pick(); };
         open.onClick = [] {
             userTemplatesFolder().createDirectory();
-            userTemplatesFolder().startAsProcess();
+            lynx::openWithSystem (userTemplatesFolder());
         };
         reset.onClick = [this] { take ({}); };
         show();
@@ -1681,7 +1806,7 @@ private:
         void paint (juce::Graphics& g) override
         {
             const auto r = getLocalBounds().toFloat().reduced (1.0f);
-            g.setColour (theme::colour::accent.withAlpha (0.12f));
+            g.setColour (theme::colour::accent.withAlpha (theme::alpha::faint));
             g.fillRoundedRectangle (r, theme::radius::md);
             g.setColour (theme::colour::accent);
             g.drawRoundedRectangle (r, theme::radius::md, 1.5f);
@@ -1714,6 +1839,12 @@ juce::String pageName (SettingsPage page)
         case SettingsPage::info: return tr ("Info");
         case SettingsPage::link: return tr ("Ableton Link");
         case SettingsPage::extras: return tr ("LYNX extras");
+        case SettingsPage::downloader:
+           #if LYNX_DOWNLOADER
+            return downloader::trd ("Downloader");
+           #else
+            break;
+           #endif
     }
     return {};
 }
@@ -1730,6 +1861,7 @@ bool canResetPage (SettingsPage page, const SettingsHooks& hooks)
         case SettingsPage::extras: return true;
         case SettingsPage::files:
         case SettingsPage::project:
+        case SettingsPage::downloader: // (round 190xa: its own buttons; nothing to reset)
         case SettingsPage::info: return false;
     }
     return false;
@@ -1749,6 +1881,7 @@ juce::String resetKeeps (SettingsPage page)
         case SettingsPage::files: return tr ("This page lists your folders: remove one with its Remove button.");
         case SettingsPage::project:
         case SettingsPage::info: return trKeys ("This page edits the project: {0} undoes a change.", { ui::keytext::action ("edit.undo") });
+        case SettingsPage::downloader: break;
     }
     return {};
 }
@@ -1777,6 +1910,7 @@ std::function<void()> resetPage (AudioEngine& engine, const SettingsHooks& hooks
             fresh.layoutStyle = before.layoutStyle;
             fresh.menuEntry = before.menuEntry;
             fresh.crashReports = before.crashReports;
+            fresh.sessionCounter = before.sessionCounter; // (round 190xv)
             fresh.checkUpdates = before.checkUpdates;
             hooks.setGeneral (fresh);
             const flsettings::Options defaults;
@@ -1834,7 +1968,7 @@ std::function<void()> resetPage (AudioEngine& engine, const SettingsHooks& hooks
                 auto& t = engine.getTransport();
                 t.playTruncatedOnTransport.store (a.truncated);
                 t.resetPluginsOnTransport.store (a.resetFx);
-                t.metronomeTrack.store (a.metronome);
+                engine.setMetronomeTrack (a.metronome);
             };
             const flsettings::Options defaults;
             apply ({ defaults.interpolation.load(), defaults.multithreadGenerators.load(), defaults.multithreadMixer.load(), defaults.smartDisable.load(),
@@ -1904,6 +2038,7 @@ std::function<void()> resetPage (AudioEngine& engine, const SettingsHooks& hooks
         }
         case SettingsPage::files:
         case SettingsPage::project:
+        case SettingsPage::downloader:
         case SettingsPage::info: break;
     }
     return {};
@@ -2034,8 +2169,13 @@ public:
         tabs.setOutline (0);
         // FL's order (round 190jp, design190ia FW-19: MIDI, Audio, General, File, Theme, Project, Info), then LYNX's own
         // pages after a gap (Ableton Link, named in full as Ableton's Link integration guidelines ask of other apps)
+        // (round 190xa: Downloader last, only in builds with the downloader)
         const SettingsPage order[] = { SettingsPage::midi, SettingsPage::audio, SettingsPage::general, SettingsPage::files, SettingsPage::theme,
-                                       SettingsPage::project, SettingsPage::info, SettingsPage::link, SettingsPage::extras };
+                                       SettingsPage::project, SettingsPage::info, SettingsPage::link, SettingsPage::extras
+                                      #if LYNX_DOWNLOADER
+                                       , SettingsPage::downloader
+                                      #endif
+                                     };
         tabs.firstOwnTab = 7;
         for (const auto p : order)
         {
@@ -2086,7 +2226,14 @@ public:
         addAndMakeVisible (resetBar);
         resetBar.pageChanged();
         setWantsKeyboardFocus (false);
-        setSize (680, 620 + findHeight);
+        // round 190yn (text-fit gate): 680 px, or wider when the tabs' captions need it (190xa's Downloader tab made the
+        // row too short for es / pl / ru, whose captions were cut with "...")
+        int tabsWidth = 0;
+        auto& bar = tabs.getTabbedButtonBar();
+        for (int i = 0; i < bar.getNumTabs(); ++i)
+            if (auto* b = bar.getTabButton (i))
+                tabsWidth += b->getBestTabLength (30);
+        setSize (juce::jmax (680, tabsWidth + 8), 620 + findHeight);
     }
 
     static constexpr int findHeight = 36;
@@ -2118,6 +2265,12 @@ public:
         find.rightInset = resetWidth;
         find.resized();
         resetBar.setBounds (bottom.removeFromRight (resetWidth).withTrimmedRight (10));
+    }
+
+    ~SettingsPanel() override
+    {
+        if (hooks.pageLeft) // (round 190zc, fa0196)
+            hooks.pageLeft ((int) currentPage());
     }
 
     SettingsPage currentPage() const
@@ -2164,6 +2317,12 @@ private:
             case SettingsPage::info: return new InfoPage (engine);
             case SettingsPage::extras: return makeExtrasPage (engine, hooks, persistent).release();
             case SettingsPage::link: return makeLinkPage (engine, hooks).release();
+            case SettingsPage::downloader:
+               #if LYNX_DOWNLOADER
+                return downloader::makeSettingsPage().release();
+               #else
+                break;
+               #endif
         }
         return new juce::Component();
     }
@@ -2246,7 +2405,18 @@ void indexOpenSettings (SettingsPanel& panel); // (round 190qx, below)
 void showSettings (AudioEngine& engine, SettingsPage page, SettingsHooks hooks)
 {
     // one Settings window: opening it again shows the asked page
-    openToolWindow (std::make_unique<SettingsPanel> (engine, page, true, std::move (hooks)), tr ("Settings"), "settings");
+    // round 190zc (C-settings e4170f): the window can be made wider and taller than its default size (never smaller), so a
+    // long translation or a large text size gets room; it reopens at the size it was left (round 190wt's places)
+    auto panel = std::make_unique<SettingsPanel> (engine, page, true, std::move (hooks));
+    const auto least = panel->getBounds();
+    if (auto* window = openToolWindow (std::move (panel), tr ("Settings"), "settings", true))
+    {
+        const auto border = window->getContentComponentBorder();
+        auto minW = least.getWidth() + border.getLeftAndRight(), minH = least.getHeight() + border.getTopAndBottom();
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getDisplayForRect (window->getBounds()))
+            minW = juce::jmin (minW, display->userArea.getWidth()), minH = juce::jmin (minH, display->userArea.getHeight());
+        window->setResizeLimits (minW, minH, 8192, 8192);
+    }
     // round 190qx: the palette's Settings options, read from this window once per version and language (laid out first)
     juce::MessageManager::callAsync ([] {
         if (auto* panel = openSettingsPanel())
@@ -2281,6 +2451,7 @@ SettingsFindState settingsFindForSnapshot (juce::Component& panel, const juce::S
 
 std::unique_ptr<juce::Component> makeSettingsPanel (AudioEngine& engine, SettingsPage page, bool persistent, SettingsHooks hooks)
 {
+    hooks.pageLeft = nullptr; // (round 190zc: shots and checks leave no page behind)
     return std::make_unique<SettingsPanel> (engine, page, persistent, std::move (hooks));
 }
 
@@ -2358,7 +2529,7 @@ bool loadIndex()
     {
         juce::StringArray f;
         f.addTokens (lines[i], "\t", {});
-        if (f.size() < 4 || ! juce::isPositiveAndBelow (f[0].getIntValue(), (int) SettingsPage::link + 1))
+        if (f.size() < 4 || ! juce::isPositiveAndBelow (f[0].getIntValue(), (int) SettingsPage::downloader + 1))
             continue;
         cached.push_back ({ (SettingsPage) f[0].getIntValue(), f[2], f[1], f[3] });
     }
@@ -2421,7 +2592,9 @@ const std::vector<SettingsOption>& settingsOptions (AudioEngine& engine, const S
     const auto started = juce::Time::getMillisecondCounterHiRes();
     if (! loadIndex())
     {
-        SettingsPanel panel (engine, SettingsPage::general, true, hooks);
+        auto offscreen = hooks;
+        offscreen.pageLeft = nullptr; // (round 190zc: not a page the user left)
+        SettingsPanel panel (engine, SettingsPage::general, true, std::move (offscreen));
         panel.setSize (720, 660);
         indexSettingsPanel (panel);
         saveIndex();
@@ -2496,5 +2669,21 @@ bool settingsShowPageForSnapshot (juce::Component& panel, SettingsPage page)
         return false;
     p->showPage (page);
     return p->currentPage() == page;
+}
+// round 190yv (C-settings 647559): the main window found among the desktop's windows (its content), its save question,
+// then the relaunch the language prompt uses (platform/Package.h: through the package in the Store build)
+void restartForSettings()
+{
+    auto& desktop = juce::Desktop::getInstance();
+    for (int i = 0; i < desktop.getNumComponents(); ++i)
+        if (auto* window = dynamic_cast<juce::ResizableWindow*> (desktop.getComponent (i)))
+            if (auto* main = dynamic_cast<MainComponent*> (window->getContentComponent()))
+            {
+                main->confirmDiscard ([] {
+                    lynx::platform::relaunchApp();
+                    juce::JUCEApplication::quit();
+                });
+                return;
+            }
 }
 } // namespace lynx

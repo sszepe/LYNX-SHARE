@@ -817,6 +817,19 @@ inline std::int64_t pixelStepTicks (double pixelsPerTick)
     return pixelsPerTick > 0.0 ? std::max<std::int64_t> (1, (std::int64_t) std::llround (1.0 / pixelsPerTick)) : 1;
 }
 
+// FL 2026's wheel nudge step (FUN_00e82270; measured live, round 190y9: 0.93 ticks a pixel -> 1 tick a notch, 1.08 and 1.48
+// -> 2, 2.36 -> 3, at FL's default 96 PPQ): the editor's ticks per pixel rounded UP, in FL's 96-PPQ ticks, never less
+// than one; the same for the selected clips' move and the content shift. In LYNX's ticks (ppq a quarter).
+inline std::int64_t wheelNudgeTicks (double pixelsPerTick)
+{
+    constexpr int flPpq = 96;
+    constexpr std::int64_t unit = ppq / flPpq;
+    if (! (pixelsPerTick > 0.0))
+        return unit;
+    const auto flTicksPerPixel = (double) flPpq / (double) ppq / pixelsPerTick;
+    return std::max<std::int64_t> (1, (std::int64_t) std::ceil (flTicksPerPixel - 1.0e-9)) * unit;
+}
+
 // After a keyboard shift FL keeps the edge that leads the move in view (FUN_00e51730 -> FUN_00e7e290 with 1/32 of the
 // view as the margin, round 190ag): `edge` is the earliest start (moving earlier) or the latest end (moving later) of
 // the moved clips. When it is closer than one margin to the side of the view it moves towards (or past it), the view
@@ -833,9 +846,10 @@ inline double scrollToShowEdge (double scrollTicks, double viewPixels, double pi
     return (double) edge < scrollTicks + margin * ticksPerPixel ? std::max (0.0, (double) edge - 3.0 * margin * ticksPerPixel) : scrollTicks;
 }
 
-// Playlist › Edit › "Nudge clips with mouse wheel" (Shift+wheel, FUN_00e82270, round 189g; checked in FL 2026: the clips
-// stay, their content moves, "playlist shift clip"): the content of the chosen clips moves `delta` ticks earlier (their
-// offset grows; negative = later), held so that no offset goes below 0. Returns the shift applied.
+// Playlist › Edit › "Nudge clips with mouse wheel" (Shift+wheel, FUN_00e82270, round 189g; checked live in FL 2026, round
+// 190y9: with nothing selected the clip under the mouse stays, its content moves, "playlist shift clip"): the content of
+// the chosen clips moves `delta` ticks earlier (their offset grows; negative = later), held so that no offset goes below
+// 0. Returns the shift applied.
 inline std::int64_t shiftClipContent (std::vector<Clip>& playlist, const std::vector<int>& clips, std::int64_t delta)
 {
     for (auto i : clips)
@@ -939,6 +953,32 @@ enum DeclickChoice
 inline int declickChoice (const Clip& c, int side) noexcept
 {
     return (int) ((c.flFadeFlags >> (side == 0 ? 2 : 14)) & 7u);
+}
+
+// Round 190xx: the clip that continues Playlist clip `index` with no seam, as FL's Slice tool leaves the two pieces (the
+// same channel, track, gain, pitch and stretch; the right piece starts where the left one ends and reads on from where it
+// stopped; no fade or crossfade at the cut; FL's "joined seamlessly" on a side of the cut), else −1. FL plays such a cut
+// of a playing clip on without a gap (190xt's shots fl-slice-playing-clip*.png: polyphony stays 1, the level unchanged):
+// a voice that sounds the left piece goes on as the right piece's (the live engine's clip follow hands it over rather
+// than ending it and starting the right piece anew). Reversed clips read backwards: never.
+inline int seamlessContinuation (const std::vector<Clip>& playlist, std::size_t index) noexcept
+{
+    if (index >= playlist.size())
+        return -1;
+    const auto& a = playlist[index];
+    if (a.kind != ClipKind::audio || a.reversed || a.fadeOut > 0 || a.crossfadeOut > 0)
+        return -1;
+    for (std::size_t j = 0; j < playlist.size(); ++j)
+    {
+        const auto& b = playlist[j];
+        if (j == index || b.kind != ClipKind::audio || b.channel != a.channel || b.track != a.track || b.start != a.end()
+            || b.offset != a.offset + a.length || b.offsetFraction != a.offsetFraction || b.reversed || b.pitch != a.pitch
+            || b.stretch != a.stretch || b.gain != a.gain || b.muted != a.muted || b.fadeIn > 0 || b.crossfadeIn > 0)
+            continue;
+        if (declickChoice (a, 1) == declickJoined || declickChoice (b, 0) == declickJoined)
+            return (int) j;
+    }
+    return -1;
 }
 
 inline void setDeclickChoice (Clip& c, int side, int choice) noexcept
@@ -1068,6 +1108,62 @@ inline int createCrossfades (std::vector<Clip>& clips, int clicked, int side, co
         else
             pair (crossfadeNeighbour (clips, i, 0), i);
     }
+    return changed;
+}
+
+// Round 190zu-C (E-fades 8015a3, a LYNX extra: FL and Live have no crossfade editor; REAPER / Pro Tools' shape pairs): a
+// crossfade made with a shape — FL's Create crossfade on the pair, then both sides of the overlap on one curve, mirrored
+// (the fade out is the fade in played backwards). Only the clips' own fade fields change (linearFades, fadeCurve, the
+// tensions: saved as before), so a pair nobody gives a shape keeps its bits. sCurve = FL's S (Create crossfade's own
+// curve, its fields reset); equalPower = sin / cos (the sum's power stays 1: two different takes); equalGain = straight
+// (the sum's amplitude stays 1: the same material); fastStart / slowStart = straight bent by FL's fade tension ±0.25 (the
+// handle's 25 %: in rises fast and out holds long, or the other way). With the project's automatic crossfades on, an
+// overlap plays FL's automatic S curve (Clip::crossfadeIn / Out) unless the shape is equalPower.
+enum class CrossfadeShape : int { sCurve, equalPower, equalGain, fastStart, slowStart };
+inline void setCrossfadeShape (Clip& a, Clip& b, CrossfadeShape shape) noexcept
+{
+    const auto linear = shape == CrossfadeShape::equalGain || shape == CrossfadeShape::fastStart || shape == CrossfadeShape::slowStart;
+    const auto power = shape == CrossfadeShape::equalPower;
+    const auto tension = shape == CrossfadeShape::fastStart ? fadeTensionFromHandle (0.25)
+                         : shape == CrossfadeShape::slowStart ? fadeTensionFromHandle (-0.25) : 0.0f;
+    a.linearFades = (std::uint8_t) (linear ? (a.linearFades | 2) : (a.linearFades & ~2));
+    b.linearFades = (std::uint8_t) (linear ? (b.linearFades | 1) : (b.linearFades & ~1));
+    a.fadeCurve = (std::uint8_t) (power ? (a.fadeCurve | 2) : (a.fadeCurve & ~2));
+    b.fadeCurve = (std::uint8_t) (power ? (b.fadeCurve | 1) : (b.fadeCurve & ~1));
+    a.fadeOutTension = tension;
+    b.fadeInTension = tension;
+}
+// Create crossfade (createCrossfades' pairs) with a shape; returns how many pairs changed
+inline int createShapedCrossfades (std::vector<Clip>& clips, int clicked, int side, const std::vector<int>& selection, CrossfadeShape shape)
+{
+    std::vector<std::pair<int, int>> pairs;
+    const auto pairOf = [&] (int a, int b) {
+        if (a >= 0 && b >= 0)
+            pairs.emplace_back (a, b);
+    };
+    if (clicked < 0 || clicked >= (int) clips.size())
+        return 0;
+    if (std::find (selection.begin(), selection.end(), clicked) == selection.end())
+    {
+        const auto other = crossfadeNeighbour (clips, clicked, side);
+        side == 0 ? pairOf (other, clicked) : pairOf (clicked, other);
+    }
+    else
+        for (auto i : selection)
+            if (i >= 0 && i < (int) clips.size())
+            {
+                if (const auto next = crossfadeNeighbour (clips, i, 1); next >= 0)
+                    pairOf (i, next);
+                else
+                    pairOf (crossfadeNeighbour (clips, i, 0), i);
+            }
+    int changed = 0;
+    for (const auto& [a, b] : pairs)
+        if (createCrossfade (clips[(std::size_t) a], clips[(std::size_t) b]))
+        {
+            setCrossfadeShape (clips[(std::size_t) a], clips[(std::size_t) b], shape);
+            ++changed;
+        }
     return changed;
 }
 

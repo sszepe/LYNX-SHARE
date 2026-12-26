@@ -1,4 +1,6 @@
 #include "core/SampleFiles.h"
+#include "ui/BrowserFileDrop.h" // (round 190zx, issue #526)
+#include "engine/SafeText.h"
 #include "ui/DirectWaveEditor.h"
 #include "engine/SafeWrite.h"
 #include "ui/FileChoosers.h"
@@ -353,6 +355,7 @@ public:
 // ---------------------------------------------------------------------------------------------------------------
 class DirectWaveEditor final : public juce::Component,
                                public juce::FileDragAndDropTarget,
+                               public ui::BrowserFileDropTarget, // (round 190zx, issue #526: the Browser's own drag too)
                                private juce::ChangeListener
 {
 public:
@@ -990,6 +993,10 @@ private:
         });
         browsePreview.setClickingTogglesState (false);
         browsePreview.setToggleState (previewOn, juce::dontSendNotification);
+        // round 190zg: FL's fixed boxes keep a translated caption whole with a smaller size, down to 7 px (Theme's
+        // getTextButtonFont; de "VORHÖREN", ru "ПРОСЛУШКА")
+        for (auto* b : { &browseParent, &browseFolder, &browsePreview })
+            b->getProperties().set ("lynxFitFloor", 7.0f);
         browsePath.setFont (theme::font (theme::type::caption));
         browsePath.setColour (juce::Label::backgroundColourId, theme::colour::bg0);
         browsePath.setColour (juce::Label::textColourId, theme::colour::textSecondary);
@@ -1141,9 +1148,11 @@ private:
         const int ox = 741, oy = 62;
         browsePath.setBounds (fl (ox + 5, oy + 5, 232, 17));
         browseHome.setBounds (fl (ox + 4, oy + 27, 24, 18));
-        browseParent.setBounds (fl (ox + 30, oy + 27, 44, 18));
-        browseFolder.setBounds (fl (ox + 77, oy + 27, 48, 18));
-        browseRefresh.setBounds (fl (ox + 127, oy + 27, 24, 18));
+        // (round 190zg: PARENT / BROWSE 2-3 units wider than FL's, its font is narrower than LYNX's; the gap before
+        // PREVIEW takes it)
+        browseParent.setBounds (fl (ox + 30, oy + 27, 47, 18));
+        browseFolder.setBounds (fl (ox + 80, oy + 27, 50, 18));
+        browseRefresh.setBounds (fl (ox + 132, oy + 27, 24, 18));
         browsePreview.setBounds (fl (ox + 185, oy + 27, 52, 18));
         files.setBounds (fl (ox + 5, oy + 51, 232, 474));
         browseInfo.setBounds (fl (ox + 5, oy + 532, 232, 22));
@@ -1190,7 +1199,7 @@ private:
         const auto& roots = flStudioAccess().roots;
         auto path = resolveFlPath (flPath, roots);
         path = existingPathIgnoringCase (path);
-        return juce::File::isAbsolutePath (juce::String::fromUTF8 (path.c_str())) && juce::File (juce::String::fromUTF8 (path.c_str())).existsAsFile()
+        return juce::File::isAbsolutePath (lynx::utf8text::toJuce (path)) && juce::File (lynx::utf8text::toJuce (path)).existsAsFile()
                    ? path
                    : std::string();
     }
@@ -1258,7 +1267,7 @@ private:
         if (path.empty())
             return false;
         juce::MemoryBlock head;
-        juce::File (juce::String::fromUTF8 (path.c_str())).loadFileAsData (head);
+        juce::File (lynx::utf8text::toJuce (path)).loadFileAsData (head);
         const auto* b = (const std::uint8_t*) head.getData();
         return dw::isPcm16Wav (std::vector<std::uint8_t> (b, b + head.getSize()));
     }
@@ -1486,10 +1495,24 @@ private:
     }
 
     // ============================================================================================ files
+    // FL's path box names the factory library "[lib]" (FL 2026 capture plugrest2035_190yz/flshots/dwave_D-w0.png:
+    // "[lib]" over its "Data" folder); round 190zg: the full path ran out of the box ("/mnt/c/Program Files/Image-Line/...")
+    juce::String shownPath (const juce::File& f) const
+    {
+        const juce::File lib (lynx::utf8text::toJuce (resolveFlPath ("%FLStudioFactoryData%", flStudioAccess().roots)));
+        if (juce::File::isAbsolutePath (lib.getFullPathName()) && lib.isDirectory() && (f == lib || f.isAChildOf (lib)))
+            return "[lib]" + (f == lib ? juce::String() : juce::File::getSeparatorString() + f.getRelativePathFrom (lib));
+        // a folder of the user's own: from "~" (the home folder's path ran out of the box, and differed per computer)
+        const auto home = juce::File::getSpecialLocation (juce::File::userHomeDirectory);
+        if (home.isDirectory() && (f == home || f.isAChildOf (home)))
+            return "~" + (f == home ? juce::String() : juce::File::getSeparatorString() + f.getRelativePathFrom (home));
+        return f.getFullPathName();
+    }
+
     juce::File homeFolder() const
     {
         const auto& roots = flStudioAccess().roots;
-        const juce::File packs (juce::String::fromUTF8 (resolveFlPath ("%FLStudioFactoryData%\\Data\\Patches\\Packs", roots).c_str()));
+        const juce::File packs (lynx::utf8text::toJuce (resolveFlPath ("%FLStudioFactoryData%\\Data\\Patches\\Packs", roots)));
         if (juce::File::isAbsolutePath (packs.getFullPathName()) && packs.isDirectory())
             return packs;
         return juce::File::getSpecialLocation (juce::File::userMusicDirectory);
@@ -1518,8 +1541,8 @@ private:
 
     // what "Open program / bank..." takes: FL's DirectWave opens .dwp, .dwb, .sf2, .sfz, .gig and .nki (its loader
     // DirectWave_x64.dll 0x18001e960, REA_rodada190sx.md §1); LYNX adds .sf3
-    static constexpr const char* programPatterns = "*.dwp;*.dwb;*.sfz;*.sf2;*.sf3;*.gig;*.nki";
-    static bool isProgramFile (const juce::File& f) { return f.hasFileExtension ("dwp;dwb;sfz;sf2;sf3;gig;nki"); }
+    static constexpr const char* programPatterns = "*.dwp;*.dwb;*.sfz;*.sf2;*.sf3;*.gig;*.nki;*.dspreset;*.exs"; // (round 190zb_c: + Decent Sampler, EXS24)
+    static bool isProgramFile (const juce::File& f) { return f.hasFileExtension ("dwp;dwb;sfz;sf2;sf3;gig;nki;dspreset;exs"); }
 
     // Open program / bank...: a .dwp into the shown program, a .dwb as the whole bank, an .sfz as a program (LYNX's
     // mapping); a SoundFont preset, a .gig instrument or an unprotected .nki into the shown program (round 190sx,
@@ -1529,7 +1552,7 @@ private:
     {
         if (file.hasFileExtension ("sfz"))
             return openSfz (file);
-        if (file.hasFileExtension ("sf2;sf3;gig;nki"))
+        if (file.hasFileExtension ("sf2;sf3;gig;nki;dspreset;exs"))
             return openInstrument (file);
         juce::MemoryBlock data;
         if (! file.loadFileAsData (data))
@@ -1544,7 +1567,7 @@ private:
                 auto path = resolve (z.path);
                 if (path.empty()) // a sample next to the program file (FL's "Save for FL Studio Mobile" keeps them there)
                 {
-                    const auto name = juce::String::fromUTF8 (z.path.c_str()).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
+                    const auto name = lynx::utf8text::toJuce (z.path).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
                     for (const auto& c : { file.getSiblingFile (name), file.getParentDirectory().getChildFile (file.getFileNameWithoutExtension()).getChildFile (name) })
                         if (c.existsAsFile())
                             path = c.getFullPathName().toStdString();
@@ -1631,24 +1654,24 @@ private:
     {
         const auto folderPath = file.getParentDirectory().getFullPathName().toStdString();
         const auto parsed = sfz::parse (file.loadFileAsString().toStdString(), [&file] (const std::string& include) -> std::optional<std::string> {
-            const auto f = file.getParentDirectory().getChildFile (juce::String::fromUTF8 (include.c_str()));
+            const auto f = file.getParentDirectory().getChildFile (lynx::utf8text::toJuce (include));
             if (! f.existsAsFile())
                 return std::nullopt;
             return f.loadFileAsString().toStdString();
         });
         auto program = dw::programFromSfz (parsed, folderPath, [] (const std::string& p) {
             const auto found = existingPathIgnoringCase (p);
-            return juce::File (juce::String::fromUTF8 (found.c_str())).existsAsFile() ? found : std::string();
+            return juce::File (lynx::utf8text::toJuce (found)).existsAsFile() ? found : std::string();
         });
         std::vector<std::string> f;
         std::vector<dw::Zone> zones;
         for (auto& z : program.zones)
         {
-            const auto data = engine.getSampleLibrary().load (juce::String::fromUTF8 (z.path.c_str()));
+            const auto data = engine.getSampleLibrary().load (lynx::utf8text::toJuce (z.path));
             if (data == nullptr || data->frames() == 0)
                 continue;
             juce::MemoryBlock bytes;
-            juce::File (juce::String::fromUTF8 (z.path.c_str())).loadFileAsData (bytes);
+            juce::File (lynx::utf8text::toJuce (z.path)).loadFileAsData (bytes);
             const std::vector<std::uint8_t> raw ((const std::uint8_t*) bytes.getData(), (const std::uint8_t*) bytes.getData() + bytes.getSize());
             const auto fresh = dw::newZone (z.path, z.name, (std::int64_t) data->frames(), data->isStereo() ? 2 : 1, (float) data->sampleRate,
                                             dw::isPcm16Wav (raw) ? 16 : 32, z.root, z.lowKey, z.highKey);
@@ -1865,7 +1888,7 @@ private:
             return nullptr;
         const auto& f = programFiles[(std::size_t) shown];
         const auto& path = (std::size_t) currentZone < f.size() ? f[(std::size_t) currentZone] : std::string();
-        return path.empty() ? nullptr : engine.getSampleLibrary().load (juce::String::fromUTF8 (path.c_str()));
+        return path.empty() ? nullptr : engine.getSampleLibrary().load (lynx::utf8text::toJuce (path));
     }
 
     void previewCurrent()
@@ -2045,14 +2068,14 @@ private:
         if (! f.isDirectory())
             return;
         folder = f;
-        browsePath.setText (folder.getFullPathName(), juce::dontSendNotification);
+        browsePath.setText (shownPath (folder), juce::dontSendNotification);
         files.entries.clear();
         for (const auto& c : folder.findChildFiles (juce::File::findDirectories, false))
             files.entries.push_back (c);
         std::sort (files.entries.begin(), files.entries.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName().compareNatural (b.getFileName()) < 0; });
         std::vector<juce::File> list;
         for (const auto& c : folder.findChildFiles (juce::File::findFiles, false))
-            if (c.hasFileExtension (lynx::sampleFileExtensionList().c_str()) || c.hasFileExtension ("dwp;dwb;sfz;sf2;sf3;gig;nki"))
+            if (c.hasFileExtension (lynx::sampleFileExtensionList().c_str()) || c.hasFileExtension ("dwp;dwb;sfz;sf2;sf3;gig;nki;dspreset;exs"))
                 list.push_back (c);
         std::sort (list.begin(), list.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName().compareNatural (b.getFileName()) < 0; });
         files.entries.insert (files.entries.end(), list.begin(), list.end());

@@ -1,15 +1,15 @@
 ---
-source: 686cbe39d7
+source: fbeb7f84ed
 ---
 ![Klip başlatma iş akışı: solda klip ve sahne gridi, sağda Picker ve Playlist](/assets/img/cliplaunch.webp)
 
-`Görünüm › Yerleşim stili` menüsünde üç giriş vardır: `Pattern iş akışı (varsayılan)`, `Klip başlatma iş akışı` ve `Basit iş akışı`. Aynı seçim `Seçenekler › Genel ayarlar` içinde, Workflow başlığı altında da bulunur. Seçim programı kapattığınızda korunur. LYNX SHARE ilk açıldığında bir karşılama kartı nereden geldiğinizi sorar ve size uyan yerleşimi seçer.
+Menülerin yanındaki yerleşim düğmesiyle ya da Görünüm menüsünün ilk satırı olan `Görünüm › Yerleşim` ile geçiş yapın; bu satır kullanılan yerleşimi gösterir (örneğin `Yerleşim: Pattern`). İkisinde de `Pattern (FL Studio)`, `Klip başlatma (Ableton Live)` ve `Basit (BandLab)` bulunur. Aynı seçim `Seçenekler › Genel ayarlar` içinde, Workflow başlığı altında da bulunur. Seçim programı kapattığınızda korunur. LYNX SHARE ilk açıldığında bir karşılama kartı nereden geldiğinizi sorar ve size uyan yerleşimi seçer.
 
 Varsayılan olan Pattern iş akışı FL Studio gibi çalışır: Channel Rack, pattern'ler, Piano Roll, Playlist ve Mixer. Ableton Live tarzındaki Klip başlatma iş akışı, Playlist'in yanına sahneli bir klip gridi, bir Session mikseri ve klip ile cihaz görünümleri ekler; pattern'ler ve Channel Rack kullanılabilir kalır. Basit iş akışı, BandLab'in kolay tek pencereli tarzını FL Studio Mobile'ın çalışma biçimiyle birleştirir: izler ve zaman çizelgesi, loop'lar, pad'ler ve hızlı kayıt. Geçiş yapmak yalnızca pencereleri değiştirir: proje aynı kalır.
 
 ## Gridde klip başlatmak
 
-1. `Görünüm › Yerleşim stili › Klip başlatma iş akışı` yolunu seçin. Klip gridi Playlist'in yanında belirir.
+1. `Görünüm › Yerleşim › Klip başlatma (Ableton Live)` yolunu seçin. Klip gridi Playlist'in yanında belirir.
 2. Boş bir slota sağ tıklayın, `Buraya bir pattern koy` seçeneğini seçin ve bir pattern seçin. Boş bir slota çift tıklamak geçerli pattern'i oraya koyar.
 3. Klibi başlatmak için kliple solundaki üçgene tıklayın. Aktarım durmuşsa başlar.
 4. Bir satırdaki bütün klipleri başlatmak için `Sahneler` sütunundaki sahne üçgenine tıklayın.
@@ -23,7 +23,7 @@ Varsayılan olan Pattern iş akışı FL Studio gibi çalışır: Channel Rack, 
 - İlk seferde Channel Rack gizlidir. `F6` veya araç çubuğundaki düğmesi onu gösterir.
 - Playlist'in otomasyon şeritleri açılır.
 - Pencere düzeni stil başına saklanır; böylece her stil bıraktığınız gibi geri gelir.
-- Grid'in altındaki `Mixer` düğmesi, Ableton Live'daki gibi Session mixer'ı gösterir veya gizler: `Giriş/Çıkış` (`Ses kaynağı`, `İzleme`, `Ses hedefi`), `Send'ler`, `Parça gecikmesi` ve her izin etkinleştirme düğmesi, solo, arm düğmesi ve metre ile ses seviyesi, ayrıca `Ana` şeridi.
+- Grid'in altındaki `Mixer` düğmesi, Ableton Live'daki gibi Session mixer'ı gösterir veya gizler: `Giriş/Çıkış` (`Ses kaynağı`, `İzleme`, `Ses hedefi`), `Send'ler`, `İz gecikmesi` ve her izin etkinleştirme düğmesi, solo, arm düğmesi ve metre ile ses seviyesi, ayrıca `Ana` şeridi.
 - Grid'in altındaki `Groove'lar`, Groove Pool'u gösterir. `Groove'u notalara uygula` bir groove'u bir MIDI klibinin notalarına yazar.
 - `MIDI` ve `Ton` düğmeleri MIDI Map Mode ve Key Map Mode'u başlatır. Bkz. [MIDI kontrolcüler](/wiki/midi-controllers/).
 
@@ -43,11 +43,11 @@ Ayarları için bir klibe sağ tıklayın.
 | `Takip eylemi zinciri oluştur` | Birkaç klip seçiliyken: her biri bir kez çalar ve sonrakine geçer, sonuncusu ilkine geri atlar, tıpkı Ableton Live'daki gibi |
 | `Delete` | Slotu boşaltır |
 
-`Durdurma düğmesi (sahne bu parçayı burada durdurur)` için boş bir slota sağ tıklayın. Boş bir slotun solundaki kareye tıklamak o izi durdurur. Bir sahneye sağ tıklayınca `Sahne ekle`, `Altına sahne ekle`, `Sahneyi sil`, `Sahneyi yeniden adlandır...` ve sahnenin tempo ayarı gelir.
+`Durdurma düğmesi (sahne bu izi burada durdurur)` için boş bir slota sağ tıklayın. Boş bir slotun solundaki kareye tıklamak o izi durdurur. Bir sahneye sağ tıklayınca `Sahne ekle`, `Altına sahne ekle`, `Sahneyi sil`, `Sahneyi yeniden adlandır...` ve sahnenin tempo ayarı gelir.
 
 Klipler menüsünden kesilebilir, kopyalanabilir, yapıştırılabilir ve çoğaltılabilir (`Ctrl+D`); slotlar arasında ve Playlist'e veya Playlist'ten sürüklenebilir. Browser'dan sürüklenen bir pattern veya sample, ya da dışarıdan bırakılan ses dosyaları, düştükleri slotu doldurur ve bırakılan ses projenin temposuna warp edilir. Bir sahnenin menüsünde ayrıca `Çoğalt` ve o anda çalan klipleri yeni bir sahneye koyan `Sahneyi yakala ve ekle` vardır. `Görünüm › Sahne temposu ve ölçü birimi` her sahne için bir tempo ve ölçü gösterir.
 
-Slot menüsünde tüm grid için iki seçenek daha vardır: `Aktarım durunca parçaları Playlist'e geri ver` ve `Tüm ızgarada takip eylemleri`.
+Slot menüsünde tüm grid için iki seçenek daha vardır: `Aktarım durunca izleri Playlist'e geri ver` ve `Tüm ızgarada takip eylemleri`.
 
 | Komut | Tuş | Ne yapar |
 |---|---|---|
@@ -60,21 +60,21 @@ Slot menüsünde tüm grid için iki seçenek daha vardır: `Aktarım durunca pa
 
 ## Ableton Live setleri
 
-Bir Live seti açtığınızda Session klipleri ve sahneleri, başlatma ayarlarıyla birlikte klip gridine girer. `Dosya › Dışa aktar › Ableton Live seti (.als)` gridi Session klipleri olarak geri yazar. `Seçenekler › Genel ayarlar` içindeki `Live setlerinin oturum klipleri` ayarında `Çalma listesi, aranjmandan sonra` seçeneği, onları bunun yerine Playlist'e yerleştirir.
+Bir Live seti açtığınızda Session klipleri ve sahneleri, başlatma ayarlarıyla birlikte klip gridine girer. `Dosya › Dışa aktar › Ableton Live seti (.als)` gridi Session klipleri olarak geri yazar. `Seçenekler › Genel ayarlar` içindeki `Live setlerinin oturum klipleri` ayarında `Playlist, aranjmandan sonra` seçeneği, onları bunun yerine Playlist'e yerleştirir.
 
 ## Basit iş akışı
 
-`Görünüm › Yerleşim stili › Basit iş akışı`, BandLab ve FL Studio Mobile tarzında, izlerin ve zaman çizelgesinin olduğu tek bir penceredir ve ilk şarkı için uygundur. `Görünüm › Parça paneli`, zaman çizelgesinin altında seçili iz için `Efektler`, `Enstrüman`, `Klavye` ve `Editör` sekmeleri olan bir dock gösterir. Bu iş akışında `Yardım` menüsünde `İlk şarkı turu` ve yedi adımlı bir ilk şarkı, bir demo şarkı veya boş bir proje sunan `Karşılama ekranı...` bulunur. Bkz. [Basit düzen](/wiki/simple-layout/).
+`Görünüm › Yerleşim › Basit (BandLab)`, BandLab ve FL Studio Mobile tarzında, izlerin ve zaman çizelgesinin olduğu tek bir penceredir ve ilk şarkı için uygundur. `Görünüm › İz paneli`, zaman çizelgesinin altında seçili iz için `Efektler`, `Enstrüman`, `Klavye` ve `Editör` sekmeleri olan bir dock gösterir. Bu iş akışında `Yardım` menüsünde `İlk şarkı turu` ve yedi adımlı bir ilk şarkı, bir demo şarkı veya boş bir proje sunan `Karşılama ekranı...` bulunur. Bkz. [Basit düzen](/wiki/simple-layout/).
 
 `Görünüm` menüsündeki `Söz`, `Notalar` ve `Referans eşleme...` ile bir Mixer insert'inin menüsündeki `Temiz ses` her düzende vardır. Basit iş akışında `Temiz ses` bir izin menüsünde de bulunur.
 
 ## Geri dönmek
 
-`Görünüm › Yerleşim stili › Pattern iş akışı (varsayılan)` yolunu seçin. Pattern iş akışında sahip olduğunuz pencere düzeni geri gelir ve otomasyon şeritleri önceki ayarlarına döner. Gridin klipleri projede kalır.
+`Görünüm › Yerleşim › Pattern (FL Studio)` yolunu seçin. Pattern iş akışında sahip olduğunuz pencere düzeni geri gelir ve otomasyon şeritleri önceki ayarlarına döner. Gridin klipleri projede kalır.
 
 ## Bilmekte fayda var
 
-- Bir klip başlatan iz, `Playlist'e dön` düğmesine basana kadar Playlist'te sessiz kalır. `Aktarım durunca parçaları Playlist'e geri ver` seçeneği bunu her durdurmada sizin yerinize yapar.
+- Bir klip başlatan iz, `Playlist'e dön` düğmesine basana kadar Playlist'te sessiz kalır. `Aktarım durunca izleri Playlist'e geri ver` seçeneği bunu her durdurmada sizin yerinize yapar.
 - Grid'in yeni tuşları (`B`, `Q`, `Ctrl+M`, `Ctrl+K` ve diğerleri) yalnızca Klip başlatma iş akışında böyle çalışır. Pattern iş akışında FL Studio'daki anlamlarını korurlar.
 - 6/8'lik bir sahne üç vuruşluk bir ölçü çalar, çünkü metre dörtlük notaları sayar.
 - Takip eylemleri kliplerde vardır, sahnelerde yoktur.

@@ -1,7 +1,10 @@
 #include "ui/ActionSearch.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include "platform/Paths.h"
+#include "ui/HintBar.h" // (round 190yl: a row's hint)
+#include "ui/ValueControl.h" // (round 190yl: the field's hint, ui::setHint)
 #include "ui/I18n.h"
 #include "ui/Icons.h" // (round 190ss: the pin)
 #include "ui/Theme.h"
@@ -22,6 +25,8 @@ juce::String whereName (keys::Context c)
         case keys::Context::playlist: return tr ("Playlist");
         case keys::Context::mixer: return tr ("Mixer");
         case keys::Context::browser: return tr ("Browser");
+        case keys::Context::audioEditor: return tr ("Audio editor"); // (round 190zg-b)
+        case keys::Context::tracker: return tr ("Tracker");
     }
     return {};
 }
@@ -180,9 +185,9 @@ public:
     {
         using lynx::keytext::displayOs;
         using lynx::keytext::keyName;
-        const juce::String keysText[] = { juce::String::fromUTF8 ((keyName (keys::up, displayOs()) + " / " + keyName (keys::down, displayOs())).c_str()),
-                                          juce::String::fromUTF8 (keyName (keys::enter, displayOs()).c_str()),
-                                          juce::String::fromUTF8 (keyName (keys::escape, displayOs()).c_str()) };
+        const juce::String keysText[] = { lynx::utf8text::toJuce ((keyName (keys::up, displayOs()) + " / " + keyName (keys::down, displayOs()))),
+                                          lynx::utf8text::toJuce (keyName (keys::enter, displayOs())),
+                                          lynx::utf8text::toJuce (keyName (keys::escape, displayOs())) };
         std::vector<Part> parts;
         auto rest = tr ("Pick: {0}   Run: {1}   Close: {2}");
         while (rest.isNotEmpty())
@@ -285,22 +290,42 @@ public:
         field.onEscapeKey = [this] { owner.close(); };
         field.onArrow = [this] (int delta) { step (delta); };
         addAndMakeVisible (field);
+        ui::setHint (field, tr ("Type to search. Up / Down choose a row, Enter runs it, Esc closes")); // (round 190yl, aa4de1)
         list.setModel (this);
         list.setRowHeight (26);
         list.setColour (juce::ListBox::backgroundColourId, theme::colour::bg2);
         list.setWantsKeyboardFocus (false);
+        list.addMouseListener (this, true); // (round 190yl, audit C-palette aa4de1: the row under the mouse)
         addAndMakeVisible (list);
         addAndMakeVisible (note);
+        // round 190xt (audit UX-palette-D01): no match says so and what to try, not only "0 items"
+        nothingLine.setJustificationType (juce::Justification::centredTop);
+        nothingLine.setColour (juce::Label::textColourId, theme::colour::textSecondary);
+        nothingLine.setFont (theme::font (theme::type::small));
+        nothingLine.setInterceptsMouseClicks (false, false);
+        addChildComponent (nothingLine);
         refilter();
     }
 
     void refilter()
     {
+        if (! extended && owner.moreItems != nullptr && field.getText().trim().isNotEmpty()) // (round 191u: the rows a search adds)
+        {
+            extended = true;
+            owner.moreItems (items);
+            entries.clear();
+            entries.reserve (items.size());
+            for (const auto& i : items)
+                entries.push_back (i.entry);
+        }
         shown = actionsearch::find (entries, field.getText().toStdString(), ActionSearchOverlay::recentIds());
         list.updateContent();
         list.selectRow (0);
         list.repaint();
         note.setCount ((int) shown.size()); // (issue #395: "Pick: [↑ / ↓]  Run: [↩]  Close: [⎋]", the count on the right)
+        const auto typed = field.getText().trim();
+        nothingLine.setText (tr ("Nothing matches \"{0}\". Try fewer letters or another word.", { typed }), juce::dontSendNotification);
+        nothingLine.setVisible (shown.empty() && typed.isNotEmpty());
     }
 
     void step (int delta)
@@ -346,9 +371,16 @@ public:
         note.setBounds (r.removeFromBottom (20));
         r.removeFromBottom (4);
         list.setBounds (r);
+        nothingLine.setBounds (r.reduced (8, 12));
     }
 
-    void grabField() { field.grabKeyboardFocus(); }
+    void grabField (bool selectAll = false)
+    {
+        field.grabKeyboardFocus();
+        if (selectAll) // (round 190zc-W, C-palette acc5ed: the last query comes back selected, so typing replaces it)
+            field.selectAll();
+    }
+    juce::String text() const { return field.getText(); }
 
     // issue #387 (round 190ur): a click on the box's own area (its edge, the gaps between its parts) gives the keys back to
     // its text box: typing goes on, Esc closes
@@ -386,12 +418,17 @@ private:
     {
         switch (e.kind)
         {
-            case actionsearch::Kind::action: return juce::String::fromUTF8 (e.where.c_str());
-            case actionsearch::Kind::menu: return juce::String::fromUTF8 (e.where.c_str());
-            case actionsearch::Kind::extra: return tr ("LYNX extras") + " > " + juce::String::fromUTF8 (e.where.c_str());
+            case actionsearch::Kind::action: return lynx::utf8text::toJuce (e.where);
+            case actionsearch::Kind::menu: return lynx::utf8text::toJuce (e.where);
+            case actionsearch::Kind::extra: return tr ("LYNX extras") + " > " + lynx::utf8text::toJuce (e.where);
             case actionsearch::Kind::setting: // (round 190qx: an option shows its page and section)
-                return e.where.empty() ? tr ("Settings") : juce::String::fromUTF8 (e.where.c_str());
+                return e.where.empty() ? tr ("Settings") : lynx::utf8text::toJuce (e.where);
             case actionsearch::Kind::recent: return tr ("Recent projects");
+            // round 191u (round 2, item a1): where the row comes from (Instruments / Effects, the Tools guide's group, Help...)
+            case actionsearch::Kind::plugin:
+            case actionsearch::Kind::guide:
+            case actionsearch::Kind::help:
+            case actionsearch::Kind::layout: return lynx::utf8text::toJuce (e.where);
         }
         return {};
     }
@@ -403,15 +440,20 @@ private:
         const auto& e = entries[(std::size_t) shown[(std::size_t) row]];
         if (selected)
             g.fillAll (theme::colour::accentMuted);
-        const auto keysWidth = juce::jmin (160, width / 5), whereWidth = juce::jmin (200, width / 4);
-        auto text = juce::String::fromUTF8 (e.text.c_str());
+        else if (row == hoverRow) // (round 190yl, aa4de1)
+            g.fillAll (theme::colour::bg3);
+        // round 190zc-W (C-palette 4ec475, UX-palette-D02): an action that works everywhere shows no place (it was
+        // "Everywhere" on almost every row); its name takes that room
+        const auto tag = e.kind == actionsearch::Kind::action && e.where == whereName (keys::Context::global).toStdString() ? juce::String() : kindTag (e);
+        const auto keysWidth = juce::jmin (160, width / 5), whereWidth = tag.isEmpty() ? 0 : juce::jmin (200, width / 4);
+        auto text = lynx::utf8text::toJuce (e.text);
         g.setFont (theme::font (theme::type::body));
         g.setColour (e.enabled ? theme::colour::textPrimary : theme::colour::textDisabled);
         const auto textWidth = width - keysWidth - whereWidth - 24;
         if (! e.state.empty())
         {
             // a switch: its state in a small pill after the name
-            const auto state = juce::String::fromUTF8 (e.state.c_str());
+            const auto state = lynx::utf8text::toJuce (e.state);
             const auto pill = juce::jmin (48, textWidth / 4);
             g.drawText (text, 10, 0, textWidth - pill - 6, height, juce::Justification::centredLeft, true);
             const juce::Rectangle<float> box ((float) (10 + textWidth - pill), (float) height * 0.5f - 8.0f, (float) pill - 4.0f, 16.0f);
@@ -426,9 +468,9 @@ private:
             g.drawText (text, 10, 0, textWidth, height, juce::Justification::centredLeft, true);
         g.setFont (theme::font (theme::type::small));
         g.setColour (theme::colour::textSecondary);
-        g.drawText (kindTag (e), width - keysWidth - whereWidth - 8, 0, whereWidth, height, juce::Justification::centredLeft, true);
+        g.drawText (tag, width - keysWidth - whereWidth - 8, 0, whereWidth, height, juce::Justification::centredLeft, true);
         g.setColour (e.keys.empty() ? theme::colour::textDisabled : theme::colour::textPrimary);
-        g.drawText (e.keys.empty() ? juce::String::fromUTF8 ("\xe2\x80\x94") : juce::String::fromUTF8 (e.keys.c_str()), width - keysWidth, 0, keysWidth - 8, height,
+        g.drawText (e.keys.empty() ? juce::String::fromUTF8 ("\xe2\x80\x94") : lynx::utf8text::toJuce (e.keys), width - keysWidth, 0, keysWidth - 8, height,
                     juce::Justification::centredRight, true);
         // round 190ss (#352): a pinned action shows the pin left of its place
         if (auto& pinned = ActionSearchOverlay::pinnedHook(); pinned != nullptr && pinned (e.id))
@@ -463,20 +505,46 @@ public:
                 if (owner.onChangeShortcut)
                     owner.onChangeShortcut (id);
             });
+        // round 190zc-W (C-palette 08f02a): the action's name and its keys, to paste into a note or a message
+        menu.addItem (tr ("Copy name and keys"), [text = lynx::utf8text::toJuce (e.text), keys = lynx::utf8text::toJuce (e.keys)] {
+            juce::SystemClipboard::copyTextToClipboard (keys.isEmpty() ? text : text + " (" + keys.trim() + ")");
+        });
         if (auto& hook = ActionSearchOverlay::rowMenuHook(); hook != nullptr)
             hook (menu, e);
         return menu;
     }
 
 private:
+    // round 190yl (audit C-palette aa4de1): the row under the mouse is lit, and the hint bar says what a click does
+    void mouseMove (const juce::MouseEvent& e) override { setHoverRow (list.getRowContainingPosition (e.getEventRelativeTo (&list).x, e.getEventRelativeTo (&list).y)); }
+    void mouseExit (const juce::MouseEvent&) override
+    {
+        if (! list.getScreenBounds().contains (juce::Desktop::getMousePosition()))
+            setHoverRow (-1);
+    }
+    void setHoverRow (int row)
+    {
+        if (! juce::isPositiveAndBelow (row, (int) shown.size()))
+            row = -1;
+        if (row == hoverRow)
+            return;
+        const auto old = std::exchange (hoverRow, row);
+        list.repaintRow (old);
+        list.repaintRow (row);
+        if (row >= 0)
+            ui::postHint ({ tr ("Click or Enter runs it; right-click to change its shortcut or pin it to the toolbar"), {}, false, false });
+    }
+    int hoverRow = -1;
 
     ActionSearchOverlay& owner;
     std::vector<PaletteItem> items;
     std::vector<actionsearch::Entry> entries;
     std::vector<int> shown;
+    bool extended = false; // (round 191u: moreItems ran)
     Field field;
     juce::ListBox list;
     PaletteFooter note;
+    juce::Label nothingLine; // (round 190xt)
 
     friend class ActionSearchOverlay;
 };
@@ -545,7 +613,7 @@ ActionSearchOverlay::ActionSearchOverlay (std::vector<PaletteItem> items)
     addAndMakeVisible (*panel);
     juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<ActionSearchOverlay> (this)] {
         if (safe != nullptr && safe->isShowing())
-            safe->panel->grabField();
+            safe->panel->grabField (true);
     });
 }
 
@@ -577,6 +645,7 @@ void ActionSearchOverlay::parentHierarchyChanged()
 }
 
 void ActionSearchOverlay::setQuery (const juce::String& text) { panel->setText (text); }
+juce::String ActionSearchOverlay::query() const { return panel->text(); }
 int ActionSearchOverlay::matchCount() const { return panel->count(); }
 int ActionSearchOverlay::itemCount() const { return (int) panel->items.size(); }
 juce::String ActionSearchOverlay::footerForCheck() const { return panel->note.plainText(); }
@@ -610,7 +679,7 @@ bool ActionSearchOverlay::runSelected()
     actionsearch::noteRun (recentIds(), id);
     juce::StringArray lines;
     for (const auto& r : recentIds())
-        lines.add (juce::String::fromUTF8 (r.c_str()));
+        lines.add (lynx::utf8text::toJuce (r));
     if (! platform::testMode())
         safewrite::replaceWithText (recentFile(), lines.joinIntoString ("\n"));
     if (close)

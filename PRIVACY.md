@@ -5,9 +5,10 @@ user or the person installing or operating it.
 
 ## What LYNX SHARE does and does not do
 
-- **Four network connections, all disclosed and under your control.** LYNX SHARE contains no telemetry, analytics,
-  advertising, online account or licence check, and nothing in it "phones home". Only the first item below can happen
-  without a click of yours, and you choose it on the first start:
+- **A few network connections, all disclosed and under your control.** LYNX SHARE contains no analytics, advertising,
+  online account or licence check, and nothing in it "phones home". Only the first item below can happen without a
+  click of yours, and you choose it on the first start; the anonymous session counter (since 0.1.35) is off unless you
+  switch it on:
 
   | What | Address | When | Turn it off |
   |---|---|---|---|
@@ -16,6 +17,12 @@ user or the person installing or operating it.
   | Crash report | `https://lynx-share.com/api/crash.php` | only when you click *Send* (or chose *Always send*), and a report that could not be sent is retried once at the next start | *Settings › General › Crash reports › Never send* |
   | Stem model | `https://huggingface.co/...` | only after you choose *Extract stems from sample* and agree to the download, once | — |
   | Live session | `https://relay.lynx-share.com` | only while you are in a live session you started or joined | leave the session |
+  | Get from a link | the link you paste (an audio file or an Internet Archive item: `https://archive.org/...`) | only when you click *Get* in *Tools › Analyze sample* | — |
+  <!-- downloader:start -->
+  | The downloader (GitHub and website builds) | `https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest` and `https://github.com/yt-dlp/yt-dlp/releases/...`; the downloader itself contacts the page you paste | only after you installed it (*Install* in its first-use notice or *Settings › Downloader*): at most once a day at start-up, never while playing or recording, and when you choose *Update now* | *Settings › Downloader › Keep LYNX's copy up to date*, or *Remove* |
+  | The downloader's JavaScript runtime, Deno (GitHub and website builds) | `https://api.github.com/repos/denoland/deno/releases/latest` and `https://github.com/denoland/deno/releases/...` | only after you installed it (*Install* in its offer, which appears when a site needs it, or *Settings › Downloader › Helper: JavaScript runtime*): at most once a day at start-up with the downloader's check, never while playing or recording, and when you choose *Update now* | *Settings › Downloader › Keep LYNX's copy up to date*, or *Remove* |
+  <!-- downloader:end -->
+  | Session counter (opt-in, off by default) | `https://api.lynx-share.com/v1/session` | only if you switched on *Settings › General › Crash reports › Count sessions*: once when a session ends (or, for a session that ended unexpectedly, at the next start) | the same switch (off), or offline mode |
 
   1. **The update check** (below): a version query to GitHub.
   2. **Crash reports**: sending a crash / freeze report to `https://lynx-share.com/api/crash.php`, only with your
@@ -28,9 +35,20 @@ user or the person installing or operating it.
      project), **end-to-end encrypted** with a key that comes from the invite code: the relay passes the frames on
      without being able to read them (the project, your edits, your samples, your name), and it never receives the
      code's secret part. It sees what any server sees: your IP address, when you were connected and how many bytes
-     went through; it keeps no log of the frames and forgets a room when the session ends. The other people in the
+     went through; it keeps no log of the frames and forgets a room when the session ends (when the relay itself
+     restarts, it writes the open rooms — their ids, token hashes and limits, no frames, names or addresses — to its
+     disk for the seconds of the restart and deletes that file when it is back, so the sessions go on). Since 0.1.35
+     each connection also agrees new keys (X25519): a code that leaks after the session no longer opens a recording
+     of its traffic. The other people in the
      session see your name, your edits, the samples your part uses and whether you are playing or recording; they
      do not see your IP address (nobody connects to your computer directly).
+  <!-- downloader:start -->
+  5. **The downloader** (GitHub and website builds only, never the Microsoft Store version): LYNX only contacts
+     github.com for the downloader when you installed it. It is yt-dlp, free open-source software by a third party that
+     LYNX never ships; *Get from a link* runs it on your computer, with the page link you pasted and nothing else. Some
+     sites need a JavaScript runtime for it: LYNX offers Deno (free open-source software by a third party) the same way,
+     from its official GitHub release, only when you agree.
+  <!-- downloader:end -->
   Links in the program (*Help*, *Support LYNX SHARE*, a web link in Project info, the translation link) open in your web
   browser only when you click them.
   The source code is public, so this can be verified: the update check in `src/ui/Updater.cpp`, the report upload
@@ -102,7 +120,9 @@ is kept for three hours (`update-cache.json` in the settings folder), so LYNX SH
   for updates unless you choose *Help › Check for updates…*. The choice is kept in `updates.txt` in the settings folder
   (with the version you skipped, if any).
 - **Updating** happens only when you click *Update*: the new release file comes from GitHub and is checked against the
-  release's `SHA256SUMS.txt` before it is used. The Windows installer version then installs it over itself (after
+  release's `SHA256SUMS.txt` before it is used; since 0.1.35 that `SHA256SUMS.txt` must also carry a valid signature
+  (`SHA256SUMS.txt.minisig`, made with the LYNX SHARE release key whose public half is built into the app), or nothing
+  is installed. The signature check runs on your computer; the signature file comes from the same GitHub release. The Windows installer version then installs it over itself (after
   asking to save your project) and starts again; the portable and macOS versions save the file to your Downloads
   folder; the Linux AppImage updates itself through AppImageUpdate when it is installed; the Linux .tar.gz opens the
   release page.
@@ -136,6 +156,31 @@ outside the website (not reachable from the web), read only by the LYNX SHARE ma
 A report that could not be sent (offline) is tried once more at the next start, then deleted. The ids of sent reports
 are listed in `crash-reports\sent.log` in LYNX SHARE's settings folder. To have a report deleted, open an issue with its id
 at <https://github.com/Ka1-S/LYNX-SHARE/issues>.
+
+## Session counter (opt-in, off by default)
+
+To measure how often LYNX SHARE crashes (the share of sessions that end cleanly, per version and system), you can switch
+on **Settings › General › Crash reports › Count sessions (anonymous, helps measure stability)**. It is **off** unless
+you switch it on. When it is on, each session that started with the switch on sends **one** small message to
+`https://api.lynx-share.com/v1/session` when it ends (a normal quit), or at the next start when it ended unexpectedly.
+The message has exactly these six fields and nothing else:
+
+| Field | Values |
+|---|---|
+| `schema` | `1` (the format of the message) |
+| `version` | LYNX SHARE's version number, e.g. `0.1.35` (a development build sends `other`) |
+| `os` | `windows`, `macos` or `linux` (the family only, no version) |
+| `arch` | `x86_64` or `arm64` |
+| `ended` | `clean` (you quit), `crash`, `hang` (it froze) or `unclean` (it stopped without a word: killed, power loss) |
+| `minutes` | how long the session lasted, as a range: `0-5`, `5-30`, `30-120` or `120+` |
+
+There is **no ID of any kind** (no machine, installation, session or user id), no time stamp (the server counts per
+day), no file names, projects, plugins or settings. The server does not store your IP address or any other request
+data: it only adds 1 to the count of that day and those six values. To limit abuse it counts messages per address for
+an hour under a salted hash kept in memory only, never written and never next to a count; its access log has no
+addresses. Nothing is sent in offline mode, and nothing about a session from before you switched it on: turning it
+off deletes the markers of the sessions it was counting at once. The code: `src/core/SessionCounter.h`,
+`src/ui/SessionCounter.cpp` and `server/app/lynx_session.py`.
 
 ## Third-party plugins
 

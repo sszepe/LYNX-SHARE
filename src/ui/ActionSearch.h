@@ -32,6 +32,7 @@ public:
     ~ActionSearchOverlay() override;
 
     void setQuery (const juce::String& text); // (--snapshot / tests)
+    juce::String query() const; // round 190zc-W (C-palette acc5ed): the typed text (kept for the next open)
     int matchCount() const;
     std::string selectedId() const;
     bool runSelected();
@@ -48,6 +49,9 @@ public:
     void parentHierarchyChanged() override;
 
     std::function<void()> onClose; // the owner removes it (called once)
+    // round 191u (perf): called once, at the first letter typed, with every row: it may add rows (the plugins, the Tools
+    // guide, help, layouts) and change rows (other apps' words) that an empty query doesn't need, so opening costs no more
+    std::function<void (std::vector<PaletteItem>&)> moreItems;
     // issue #351 (round 190sr): a key-map action's row, right-click › "Change shortcut...": the owner opens Manage shortcuts
     // on it, waiting for its new keys
     std::function<void (const std::string& id)> onChangeShortcut;

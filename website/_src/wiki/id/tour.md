@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![Jendela utama dengan proyek demo: toolbar di atas, Browser di kiri, Playlist di belakang, dan Channel Rack mengambang di atasnya](/assets/img/wiki/desktop.webp)
 
@@ -48,7 +48,7 @@ Ada juga grup bernama `Multilink ke kontroler` yang tersembunyi secara default.
 
 ## Bilah petunjuk
 
-Saat diam, bilah petunjuk berbunyi `Point at anything for help`, dengan `F1` untuk daftar pintasan, `F5` sampai `F9` untuk jendela, dan `Space` untuk putar dan stop. Di atas sebuah kontrol, ia menyebutkan nama kontrol itu dan mencantumkan apa yang dilakukan seret, `Ctrl`, `Alt`, dan klik kanan di sana. Pekerjaan panjang seperti pemindaian plugin di latar belakang melaporkan progresnya di sana.
+Saat diam, bilah petunjuk berbunyi `Arahkan ke apa saja untuk bantuan`, dengan `F1` untuk daftar pintasan, `F5` sampai `F9` untuk jendela, dan `Space` untuk putar dan stop. Di atas sebuah kontrol, ia menyebutkan nama kontrol itu dan mencantumkan apa yang dilakukan seret, `Ctrl`, `Alt`, dan klik kanan di sana. Pekerjaan panjang seperti pemindaian plugin di latar belakang melaporkan progresnya di sana.
 
 ## Lima jendela
 
@@ -93,7 +93,7 @@ Panduan alat juga ada di palet perintah (`?`). Ia tidak punya tombol, jadi tombo
 - Sebelum kamu memindahkan, mengubah ukuran, atau melepas sesuatu, jendela kembali ke tempat default-nya setiap kali ukuran jendela utama berubah. Setelah itu, susunanmu diingat dan ikut menyesuaikan dengan jendela.
 - `F12` menutup jendela plugin, pengaturan channel, dan alat. Ia tidak menutup kelima jendela utama.
 - Selagi piano keyboard ketik aktif (`Ctrl+T`), tombol huruf memainkan not dan sebagian besar pintasan satu huruf dijeda.
-- `Tampilan › Gaya tata letak` berpindah antara alur kerja pattern (bawaan) dan alur kerja peluncuran klip, yang menambahkan kisi clip di samping Playlist.
+- `Tampilan › Tata letak` berpindah antara alur kerja pattern (bawaan) dan alur kerja peluncuran klip, yang menambahkan kisi clip di samping Playlist.
 
 ## Terkait
 

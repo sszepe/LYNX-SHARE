@@ -77,7 +77,7 @@ jobs:
           apt-get update -q
           apt-get install -y -q gcc-13 g++-13 cmake ninja-build pkg-config file binutils xvfb xauth x11-utils python3 \
             fonts-dejavu-core libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev desktop-file-utils zsync
+            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev libglib2.0-dev desktop-file-utils zsync
           ldd --version | head -1
           g++-13 --version | head -1
 
@@ -116,6 +116,19 @@ jobs:
 
       - name: Package
         run: ./scripts/package-linux.sh build/LYNX_artefacts/Release/LYNX "$LABEL" dist Demo.lynx
+
+      # round 190xd (audit W6 gap 10): the arm64 build's symbol table, as release.yml keeps the x86_64 one (the package strips
+      # LYNX); release.yml's publish job puts it in LYNX-<label>-symbols.zip
+      - name: Keep the symbols
+        run: objcopy --only-keep-debug build/LYNX_artefacts/Release/LYNX LYNX-linux-aarch64.debug
+
+      - name: Upload symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: LYNX-symbols-linux-aarch64
+          path: LYNX-linux-aarch64.debug
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: AppImage starts offline and shows its window
         run: REQUIRE_OFFLINE=1 ./scripts/check-appimage-start.sh "dist/LYNX-$LABEL-aarch64.AppImage" 20
@@ -173,8 +186,9 @@ jobs:
           LYNX_TEST_JOBS: auto
         run: |
           uname -m; ${{ matrix.compiler }} --version | head -1
-          ccache --zero-stats > /dev/null
+          from=$(date +%s); ccache --zero-stats > /dev/null
           ./scripts/build-local.sh
+          ccache --evict-older-than "$(( $(date +%s) - from + 60 ))s" || true # (only this build's objects are saved: 10 GB for all caches)
       - uses: actions/cache/save@v4
         if: always()
         with:

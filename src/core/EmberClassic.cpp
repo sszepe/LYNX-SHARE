@@ -1,8 +1,12 @@
 #include "core/EmberClassic.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <complex>
+
+#include "core/FastMath.h"
+#include "core/Simd.h"
 
 namespace lynx::emberclassic
 {
@@ -281,6 +285,7 @@ void Engine::prepare (double sampleRate)
 {
     sr = sampleRate > 0 ? sampleRate : 48000.0;
     wet.assign ((size_t) maxBlock, 0.0f);
+    wet2.assign ((size_t) maxBlock, 0.0f);
     for (auto& c : ch)
     {
         c.dry.assign ((size_t) latency(), 0.0f);
@@ -304,10 +309,10 @@ void Engine::reset() noexcept
         std::fill (c.dry.begin(), c.dry.end(), 0.0f);
         std::fill (c.wetPad.begin(), c.wetPad.end(), 0.0f);
         c.padPos = 0;
-        c.styleHist.fill (0.0f);
-        c.cutHist.fill (0.0f);
         c.dryPos = c.stylePos = c.cutPos = 0;
     }
+    styleRing.fill (0.0);
+    cutRing.fill (0.0f);
 }
 
 void Engine::set (const Settings& settings, const StyleModel* model)
@@ -405,6 +410,132 @@ float Engine::curve (float v, double& env, double& servo) const noexcept
     return (float) y;
 }
 
+namespace
+{
+// round 190ym: log2 of a positive normal float: the exponent, then the atanh series of the mantissa folded into
+// [√½, √2) (|s| <= 0.1716, to s^9: under 2e-8 absolute). LYNX's own textbook series, as core/FastMath.h's double one
+inline float log2Fast (float x) noexcept
+{
+    auto u = fastmath::detail::bitsOf (x);
+    int e = (int) (u >> 23) - 127;
+    float m = fastmath::detail::floatFromBits ((u & 0x7fffffu) | 0x3f800000u);
+    if (m > 1.41421356f)
+    {
+        m *= 0.5f;
+        ++e;
+    }
+    const float t = (m - 1.0f) / (m + 1.0f), t2 = t * t;
+    return (float) e + t * (2.88539008f + t2 * (0.961796694f + t2 * (0.577078016f + t2 * (0.412198583f + t2 * 0.320598898f))));
+}
+inline float exp2Fast (float y) noexcept { return fastmath::expf (std::clamp (y, -125.0f, 126.0f) * 0.693147181f); }
+} // namespace
+
+// round 190ym: the same curve with each x / (1 + |x / c|^p)^(1 / p) as x · 2^(−log2 (1 + 2^(p · log2 |x / c|)) / p) in
+// float (relative error ~1e-6 against the double libm law; |x / c| under 1e-20 is the curve's unit slope)
+float Engine::curveFast (float v, double& env, double& servo) const noexcept
+{
+    const double b = m.bias + m.biasDyn * env - servo;
+    auto side = [this] (double xd) noexcept
+    {
+        const float x = (float) xd;
+        const float c = x >= 0.0f ? (float) m.cPos : (float) m.cNeg, p = x >= 0.0f ? (float) m.pPos : (float) m.pNeg;
+        const float a = std::abs (x / c);
+        if (a < 1.0e-20f)
+            return (double) x;
+        const float t = exp2Fast (p * log2Fast (a));
+        return (double) (x * exp2Fast (-log2Fast (1.0f + t) / p));
+    };
+    const double z = side ((double) v + b);
+    const double y = z - side (b);
+    env = y + (y > env ? envA : envR) * (env - y);
+    if (servoK > 0.0)
+        servo = std::clamp (servo + servoK * (z - servoRest) - servoLeak * servo, -servoMax, servoMax);
+    return (float) y;
+}
+
+namespace
+{
+// Round 190zk (CPU, the same bits): log2Fast / exp2Fast / fastmath::expf on four lanes — every lane runs the scalar
+// functions' own float operations in their order (no fused multiply-add anywhere in LYNX's builds), so each lane's result
+// is the scalar one's bits
+inline __m128 log2Fast4 (__m128 x) noexcept
+{
+    const auto u = _mm_castps_si128 (x);
+    auto e = _mm_sub_epi32 (_mm_srli_epi32 (u, 23), _mm_set1_epi32 (127));
+    auto m = _mm_castsi128_ps (_mm_or_si128 (_mm_and_si128 (u, _mm_set1_epi32 (0x7fffff)), _mm_set1_epi32 (0x3f800000)));
+    const auto big = _mm_cmpgt_ps (m, _mm_set1_ps (1.41421356f));
+    m = _mm_or_ps (_mm_and_ps (big, _mm_mul_ps (m, _mm_set1_ps (0.5f))), _mm_andnot_ps (big, m));
+    e = _mm_sub_epi32 (e, _mm_castps_si128 (big)); // (++e where the mantissa was folded: the mask is −1)
+    const auto one = _mm_set1_ps (1.0f);
+    const auto t = _mm_div_ps (_mm_sub_ps (m, one), _mm_add_ps (m, one)), t2 = _mm_mul_ps (t, t);
+    auto q = _mm_add_ps (_mm_set1_ps (0.412198583f), _mm_mul_ps (t2, _mm_set1_ps (0.320598898f)));
+    q = _mm_add_ps (_mm_set1_ps (0.577078016f), _mm_mul_ps (t2, q));
+    q = _mm_add_ps (_mm_set1_ps (0.961796694f), _mm_mul_ps (t2, q));
+    q = _mm_add_ps (_mm_set1_ps (2.88539008f), _mm_mul_ps (t2, q));
+    return _mm_add_ps (_mm_cvtepi32_ps (e), _mm_mul_ps (t, q));
+}
+inline __m128 expf4 (__m128 y) noexcept
+{
+    y = _mm_min_ps (_mm_max_ps (y, _mm_set1_ps (-87.0f)), _mm_set1_ps (88.0f));
+    const auto t = _mm_mul_ps (y, _mm_set1_ps (1.44269504088896341f));
+    const auto big = _mm_set1_ps (12582912.0f);
+    const auto k = _mm_sub_ps (_mm_add_ps (t, big), big);
+    const auto f = _mm_sub_ps (t, k);
+    auto p = _mm_set1_ps (0.00015345808058040214f);
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (0.0013399931188867002f));
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (0.009618488971821895f));
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (0.05550328777060705f));
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (0.24022646890497418f));
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (0.6931472057372039f));
+    p = _mm_add_ps (_mm_mul_ps (p, f), _mm_set1_ps (1.0000000005541934f));
+    const auto scale = _mm_castsi128_ps (_mm_slli_epi32 (_mm_add_epi32 (_mm_cvttps_epi32 (k), _mm_set1_epi32 (127)), 23));
+    return _mm_mul_ps (p, scale);
+}
+inline __m128 exp2Fast4 (__m128 y) noexcept
+{
+    y = _mm_min_ps (_mm_max_ps (y, _mm_set1_ps (-125.0f)), _mm_set1_ps (126.0f));
+    return expf4 (_mm_mul_ps (y, _mm_set1_ps (0.693147181f)));
+}
+} // namespace
+
+// Round 190zk: curveFast's side () on four values at once (channel a: v + b, b; channel b: v + b, b), then each channel's
+// envelope and servo in its own order — the same operations as two curveFast calls, so the same bits
+void Engine::curveFastPair (float& va, double& envA_, double& servoA, float& vb, double& envB_, double& servoB) const noexcept
+{
+    const double ba = m.bias + m.biasDyn * envA_ - servoA;
+    const double bb = m.bias + m.biasDyn * envB_ - servoB;
+    alignas (16) float xs[4] = { (float) ((double) va + ba), (float) ba, (float) ((double) vb + bb), (float) bb };
+    const auto x = _mm_load_ps (xs);
+    const auto pos = _mm_cmpge_ps (x, _mm_setzero_ps());
+    const auto c = _mm_or_ps (_mm_and_ps (pos, _mm_set1_ps ((float) m.cPos)), _mm_andnot_ps (pos, _mm_set1_ps ((float) m.cNeg)));
+    const auto p = _mm_or_ps (_mm_and_ps (pos, _mm_set1_ps ((float) m.pPos)), _mm_andnot_ps (pos, _mm_set1_ps ((float) m.pNeg)));
+    const auto a = _mm_andnot_ps (_mm_set1_ps (-0.0f), _mm_div_ps (x, c)); // (std::abs: the sign bit cleared)
+    const auto tiny = _mm_cmplt_ps (a, _mm_set1_ps (1.0e-20f));
+    const auto t = exp2Fast4 (_mm_mul_ps (p, log2Fast4 (a)));
+    const auto l = log2Fast4 (_mm_add_ps (_mm_set1_ps (1.0f), t));
+    const auto neg = _mm_xor_ps (l, _mm_set1_ps (-0.0f)); // (−log2Fast (…): the sign flipped)
+    const auto r = _mm_mul_ps (x, exp2Fast4 (_mm_div_ps (neg, p)));
+    alignas (16) float rs[4];
+    _mm_store_ps (rs, _mm_or_ps (_mm_and_ps (tiny, x), _mm_andnot_ps (tiny, r)));
+    const auto one = [this] (double z, double sideB, double& env, double& servo) noexcept
+    {
+        const double y = z - sideB;
+        env = y + (y > env ? envA : envR) * (env - y);
+        if (servoK > 0.0)
+            servo = std::clamp (servo + servoK * (z - servoRest) - servoLeak * servo, -servoMax, servoMax);
+        return (float) y;
+    };
+    va = one ((double) rs[0], (double) rs[1], envA_, servoA);
+    vb = one ((double) rs[2], (double) rs[3], envB_, servoB);
+}
+
+namespace
+{
+std::atomic<bool> pairedPost { true }; // round 191a-C (tests)
+} // namespace
+
+void setPairedPost (bool on) noexcept { pairedPost.store (on, std::memory_order_relaxed); }
+
 void Engine::process (float* left, float* right, int n) noexcept
 {
     for (int off = 0; off < n; off += maxBlock)
@@ -417,21 +548,67 @@ void Engine::block (float* left, float* right, int n) noexcept
     const int lat = latency();
     // [EXEC] the Output knob scales the wet path; the dry part of the Mix follows it partly (dryGainDb, measured)
     const double trim = dbToGain (s.outputDb), wetMix = s.mix * trim, dryMix = (1.0 - s.mix) * dryGain;
+    // Round 190zk (CPU, the same samples): with both channels and the fast curve, their oversampled curves run side by
+    // side (Os4::processPair, curveFastPair); each channel's filters, oversampler and curve state see what they saw
+    const bool pair = s.fastCurve && left != nullptr && right != nullptr;
+    if (pair)
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            float* x = io[c];
+            auto& w = c == 0 ? wet : wet2;
+            for (int i = 0; i < n; ++i)
+            {
+                float v = lowCut.process (x[i], c);
+                v = tone.process (v, c);
+                v = preLow.process (v, c);
+                v = preHigh.process (v, c);
+                w[(size_t) i] = (float) (v * gain);
+            }
+        }
+        auto& a = ch[0];
+        auto& b = ch[1];
+        Os4::processPair (a.os, b.os, wet.data(), wet2.data(), n,
+                          [this, &a, &b] (float& va, float& vb) noexcept { curveFastPair (va, a.env, a.servo, vb, b.env, b.servo); });
+        // round 191a-C: both channels' rings at one position (the case unless a block ran one channel alone): the rest of
+        // the block on both at once
+        if (a.stylePos == b.stylePos && a.cutPos == b.cutPos && pairedPost.load (std::memory_order_relaxed))
+        {
+            postPair (left, right, n, wetMix, dryMix, lat);
+            return;
+        }
+    }
     for (int c = 0; c < 2; ++c)
     {
         if (io[c] == nullptr) continue;
         auto& k = ch[(size_t) c];
         float* x = io[c];
-        for (int i = 0; i < n; ++i)
+        if (pair)
         {
-            float v = lowCut.process (x[i], c);
-            v = tone.process (v, c);
-            v = preLow.process (v, c);
-            v = preHigh.process (v, c);
-            wet[(size_t) i] = (float) (v * gain);
+            if (c == 1)
+                std::copy (wet2.begin(), wet2.begin() + n, wet.begin());
         }
-        auto f = [this, &k] (float v) noexcept { return curve (v, k.env, k.servo); };
-        k.os.process (wet.data(), n, f); // (round 190gp: block by block, the same samples as run() on each)
+        else
+            for (int i = 0; i < n; ++i)
+            {
+                float v = lowCut.process (x[i], c);
+                v = tone.process (v, c);
+                v = preLow.process (v, c);
+                v = preHigh.process (v, c);
+                wet[(size_t) i] = (float) (v * gain);
+            }
+        if (pair)
+            ; // (the curves ran above)
+        else if (s.fastCurve) // round 190ym (engineRev 10)
+        {
+            auto f = [this, &k] (float v) noexcept { return curveFast (v, k.env, k.servo); };
+            k.os.process (wet.data(), n, f);
+        }
+        else
+        {
+            auto f = [this, &k] (float v) noexcept { return curve (v, k.env, k.servo); };
+            k.os.process (wet.data(), n, f); // (round 190gp: block by block, the same samples as run() on each)
+        }
         for (int i = 0; i < n; ++i)
         {
             float v = postLow.process (wet[(size_t) i], c);
@@ -444,13 +621,15 @@ void Engine::block (float* left, float* right, int n) noexcept
             k.wetPad[(size_t) k.padPos] = (float) y0;
             k.padPos = (k.padPos + 1) % (int) k.wetPad.size();
             // style FIR (causal) then the High cut FIR (centre 15)
-            k.styleHist[(size_t) k.stylePos] = (float) y;
+            styleRing[(size_t) (2 * k.stylePos + c)] = styleRing[(size_t) (2 * (k.stylePos + 64) + c)] = (double) (float) y;
             double acc = 0.0;
-            for (int j = 0; j < styleFirTaps; ++j) acc += m.fir[(size_t) j] * k.styleHist[(size_t) ((k.stylePos - j) & 63)];
+            const double* sh = styleRing.data() + 2 * (k.stylePos + 64) + c; // (sh[−2j] = the ring's (stylePos − j) & 63)
+            for (int j = 0; j < styleFirTaps; ++j) acc += m.fir[(size_t) j] * sh[-2 * j];
             k.stylePos = (k.stylePos + 1) & 63;
-            k.cutHist[(size_t) k.cutPos] = (float) acc;
+            cutRing[(size_t) (2 * k.cutPos + c)] = cutRing[(size_t) (2 * (k.cutPos + 64) + c)] = (float) acc;
             double w = 0.0;
-            for (int j = 0; j < 2 * cutHalf + 1; ++j) w += cut[(size_t) j] * k.cutHist[(size_t) ((k.cutPos - j) & 63)];
+            const float* chh = cutRing.data() + 2 * (k.cutPos + 64) + c;
+            for (int j = 0; j < 2 * cutHalf + 1; ++j) w += cut[(size_t) j] * chh[-2 * j];
             k.cutPos = (k.cutPos + 1) & 63;
             // dry: the input delayed by the wet path's latency
             const float d = k.dry[(size_t) k.dryPos];
@@ -459,5 +638,95 @@ void Engine::block (float* left, float* right, int n) noexcept
             x[i] = (float) (wetMix * w * out + dryMix * d);
         }
     }
+}
+
+// Round 191a-C (CPU, the same samples): block()'s loop after the curve, for both channels at once — lane 0 = channel 0
+// (wet), lane 1 = channel 1 (wet2). Each lane runs the per-channel loop's operations in its order (the one-pole filters,
+// the DC blocker, the style FIR summed from tap 0, the High cut's float products summed in double from tap 0, the mix);
+// SSE2's packed double / float arithmetic rounds each lane as the scalar instructions do (no fused multiply-add), so
+// every sample is the same bits. The pad and dry rings stay per channel.
+void Engine::postPair (float* left, float* right, int n, double wetMix, double dryMix, int lat) noexcept
+{
+    auto& a = ch[0];
+    auto& b = ch[1];
+    const auto lb0 = _mm_set1_pd (postLow.b0), lb1 = _mm_set1_pd (postLow.b1), la1 = _mm_set1_pd (postLow.a1);
+    const auto hb0 = _mm_set1_pd (postHigh.b0), hb1 = _mm_set1_pd (postHigh.b1), ha1 = _mm_set1_pd (postHigh.a1);
+    auto zl = _mm_loadu_pd (postLow.z), zh = _mm_loadu_pd (postHigh.z);
+    auto dcX = _mm_set_pd (b.dcX, a.dcX), dcY = _mm_set_pd (b.dcY, a.dcY);
+    const auto dca = _mm_set1_pd (dcA), wm = _mm_set1_pd (wetMix), dm = _mm_set1_pd (dryMix), og = _mm_set1_pd (out);
+    alignas (16) double fir2[styleFirTaps][2];
+    for (int j = 0; j < styleFirTaps; ++j)
+        fir2[j][0] = fir2[j][1] = m.fir[(size_t) j];
+    alignas (16) float cut4[2 * cutHalf + 1][4];
+    for (int j = 0; j < 2 * cutHalf + 1; ++j)
+        cut4[j][0] = cut4[j][1] = cut4[j][2] = cut4[j][3] = cut[(size_t) j];
+    const int padSize = (int) a.wetPad.size();
+    int pos = a.stylePos; // (= every ring position of both channels)
+    double* const sr2 = styleRing.data();
+    float* const cr2 = cutRing.data();
+    for (int i = 0; i < n; ++i)
+    {
+        // postLow, postHigh (OnePole::process: y = b0·x + z, z = b1·x − a1·y, the float of y)
+        auto x = _mm_cvtps_pd (_mm_setr_ps (wet[(size_t) i], wet2[(size_t) i], 0.0f, 0.0f));
+        auto y = _mm_add_pd (_mm_mul_pd (lb0, x), zl);
+        zl = _mm_sub_pd (_mm_mul_pd (lb1, x), _mm_mul_pd (la1, y));
+        x = _mm_cvtps_pd (_mm_cvtpd_ps (y));
+        y = _mm_add_pd (_mm_mul_pd (hb0, x), zh);
+        zh = _mm_sub_pd (_mm_mul_pd (hb1, x), _mm_mul_pd (ha1, y));
+        const auto v = _mm_cvtps_pd (_mm_cvtpd_ps (y));
+        // DC blocker
+        const auto y0 = _mm_add_pd (_mm_sub_pd (v, dcX), _mm_mul_pd (dca, dcY));
+        dcX = v;
+        dcY = y0;
+        // pad to Ember's latency
+        alignas (16) float y0f[4];
+        _mm_store_ps (y0f, _mm_cvtpd_ps (y0));
+        const float ya = a.wetPad[(size_t) a.padPos], yb = b.wetPad[(size_t) b.padPos];
+        a.wetPad[(size_t) a.padPos] = y0f[0];
+        b.wetPad[(size_t) b.padPos] = y0f[1];
+        a.padPos = (a.padPos + 1) % padSize;
+        b.padPos = (b.padPos + 1) % padSize;
+        // style FIR (causal)
+        const auto yy = _mm_set_pd ((double) yb, (double) ya);
+        _mm_store_pd (sr2 + 2 * pos, yy);
+        _mm_store_pd (sr2 + 2 * (pos + 64), yy);
+        auto acc = _mm_setzero_pd();
+        const double* sh = sr2 + 2 * (pos + 64);
+        for (int j = 0; j < styleFirTaps; ++j)
+            acc = _mm_add_pd (acc, _mm_mul_pd (_mm_load_pd (fir2[j]), _mm_load_pd (sh - 2 * j)));
+        // the High cut FIR (centre 15): float products, summed in double
+        const auto accf = _mm_cvtpd_ps (acc);
+        _mm_store_sd ((double*) (void*) (cr2 + 2 * pos), _mm_castps_pd (accf));
+        _mm_store_sd ((double*) (void*) (cr2 + 2 * (pos + 64)), _mm_castps_pd (accf));
+        auto w = _mm_setzero_pd();
+        const float* chh = cr2 + 2 * (pos + 64);
+        for (int j = 0; j < 2 * cutHalf + 1; ++j)
+        {
+            const auto h = _mm_castpd_ps (_mm_load_sd ((const double*) (const void*) (chh - 2 * j)));
+            w = _mm_add_pd (w, _mm_cvtps_pd (_mm_mul_ps (_mm_load_ps (cut4[j]), h)));
+        }
+        pos = (pos + 1) & 63;
+        // dry: the input delayed by the wet path's latency
+        const float da = a.dry[(size_t) a.dryPos], db = b.dry[(size_t) b.dryPos];
+        a.dry[(size_t) a.dryPos] = left[i];
+        b.dry[(size_t) b.dryPos] = right[i];
+        a.dryPos = (a.dryPos + 1) % lat;
+        b.dryPos = (b.dryPos + 1) % lat;
+        const auto mix = _mm_add_pd (_mm_mul_pd (_mm_mul_pd (wm, w), og), _mm_mul_pd (dm, _mm_set_pd ((double) db, (double) da)));
+        alignas (16) float o[4];
+        _mm_store_ps (o, _mm_cvtpd_ps (mix));
+        left[i] = o[0];
+        right[i] = o[1];
+    }
+    _mm_storeu_pd (postLow.z, zl);
+    _mm_storeu_pd (postHigh.z, zh);
+    alignas (16) double t[2];
+    _mm_store_pd (t, dcX);
+    a.dcX = t[0];
+    b.dcX = t[1];
+    _mm_store_pd (t, dcY);
+    a.dcY = t[0];
+    b.dcY = t[1];
+    a.stylePos = b.stylePos = a.cutPos = b.cutPos = pos;
 }
 } // namespace lynx::emberclassic

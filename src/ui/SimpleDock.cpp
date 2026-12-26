@@ -1,4 +1,6 @@
 #include "ui/SimpleDock.h"
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "engine/SafeWrite.h"
 #include "core/PluginPicks.h" // round 190qi
@@ -16,6 +18,8 @@
 #include "core/GoalKnobs.h"
 #include "core/KeyFollow.h"
 #include "core/MixerOps.h"
+#include "core/SlotCopy.h"  // (round 190yl: Paste effect chain)
+#include "core/StandIns.h" // (round 190yl: freeze::frozenByInsert)
 #include "core/SimplePads.h"
 #include "core/SimpleSteps.h"
 #include "core/SmartControls.h"
@@ -28,7 +32,9 @@
 #include "platform/Paths.h"
 #include "ui/FileChoosers.h"
 #include "ui/BrowserComponent.h"
+#include "ui/LoopStarterWindow.h" // round 190yv (b3735c: the Drum Machine's kits are Loop Starter's genre kits)
 #include "ui/I18n.h"
+#include "ui/ValueControl.h" // (issue #457: wheelTurnsKnobs)
 #include "ui/MixerComponent.h"
 #include "ui/PianoRollComponent.h"
 #include "ui/QuickPick.h"
@@ -42,6 +48,7 @@
 #include "ui/Theme.h"
 #include "ui/TouchKeyboard.h"
 #include "ui/TouchInput.h"
+#include "engine/SafeParse.h"
 
 namespace lynx
 {
@@ -49,8 +56,8 @@ using namespace theme;
 
 namespace
 {
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
-juce::String glyph (const char* bytes) { return juce::String::fromUTF8 (bytes); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
+juce::String glyph (const char* bytes) { return lynx::utf8text::toJuce (bytes); }
 
 // geometry (px at 100 %)
 constexpr int sideWidth = 212, cardWidth = 148, cardGap = 8, addWidth = 52, titleHeight = 26, pad = 8;
@@ -188,8 +195,10 @@ public:
             [safe] (float v) { return safe != nullptr && safe->valueText ? safe->valueText (v) : percent (v); });
     }
     void mouseDoubleClick (const juce::MouseEvent&) override { turnTo (resetValue); }
-    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
     {
+        if (! ui::wheelTurnsKnobs (e)) // (issue #457, round 190wc: Settings › "Mouse wheel on knobs and faders"; else the dock scrolls)
+            return juce::Component::mouseWheelMove (e, wheel);
         if (std::abs (wheel.deltaY) > 0.0f)
             turnTo (shown + (wheel.deltaY > 0.0f ? 0.02f : -0.02f));
     }
@@ -541,7 +550,10 @@ public:
         nextPreset.setBounds (row.removeFromRight (22).reduced (0, 2));
         side.removeFromTop (6);
         auto second = side.removeFromTop (26); // BandLab: Save and the chain bypass under the preset
-        saveButton.setBounds (second.removeFromLeft (theme::buttonWidth (saveButton, 58, 110))); // (round 190oj WG-12: de "Speiche...")
+        // (round 190oj WG-12: de "Speiche..."; round 190wt: still cut in de / ru / fr / es, as the width was measured at
+        // the 20 px font of a button not placed yet: the button gets its height first)
+        saveButton.setSize (saveButton.getWidth(), second.getHeight());
+        saveButton.setBounds (second.removeFromLeft (theme::buttonWidth (saveButton, 58, 120)));
         second.removeFromLeft (8);
         bypassButton.setBounds (second.removeFromLeft (26));
         side.removeFromTop (8);
@@ -593,7 +605,7 @@ public:
             }
             if (starred.getNumItems() > 0)
             {
-                menu.addSubMenu (glyph ("\xe2\x98\x85 ") + tr ("Favourites"), starred, true, nullptr, favs.contains (utf8 (current)));
+                menu.addSubMenu (glyph ("\xe2\x98\x85 ") + tr ("Favorites"), starred, true, nullptr, favs.contains (utf8 (current)));
                 menu.addSeparator();
             }
         }
@@ -623,7 +635,7 @@ public:
         {
             const auto shown = utf8 (current);
             const bool starred = favs.contains (shown);
-            menu.addItem (starred ? tr ("Remove \"{0}\" from favourites", { shown }) : tr ("Add \"{0}\" to favourites", { shown }),
+            menu.addItem (starred ? tr ("Remove \"{0}\" from favorites", { shown }) : tr ("Add \"{0}\" to favorites", { shown }),
                           [shown, starred] { setFavouritePreset (shown, ! starred); });
         }
         if (! files.isEmpty()) // (to the system's bin: a preset removed by mistake can be taken back)
@@ -634,6 +646,9 @@ public:
             menu.addSubMenu (tr ("Delete one of my presets"), bin);
         }
         menu.addSeparator();
+        // round 190yl (audit C-simpleDock 4f5791): the chain to another track, as the Mixer copies an insert's state
+        menu.addItem (tr ("Copy effect chain"), hasEffects(), false, [this] { copyChain(); });
+        menu.addItem (tr ("Paste effect chain"), ! chainClipboard().slots.empty() && insert > 0, false, [this] { pasteChain(); });
         menu.addItem (tr ("Remove all effects"), hasEffects(), false, [this] {
             const auto t = insert;
             engine.editSongStructural ([t] (Song& s) { chains::applyChain (s, t, {}, 1.0f, {}); });
@@ -1067,6 +1082,56 @@ private:
     {
         const auto& song = engine.getSong();
         return insert >= 0 && insert < (int) song.mixer.size() && ! song.mixer[(std::size_t) insert].effects.empty();
+    }
+
+    // round 190yl (audit C-simpleDock 4f5791): Copy / Paste effect chain (the slots with their running plugins' states,
+    // the Blend and the sound's name), as the Mixer's insert state is copied (ui/SlotCopyDrag.cpp)
+    struct ChainClipboard
+    {
+        std::vector<EffectSlot> slots;
+        float blend = 1.0f;
+        std::string name;
+    };
+    static ChainClipboard& chainClipboard()
+    {
+        static ChainClipboard c;
+        return c;
+    }
+    void copyChain()
+    {
+        const auto& song = engine.getSong();
+        if (! hasEffects())
+            return;
+        ChainClipboard c;
+        const auto& fx = song.mixer[(std::size_t) insert].effects;
+        for (std::size_t i = 0; i < fx.size(); ++i)
+        {
+            auto live = engine.liveEffectSlot (insert, (int) i);
+            c.slots.push_back (live ? std::move (*live) : fx[i]);
+        }
+        c.blend = song.mixer[(std::size_t) insert].chainBlend;
+        c.name = song.mixer[(std::size_t) insert].chainPreset;
+        chainClipboard() = std::move (c);
+        ui::postHint ({ tr ("Effect chain copied: Paste effect chain puts it on another track"), {}, false, false }, 2500);
+    }
+    void pasteChain()
+    {
+        const auto& song = engine.getSong();
+        const auto& c = chainClipboard();
+        if (c.slots.empty() || insert <= 0 || insert >= (int) song.mixer.size())
+            return;
+        if (const auto channel = freeze::frozenByInsert (song, insert); channel >= 0)
+        {
+            ui::postNotice ({ tr ("{0} is frozen with its effects: Unfreeze the track to edit them",
+                                  { utf8 (song.channels[(std::size_t) channel].name) }), {} }, 3000);
+            return;
+        }
+        std::vector<EffectSlot> copies;
+        for (const auto& slot : c.slots)
+            copies.push_back (slotcopy::copyOf (slot, insert, slotcopy::Mode::exact)); // (new devices; the settings as they are)
+        const auto t = insert;
+        const AudioEngine::NamedEdit named (engine, undonames::Action::insertState);
+        engine.editSongStructural ([t, copies, blend = c.blend, name = c.name] (Song& s) { chains::applyChain (s, t, copies, blend, name); });
     }
 
     int nextFreeRow() const
@@ -1633,8 +1698,9 @@ public:
             if (hooks.setFoldToKey)
                 hooks.setFoldToKey (fold.getToggleState());
         };
-        open.setButtonText (tr ("Open in the Piano roll"));
-        open.setTooltip (tr ("The full Piano roll window, with every tool"));
+        // round 190zp-B (K-lang-en 0b99f8, UX-layoutSimple-B01): BandLab's name for its note editor, the MIDI Editor
+        open.setButtonText (tr ("Open in the MIDI Editor"));
+        open.setTooltip (tr ("The full MIDI Editor window, with every tool"));
         open.onClick = [this] {
             if (hooks.openPianoRollPanel)
                 hooks.openPianoRollPanel();
@@ -1796,7 +1862,7 @@ public:
         {
             g.setFont (font (type::body));
             const auto body = getLocalBounds().withTrimmedTop (barHeight).withTrimmedBottom (80);
-            g.drawText (takenBack ? tr ("The Piano roll is open in its own window") : pattern < 0 ? tr ("This track has no pattern yet") : juce::String(),
+            g.drawText (takenBack ? tr ("The MIDI Editor is open in its own window") : pattern < 0 ? tr ("This track has no pattern yet") : juce::String(),
                         body, juce::Justification::centred, true);
         }
     }
@@ -1855,17 +1921,17 @@ juce::String padColourName (int index)
 {
     switch (index)
     {
-        case 1: return trc ("@colour: Red");
-        case 2: return trc ("@colour: Orange");
-        case 3: return trc ("@colour: Yellow");
-        case 4: return trc ("@colour: Green");
-        case 5: return trc ("@colour: Teal");
-        case 6: return trc ("@colour: Blue");
-        case 7: return trc ("@colour: Violet");
-        case 8: return trc ("@colour: Pink");
+        case 1: return trc ("@color: Red");
+        case 2: return trc ("@color: Orange");
+        case 3: return trc ("@color: Yellow");
+        case 4: return trc ("@color: Green");
+        case 5: return trc ("@color: Teal");
+        case 6: return trc ("@color: Blue");
+        case 7: return trc ("@color: Violet");
+        case 8: return trc ("@color: Pink");
         default: break;
     }
-    return tr ("Track colour");
+    return tr ("Track color");
 }
 
 // the pad knobs' names
@@ -1906,7 +1972,7 @@ juce::String secondsText (float s) { return s < 1.0f ? juce::String (juce::round
 juce::String panText (float pan)
 {
     const auto p = juce::roundToInt (pan * 100.0f);
-    return p == 0 ? tr ("Centre") : p < 0 ? "L " + juce::String (-p) : "R " + juce::String (p);
+    return p == 0 ? tr ("Center") : p < 0 ? "L " + juce::String (-p) : "R " + juce::String (p);
 }
 juce::String pitchText (float semis)
 {
@@ -1994,7 +2060,79 @@ public:
         knobs[3].setTooltip (tr ("In semitones; Shift + drag for cents"));
         for (auto* c : std::initializer_list<juce::Component*> { &load, &browse, &kit, &reverse, &normalize, &group })
             addAndMakeVisible (c);
-        setWantsKeyboardFocus (false);
+        // round 190yv (34d1f8): a click on the pads gives them the keys (arrows move a focus ring, Space / Enter play the
+        // pad with it); until an arrow is pressed Space still plays the song, as on the dock's knobs (round 190fc)
+        setWantsKeyboardFocus (true);
+        getProperties().set ("lynxClickKeepsKeys", true);
+    }
+
+    // round 190yv (b3735c): the Drum Machine's kit picker lists the user's kits too
+    static juce::File kitsFolder() { return kitFolder(); }
+
+    // Round 190yv (audit C-simpleSampler 34d1f8): the pads' keys while the page has the keyboard. The arrows show the focus
+    // ring (first on the selected pad) and move it over the 4 x 4 grid (Up = the row above, as the keys' shape; it stops at
+    // the edges); Space or Enter plays the pad with the ring as a click does — it is selected and sounds while the key is
+    // held (a Gate pad stops when the key is let go); Esc hides the ring. Without the ring every key goes on to the main
+    // window (Space plays the song, V B N M... play the pads).
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key.getModifiers().isAnyModifierKeyDown())
+            return false;
+        const auto code = key.getKeyCode();
+        const auto rowDelta = code == juce::KeyPress::upKey ? 1 : code == juce::KeyPress::downKey ? -1 : 0;
+        const auto columnDelta = code == juce::KeyPress::rightKey ? 1 : code == juce::KeyPress::leftKey ? -1 : 0;
+        if (rowDelta != 0 || columnDelta != 0)
+        {
+            const auto before = ringPad;
+            if (ringPad < 0)
+                ringPad = selected;
+            else
+                ringPad = juce::jlimit (0, 3, ringPad / 4 + rowDelta) * 4 + juce::jlimit (0, 3, ringPad % 4 + columnDelta);
+            repaintRing (before);
+            repaintRing (ringPad);
+            return true;
+        }
+        if (ringPad < 0)
+            return false;
+        if (code == juce::KeyPress::spaceKey || code == juce::KeyPress::returnKey)
+        {
+            if (keyHeldChannel < 0) // (the key's repeats play nothing more)
+            {
+                select (ringPad);
+                lightPad (ringPad);
+                if (const auto ch = channelIndex (ringPad); ch >= 0 && hasSound (ringPad))
+                {
+                    engine.sendLiveNote (ch, simplepads::padKey, 0.8f, true, true);
+                    keyHeldChannel = ch;
+                    keyHeldCode = code;
+                }
+            }
+            return true;
+        }
+        if (code == juce::KeyPress::escapeKey)
+        {
+            hideRing();
+            return true;
+        }
+        return false;
+    }
+    bool keyStateChanged (bool isKeyDown) override
+    {
+        if (! isKeyDown && keyHeldChannel >= 0 && ! juce::KeyPress::isKeyCurrentlyDown (keyHeldCode))
+            releaseKeyNote();
+        return false; // (the main window watches its own held keys too)
+    }
+    void focusLost (FocusChangeType) override
+    {
+        releaseKeyNote();
+        hideRing();
+    }
+    int ringPadForCheck() const noexcept { return ringPad; } // (round 190yv, tests: -1 = no ring)
+    bool keyForCheck (const juce::KeyPress& key)
+    {
+        const auto used = keyPressed (key);
+        releaseKeyNote(); // (no key-up in a check)
+        return used;
     }
 
     std::function<void()> onBrowse;
@@ -2073,6 +2211,9 @@ public:
     }
     void normalizeForCheck() { normalizePad(); }
     juce::PopupMenu kitMenuForSnapshot() { return kitMenu(); }
+    int starterKitCountForCheck() const { return (int) starterKits().size(); }
+    juce::String firstStarterKitForCheck() const { const auto k = starterKits(); return k.empty() ? juce::String() : utf8 (k.front().first); }
+    int fillStarterKitForCheck (const juce::String& id) { return fillFromStarterKit (id.toStdString()); }
     juce::PopupMenu padMenuForSnapshot (int pad) { return padMenu (pad); }
 
     void paint (juce::Graphics& g) override
@@ -2092,7 +2233,10 @@ public:
             // ink of the pad at rest, as BandLab's glyph keeps its colour
             const auto rest = has ? tint.withMultipliedBrightness (0.55f).withMultipliedSaturation (0.8f) : colour::bg2;
             const auto press = pressShown[(std::size_t) p];
-            const auto fill = has && press > 0.0f ? rest.withMultipliedBrightness (1.0f - pressDepth * press) : rest;
+            // round 190yl (audit C-simpleSampler 34d1f8): the pad under the mouse lifts a little (the theme's hover rule)
+            const auto hovered = p == hoverPad && press <= 0.0f;
+            const auto fill = has && press > 0.0f ? rest.withMultipliedBrightness (1.0f - pressDepth * press)
+                              : hovered ? rest.withMultipliedBrightness (1.12f) : rest;
             const auto ink = ui::simplelook::inkOn (rest);
             if (has)
             {
@@ -2103,7 +2247,7 @@ public:
             }
             else
             {
-                fillRoundRect (g, r, radius::md, p == dropTarget ? colour::bg4 : colour::bg2);
+                fillRoundRect (g, r, radius::md, p == dropTarget ? colour::bg4 : hovered ? colour::bg5 : colour::bg2);
                 juce::Path frame, dashed;
                 frame.addRoundedRectangle (r.reduced (0.5f), radius::md);
                 const float dashes[] { 3.0f, 3.0f };
@@ -2123,6 +2267,11 @@ public:
             {
                 g.setColour (colour::accent);
                 g.drawRoundedRectangle (r.reduced (1.0f), radius::md, 2.0f);
+            }
+            if (p == ringPad && hasKeyboardFocus (false)) // round 190yv (34d1f8): the keyboard's focus ring (ui/DialogFrame.h keyring)
+            {
+                g.setColour (colour::accentHover);
+                g.drawRoundedRectangle (r.expanded (2.0f), radius::md + 2.0f, 2.0f);
             }
             if (p == selected && recording) // round 190mr (DS-36, capture 190mr C1): the pad being recorded is red with a dot
             {
@@ -2217,6 +2366,7 @@ public:
     {
         dragFrom = -1;
         regionDrag = 0;
+        hideRing(); // round 190yv (34d1f8): the mouse took over; an arrow brings the ring back (on the selected pad)
         if (const auto p = padAt (e.getPosition()); p >= 0)
         {
             if (e.mods.isPopupMenu())
@@ -2427,6 +2577,40 @@ private:
             repaint();
         }
     }
+    void mouseMove (const juce::MouseEvent& e) override { setHoverPad (padAt (e.getPosition())); } // (round 190yl, 34d1f8)
+    void mouseExit (const juce::MouseEvent&) override { setHoverPad (-1); }
+    void setHoverPad (int p)
+    {
+        if (p == hoverPad)
+            return;
+        if (hoverPad >= 0)
+            repaint (padBounds (hoverPad).expanded (2));
+        hoverPad = p;
+        if (p >= 0)
+            repaint (padBounds (p).expanded (2));
+    }
+    int hoverPad = -1;
+    // round 190yv (34d1f8): the pad with the keyboard's focus ring (-1: none shown) and the note its Space / Enter holds
+    int ringPad = -1, keyHeldChannel = -1, keyHeldCode = 0;
+    void repaintRing (int p)
+    {
+        if (p >= 0 && p < simplepads::padCount)
+            repaint (padBounds (p).expanded (4));
+    }
+    void hideRing()
+    {
+        if (ringPad < 0)
+            return;
+        const auto was = ringPad;
+        ringPad = -1;
+        repaintRing (was);
+    }
+    void releaseKeyNote()
+    {
+        if (keyHeldChannel >= 0)
+            engine.sendLiveNote (keyHeldChannel, simplepads::padKey, 0.0f, false, true);
+        keyHeldChannel = -1;
+    }
 
     std::int64_t framesOf (const ChannelDef& c)
     {
@@ -2506,7 +2690,7 @@ private:
         const auto data = engine.getSampleLibrary().load (file.getFullPathName());
         if (data == nullptr)
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import"),
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import: see the reason below, then try another file"),
                                                     tr ("Could not read {0}", { file.getFileName() }));
             return;
         }
@@ -2591,7 +2775,7 @@ private:
         const auto now = c != nullptr ? c->simplePad.colour : 0;
         for (int i = 0; i <= simplepads::colourCount; ++i)
             colours.addItem (padColourName (i), true, now == i, [this, p, i] { edit ([i] (ChannelDef& ch) { ch.simplePad.colour = i; }, p); });
-        m.addSubMenu (tr ("Colour"), colours);
+        m.addSubMenu (tr ("Color"), colours);
         juce::PopupMenu copyTo;
         for (int k = 0; k < knobCount; ++k)
             copyTo.addItem (padKnobName (k), has, false, [this, p, k] {
@@ -2608,6 +2792,16 @@ private:
     juce::PopupMenu kitMenu()
     {
         juce::PopupMenu m;
+        // round 190zg-A (C-simpleSampler 9b5d05, owner decision 4 = A): BandLab's Sampler Kits list opens on its
+        // curated kits [bandlab190p shots/22-sampler-kits.png]. LYNX ships no samples: its starter kits are Loop
+        // Starter's genre kits made of FL Studio's installed packs, shown only when FL Studio is installed
+        if (const auto kits = starterKits(); ! kits.empty())
+        {
+            m.addSectionHeader (tr ("Starter kits (FL Studio's packs)"));
+            for (const auto& [id, label] : kits)
+                m.addItem (label, track >= 0, false, [this, id = id] { fillFromStarterKit (id); });
+            m.addSeparator();
+        }
         m.addItem (tr ("Save the pads as a kit..."), track >= 0, false, [this] { askKitName(); });
         juce::PopupMenu mine, rename, remove;
         const auto files = kitFolder().findChildFiles (juce::File::findFiles, false, "*.lynxkit");
@@ -2617,7 +2811,7 @@ private:
         {
             mine.addItem (f.getFileNameWithoutExtension(), [this, f] { openKit (f); });
             rename.addItem (f.getFileNameWithoutExtension(), [this, f] { askRename (f); });
-            remove.addItem (f.getFileNameWithoutExtension(), [f] { f.moveToTrash(); });
+            remove.addItem (f.getFileNameWithoutExtension(), [f] { confirmDeleteKit (f); });
         }
         m.addSubMenu (tr ("My kits"), mine, ! sorted.isEmpty());
         m.addItem (tr ("Fill the pads from a folder..."), track >= 0, false, [this] { chooseKitFolder(); });
@@ -2627,6 +2821,17 @@ private:
         return m;
     }
     void showKitMenu() { kitMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&kit)); }
+    // round 190yl (audit C-simpleSampler 964ffe): a kit goes to the recycle bin only after asking (one click did it)
+    static void confirmDeleteKit (const juce::File& f)
+    {
+        juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, tr ("Delete a kit"),
+                                            tr ("Move \"{0}\" to the recycle bin?", { f.getFileName() }), tr ("Delete"), tr ("Cancel"), nullptr,
+                                            juce::ModalCallbackFunction::create ([f] (int result) {
+                                                if (result != 0 && ! f.moveToTrash())
+                                                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Delete a kit"),
+                                                                                            tr ("The file could not be deleted."));
+                                            }));
+    }
 
     void askKitName()
     {
@@ -2662,7 +2867,7 @@ public:
         const auto target = kitFile.getSiblingFile (name + ".lynxkit");
         if (name.length() < 2 || name.length() > 50 || target.exists() || ! kitFile.existsAsFile())
             return false;
-        auto json = juce::JSON::parse (kitFile.loadFileAsString());
+        auto json = lynx::safejson::parse (kitFile.loadFileAsString());  // (rounds 190xd / 190wx: depth limit)
         if (auto* o = json.getDynamicObject())
             o->setProperty ("name", name);
         return safewrite::replaceWithText (target, juce::JSON::toString (json)) && kitFile.deleteFile();
@@ -2708,7 +2913,7 @@ public:
 
     bool openKit (const juce::File& file)
     {
-        const auto json = juce::JSON::parse (file.loadFileAsString());
+        const auto json = lynx::safejson::parse (file.loadFileAsString());  // (rounds 190xd / 190wx: depth limit)
         if ((int) json.getProperty ("lynxSamplerKit", 0) != 1)
             return false;
         struct Loaded
@@ -2772,6 +2977,70 @@ public:
         });
         update();
         return true;
+    }
+
+    // round 190zg-A (9b5d05): the starter kits (genre id, label): Loop Starter's genres while FL Studio's packs are
+    // installed (its library is empty without them: no kit is offered then)
+    static std::vector<std::pair<std::string, juce::String>> starterKits()
+    {
+        std::vector<std::pair<std::string, juce::String>> out;
+        const auto& sources = loopstarterui::sources();
+        if (sources.config == nullptr || sources.library == nullptr || sources.library->empty())
+            return out;
+        for (const auto* g : sources.config->listed())
+            out.emplace_back (g->id, utf8 (g->label));
+        return out;
+    }
+    // A starter kit on the pads, one undo step: the genre's Loop Starter kit (a fixed seed: the same sounds each time),
+    // then more sounds of its categories and the common drum ones until the 16 pads are full. Returns the pads filled.
+    int fillFromStarterKit (const std::string& genreId)
+    {
+        const auto& sources = loopstarterui::sources();
+        if (track < 0 || sources.library == nullptr || sources.library->empty())
+            return 0;
+        std::vector<std::string> paths;
+        const auto take = [&paths] (const std::string& path) {
+            if (! path.empty() && (int) paths.size() < simplepads::padCount && std::find (paths.begin(), paths.end(), path) == paths.end())
+                paths.push_back (path);
+        };
+        for (const auto& c : loopstarter::kitChannels (loopstarter::generate (sources, genreId, 190)))
+            take (c.samplePath);
+        std::vector<std::string> categories;
+        if (const auto* g = sources.config != nullptr ? sources.config->find (genreId) : nullptr)
+            for (const auto& [c, w] : g->kit)
+                categories.push_back (c);
+        for (const char* c : { "kick", "snare", "clap", "closed hat", "open hat", "percussion", "shaker", "rim", "tom", "ride", "crash" })
+            if (std::find (categories.begin(), categories.end(), c) == categories.end())
+                categories.push_back (c);
+        loopstarter::FlRand rng (190);
+        for (int pass = 0; pass < 4 && (int) paths.size() < simplepads::padCount; ++pass)
+            for (const auto& c : categories)
+                if ((int) paths.size() < simplepads::padCount)
+                    take (loopstarter::pickSample (*sources.library, c, rng, paths));
+        struct Loaded
+        {
+            std::string path, name;
+            std::int64_t frames;
+            double seconds;
+        };
+        std::vector<Loaded> loaded;
+        for (const auto& path : paths)
+            if (const auto data = engine.getSampleLibrary().load (utf8 (path)); data != nullptr && data->frames() > 0)
+                loaded.push_back ({ path, juce::File (utf8 (path)).getFileNameWithoutExtension().toStdString(), (std::int64_t) data->frames(),
+                                    data->sampleRate > 0.0 ? (double) data->frames() / data->sampleRate : 0.0 });
+        if (loaded.empty())
+            return 0;
+        const auto t = track;
+        engine.editSong ([t, loaded] (Song& s) {
+            for (int p = 0; p < simplepads::padCount; ++p)
+                simplepads::clearPad (s, t, p);
+            for (int p = 0; p < (int) loaded.size(); ++p)
+                simplepads::loadSample (s, t, p, loaded[(std::size_t) p].path, loaded[(std::size_t) p].name, loaded[(std::size_t) p].frames,
+                                        loaded[(std::size_t) p].seconds);
+        });
+        select (0);
+        update();
+        return (int) loaded.size();
     }
 
     // the first 16 sounds of a folder (by name), pad by pad
@@ -2919,18 +3188,23 @@ private:
         recordingPad = selected;
         engine.getMeters().capture.setSource (AudioCapture::input);
         recording = true;
-        recorder.tick = [this] { pullRecording(); };
+        recorder.tick = [this] { pullRecording (true); };
         recorder.startTimerHz (20);
         update();
     }
-    void pullRecording()
+    // `atLimitStops`: the timer's pull, which ends a take at maxPadSeconds. Round 190yl (audit C-simpleSampler 9380d2):
+    // that stop is told in the hint bar (it was silent), and Stop's own last pull no longer re-enters Stop at the limit.
+    void pullRecording (bool atLimitStops = false)
     {
         std::vector<float> l, r;
         engine.getMeters().capture.pull (l, r);
         recL.insert (recL.end(), l.begin(), l.end());
         recR.insert (recR.end(), r.begin(), r.end());
-        if ((double) recL.size() >= recRate * maxPadSeconds) // (a pad holds a sound, not a song: it stops by itself)
+        if (atLimitStops && (double) recL.size() >= recRate * maxPadSeconds) // (a pad holds a sound, not a song: it stops by itself)
+        {
             stopPadRecording();
+            ui::postHint ({ tr ("A pad holds up to {0} seconds: recording stopped", { juce::String ((int) maxPadSeconds) }), {}, false, false }, 4000);
+        }
     }
     void releaseInput()
     {
@@ -3192,15 +3466,19 @@ void SimpleDock::refresh()
             playTabs = trackKind == simpletracks::Kind::instrument || trackKind == simpletracks::Kind::sampler;
         }
     }
+    // round 190yv (C-simpleDock aca108): the hide button names the dock's own key (view.detailToggle: Ctrl+Alt+L shows and
+    // hides the dock in the Simple layout, MainComponent::runDetailAction), from the live key map
+    const auto hideKey = menuKey ("view.detailToggle").trim();
+    hideButton.setTooltip (hideKey.isEmpty() ? tr ("Hide the track dock") : tr ("Hide the track dock") + " (" + hideKey + ")");
     instrumentButton.setVisible (instrumentTab);
     keyboardButton.setVisible (playTabs);
     editorButton.setVisible (playTabs);
-    trackerButton.setVisible (playTabs);
+    trackerButton.setVisible (playTabs && simpletracks::trackerTab); // (round 190yl: a LYNX extra, off by default)
     padsButton.setVisible (padsTab);
     stepsButton.setVisible (stepsTab);
     controlsTab = track >= 0 && insert > 0 && insert < (int) song.mixer.size();
     controlsButton.setVisible (controlsTab);
-    if ((tab == Tab::instrument && ! instrumentTab) || ((tab == Tab::keyboard || tab == Tab::editor || tab == Tab::tracker) && ! playTabs) || (tab == Tab::pads && ! padsTab)
+    if ((tab == Tab::instrument && ! instrumentTab) || ((tab == Tab::keyboard || tab == Tab::editor || tab == Tab::tracker) && ! playTabs) || (tab == Tab::tracker && ! simpletracks::trackerTab) || (tab == Tab::pads && ! padsTab)
         || (tab == Tab::controls && ! controlsTab) || (tab == Tab::steps && ! stepsTab))
         tab = Tab::effects;
     if (! tabChosen && (instrumentTab || playTabs))
@@ -3227,7 +3505,7 @@ void SimpleDock::refresh()
 void SimpleDock::setTab (Tab t)
 {
     tabChosen = true; // (a refresh keeps a tab that was asked for)
-    if ((t == Tab::instrument && ! instrumentTab) || ((t == Tab::keyboard || t == Tab::editor || t == Tab::tracker) && ! playTabs) || (t == Tab::pads && ! padsTab)
+    if ((t == Tab::instrument && ! instrumentTab) || ((t == Tab::keyboard || t == Tab::editor || t == Tab::tracker) && ! playTabs) || (t == Tab::tracker && ! simpletracks::trackerTab) || (t == Tab::pads && ! padsTab)
         || (t == Tab::controls && ! controlsTab) || (t == Tab::steps && ! stepsTab))
         t = Tab::effects;
     const auto padsBefore = tab == Tab::pads;
@@ -3245,7 +3523,11 @@ void SimpleDock::cycleTab()
     if (instrumentTab)
         shown.push_back (Tab::instrument);
     if (playTabs)
-        shown.push_back (Tab::keyboard), shown.push_back (Tab::editor), shown.push_back (Tab::tracker);
+    {
+        shown.push_back (Tab::keyboard), shown.push_back (Tab::editor);
+        if (simpletracks::trackerTab)
+            shown.push_back (Tab::tracker);
+    }
     if (padsTab)
         shown.push_back (Tab::pads);
     if (stepsTab)
@@ -3316,6 +3598,11 @@ void SimpleDock::padsDragForCheck (int from, int to, bool copy) { padsPage->drag
 void SimpleDock::padsUpdateForCheck() { padsPage->update(); }
 juce::PopupMenu SimpleDock::padMenuForSnapshot (int pad) { return padsPage->padMenuForSnapshot (pad); }
 juce::PopupMenu SimpleDock::kitMenuForSnapshot() { return padsPage->kitMenuForSnapshot(); }
+int SimpleDock::starterKitCountForCheck() const { return padsPage->starterKitCountForCheck(); }
+juce::String SimpleDock::firstStarterKitForCheck() const { return padsPage->firstStarterKitForCheck(); }
+int SimpleDock::fillStarterKitForCheck (const juce::String& id) { return padsPage->fillStarterKitForCheck (id); }
+// round 190zp-B (20e675): the starter kits for the New project window's templates (Simple layout)
+std::vector<std::pair<std::string, juce::String>> SimpleDock::starterKitList() { return SimpleDock::PadsPage::starterKits(); }
 bool SimpleDock::saveKitForCheck (const juce::String& name) { return padsPage->saveKit (name); }
 bool SimpleDock::openKitForCheck (const juce::File& file) { return padsPage->openKit (file); }
 bool SimpleDock::renameKitForCheck (const juce::File& file, const juce::String& name) { return PadsPage::renameKit (file, name); }
@@ -3442,6 +3729,30 @@ int SimpleDock::stepsChannelForKey (int keyCode)
     if (channel >= 0)
         stepsPage->lightRow (simplesteps::rowForKey (keyCode));
     return channel;
+}
+
+// round 190yv (23729a / 029115 / b3735c / 34d1f8): the checks' way to the new parts of the Drum Machine and the pads
+juce::PopupMenu SimpleDock::stepsLetterMenuForCheck (int letter) { return stepsPage != nullptr ? stepsPage->letterMenuForCheck (letter) : juce::PopupMenu(); }
+bool SimpleDock::stepsKeyForCheck (const juce::KeyPress& key) { return stepsPage != nullptr && stepsPage->keyForCheck (key); }
+juce::Point<int> SimpleDock::stepsCursorForCheck() const { return stepsPage != nullptr ? stepsPage->cursorForCheck() : juce::Point<int> (-1, -1); }
+juce::String SimpleDock::stepsKitNameForCheck() const { return stepsPage != nullptr ? stepsPage->kitNameForCheck() : juce::String(); }
+void SimpleDock::stepsKitForCheck (int delta)
+{
+    if (stepsPage != nullptr)
+        stepsPage->stepKitForCheck (delta);
+}
+int SimpleDock::stepsKitCountForCheck() const { return stepsPage != nullptr ? stepsPage->kitCountForCheck() : 0; }
+juce::PopupMenu SimpleDock::stepsKitMenuForCheck() { return stepsPage != nullptr ? stepsPage->kitMenuForCheck() : juce::PopupMenu(); }
+bool SimpleDock::padsKeyForCheck (const juce::KeyPress& key) { return padsPage != nullptr && padsPage->keyForCheck (key); }
+int SimpleDock::padsRingForCheck() const { return padsPage != nullptr ? padsPage->ringPadForCheck() : -1; }
+
+// round 190yv (C-simpleDock aca108): a key-map caption for a dock menu row or tooltip
+juce::String SimpleDock::menuKey (const std::string& id)
+{
+    if (shortcutText)
+        return shortcutText (id);
+    const auto key = ui::keytext::action (id.c_str());
+    return key.isEmpty() ? juce::String() : "\t" + key;
 }
 
 void SimpleDock::lightPad (int pad)
@@ -3664,8 +3975,16 @@ void SimpleDock::StripButton::paintButton (juce::Graphics& g, bool over, bool do
     const auto f = font (ui::simplelook::largeControls() ? type::title : type::body, on || lone);
     const auto text = getButtonText();
     const auto iconSize = (float) ui::simplelook::px (14, 18), gap = 6.0f;
+    if (iconOnly) // round 190zg-A (d811da): the icon alone, centred (the tab's name is its tooltip)
+    {
+        const auto ink = on ? colour::onAccent : over ? colour::textPrimary : colour::textSecondary;
+        ui::simplelook::drawGlyph (g, (ui::simplelook::Glyph) glyph, r.withSizeKeepingCentre (iconSize, iconSize), ink, 1.4f);
+        return;
+    }
     const auto textWidth = juce::GlyphArrangement::getStringWidth (f, text);
-    const auto total = juce::jmin (r.getWidth() - 12.0f, iconSize + gap + textWidth);
+    // (round 190wt: 2 px of slack: the label's box rounded to whole pixels was a fraction narrower than the text, so a
+    // label that fits was cut, "Edit..." for "Editor", audit W3 UX-simpleDock-C01)
+    const auto total = juce::jmin (r.getWidth() - 12.0f, iconSize + gap + textWidth + 2.0f);
     auto content = lone ? r.withTrimmedLeft (4.0f).withWidth (total) : r.withSizeKeepingCentre (total, r.getHeight());
     const auto ink = on ? colour::onAccent : lone ? colour::textPrimary : over ? colour::textPrimary : colour::textSecondary;
     ui::simplelook::drawGlyph (g, (ui::simplelook::Glyph) glyph, content.removeFromLeft (iconSize).withSizeKeepingCentre (iconSize, iconSize), ink, 1.4f);
@@ -3696,7 +4015,11 @@ void SimpleDock::resized()
     if (instrumentTab)
         shown.push_back (&instrumentButton);
     if (playTabs)
-        shown.push_back (&keyboardButton), shown.push_back (&editorButton), shown.push_back (&trackerButton);
+    {
+        shown.push_back (&keyboardButton), shown.push_back (&editorButton);
+        if (simpletracks::trackerTab)
+            shown.push_back (&trackerButton);
+    }
     if (padsTab)
         shown.push_back (&padsButton);
     if (stepsTab)
@@ -3704,11 +4027,54 @@ void SimpleDock::resized()
     if (controlsTab)
         shown.push_back (&controlsButton);
     shown.push_back (&effectsButton);
+    // round 190wt (audit W3 K-layoutSimple: "Edit...", "Contr..." and the Effects tab cut in 5 languages): a tab is as
+    // wide as its icon and label (bold, as when it is on) need, at least the design's width
+    const auto tabFont = theme::font (ui::simplelook::largeControls() ? theme::type::title : theme::type::body, true);
+    const auto iconRoom = (float) ui::simplelook::px (14, 18) + 6.0f + 24.0f;
+    // round 190zg-A (audit K-scaling d811da, the Simple dock tabs' fixed width): on a narrow dock the tabs reflow instead
+    // of running under the right-hand text and buttons: first they drop the design's minimum (each as wide as its icon and
+    // label), then they start further left (never over the close button and the track's icon), and last they keep only
+    // their icons (the name stays the tooltip and the accessible title)
+    std::vector<int> need, wanted;
+    for (auto* b : shown)
+    {
+        need.push_back ((int) std::ceil (iconRoom + juce::GlyphArrangement::getStringWidth (tabFont, b->getButtonText())));
+        wanted.push_back (juce::jmax (tabWidth, need.back()));
+    }
+    const auto sum = [] (const std::vector<int>& v) { int n = 0; for (auto w : v) n += w; return n; };
+    const auto rightLimit = (followButton.isVisible() ? followButton.getX() : strip.getRight()) - 16;
+    auto left = tabs.getX();
+    auto iconsOnly = false;
+    if (left + sum (wanted) > rightLimit && shown.size() > 1)
+    {
+        wanted = need;
+        const auto earliest = hideButton.getRight() + 10 + ui::simplelook::px (16, 20) + 70; // (the close X, the track's icon, a short name)
+        if (left + sum (wanted) > rightLimit)
+            left = juce::jmax (earliest, rightLimit - sum (wanted));
+        if (left + sum (wanted) > rightLimit)
+        {
+            iconsOnly = true;
+            const auto icon = ui::simplelook::px (14, 18) + 24;
+            std::fill (wanted.begin(), wanted.end(), icon);
+            left = juce::jmax (earliest, juce::jmin (tabs.getX(), rightLimit - sum (wanted)));
+        }
+    }
+    tabs.setLeft (left);
     for (std::size_t i = 0; i < shown.size(); ++i)
     {
         shown[i]->setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0) | (i + 1 < shown.size() ? juce::Button::ConnectedOnRight : 0));
-        static_cast<StripButton*> (shown[i])->lone = shown.size() == 1; // (round 190jc: an audio track's only tab is a title)
-        shown[i]->setBounds (tabs.removeFromLeft (tabWidth));
+        auto* tab = static_cast<StripButton*> (shown[i]);
+        tab->lone = shown.size() == 1; // (round 190jc: an audio track's only tab is a title)
+        if (tab->iconOnly != iconsOnly)
+        {
+            if (iconsOnly)
+                tab->wideTip = tab->getTooltip();
+            tab->iconOnly = iconsOnly;
+            tab->setTooltip (iconsOnly ? tab->getButtonText() + (tab->wideTip.isNotEmpty() ? ": " + tab->wideTip : juce::String()) : tab->wideTip);
+            tab->repaint();
+        }
+        shown[i]->setBounds (tabs.getX(), tabs.getY(), wanted[i], tabs.getHeight());
+        tabs.setLeft (tabs.getX() + wanted[i]);
     }
     const auto body = getLocalBounds().withTrimmedTop (stripHeight());
     effectsPage->setBounds (body);
@@ -3720,6 +4086,23 @@ void SimpleDock::resized()
     controlsPage->setBounds (body);
     if (keyboardPage != nullptr)
         keyboardPage->setBounds (body);
+}
+
+bool SimpleDock::tabsFitForCheck (bool& iconsOnly) const
+{
+    iconsOnly = false;
+    const auto rightLimit = (followButton.isVisible() ? followButton.getX() : getWidth()) - 10;
+    int x = hideButton.getRight();
+    for (const auto* b : { &instrumentButton, &keyboardButton, &editorButton, &trackerButton, &padsButton, &stepsButton, &controlsButton, &effectsButton })
+    {
+        if (! b->isVisible() || b->getWidth() <= 0)
+            continue;
+        if (b->getX() < x || b->getRight() > rightLimit)
+            return false;
+        x = b->getRight();
+        iconsOnly = iconsOnly || static_cast<const StripButton*> (b)->iconOnly;
+    }
+    return true;
 }
 
 void SimpleDock::mouseMove (const juce::MouseEvent& e)

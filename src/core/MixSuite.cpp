@@ -30,6 +30,7 @@
 #include "core/Diptych.h"
 #include "core/VoiceMatch.h"
 #include "core/VoxStrip.h"
+#include "core/FxSleep.h"
 
 // REA_rodada96. Every formula below is textbook material, cited where it matters:
 //  - biquads: R. Bristow-Johnson, "Cookbook formulae for audio EQ biquad filter coefficients";
@@ -56,6 +57,13 @@ constexpr double pi = 3.141592653589793;
 
 inline double dbToGain (double db) noexcept { return std::pow (10.0, db / 20.0); }
 inline double gainToDb (double g) noexcept { return 20.0 * std::log10 (std::max (g, 1e-12)); }
+// Round 191g-A (CPU, the same bits): a level under which gainToDb (g) is surely below `db` (−200 < db < 200), so a test
+// "gainToDb (g) − db ≤ −0" needs no log10 there. 1e-9 under 10^(db / 20) is 8.7e-9 dB, which is ~10^5 times the error
+// of any log10 / pow within a few ulp (≤ 1e-13 dB here), so the computed gainToDb (g) is below db for every g under it.
+inline double surelyBelowDb (double db) noexcept { return db > -200.0 && db < 200.0 ? std::pow (10.0, db / 20.0) * (1.0 - 1e-9) : 0.0; }
+// Round 191g-A (CPU, the same bits): (float) dbToGain (−gr). Under 1e-9 dB the double is within 1.2e-10 of 1 (any pow
+// within a few ulp), and every double within 2^-25 of 1 rounds to 1.0f: no pow needed there.
+inline float reductionGainF (double gr) noexcept { return gr < 1e-9 && gr > -1e-9 ? 1.0f : (float) dbToGain (-gr); }
 inline double logMap (float v, double lo, double hi) noexcept { return lo * std::pow (hi / lo, (double) std::clamp (v, 0.0f, 1.0f)); }
 inline double lin (float v, double lo, double hi) noexcept { return lo + (hi - lo) * (double) std::clamp (v, 0.0f, 1.0f); }
 inline bool on (float v) noexcept { return v >= 0.5f; }
@@ -1242,7 +1250,7 @@ private:
                     ch[c][i] *= preNorm;
         }
         for (int c = 0; c < 2; ++c)
-            os[(std::size_t) c].process (ch[c], n, [this] (float x) noexcept { return lookup (x); });
+            os[(std::size_t) c].process (ch[c], n, LookupFn { this }); // (round 191a-C: with its block form)
         for (int c = 0; c < 2; ++c)
             for (int i = 0; i < n; ++i)
             {
@@ -1283,6 +1291,44 @@ private:
         return table[(std::size_t) i] + (table[(std::size_t) i + 1] - table[(std::size_t) i]) * t;
     }
 
+    // Round 191a-C (CPU, the same bits): lookup() over the oversampler's block, two values per SSE2 double vector for the
+    // position (its double arithmetic, cvttpd = the (int) cast, the float of the fraction), the table reads scalar and the
+    // interpolation in float lanes; a pair with a value beyond the table takes lookup() value by value
+    void lookupBlock (float* x, int n) const noexcept
+    {
+        int i = 0;
+       #if LYNX_BIQUAD_SSE2
+        const auto range = _mm_set1_pd (tableRange), scale = _mm_set1_pd ((tableSize - 1) / (2.0 * tableRange));
+        const auto zero = _mm_setzero_pd(), top = _mm_set1_pd ((double) (tableSize - 1));
+        const float* const tb = table.data();
+        for (; i + 2 <= n; i += 2)
+        {
+            const auto pos = _mm_mul_pd (_mm_add_pd (_mm_cvtps_pd (_mm_castpd_ps (_mm_load_sd ((const double*) (const void*) (x + i)))), range), scale);
+            const auto inside = _mm_and_pd (_mm_cmpgt_pd (pos, zero), _mm_cmplt_pd (pos, top));
+            if (_mm_movemask_pd (inside) != 3)
+            {
+                x[i] = lookup (x[i]);
+                x[i + 1] = lookup (x[i + 1]);
+                continue;
+            }
+            const auto idx = _mm_cvttpd_epi32 (pos);
+            const auto t = _mm_cvtpd_ps (_mm_sub_pd (pos, _mm_cvtepi32_pd (idx)));
+            alignas (16) int k[4];
+            _mm_store_si128 ((__m128i*) (void*) k, idx);
+            const auto a = _mm_setr_ps (tb[k[0]], tb[k[1]], 0.0f, 0.0f), b = _mm_setr_ps (tb[k[0] + 1], tb[k[1] + 1], 0.0f, 0.0f);
+            _mm_store_sd ((double*) (void*) (x + i), _mm_castps_pd (_mm_add_ps (a, _mm_mul_ps (_mm_sub_ps (b, a), t))));
+        }
+       #endif
+        for (; i < n; ++i)
+            x[i] = lookup (x[i]);
+    }
+    struct LookupFn
+    {
+        const DriveStage* d;
+        float operator() (float x) const noexcept { return d->lookup (x); }
+        void block (float* x, int n) const noexcept { d->lookupBlock (x, n); }
+    };
+
     static constexpr int chunk = 256, ringSize = 1024;
     static constexpr int tableSize = 4097;
     static constexpr double tableRange = 4.0;
@@ -1313,21 +1359,31 @@ std::atomic<int> kilnGroupBypassVotes[9] {};
 
 class KilnChannel final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     ~KilnChannel() override { vote (0, false); }
 
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         drive.prepare (rate);
         reset();
     }
-    void reset() noexcept override { drive.reset(); }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        drive.reset();
+    }
     int latencySamples() const noexcept override { return DriveStage::latency(); }
     // 0..3 = the suite's meters (2 / 3: input / output peaks), 4..7 = input L / R and output L / R (the side columns)
     float controlOutput (int k) const noexcept override { return k >= 4 && k < 8 ? sides[k - 4].load (std::memory_order_relaxed) : meters.read (k); }
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         namespace k = kiln;
         const auto group = k::groupOf (p[k::group]);
         const bool ownBypass = p[k::groupBypass] >= 0.5f;
@@ -1409,6 +1465,8 @@ namespace
 
 class Strip final : public Effect
 {
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190yf: core/FxSleep.h (clean only when new)
+
 public:
     // `initial` (may be null): the slot's parameters, so the latency (the Vocal voicing's look-ahead, the DRIVE
     // section) is known after prepare(), before the first block (issue #113)
@@ -1421,6 +1479,7 @@ public:
 
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         sr = rate;
         console.prepare (rate);
         modernEngine.prepare (rate);
@@ -1448,6 +1507,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         console.reset();
         modernEngine.reset();
         vocalEngine.reset();
@@ -1467,6 +1527,9 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (omni::omniLawOn (p)) // round 190mm (scheps): the hidden omni law (off = everything below, unchanged)
         {
             const auto inPeak = Meters::peak (l, r, n);
@@ -1734,9 +1797,12 @@ namespace
 {
 class Leveler final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         sr = rate;
         panelAttack = coef (0.001, sr);
         panelRelease = coef (0.030, sr);
@@ -1752,6 +1818,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         emph.reset();
         classicEngine.reset();
         panel = cellFast = cellSlow = memory = autoGr = 0.0;
@@ -1759,9 +1826,13 @@ public:
     }
 
     float controlOutput (int k) const noexcept override { return meters.read (k); }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; } // (round 190yu)
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         const auto inPeak = Meters::peak (l, r, n);
         if (classic (p))
         {
@@ -1777,6 +1848,8 @@ public:
             c.memory = on (p[optoMemory]);
             c.scWeighting = on (p[scWeighting]) ? 1 : 0;
             c.cellLaw = on (p[cellLaw]) ? 1 : 0; // round 190lf (hidden)
+            c.rateIdle = engineRev >= 18; // round 190yu: the idle response at the running rate (VoiceMatch.h)
+            c.rateSideChain = engineRev >= 28; // round 191g-A: the side chain's 48 kHz response at every rate (VoiceMatch.h)
             const auto mx = std::clamp (p[mix], 0.0f, 1.0f);
             const int hz = analogHz (p[analog]);
             const auto trimGain = (float) dbToGain (trimDb (p[trim]));
@@ -1910,6 +1983,7 @@ private:
     double autoGr = 0, autoCoef = 0;
     float lastL = 0, lastR = 0;
     Meters meters;
+    int engineRev = 0;
 };
 } // namespace
 } // namespace glow
@@ -2009,10 +2083,205 @@ bool classic (const EffectParams& p) noexcept { return on (p[voicing]); }
 bool vocal (const EffectParams& p) noexcept { return on (p[vocalVoicing]) && ! on (p[voicing]); }
 double airDb (float v) noexcept { return lin (std::clamp (v, 0.0f, 1.0f), 0.0, 12.0); }
 
+// Round 190zf (EffectSlot::engineRev 20; 190yu's owner decision 10a): the default split (x − LP(x)) and the detector
+// keep the 48 kHz response at every rate. The cookbook's bilinear filters warp towards Nyquist, so at 44.1 / 96 kHz the
+// split's low part had another level and phase at 10–15 kHz and the reduced band moved by up to 1.4 dB (yu health).
+// From 20 every filter of the effect's own engine is the 48 kHz cookbook filter, run at the rate as follows:
+//   rate = m · 48 kHz (48 / 96 / 192 / 384): the 48 kHz filter on every m-th sample (H(z^m), m interleaved states), the
+//     48 kHz response exactly below 24 kHz (at 48 kHz bit for bit the old filter);
+//   rate = m · fb, fb in 42 … 54 kHz (44.1 / 88.2 / 176.4): a biquad at fb fitted to the 48 kHz response (complex, so
+//     level and phase: what x − LP(x) needs) on 16 points from 500 Hz to 19 kHz, by three Steiglitz-McBride passes with the
+//     value at DC kept exact; used when its corner is ≤ 0.33 · fb and the fit is stable, else the cookbook at fb;
+//   any other rate (32 / 64 kHz …): the cookbook at the rate, as before.
+namespace hush48
+{
+constexpr int maxGrid = 8;
+// m for a rate (1 when the rate has no 42 … 54 kHz base)
+inline int gridOf (double rate) noexcept
+{
+    const auto m = (int) std::lround (rate / 48000.0);
+    if (m < 1 || m > maxGrid)
+        return 1;
+    const auto fb = rate / m;
+    return fb >= 42000.0 && fb <= 54000.0 ? m : 1;
+}
+// the fit's frequency points for a base rate `fb`: z = e^(−jω) at fb and at 48 kHz, and their squares (made once per
+// rate: a moving setting then costs the fit's arithmetic only)
+struct Points
+{
+    static constexpr int count = 16;
+    double fb = 0.0;
+    double zr[count] {}, zi[count] {}, z2r[count] {}, z2i[count] {}, wr[count] {}, wi[count] {}, w2r[count] {}, w2i[count] {};
+    void prepare (double baseRate) noexcept
+    {
+        if (baseRate == fb)
+            return;
+        fb = baseRate;
+        constexpr double twoPi = 6.283185307179586;
+        const auto top = std::min ({ 0.45 * fb, 0.45 * 48000.0, 19000.0 });
+        for (int k = 0; k < count; ++k)
+        {
+            const auto f = 500.0 * std::pow (top / 500.0, (double) k / (count - 1));
+            zr[k] = std::cos (twoPi * f / fb), zi[k] = -std::sin (twoPi * f / fb);
+            wr[k] = std::cos (twoPi * f / 48000.0), wi[k] = -std::sin (twoPi * f / 48000.0);
+            z2r[k] = zr[k] * zr[k] - zi[k] * zi[k], z2i[k] = 2.0 * zr[k] * zi[k];
+            w2r[k] = wr[k] * wr[k] - wi[k] * wi[k], w2i[k] = 2.0 * wr[k] * wi[k];
+        }
+    }
+};
+// Steiglitz-McBride fit of a biquad at `pts.fb` to `ref` (a 48 kHz biquad); false when it does not converge to a
+// stable one. (Complex arithmetic written out: std::complex's multiply and divide go through the slow C99 checks.)
+inline bool fit (const Biquad& ref, const Points& pts, Biquad& out) noexcept
+{
+    constexpr int points = Points::count, passes = 2;
+    const auto t0 = (ref.b0 + ref.b1 + ref.b2) / (1.0 + ref.a1 + ref.a2); // (the value at DC: 1 low-pass, 0 high / band-pass)
+    double tr[points], ti[points];
+    for (int k = 0; k < points; ++k) // the 48 kHz response T at each point
+    {
+        const auto nr = ref.b0 + ref.b1 * pts.wr[k] + ref.b2 * pts.w2r[k], ni = ref.b1 * pts.wi[k] + ref.b2 * pts.w2i[k];
+        const auto dr = 1.0 + ref.a1 * pts.wr[k] + ref.a2 * pts.w2r[k], di = ref.a1 * pts.wi[k] + ref.a2 * pts.w2i[k];
+        const auto dd = dr * dr + di * di;
+        tr[k] = (nr * dr + ni * di) / dd;
+        ti[k] = (ni * dr - nr * di) / dd;
+    }
+    // unknowns b0, b1, a1, a2 (b2 from the DC value): B(z) − T·A(z) = 0 on the points, weighted by 1 / |A_previous(z)|
+    double x[4] {};
+    for (int pass = 0; pass < passes; ++pass)
+    {
+        double m[4][5] {};
+        for (int k = 0; k < points; ++k)
+        {
+            const auto zr = pts.zr[k], zi = pts.zi[k], z2r = pts.z2r[k], z2i = pts.z2i[k], t_r = tr[k], t_i = ti[k];
+            double w2 = 1.0; // (the weight squared: it scales each product of two rows)
+            if (pass > 0)
+            {
+                const auto ar = 1.0 + x[2] * zr + x[3] * z2r, ai = x[2] * zi + x[3] * z2i;
+                w2 = 1.0 / (ar * ar + ai * ai);
+            }
+            // rows: 1 − z², z − z², t0·z² − T·z, (t0 − T)·z²; right side T − t0·z²
+            const auto tzr = t_r * zr - t_i * zi, tzi = t_r * zi + t_i * zr;
+            const auto tz2r = t_r * z2r - t_i * z2i, tz2i = t_r * z2i + t_i * z2r;
+            const double rr[4] { 1.0 - z2r, zr - z2r, t0 * z2r - tzr, t0 * z2r - tz2r };
+            const double ri[4] { -z2i, zi - z2i, t0 * z2i - tzi, t0 * z2i - tz2i };
+            const auto hr = t_r - t0 * z2r, hi = t_i - t0 * z2i;
+            for (int a = 0; a < 4; ++a)
+            {
+                const auto ar = rr[a] * w2, ai = ri[a] * w2;
+                for (int b = a; b < 4; ++b)
+                    m[a][b] += ar * rr[b] + ai * ri[b];
+                m[a][4] += ar * hr + ai * hi;
+            }
+        }
+        for (int a = 1; a < 4; ++a)
+            for (int b = 0; b < a; ++b)
+                m[a][b] = m[b][a];
+        for (int c = 0; c < 4; ++c) // (Gaussian elimination, partial pivoting)
+        {
+            int piv = c;
+            for (int a = c + 1; a < 4; ++a)
+                if (std::abs (m[a][c]) > std::abs (m[piv][c]))
+                    piv = a;
+            if (! (std::abs (m[piv][c]) > 1e-300))
+                return false;
+            if (piv != c)
+                for (int b = 0; b < 5; ++b)
+                    std::swap (m[c][b], m[piv][b]);
+            for (int a = c + 1; a < 4; ++a)
+            {
+                const auto f = m[a][c] / m[c][c];
+                for (int b = c; b < 5; ++b)
+                    m[a][b] -= f * m[c][b];
+            }
+        }
+        for (int a = 3; a >= 0; --a)
+        {
+            auto v = m[a][4];
+            for (int b = a + 1; b < 4; ++b)
+                v -= m[a][b] * x[b];
+            x[a] = v / m[a][a];
+        }
+    }
+    const auto b2 = t0 * (1.0 + x[2] + x[3]) - x[0] - x[1];
+    if (! (std::isfinite (x[0]) && std::isfinite (x[1]) && std::isfinite (b2) && std::abs (x[3]) < 0.9999 && std::abs (x[2]) < 1.0 + x[3] - 1e-6))
+        return false;
+    out.b0 = x[0];
+    out.b1 = x[1];
+    out.b2 = b2;
+    out.a1 = x[2];
+    out.a2 = x[3];
+    return true;
+}
+// the coefficients of the cookbook filter (type, hz, q) as run at `rate` on the grid m = gridOf (rate); `pts` the
+// fit's points for that grid's base rate
+inline void design (Biquad& out, double rate, int type, double hz, double q, Points& pts) noexcept
+{
+    const auto m = gridOf (rate);
+    const auto fb = rate / m;
+    if (m == 1 && (fb < 42000.0 || fb > 54000.0))
+    {
+        out.filter (rate, type, hz, q);
+        return;
+    }
+    Biquad ref;
+    ref.filter (48000.0, type, hz, q);
+    if (std::abs (fb - 48000.0) < 0.5)
+    {
+        out = ref;
+        return;
+    }
+    if (std::min (hz, 0.45 * 48000.0) > 0.33 * fb)
+    {
+        out.filter (fb, type, hz, q);
+        return;
+    }
+    pts.prepare (fb);
+    if (! fit (ref, pts, out))
+        out.filter (fb, type, hz, q);
+}
+// the coefficients of `from` into `to` (its state stays)
+inline void take (Biquad& to, const Biquad& from) noexcept
+{
+    to.b0 = from.b0, to.b1 = from.b1, to.b2 = from.b2, to.a1 = from.a1, to.a2 = from.a2;
+}
+// one filter on the grid: m interleaved states (Biquad's own z1 / z2 each); the coefficients designed only when a
+// setting changes
+struct Filter
+{
+    std::array<Biquad, maxGrid> at {};
+    double rate = 0.0, hz = -1.0, q = -1.0;
+    int type = -1;
+    // (returns whether the design moved)
+    bool set (double r, int t, double h, double qq, Points& pts) noexcept
+    {
+        if (r == rate && t == type && h == hz && qq == q)
+            return false;
+        rate = r, type = t, hz = h, q = qq;
+        Biquad c;
+        design (c, r, t, h, qq, pts);
+        for (auto& b : at)
+            b.b0 = c.b0, b.b1 = c.b1, b.b2 = c.b2, b.a1 = c.a1, b.a2 = c.a2;
+        return true;
+    }
+    // another filter's design (its coefficients; the states stay)
+    void takeFrom (const Filter& o) noexcept
+    {
+        for (auto& b : at)
+            take (b, o.at[0]);
+    }
+    void reset() noexcept
+    {
+        for (auto& b : at)
+            b.reset();
+    }
+};
+} // namespace hush48
+
 namespace
 {
 class DeEsser final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     // `p` (may be null): the slot's parameters, so the latency (voicing, look-ahead, oversampling) is known before the
     // first block (issue #113: a Patcher plans its delay compensation right after building its nodes)
@@ -2033,7 +2302,9 @@ public:
 
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         sr = rate;
+        gridM = hush48::gridOf (rate); // round 190zf
         setDelay (primedMs);
         classicEngine.prepare (rate);
         vocalEngine.prepare (rate);
@@ -2043,6 +2314,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         delay.reset();
         scDelay.reset();
         classicEngine.reset();
@@ -2057,6 +2329,9 @@ public:
         bandLp2.reset();
         topHp.reset();
         topHp2.reset();
+        for (auto* g : { &gDetect, &gDetectLp, &gListenF, &gListenLp, &gSplit, &gBandLp, &gBandLp2, &gTopHp, &gTopHp2 })
+            g->reset();
+        gridPos = 0;
         env = 0.0;
         gr = 0.0;
         envCh[0] = envCh[1] = grCh[0] = grCh[1] = 0.0;
@@ -2080,10 +2355,14 @@ public:
         return delay.len + (osFactor > 1 ? Oversampler::latency() : 0);
     }
     float controlOutput (int k) const noexcept override { return meters.read (k); }
-    void setSidechain (const float* l, const float* r) noexcept override { scL = l; scR = r; }
+    void setSidechain (const float* l, const float* r) noexcept override { restGuard.side (0, l, r); /* round 190yf */ scL = l; scR = r; }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; } // (round 190zf: 20 = the 48 kHz grid, hush48)
 
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (p[essLaw] >= 0.5f)
         {
             // round 190mm (dyn): the Renaissance de-esser law (set only by the RDeEsser translator); its own controls
@@ -2127,7 +2406,20 @@ private:
             std::copy (l, l + n, dryBuf[0].begin());
             std::copy (r, r + n, dryBuf[1].begin());
         }
-        processCore (l, r, n, p, bpm);
+        // round 190zf: revision 20 runs the filters on the 48 kHz grid (hush48); law 1 = one state (48 kHz and the
+        // fitted / other rates), 2 = m interleaved states
+        const auto law = engineRev < 20 ? 0 : gridM == 1 ? 1 : 2;
+        if (law != lastLaw) // (the old law designs into the same filters as law 1: the cached designs start over)
+        {
+            for (auto* g : { &gDetect, &gDetectLp, &gSplit, &gTopHp })
+                g->rate = 0.0;
+            lastLaw = law;
+        }
+        grid1 = law == 1;
+        if (law <= 1)
+            processCore<0> (l, r, n, p, bpm); // (law 1 runs the same sample loop, see grid1)
+        else
+            processCore<2> (l, r, n, p, bpm);
         if (post)
             airAndMix (l, r, n, aDb, mx);
         balance (l, r, n, panValue (p[outputPan])); // round 165w: after the output level, every voicing
@@ -2165,6 +2457,63 @@ private:
         }
     }
 
+    // round 190zf: revision 20's filter designs (out of line: the sample loop of processCore stays as the old law's)
+    template <int law>
+    [[gnu::noinline]] void designGrid (const EffectParams& p, double f, bool band, bool lpOn) noexcept
+    {
+        // (each design only when a setting moves; the listen filter and the Linkwitz-Riley halves take the
+        // coefficients only, not the other filter's state as the old law's copies at every block do)
+        const auto t = band ? 2 : 1;
+        const auto qd = band ? 1.4 : 0.70710678;
+        if constexpr (law == 1) // (one filter per channel: the old law's own Biquads, the designs cached in the grid twins)
+        {
+            if (gDetect.set (sr, t, f, qd, gridPoints))
+                for (auto* b : { &detect, &listenF })
+                    hush48::take (*b, gDetect.at[0]);
+            if (gSplit.set (sr, 0, f, 0.70710678, gridPoints))
+                hush48::take (split, gSplit.at[0]);
+            if (lpOn)
+            {
+                const auto lpHz = std::min (std::max (lowPassHz (p[lowPass]), f * 1.05), sr * 0.45);
+                if (gDetectLp.set (sr, 0, lpHz, 0.70710678, gridPoints))
+                    for (auto* b : { &detectLp, &listenLp, &bandLp, &bandLp2 })
+                        hush48::take (*b, gDetectLp.at[0]);
+                if (gTopHp.set (sr, 1, lpHz, 0.70710678, gridPoints))
+                    for (auto* b : { &topHp, &topHp2 })
+                        hush48::take (*b, gTopHp.at[0]);
+            }
+        }
+        else
+        {
+            if (gDetect.set (sr, t, f, qd, gridPoints))
+                gListenF.takeFrom (gDetect);
+            gSplit.set (sr, 0, f, 0.70710678, gridPoints);
+            if (lpOn)
+            {
+                const auto lpHz = std::min (std::max (lowPassHz (p[lowPass]), f * 1.05), sr * 0.45);
+                if (gDetectLp.set (sr, 0, lpHz, 0.70710678, gridPoints))
+                    for (auto* g : { &gListenLp, &gBandLp, &gBandLp2 })
+                        g->takeFrom (gDetectLp);
+                if (gTopHp.set (sr, 1, lpHz, 0.70710678, gridPoints))
+                    gTopHp2.takeFrom (gTopHp);
+            }
+        }
+    }
+
+    // round 190zf: the filter a law runs (0: the effect's own Biquad as before; 1 / 2: its 48 kHz grid twin, see hush48)
+    template <int law>
+    [[gnu::always_inline]] inline Biquad& fl (Biquad& old, hush48::Filter& g) noexcept
+    {
+        if constexpr (law <= 1) // (law 1: the filter of the old law, its coefficients set in designGrid)
+        {
+            (void) g;
+            return old;
+        }
+        else
+            return g.at[(std::size_t) gridPos];
+    }
+
+    template <int law>
     void processCore (float* l, float* r, int n, const EffectParams& p, double) noexcept
     {
         // round 128: the look-ahead time is the delay (and the reported latency; the engine re-plans the delay
@@ -2246,23 +2595,30 @@ private:
         }
         const auto f = std::min (hpHz (p[frequency], extLaw), sr * 0.45);
         const bool band = on (p[detector]);
-        if (band)
-            detect.filter (sr, 2, f, 1.4);
-        else
-            detect.filter (sr, 1, f, 0.70710678);
-        listenF = detect;
-        split.filter (sr, 0, f, 0.70710678);
         const bool lpOn = p[lowPass] < 0.999f;
-        if (lpOn)
+        if (law == 0 && grid1) // (revision 20 at a rate of one state: the old law's filters and sample loop)
+            designGrid<1> (p, f, band, lpOn);
+        else if constexpr (law == 0)
         {
-            const auto lpHz = std::min (std::max (lowPassHz (p[lowPass]), f * 1.05), sr * 0.45);
-            detectLp.filter (sr, 0, lpHz, 0.70710678);
-            listenLp.filter (sr, 0, lpHz, 0.70710678);
-            bandLp.filter (sr, 0, lpHz, 0.70710678); // Linkwitz-Riley 4th order at the low-pass: band = LP², above = HP²
-            bandLp2 = bandLp;
-            topHp.filter (sr, 1, lpHz, 0.70710678);
-            topHp2 = topHp;
+            if (band)
+                detect.filter (sr, 2, f, 1.4);
+            else
+                detect.filter (sr, 1, f, 0.70710678);
+            listenF = detect;
+            split.filter (sr, 0, f, 0.70710678);
+            if (lpOn)
+            {
+                const auto lpHz = std::min (std::max (lowPassHz (p[lowPass]), f * 1.05), sr * 0.45);
+                detectLp.filter (sr, 0, lpHz, 0.70710678);
+                listenLp.filter (sr, 0, lpHz, 0.70710678);
+                bandLp.filter (sr, 0, lpHz, 0.70710678); // Linkwitz-Riley 4th order at the low-pass: band = LP², above = HP²
+                bandLp2 = bandLp;
+                topHp.filter (sr, 1, lpHz, 0.70710678);
+                topHp2 = topHp;
+            }
         }
+        else
+            designGrid<law> (p, f, band, lpOn);
         const auto thr = thresholdDb (p[threshold]), range = rangeDb (p[hush::range]);
         const bool wide = on (p[mode]), listening = on (p[listen]), ahead = on (p[lookahead]);
         const bool allroundMode = on (p[allround]), mid = on (p[linkMid]);
@@ -2277,8 +2633,14 @@ private:
         constexpr double knee = 3.0;
         double maxGr = 0.0, maxDet = 0.0;
 
+        // round 191g-A (CPU, the same bits): under the knee's foot (over ≤ −knee) nothing is wanted whatever `full` is
+        // (allround only lowers `over`): a level surely there skips both log10s (see surelyBelowDb)
+        const auto kneeFoot = surelyBelowDb (thr - knee);
+
         // gain reduction (dB) wanted for a detected level `s` (and the full-band level in allround mode)
         auto wanted = [&] (double s, double full) {
+            if (s < kneeFoot)
+                return std::min (0.0, range);
             auto over = gainToDb (s) - thr;
             if (allroundMode) // the sibilance must also stand out from the whole signal (steady highs in a mix trigger less)
                 over -= 0.5 * std::max (0.0, gainToDb (full) - gainToDb (s) - 6.0);
@@ -2310,21 +2672,21 @@ private:
             {
                 double d0, d1;
                 pl.lanes (xa, xb, d0, d1);
-                auto ya = detect.process ((float) d0, 0), yb = detect.process ((float) d1, 1);
-                if (lpOn) { ya = detectLp.process (ya, 0); yb = detectLp.process (yb, 1); }
+                auto ya = fl<law> (detect, gDetect).process ((float) d0, 0), yb = fl<law> (detect, gDetect).process ((float) d1, 1);
+                if (lpOn) { ya = fl<law> (detectLp, gDetectLp).process (ya, 0); yb = fl<law> (detectLp, gDetectLp).process (yb, 1); }
                 sA = std::abs (ya);
                 sB = std::abs (yb);
             }
             else if (mid)
             {
-                auto m = detect.process (0.5f * (xa + xb), 0);
-                if (lpOn) m = detectLp.process (m, 0);
+                auto m = fl<law> (detect, gDetect).process (0.5f * (xa + xb), 0);
+                if (lpOn) m = fl<law> (detectLp, gDetectLp).process (m, 0);
                 sA = sB = std::abs (m);
             }
             else
             {
-                auto ya = detect.process (xa, 0), yb = detect.process (xb, 1);
-                if (lpOn) { ya = detectLp.process (ya, 0); yb = detectLp.process (yb, 1); }
+                auto ya = fl<law> (detect, gDetect).process (xa, 0), yb = fl<law> (detect, gDetect).process (xb, 1);
+                if (lpOn) { ya = fl<law> (detectLp, gDetectLp).process (ya, 0); yb = fl<law> (detectLp, gDetectLp).process (yb, 1); }
                 sA = std::abs (ya);
                 sB = std::abs (yb);
             }
@@ -2349,8 +2711,8 @@ private:
                     grCh[c] = want > grCh[c] ? attack * grCh[c] + (1.0 - attack) * want : release * grCh[c] + (1.0 - release) * want;
                     maxGr = std::max (maxGr, grCh[c]);
                 }
-                gA = (float) dbToGain (-grCh[0]);
-                gB = (float) dbToGain (-grCh[lanes - 1]);
+                gA = reductionGainF (grCh[0]);
+                gB = lanes == 2 ? reductionGainF (grCh[1]) : gA; // (round 190zf, CPU: one lane, one pow)
             }
             else if (linked)
             {
@@ -2359,7 +2721,7 @@ private:
                 maxDet = std::max (maxDet, env);
                 const auto want = wanted (env, full);
                 gr = want > gr ? attack * gr + (1.0 - attack) * want : release * gr + (1.0 - release) * want;
-                gA = gB = (float) dbToGain (-gr);
+                gA = gB = reductionGainF (gr);
                 maxGr = std::max (maxGr, gr);
             }
             else
@@ -2374,15 +2736,15 @@ private:
                     grCh[c] = want > grCh[c] ? attack * grCh[c] + (1.0 - attack) * want : release * grCh[c] + (1.0 - release) * want;
                     maxGr = std::max (maxGr, grCh[c]);
                 }
-                gA = (float) dbToGain (-grCh[0]);
-                gB = (float) dbToGain (-grCh[1]);
+                gA = reductionGainF (grCh[0]);
+                gB = reductionGainF (grCh[1]);
             }
 
             if (listening)
             {
-                a = listenF.process (da, 0);
-                b = listenF.process (db, 1);
-                if (lpOn) { a = listenLp.process (a, 0); b = listenLp.process (b, 1); }
+                a = fl<law> (listenF, gListenF).process (da, 0);
+                b = fl<law> (listenF, gListenF).process (db, 1);
+                if (lpOn) { a = fl<law> (listenLp, gListenLp).process (a, 0); b = fl<law> (listenLp, gListenLp).process (b, 1); }
             }
             else if (pro)
             {
@@ -2391,13 +2753,13 @@ private:
                 double pa = da, pb = db, ba = da, bb = db;
                 if (! wide)
                 {
-                    const auto la = split.process (da, 0), lb = split.process (db, 1);
+                    const auto la = fl<law> (split, gSplit).process (da, 0), lb = fl<law> (split, gSplit).process (db, 1);
                     ba = da - la;
                     bb = db - lb;
                     if (lpOn)
                     {
-                        const auto ma = bandLp2.process (bandLp.process ((float) ba, 0), 0), mb = bandLp2.process (bandLp.process ((float) bb, 1), 1);
-                        const auto ta = topHp2.process (topHp.process ((float) ba, 0), 0), tb = topHp2.process (topHp.process ((float) bb, 1), 1);
+                        const auto ma = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process ((float) ba, 0), 0), mb = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process ((float) bb, 1), 1);
+                        const auto ta = fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process ((float) ba, 0), 0), tb = fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process ((float) bb, 1), 1);
                         pa = la + ma + ta;
                         pb = lb + mb + tb;
                         ba = ma;
@@ -2428,15 +2790,15 @@ private:
                 float ba = da, bb = db;
                 if (! wide)
                 {
-                    const auto la = split.process (da, 0), lb = split.process (db, 1);
+                    const auto la = fl<law> (split, gSplit).process (da, 0), lb = fl<law> (split, gSplit).process (db, 1);
                     ba = da - la;
                     bb = db - lb;
                     if (lpOn)
                     {
-                        ba = bandLp2.process (bandLp.process (ba, 0), 0);
-                        bb = bandLp2.process (bandLp.process (bb, 1), 1);
-                        topHp2.process (topHp.process (da - la, 0), 0); // (kept running: switching back stays smooth)
-                        topHp2.process (topHp.process (db - lb, 1), 1);
+                        ba = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process (ba, 0), 0);
+                        bb = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process (bb, 1), 1);
+                        fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process (da - la, 0), 0); // (kept running: switching back stays smooth)
+                        fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process (db - lb, 1), 1);
                     }
                 }
                 bandBuf[0][(std::size_t) i] = ba;
@@ -2454,7 +2816,7 @@ private:
             else if (! lpOn)
             {
                 // complementary split: low = 2nd-order low-pass, high = input − low (sums back exactly)
-                const auto la = split.process (da, 0), lb = split.process (db, 1);
+                const auto la = fl<law> (split, gSplit).process (da, 0), lb = fl<law> (split, gSplit).process (db, 1);
                 a = la + (da - la) * gA;
                 b = lb + (db - lb) * gB;
             }
@@ -2462,15 +2824,17 @@ private:
             {
                 // round 128: only the band between the two handles is turned down; above the low-pass it passes
                 // (the high part is split again at the low-pass by a Linkwitz-Riley pair: flat sum, no notch)
-                const auto la = split.process (da, 0), lb = split.process (db, 1);
+                const auto la = fl<law> (split, gSplit).process (da, 0), lb = fl<law> (split, gSplit).process (db, 1);
                 const auto ha = da - la, hb = db - lb;
-                const auto ma = bandLp2.process (bandLp.process (ha, 0), 0), mb = bandLp2.process (bandLp.process (hb, 1), 1);
-                const auto ta = topHp2.process (topHp.process (ha, 0), 0), tb = topHp2.process (topHp.process (hb, 1), 1);
+                const auto ma = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process (ha, 0), 0), mb = fl<law> (bandLp2, gBandLp2).process (fl<law> (bandLp, gBandLp).process (hb, 1), 1);
+                const auto ta = fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process (ha, 0), 0), tb = fl<law> (topHp2, gTopHp2).process (fl<law> (topHp, gTopHp).process (hb, 1), 1);
                 a = la + ma * gA + ta;
                 b = lb + mb * gB + tb;
             }
             l[i] = a * out;
             r[i] = b * out;
+            if constexpr (law == 2)
+                gridPos = gridPos + 1 == gridM ? 0 : gridPos + 1;
         }
         if (over)
         {
@@ -2522,6 +2886,12 @@ private:
     bool essOn = false;     // round 190mm (dyn): the Renaissance de-esser law
     rendyn::DeEsser essEngine;
     Biquad detect, detectLp, listenF, listenLp, split, bandLp, bandLp2, topHp, topHp2;
+    // round 190zf (revision 20): the same filters on the 48 kHz grid (hush48), m = gridM states, the sample's at gridPos
+    hush48::Filter gDetect, gDetectLp, gListenF, gListenLp, gSplit, gBandLp, gBandLp2, gTopHp, gTopHp2;
+    int gridM = 1, gridPos = 0, lastLaw = -1;
+    bool grid1 = false;
+    hush48::Points gridPoints; // (the fit's frequency points, made at the first fit at a rate)
+    int engineRev = 0;
     // round 190dm: Air and Mix — the shelf, the block's dry input and the dry line (latency ≤ 8191 samples)
     static constexpr int dryLen = 8192;
     Biquad airShelf;
@@ -2656,6 +3026,12 @@ public:
         const auto hRel = c (t.highReleaseMs), h1a = c (t.highGainAttackMs), h1r = c (t.highGainReleaseMs);
         const auto h2Rel = c (t.high2ReleaseMs), h2a = c (t.high2GainAttackMs), h2r = c (t.high2GainReleaseMs);
         const auto t2 = t.high2Threshold + t.high2Curve * (1.0 - highAmount) * (1.0 - highAmount);
+        // round 191g-A (CPU, the same bits): a detector surely under its threshold gives max (0, ·) = 0 without its log10
+        // (surelyBelowDb: 20 log10 (e) − threshold is then negative, whatever log10's last bits)
+        const auto belowM = surelyBelowDb (t.midThreshold), belowH = surelyBelowDb (t.highThreshold), below2 = surelyBelowDb (t2);
+        const auto over = [] (double e, double below, double threshold) noexcept {
+            return e < below ? -1.0 : 20.0 * std::log10 (e) - threshold;
+        };
         for (int i = 0; i < n; ++i)
         {
             const double xl = l[i], xr = r[i];
@@ -2666,12 +3042,12 @@ public:
             if (pm >= envM) { envM = pm; holdM = mHold; }
             else if (holdM > 0.0) holdM -= 1.0;
             else envM = pm + (envM - pm) * mRel;
-            const auto gmTarget = -0.75 * std::max (0.0, 20.0 * std::log10 (envM + 1e-30) - t.midThreshold);
+            const auto gmTarget = -0.75 * std::max (0.0, over (envM + 1e-30, belowM, t.midThreshold));
             gM = gmTarget < gM ? gmTarget : gmTarget + (gM - gmTarget) * mGr;
             // high, stage 1: peak, 4:1, 2-pole gain smoothing
             const auto ph = std::max (std::fabs (hl), std::fabs (hr));
             envH = ph > envH ? ph : ph + (envH - ph) * hRel;
-            const auto g1Target = -0.75 * std::max (0.0, 20.0 * std::log10 (envH + 1e-30) - t.highThreshold);
+            const auto g1Target = -0.75 * std::max (0.0, over (envH + 1e-30, belowH, t.highThreshold));
             const auto k1 = g1Target < g1b ? h1a : h1r;
             g1a = g1Target + (g1a - g1Target) * k1;
             g1b = g1a + (g1b - g1a) * k1;
@@ -2680,7 +3056,7 @@ public:
             const auto g2 = std::pow (10.0, g2b / 20.0);
             const auto p2 = ph * g1 * g2;
             env2 = p2 >= env2 ? p2 : p2 + (env2 - p2) * h2Rel;
-            const auto g2Target = -t.high2Slope * std::max (0.0, 20.0 * std::log10 (env2 + 1e-30) - t2);
+            const auto g2Target = -t.high2Slope * std::max (0.0, over (env2 + 1e-30, below2, t2));
             const auto k2 = g2Target < g2b ? h2a : h2r;
             g2a = g2Target + (g2a - g2Target) * k2;
             g2b = g2a + (g2b - g2a) * k2;
@@ -2715,6 +3091,8 @@ private:
 
 class Air final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     // `initial` (may be null): the slot's parameters, so the model (the exciter path's latency) is known before the
     // first block (issue #113)
@@ -2728,6 +3106,7 @@ public:
 
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         sr = rate;
         dry.setLength (Oversampler::latency());
         dynEngine.prepare (rate);
@@ -2736,6 +3115,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         for (auto& o : os)
             o.reset();
         dry.reset();
@@ -2751,6 +3131,9 @@ public:
 
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (p[vitLaw] >= 0.5f)
         {
             // round 190mm (dyn): the five-band harmonic enhancer law (set only by the Waves Vitamin translator)
@@ -3303,6 +3686,32 @@ double saturnPostGain (int s, double d) noexcept
 static_assert (lawRate < maxEffectParams, "Ember's hidden parameters must fit the slot");
 bool saturnLaw (const EffectParams& p) noexcept { return on (p[revision]); }
 bool saturnRaw (const EffectParams& p) noexcept { return on (p[lawRate]); }
+int liveCurveIndex (float v) noexcept { return std::clamp ((int) std::lround (v * 8.0f), 0, liveCurves); }
+float liveCurveValue (int k) noexcept { return (float) std::clamp (k, 0, liveCurves) / 8.0f; }
+float liveCurveShape (int k, float x) noexcept
+{
+    constexpr float halfPi = 1.57079632679489662f;
+    const auto a = std::abs (x);
+    switch (k)
+    {
+        case 1: return a >= 1.0f ? std::copysign (1.0f, x) : std::sin (halfPi * x); // Soft Sine
+        case 2: return std::sin (halfPi * x);                                         // Sinoid Fold
+        case 3:                                                                       // Medium Curve
+        {
+            if (a < 1.0f / 3.0f) return 2.0f * x;
+            if (a >= 2.0f / 3.0f) return std::copysign (1.0f, x);
+            const auto u = 2.0f - 3.0f * a;
+            return std::copysign ((3.0f - u * u) / 3.0f, x);
+        }
+        case 4: return std::clamp (x, -1.0f, 1.0f);                                   // Digital Clip
+        // round 190ym: Waveshaper with the device's default Ws values (Drive 1, Lin 0.5, Curve 0.05, Damp / Depth /
+        // Period 0) [FITTED on live190cz sat-curves.csv x70 / x71, one law for both drives (u = the driven input):
+        // rms error 0.00065, max 0.0028; the curve's DC is removed after it, as Live's (the fitted offsets are the
+        // sine's mean of the even term to 1e-3)]
+        case 5: return 0.49312f * x + 0.99895f * std::sin (0.314f * x * x);
+        default: return x;
+    }
+}
 bool lawCharacter (int k) noexcept
 {
     // the styles whose law scored up on the refcap030 lab files and net up on the whole bank (docs/PARITY.md "Round
@@ -3760,6 +4169,9 @@ const embertape::Model& tapeModel (int speed) noexcept
 
 class Saturator final : public Effect
 {
+    // round 190yf: core/FxSleep.h; asleep only while not modulated (its LFOs and follower run), clean only when new
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} };
+
 public:
     explicit Saturator (const EffectParams* initial = nullptr) noexcept
     {
@@ -3771,6 +4183,7 @@ public:
 
     void prepare (double rate) noexcept override
     {
+        restGuard.prepare (rate); // round 190yf
         sr = rate;
         // round 152: the linear-phase crossovers (FFT convolvers) and their dry delays, the pitch drop, allocated here
         linLatency = linearLatency (rate);
@@ -3810,6 +4223,7 @@ public:
 
     void reset() noexcept override
     {
+        restGuard.reset(); // round 190yf
         classic.reset();
         tapeWasOn = false;
         for (int c = 0; c < 2; ++c) // round 190fj
@@ -3874,8 +4288,11 @@ public:
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
         linOn = linearPhase (p); // round 152 (its latency follows)
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
         if (! modulated (p))
         {
+            if (restPass.skip())
+                return;
             processBlock (l, r, n, p);
             return;
         }
@@ -4094,7 +4511,15 @@ private:
         ex.configure (p, 0, sr, factor, chr.sat ? 1 + saturnStyles[chr.satStyle].amp : 0);
         const bool powered = on (p[bandExtra (0, 0)]);
         const bool muted = bandState (p[bandExtra (0, 1)]) == BandState::mute;
-        if (chr.sat && saturnRaw (p)) // round 190kw: the reference's High Quality off — the curve at the base rate
+        const auto liveK = chr.k == 0 && vk == 0 && ! mtape && ! chr.sat ? liveCurveIndex (p[liveCurve]) : 0;
+        if (liveK > 0)
+        {
+            // round 190y3: one of Live's Saturator curves (the hidden liveCurve; the Live translator's)
+            auto curve = [liveK] (float x) noexcept { return liveCurveShape (liveK, x); };
+            os[0].process (wl.data(), n, curve);
+            os[1].process (wr.data(), n, curve);
+        }
+        else if (chr.sat && saturnRaw (p)) // round 190kw: the reference's High Quality off — the curve at the base rate
             shapeRaw (ex, chr, rawDelay[0], wl.data(), wr.data(), n);
         else if (chr.k > 0)
         {
@@ -4639,6 +5064,7 @@ private:
         c.outputDb = emberclassic::outputDb (p[classicOutput]);
         c.measuredPunish = on (p[classicLaw]);
         c.hotCoupling = on (p[classicHot]);
+        c.fastCurve = engineRev >= 10; // round 190ym (190yf's D4)
         if (! classicOn || ! (c == classicSet))
         {
             if (! classicOn)

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 # macOS: Big Sur or newer (universal builds pass -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"); set before project()
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
-project(LYNX VERSION 0.1.34 LANGUAGES C CXX)
+project(LYNX VERSION 0.1.35.1 LANGUAGES C CXX)
 
 # The release stage (round 190vr): 0.1.34 is the first beta ("LYNX SHARE 0.1.34 beta", tag v0.1.34-beta). The app's
 # own version stays the bare number above (savedBy stamps, crash reports, the update check, live sessions); the stage
@@ -125,11 +125,13 @@ add_library(lynx_core STATIC
     src/core/NoteEdit.cpp
     src/core/Recorder.cpp
     src/core/TakeRecording.cpp
+    src/core/WriteBlock.cpp
     src/core/Comping.cpp
     src/core/Pdc.cpp
     src/core/WorkerPool.cpp
     src/core/OverloadGuard.cpp
     src/core/TimeStretch.cpp
+    src/core/SliceStretch.cpp
     src/core/StretchDefer.cpp
     src/core/WarpEngines.cpp
     src/core/Arpeggiator.cpp
@@ -170,6 +172,7 @@ add_library(lynx_core STATIC
     src/core/KeyFollow.cpp
     src/core/LoopAnalysis.cpp
     src/core/SampleAnalysis.cpp
+    src/core/Downloader.cpp # round 190xa: the user's downloader, its logic (only linked where ui/Downloader.cpp calls it)
     src/core/LoopKeywords.cpp
     src/core/GoalKnobs.cpp
     src/core/ChainPresets.cpp
@@ -186,6 +189,8 @@ add_library(lynx_core STATIC
     src/core/Fpc.cpp
     src/core/FpcInstrument.cpp
     src/core/FpcEnvelope.cpp
+    src/core/FpcEnvelopeEdit.cpp
+    src/core/RawMidi.cpp
     src/core/FlSynths.cpp
     src/core/FlSytrus.cpp
     src/core/FlGenerators.cpp
@@ -208,6 +213,8 @@ add_library(lynx_core STATIC
     src/core/Braid.cpp
     src/core/BraidParams.cpp
     src/core/AlsDevicesLot6.cpp
+    src/core/AlsDevicesLot7.cpp
+    src/core/AlsDevicesLot8.cpp
     src/core/Morphine.cpp
     src/core/FruitKick.cpp
     src/core/BassDrum.cpp
@@ -218,6 +225,7 @@ add_library(lynx_core STATIC
     src/core/Granulizer.cpp
     src/core/WaveTraveller.cpp
     src/core/FruitySlicer.cpp
+    src/core/FruitySlicer2.cpp
     src/core/Slicex.cpp
     src/core/SlicexEngine.cpp
     src/core/SlicexInstrument.cpp
@@ -360,6 +368,7 @@ add_library(lynx_core STATIC
     src/core/DirectWave.cpp
     src/core/DirectWaveState.cpp
     src/core/OggVorbis.cpp
+    src/core/OpusDecode.cpp
     src/core/BeepMap.cpp
     src/core/Sawer.cpp
     src/core/Inflate.cpp
@@ -367,6 +376,7 @@ add_library(lynx_core STATIC
     src/core/GigFile.cpp
     src/core/Ncw.cpp
     src/core/KontaktFile.cpp
+    src/core/SamplerFormats.cpp
     src/core/SoundFontProgram.cpp
     src/core/WavPack.cpp)
 target_include_directories(lynx_core PUBLIC src third_party/sse2neon)
@@ -427,9 +437,15 @@ target_sources(lynx_core PRIVATE
     src/core/ModulatorExport.cpp
     src/core/QuickRender.cpp
     src/core/TempoDetect.cpp
+    src/core/AudioFeatures.cpp
+    src/core/KeyDetect.cpp
+    src/core/OnsetDetect.cpp
+    src/core/ChordDetect.cpp
+    src/core/ClipTools.cpp
     src/core/AutoWarp.cpp
     src/core/ScoreLog.cpp
     src/core/ChannelLoops.cpp
+    src/core/RowGrid.cpp
     src/core/PatternBlocks.cpp
     src/core/ChannelBurn.cpp
     src/core/AutoSampler.cpp)
@@ -440,7 +456,8 @@ target_sources(lynx_core PRIVATE
 
 # in-app update check: versions, release list, build flavours, checksums, release notes (round 166b)
 target_sources(lynx_core PRIVATE
-    src/core/UpdateCheck.cpp)
+    src/core/UpdateCheck.cpp
+    src/core/Minisign.cpp) # (round 190zt: the signed SHA256SUMS.txt check)
 # the first-start audio check: verdict and the devices to try (round 190gh, B23)
 target_sources(lynx_core PRIVATE
     src/core/AudioCheck.cpp)
@@ -497,8 +514,9 @@ target_link_libraries(lynx_ysfx PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 target_link_libraries(lynx_core PUBLIC lynx_ysfx)
 
 # Monocypher 4.0.2 (BSD-2 / CC0; third_party/monocypher): Argon2id, BLAKE2b and XChaCha20-Poly1305 for the live
-# sessions' end-to-end encryption (round 169b)
-add_library(monocypher STATIC third_party/monocypher/monocypher.c)
+# sessions' end-to-end encryption (round 169b); its optional Ed25519 (monocypher-ed25519.c, SHA-512) for the updater's
+# minisign check (round 190zt)
+add_library(monocypher STATIC third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c)
 target_include_directories(monocypher PUBLIC third_party/monocypher)
 target_compile_options(monocypher PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>)
 target_link_libraries(lynx_core PUBLIC monocypher)
@@ -526,6 +544,9 @@ file(GLOB WAVPACK_SOURCES third_party/wavpack/src/*.c)
 add_library(wavpack_decoder STATIC ${WAVPACK_SOURCES})
 target_include_directories(wavpack_decoder PUBLIC third_party/wavpack/include PRIVATE third_party/wavpack/src)
 target_compile_definitions(wavpack_decoder PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:HAVE___BUILTIN_CLZ=1>)
+# (round 190yb, fuzzing: WavPack's decorrelation of a damaged stream overflows int, as upstream expects it to wrap;
+# -fwrapv makes that wrap defined behaviour. Valid files never overflow there and decode the same.)
+target_compile_options(wavpack_decoder PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fwrapv>)
 target_link_libraries(lynx_core PUBLIC wavpack_decoder)
 
 # libogg + libvorbis decoder (BSD; third_party/vorbis, mdct.c modified as FL builds it, REA_rodada77) for FL's
@@ -539,10 +560,21 @@ target_compile_options(vorbis_decoder PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-ff
     $<IF:$<C_COMPILER_ID:MSVC>,/FI${CMAKE_CURRENT_SOURCE_DIR}/third_party/vorbis/include/lynx_vorbis_prefix.h,-include${CMAKE_CURRENT_SOURCE_DIR}/third_party/vorbis/include/lynx_vorbis_prefix.h>)
 target_link_libraries(lynx_core PUBLIC vorbis_decoder)
 
+# libopus 1.5.2 (BSD; third_party/opus, the release's float sources without SIMD, DNN or demos; round 190xc) for Ogg
+# Opus (.opus) and WebM / Matroska audio (core/OpusDecode): the downloader's Opus pages need no ffmpeg. The encoder
+# sources are only linked by the tests (they make the Opus test files).
+file(GLOB OPUS_SOURCES third_party/opus/celt/*.c third_party/opus/silk/*.c third_party/opus/silk/float/*.c third_party/opus/src/*.c)
+add_library(opus_codec STATIC ${OPUS_SOURCES})
+target_include_directories(opus_codec PUBLIC third_party/opus/include
+    PRIVATE third_party/opus/celt third_party/opus/silk third_party/opus/silk/float third_party/opus/src third_party/opus)
+target_compile_definitions(opus_codec PRIVATE OPUS_BUILD USE_ALLOCA PACKAGE_VERSION="1.5.2" $<$<NOT:$<C_COMPILER_ID:MSVC>>:HAVE_LRINTF=1 HAVE_LRINT=1>)
+target_compile_options(opus_codec PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w -fvisibility=hidden>)
+target_link_libraries(lynx_core PUBLIC opus_codec)
+
 # Developer-only executables. Both default ON (CI and the release builds use them); a package build from source can
 # switch them off to skip their links: -DLYNX_BUILD_TESTS=OFF -DLYNX_BUILD_TOOLS=OFF (issue #368). The app is unaffected.
 option(LYNX_BUILD_TESTS "Build the test executables (lynx_tests, lynx_remote_*_tests, lynx_crossclipboard_tests) and register them with ctest" ON)
-option(LYNX_BUILD_TOOLS "Build the developer tools (flpdump, renderwav, modrender, perfbench, nativebench, recbench, physmodrender)" ON)
+option(LYNX_BUILD_TOOLS "Build the developer tools (flpdump, renderwav, modrender, perfbench, nativebench, recbench, physmodrender and the audit tools genrender, fxrender, stretchrender, meterconformance, notetoolsrun, flpgen)" ON)
 
 if(LYNX_BUILD_TESTS)
 add_executable(lynx_tests tests/tests.cpp)
@@ -575,6 +607,10 @@ target_include_directories(perfbench PRIVATE tools)
 add_executable(nativebench tools/nativebench.cpp)
 target_link_libraries(nativebench PRIVATE lynx_core)
 target_include_directories(nativebench PRIVATE tools)
+# the native effects' sleep in silence, bit for bit: sleep off vs on over a script (round 190yf): sleepcheck [--fl <Data>] ...
+add_executable(sleepcheck tools/sleepcheck.cpp)
+target_link_libraries(sleepcheck PRIVATE lynx_core)
+target_include_directories(sleepcheck PRIVATE tools)
 # the recording path (take streams + WAV writers) without an audio device (round 190pz): recbench --dir <folder> [--takes N] ...
 add_executable(recbench tools/recbench.cpp)
 target_link_libraries(recbench PRIVATE lynx_core)
@@ -582,6 +618,16 @@ target_link_libraries(recbench PRIVATE lynx_core)
 # LYNX Model (round 190ni): renders notes for the timbre score / calibration and measures the cost per voice
 add_executable(physmodrender tools/physmodrender.cpp)
 target_link_libraries(physmodrender PRIVATE lynx_core)
+
+# The audit 0.1.35's renderers and probes (round 190wi, /mnt/e/lynx-work/audit035/TOOLS.md): genrender (any instrument,
+# note scripts, presets, parameter sweeps), fxrender (any effect; --fst presets), stretchrender (the warp modes),
+# meterconformance (EBU 3341 / 3342 against core/Loudness), notetoolsrun (Piano roll tools on note fixtures), flpgen
+# (the engine audit's synthetic .flp projects), alsrender (a Live set, one WAV per MIDI track)
+foreach(audit_tool genrender fxrender alsrender stretchrender meterconformance notetoolsrun flpgen)
+    add_executable(${audit_tool} tools/${audit_tool}.cpp)
+    target_link_libraries(${audit_tool} PRIVATE lynx_core)
+    target_include_directories(${audit_tool} PRIVATE tools)
+endforeach()
 endif()
 
 if(LYNX_BUILD_TESTS)
@@ -594,6 +640,22 @@ endif()
 
 # ---------------------------------------------------------------------------
 # App (JUCE)
+
+# libFuzzer harnesses of the file readers (round 190yb, tests/fuzz, scripts/fuzz-readers.sh): Clang only, configured with
+# -DLYNX_SANITIZE=address,undefined,fuzzer-no-link -DLYNX_BUILD_FUZZERS=ON. Off by default (nothing of it is built in the
+# normal builds); the readers that go through JUCE (MIDI files, .lynx projects, JUCE's audio formats) are with the app below.
+option(LYNX_BUILD_FUZZERS "Build the libFuzzer harnesses of the file readers (Clang; scripts/fuzz-readers.sh)" OFF)
+if(LYNX_BUILD_FUZZERS)
+    foreach(reader flp flpstate als containers flm dawproject otherprojects sf2 sfz audio)
+        add_executable(fuzz_${reader} tests/fuzz/fuzz_${reader}.cpp)
+        target_include_directories(fuzz_${reader} PRIVATE src)
+        target_link_libraries(fuzz_${reader} PRIVATE lynx_core)
+        target_link_options(fuzz_${reader} PRIVATE -fsanitize=fuzzer)
+    endforeach()
+    add_executable(fuzz_seeds tests/fuzz/fuzz_seeds.cpp) # (seed corpora, not a fuzzer)
+    target_include_directories(fuzz_seeds PRIVATE src)
+    target_link_libraries(fuzz_seeds PRIVATE lynx_core)
+endif()
 
 option(LYNX_BUILD_APP "Build the app with JUCE" ON)
 
@@ -613,6 +675,11 @@ if(LYNX_BUILD_APP)
         lynx_patch_juce("${juce_SOURCE_DIR}")
     endif()
 
+    # round 190yw: the macOS document types come from resources/file-types.tsv (tools/make_file_types.py writes this
+    # file): LYNX owns .lynx / .lynxpack and is only an alternate for .flp, .als, .mid... (JUCE's DOCUMENT_EXTENSIONS
+    # made LYNX the default program of .flp and .mid)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LynxFileTypes.cmake)
+
     juce_add_gui_app(LYNX
         PRODUCT_NAME "LYNX"
         COMPANY_NAME "Ka1-S"
@@ -625,15 +692,15 @@ if(LYNX_BUILD_APP)
         ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/resources/macos/lynx-icon-256.png"
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "LYNX SHARE records audio from your microphone or audio interface when you arm a track and press Record."
-        DOCUMENT_EXTENSIONS lynx flp mid
         HARDENED_RUNTIME_ENABLED FALSE
-        PLIST_TO_MERGE "<plist><dict><key>CFBundleName</key><string>LYNX SHARE</string><key>CFBundleDisplayName</key><string>LYNX SHARE</string><key>LSMinimumSystemVersion</key><string>11.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>")
+        PLIST_TO_MERGE "<plist><dict><key>CFBundleName</key><string>LYNX SHARE</string><key>CFBundleDisplayName</key><string>LYNX SHARE</string><key>LSMinimumSystemVersion</key><string>11.0</string><key>NSHighResolutionCapable</key><true/>${LYNX_MAC_DOCUMENT_TYPES}</dict></plist>")
 
     # (a list: the plugin build, cmake/LynxPlugins.cmake, compiles the same sources without Main.cpp)
     set(LYNX_APP_SOURCES
         src/platform/FileTypes.cpp
         src/platform/CrashGuard.cpp
         src/platform/Paths.cpp
+        src/platform/DialogProbe.cpp
         src/platform/Package.cpp
         src/platform/NativeEmbed.cpp
         src/engine/AudioEngine.cpp
@@ -641,6 +708,10 @@ if(LYNX_BUILD_APP)
         src/engine/RemoteProjectControl.cpp
         src/engine/RemoteProjectDocument.cpp
         src/ui/RemoteControlSettings.cpp
+        src/engine/RemoteOsc.cpp
+        src/engine/RemoteWeb.cpp
+        src/ui/RemoteOscDialog.cpp
+        src/ui/MappingCurve.cpp
         src/engine/RemotePluginControl.cpp
         src/engine/RemoteInstrumentControl.cpp
         src/engine/RemotePatternControl.cpp
@@ -653,6 +724,7 @@ if(LYNX_BUILD_APP)
     src/engine/WavPackFormat.cpp
     src/engine/NcwFormat.cpp
     src/engine/Mp3Format.cpp
+    src/engine/OpusFormat.cpp
         src/engine/ProjectFile.cpp
         src/engine/ProjectDowngrade.cpp
         src/engine/ProjectPackage.cpp
@@ -662,10 +734,13 @@ if(LYNX_BUILD_APP)
         src/engine/LiveSessions.cpp
         src/engine/MediaPack.cpp
         src/engine/LiveTest.cpp
+        src/engine/LiveSoak.cpp
         src/engine/DeviceChangeTest.cpp
         src/engine/ShortExportTest.cpp
         src/engine/ExportParityTest.cpp
         src/engine/InsertRecord190ubTest.cpp
+        src/engine/LoopGuard191mTest.cpp
+        src/engine/MidiRec191nTest.cpp
         src/engine/SamplerPitch190udTest.cpp
         src/engine/TempoStretch190unTest.cpp
         src/engine/Export397Test.cpp
@@ -693,6 +768,11 @@ if(LYNX_BUILD_APP)
         src/engine/RenderAgainTest.cpp
         src/engine/Determinism190poTest.cpp
         src/engine/HostingTests.cpp
+        src/engine/AuditW6.cpp
+        src/engine/AuditW6F.cpp
+        src/engine/AuditW6I.cpp
+        src/engine/AuditW6J.cpp
+        src/engine/AuditW6L.cpp
         src/engine/Modulators190oxTest.cpp
         src/engine/Exporter.cpp
         # M4A export through the system's AAC encoder (owner decision D5): each file compiles on its own platform only
@@ -712,6 +792,7 @@ if(LYNX_BUILD_APP)
         src/engine/MidiFileIo.cpp
         src/engine/AudioLogger.cpp
         src/engine/MidiSyncIo.cpp
+        src/engine/RawMidiInput.cpp
         src/engine/AbletonLink.cpp
         src/engine/ControllerIo.cpp
         src/engine/PreviewPlayer.cpp
@@ -774,6 +855,7 @@ if(LYNX_BUILD_APP)
         src/ui/LynxModelEditor.cpp
         src/ui/DirectWaveEditor.cpp
         src/ui/HelixEditor.cpp
+        src/ui/BraidMatrix.cpp # round 190xs: Braid's modulation matrix page
         src/ui/FruitySlicerEditor.cpp
         src/ui/FlVoicePanel.cpp
         src/ui/SlicexEditor.cpp
@@ -803,6 +885,8 @@ if(LYNX_BUILD_APP)
         src/ui/MotionOverlay.cpp
         src/ui/ExternalDrag.cpp
         src/ui/ExternalDragX11.cpp
+        src/ui/WindowHints.cpp # issues #487 / #499 (round 190xm): secondary windows on X11
+        src/ui/WindowHintsX11.cpp
         src/platform/OsClipboardFiles.cpp # issue #366 (round 190tp): files copied in the file manager, for Ctrl+V
         src/ui/ValueControl.cpp
         src/ui/Dialogs.cpp
@@ -845,6 +929,9 @@ if(LYNX_BUILD_APP)
         src/ui/SpeechDialog.cpp
         src/ui/TempoTapper.cpp
         src/ui/TempoDetectionDialog.cpp
+        src/ui/SmartJob.cpp
+        src/ui/SlicePreview.cpp
+        src/ui/ClipToolsDialog.cpp
         src/ui/LoopStarterWindow.cpp
         src/ui/SimpleWorkflow.cpp
         src/ui/LoopInfo.cpp
@@ -854,6 +941,7 @@ if(LYNX_BUILD_APP)
         src/ui/SimpleDock.cpp
         src/ui/SimpleTuner.cpp
         src/ui/HistoryPanel.cpp
+        src/ui/TextFitProbe.cpp
         src/ui/VersionsPanel.cpp
         src/ui/LyricsPanel.cpp
         src/ui/NotesPanel.cpp
@@ -861,8 +949,10 @@ if(LYNX_BUILD_APP)
         src/ui/StartFromPanel.cpp
         src/ui/FirstSongTour.cpp
         src/ui/SupportLynx.cpp
+        src/ui/LatencyNotice.cpp
         src/ui/PluginsOffPanel.cpp
         src/ui/MissingFilesDialog.cpp
+        src/ui/ProjectFilesWindow.cpp # round 191k-B (191h D4): File › Project files...
         src/ui/SettingsDialog.cpp
         src/ui/SettingsPages.cpp
         src/ui/Notices.cpp
@@ -870,6 +960,8 @@ if(LYNX_BUILD_APP)
         src/ui/CoachFind.cpp
         src/ui/ToolsGuide.cpp
         src/ui/MainToolsGuide.cpp
+        src/ui/WriteBlockedDialog.cpp
+        src/ui/MainDiscover.cpp
         src/ui/WorkflowExtras.cpp
         src/ui/KeyFocus.cpp
         src/ui/PluginManager.cpp
@@ -897,17 +989,48 @@ if(LYNX_BUILD_APP)
         src/ui/PluginThumbs.cpp
         src/ui/PluginPicker.cpp
         src/ui/CrashReporter.cpp
+        src/ui/SessionCounter.cpp
         src/ui/Updater.cpp
+        src/ui/MacUpdateInstall.cpp
         src/ui/AudioCheck.cpp
         src/ui/StemExtract.cpp
         src/ui/AudioToMidi.cpp
         src/ui/PolyEditor.cpp)
+    # Round 190xa (0.1.35 "Get from a link", part C): the user's own downloader, in the GitHub and site builds only. OFF builds
+    # carry none of it: no ui/Downloader.cpp, and the few files that call it compile those lines out (the Microsoft Store
+    # package is built with LYNX_DOWNLOADER=0 by scripts/build-windows-zig.sh; scripts/make-msix-layout.py checks the exe)
+    option(LYNX_DOWNLOADER "The user's own downloader for Get from a link (OFF for the Microsoft Store package)" ON)
+    if(LYNX_DOWNLOADER)
+        list(APPEND LYNX_APP_SOURCES src/ui/Downloader.cpp)
+        set_property(SOURCE src/Main.cpp src/ui/AnalyseSample.cpp src/ui/SettingsDialog.cpp src/ui/MainComponent.cpp src/ui/I18n.cpp src/ui/Downloader.cpp
+                     APPEND PROPERTY COMPILE_DEFINITIONS LYNX_DOWNLOADER=1)
+    endif()
     target_sources(LYNX PRIVATE src/Main.cpp ${LYNX_APP_SOURCES})
     # issue #359 (round 190th): LYNX's own waitpid, exported for the plugins it hosts (src/platform/ChildHygiene.h). In the
     # executable only, never in LYNX's plugin build (it must not reach another host's process)
     target_sources(LYNX PRIVATE src/platform/ChildHygiene.cpp)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(LYNX PRIVATE "LINKER:--export-dynamic-symbol=waitpid")
+        # the Flatpak portal's D-Bus calls (src/platform/FlatpakPortal.cpp) use the host's libgio-2.0, opened when the
+        # monitor starts (round 190ys: dlopen, not linked, so a start outside Flatpak loads no GLib); its headers at build
+        # time. The app's alone (not in LYNX_APP_SOURCES), so the plugins' runtime (cmake/LynxPlugins.cmake) needs no GIO
+        target_sources(LYNX PRIVATE src/platform/FlatpakPortal.cpp)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(GIO REQUIRED gio-2.0)
+        target_include_directories(LYNX SYSTEM PRIVATE ${GIO_INCLUDE_DIRS})
+        target_link_libraries(LYNX PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    # Round 191h-C (audit J-updater 237afb): CI test builds only. ON compiles a second trusted update key into
+    # src/ui/Updater.cpp, read in test mode from LYNX_UPDATER_TEST_PUBKEY (.github/workflows/updater-windows.yml signs its
+    # fixture release with a key made for that run). Never in a release: a tag build refuses it here, and the release
+    # workflows check that the shipped binaries hold no "LYNX-UPDATER-TEST-KEY" marker.
+    option(LYNX_UPDATER_TEST_KEY "CI test builds only: trust a second update key from LYNX_UPDATER_TEST_PUBKEY in test mode" OFF)
+    if(LYNX_UPDATER_TEST_KEY)
+        if("$ENV{GITHUB_REF}" MATCHES "^refs/tags/")
+            message(FATAL_ERROR "LYNX_UPDATER_TEST_KEY is for CI test builds, never for a release (GITHUB_REF $ENV{GITHUB_REF})")
+        endif()
+        message(WARNING "LYNX_UPDATER_TEST_KEY=ON: a CI test build that trusts a second update key in test mode; never ship it")
+        set_source_files_properties(src/ui/Updater.cpp PROPERTIES COMPILE_DEFINITIONS LYNX_UPDATER_TEST_KEY=1)
     endif()
     # Ableton Link 4.1.1 (GPL-2.0-or-later, used under the GPLv3; third_party/link, round 190gl) with its bundled Asio
     # (Boost licence): header-only, used by src/engine/AbletonLink.cpp alone (it sets Link's and Asio's macros itself)
@@ -959,7 +1082,13 @@ if(LYNX_BUILD_APP)
         # round 190ur, platform/HelperDock.h)
         target_sources(LYNX PRIVATE src/platform/HelperDockMac.mm)
         set_source_files_properties(src/platform/HelperDockMac.mm PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
+        # a plugin's view gives up the window's first responder before its editor is deleted (issue #495, round 190xm)
+        target_sources(LYNX PRIVATE src/platform/EditorCloseMac.mm)
+        set_source_files_properties(src/platform/EditorCloseMac.mm PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
         target_sources(LYNX PRIVATE src/ui/MotionOverlayMac.mm)
+        # issue #520 (round 190zp): the system's "Reduce motion" for ui/Motion.h's "Follow system"
+        target_sources(LYNX PRIVATE src/platform/ReduceMotionMac.mm)
+        set_source_files_properties(src/platform/ReduceMotionMac.mm PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
         set_source_files_properties(src/ui/MotionOverlayMac.mm PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
         target_link_libraries(LYNX PRIVATE "-framework QuartzCore")
         target_link_libraries(LYNX PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
@@ -988,7 +1117,10 @@ if(LYNX_BUILD_APP)
         juce_add_binary_data(LynxFontData
             HEADER_NAME LynxFontData.h
             NAMESPACE lynxfontdata
-            SOURCES resources/fonts/OpenSans-Regular.ttf resources/fonts/OpenSans-Bold.ttf)
+            SOURCES resources/fonts/OpenSans-Regular.ttf resources/fonts/OpenSans-Bold.ttf
+                    # round 190zp-a (audit K-typography e4efdd): Noto Sans CJK SC cut to the CJK tables' characters
+                    # (tools/make_cjk_subset.py), used only when Linux has no CJK font installed
+                    resources/fonts/LynxCJK-Regular.otf resources/fonts/LynxCJK-Bold.otf)
         target_link_libraries(LYNX PRIVATE LynxFontData)
         target_compile_definitions(LYNX PRIVATE LYNX_BUNDLED_FONT=1)
     endif()
@@ -1022,6 +1154,25 @@ if(LYNX_BUILD_APP)
             target_link_libraries(lynx_remote_project_tests PRIVATE bcrypt advapi32)
         endif()
         add_test(NAME lynx_remote_project_tests COMMAND lynx_remote_project_tests)
+        # round 190wx (W6-I-2): outside UTF-8 through JUCE's text, a sanitizer regression test (the hostile relay's frame)
+        add_executable(lynx_utf8_text_tests tests/Utf8TextJuceTests.cpp)
+        target_include_directories(lynx_utf8_text_tests PRIVATE src)
+        target_compile_definitions(lynx_utf8_text_tests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
+            JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}")
+        target_link_libraries(lynx_utf8_text_tests PRIVATE juce::juce_core)
+        if(WIN32)
+            target_link_libraries(lynx_utf8_text_tests PRIVATE bcrypt advapi32)
+        endif()
+        add_test(NAME lynx_utf8_text_tests COMMAND lynx_utf8_text_tests)
+        # round 192a (JUCE fix 641): a small message (the ping) never lands inside a large one (a plugin's state) on a pipe
+        add_executable(lynx_named_pipe_tests tests/NamedPipeJuceTests.cpp)
+        target_compile_definitions(lynx_named_pipe_tests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
+            JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}")
+        target_link_libraries(lynx_named_pipe_tests PRIVATE juce::juce_core)
+        if(WIN32)
+            target_link_libraries(lynx_named_pipe_tests PRIVATE bcrypt advapi32)
+        endif()
+        add_test(NAME lynx_named_pipe_tests COMMAND lynx_named_pipe_tests)
         # round 190nz (issue #232 stage 2): the cross-window clipboard's documents and side file
         add_executable(lynx_crossclipboard_tests
             tests/CrossClipboardTests.cpp
@@ -1036,6 +1187,21 @@ if(LYNX_BUILD_APP)
             target_link_libraries(lynx_crossclipboard_tests PRIVATE bcrypt advapi32)
         endif()
         add_test(NAME lynx_crossclipboard_tests COMMAND lynx_crossclipboard_tests)
+    endif()
+    if(LYNX_BUILD_FUZZERS) # round 190yb: the readers that go through JUCE (see above)
+        add_executable(fuzz_midi tests/fuzz/fuzz_midi.cpp src/engine/MidiFileIo.cpp tests/TrEnglish.cpp)
+        target_link_libraries(fuzz_midi PRIVATE lynx_core juce::juce_audio_basics)
+        add_executable(fuzz_lynx tests/fuzz/fuzz_lynx.cpp src/engine/ProjectFile.cpp tests/TrEnglish.cpp)
+        target_link_libraries(fuzz_lynx PRIVATE lynx_core juce::juce_core)
+        add_executable(fuzz_juceaudio tests/fuzz/fuzz_juceaudio.cpp src/engine/Mp3Format.cpp src/engine/NcwFormat.cpp src/engine/OpusFormat.cpp
+            src/engine/WavPackFormat.cpp) # (round 192d: registerAudioFormats lists the Opus reader since round 190xc)
+        target_link_libraries(fuzz_juceaudio PRIVATE lynx_core juce::juce_audio_formats)
+        foreach(reader midi lynx juceaudio)
+            target_include_directories(fuzz_${reader} PRIVATE src)
+            target_compile_definitions(fuzz_${reader} PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_USE_MP3AUDIOFORMAT=0
+                JUCE_STANDALONE_APPLICATION=0 JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}")
+            target_link_options(fuzz_${reader} PRIVATE -fsanitize=fuzzer)
+        endforeach()
     endif()
 endif()
 

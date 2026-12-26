@@ -2,6 +2,7 @@
 
 #include "core/Mp3Decoder.h"
 #include "engine/NcwFormat.h"
+#include "engine/OpusFormat.h"
 
 namespace lynx
 {
@@ -10,7 +11,7 @@ namespace
 class Mp3Reader final : public juce::AudioFormatReader
 {
 public:
-    explicit Mp3Reader (mp3::Decoded&& decoded)
+    Mp3Reader (mp3::Decoded&& decoded, mp3::Timing timing)
         : juce::AudioFormatReader (nullptr, Mp3AudioFormat::formatName),
           audio (std::move (decoded))
     {
@@ -25,6 +26,12 @@ public:
         metadataValues.set ("Mp3HeaderFrameSamples", juce::String (audio.info.headerFrameSamples));
         metadataValues.set ("Mp3EncoderDelay", juce::String (audio.info.encoderDelay));
         metadataValues.set ("Mp3EncoderPadding", juce::String (audio.info.encoderPadding));
+        if (timing == mp3::Timing::gapless) // (round 190yw: SampleLibrary keys its disk cache on it)
+        {
+            metadataValues.set ("Mp3Timing", "gapless");
+            metadataValues.set ("Mp3TrimmedStart", juce::String (audio.info.trimmedStart));
+            metadataValues.set ("Mp3TrimmedEnd", juce::String (audio.info.trimmedEnd));
+        }
     }
 
     bool readSamples (int* const* destChannels, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile,
@@ -51,8 +58,9 @@ private:
 };
 } // namespace
 
-Mp3AudioFormat::Mp3AudioFormat()
-    : juce::AudioFormat (formatName, ".mp3 .mp2 .mpga")
+Mp3AudioFormat::Mp3AudioFormat (mp3::Timing t)
+    : juce::AudioFormat (formatName, ".mp3 .mp2 .mpga"),
+      timing (t)
 {
 }
 
@@ -77,18 +85,31 @@ juce::AudioFormatReader* Mp3AudioFormat::createReaderFor (juce::InputStream* sou
     if (! mp3::looksLikeMp3 (static_cast<const std::uint8_t*> (head.getData()), head.getSize()))
         return fail();
 
-    juce::MemoryBlock bytes;
-    source->setPosition (start);
-    source->readIntoMemoryBlock (bytes);
-    mp3::Decoded decoded;
-    if (! mp3::decode (static_cast<const std::uint8_t*> (bytes.getData()), bytes.getSize(), decoded) || decoded.left.empty())
+    // round 190wx (W6-L-2, field crash 6e571509): out of memory reading or decoding a long file fails the load (the
+    // caller's "can't read this file"), it never ends LYNX
+    try
+    {
+        juce::MemoryBlock bytes;
+        source->setPosition (start);
+        source->readIntoMemoryBlock (bytes);
+        mp3::Decoded decoded;
+        if (! mp3::decode (static_cast<const std::uint8_t*> (bytes.getData()), bytes.getSize(), decoded, timing) || decoded.left.empty())
+            return fail();
+        return new Mp3Reader (std::move (decoded), timing); // the stream has been fully read: it can go
+    }
+    catch (const std::bad_alloc&)
+    {
         return fail();
-    return new Mp3Reader (std::move (decoded)); // the stream has been fully read: it can go
+    }
 }
 
 void registerAudioFormats (juce::AudioFormatManager& formats)
 {
     formats.registerFormat (new Mp3AudioFormat(), false);
+    // Ogg Opus, WebM / Matroska audio (round 190xc). Round 190yn: before JUCE's basic formats, so LYNX's reader wins on
+    // every platform (macOS' CoreAudio format claimed .opus first); it takes only Opus in Ogg and audio-only Matroska
+    // (its content sniff), so an .ogg holding Vorbis still goes on to JUCE's Ogg Vorbis reader as before
+    formats.registerFormat (new OpusAudioFormat(), false);
     formats.registerBasicFormats();
     formats.registerFormat (new NcwAudioFormat(), false); // Kontakt's NCW samples (round 190ii, issue #149)
 }

@@ -1,4 +1,5 @@
 #include "ui/DawProjectExport.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <map>
@@ -164,19 +165,19 @@ bool writeWith (const Song& song, std::function<std::optional<ForeignPlugin> (co
     }
     catch (const std::exception& e)
     {
-        error = tr ("The DAWproject file could not be written") + ": " + juce::String::fromUTF8 (e.what());
+        error = tr ("The DAWproject file could not be written (check the folder and the free disk space)") + ": " + lynx::utf8text::toJuce (e.what());
         return false;
     }
     catch (...)
     {
-        error = tr ("The DAWproject file could not be written");
+        error = tr ("The DAWproject file could not be written (check the folder and the free disk space)");
         return false;
     }
     for (const auto& n : result.notes)
         notes.add (fromUtf8 (n));
     if (result.bytes.empty())
     {
-        error = tr ("The DAWproject file could not be written");
+        error = tr ("The DAWproject file could not be written (check the folder and the free disk space)");
         return false;
     }
     // (round 190rm: the checked writer: a full disk left a cut .dawproject that "exported" before)

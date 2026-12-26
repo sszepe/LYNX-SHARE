@@ -71,7 +71,19 @@ The `File › Online session` menu has these commands while a session runs:
 | `End live session` | For the host. Everyone leaves, and the code stops working |
 | `Leave live session` | For a guest. Your part of the project stays with you |
 
+The chat keeps the last 300 messages. Someone who joins late, or comes back after a dropped connection, gets them from the host. The chat is not saved with the project: when the session ends it is gone, so copy what you want to keep before that.
+
 In `People and permissions...`, each person gets one of four roles: `Their own channels, patterns, inserts and rows`, `Their own parts + tempo and project settings`, `Everything` or `Listen only (no edits)`. Turning a permission off never deletes anything. The fifth choice, `Remove from the session`, takes the person out of the session. By default the session then gets a new invite code for new joins, and the people still in it keep going; `Keep the same code` keeps the old one.
+
+### Chat limits
+
+`Session chat...` is a plain text chat for the people in the session. Its limits:
+
+- One message holds at most 600 bytes. Longer text is cut, never in the middle of a character. Letters such as ä or 例 take more than one byte, so a message in those scripts holds fewer characters.
+- Control characters are removed, and spaces and empty lines at the start and the end are dropped.
+- Each computer keeps the last 300 lines. A guest who joins late is given the most recent 60.
+- Nothing is saved. The chat is not part of the project, and it is gone when the session ends or you leave. Copy anything you want to keep.
+- A guest's message goes to the host first and comes back to everyone in the host's order. If you are not connected, the chat says that the message was not sent.
 
 ## Plugins the others do not have
 
@@ -101,6 +113,14 @@ A guest does this:
 - A guest with the `Listen only (no edits)` role cannot use shared plugins.
 - Some plugin licenses do not allow other people to operate the plugin, even remotely. Check each license before you share.
 
+Cost and limits:
+
+- The host's computer does all the work. It plays each guest's notes through the shared plugin and renders the sound, then sends the audio to the guest. A slow host or a heavy plugin slows the render for everyone who uses it, and it uses CPU on the host while the guests edit.
+- A guest's slider moves are collected and written a few times a second, not on every mouse move. The host accepts at most 40 parameter changes per second from each guest, with a short burst of up to 120. Beyond that, changes are refused until the allowance refills, so a very fast sweep may arrive in steps.
+- The host can share at most 32 plugins at once. A plugin lists at most 1024 parameters.
+- Only notes, automation and parameter values from 0 to 1 travel to the host. A plugin's own saved state, presets and files do not.
+- The guest hears a render, so a change is heard after a moment. The editor shows `Played by <host>`, and its status line shows `Updating...` while the host renders.
+
 ## What goes over the network
 
 Packages are files. Nothing is uploaded anywhere.
@@ -118,6 +138,7 @@ A live session connects only while you are in one. Everything goes through the r
 - The Linux version can host a live session since 0.1.26.
 - In a live session, undo and redo bring back only your own edits.
 - Anyone with the invite code can ask to join, but only after the host lets them in.
+- In offline mode (`Options › General settings...`, `Offline mode`) LYNX SHARE does not connect, so you cannot start or join a live session. Sending a project as a package still works.
 
 ## Related
 
@@ -126,3 +147,4 @@ A live session connects only while you are in one. Everything goes through the r
 - [Plugins](/wiki/plugins/)
 - [Undo and history](/wiki/undo-history/)
 - [Troubleshooting](/wiki/troubleshooting/)
+- [Several projects at once](/wiki/multi-window/)

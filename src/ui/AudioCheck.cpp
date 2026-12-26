@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/AudioCheck.h"
 
 #include "core/AudioCheck.h"
@@ -81,7 +83,7 @@ public:
             addAndMakeVisible (*l);
         }
         question.setText (tr ("Did you hear the tone?"), juce::dontSendNotification);
-        play.setButtonText (tr ("Play test sound"));
+        play.setButtonText (tr ("Play a test sound")); // (round 190zp-B, abdf26: Settings' words)
         play.setTooltip (tr ("Plays a one-second 440 Hz tone through the output device; the bar shows the level that reaches it"));
         play.onClick = [this] { playTone(); };
         heard.setButtonText (tr ("I heard it"));
@@ -161,7 +163,7 @@ private:
             return tr ("Output: {0} > {1} ({2} Hz, {3} samples)", { "Windows Audio", "Speakers (USB Audio CODEC)", "48000", "480" });
         auto* d = engine.getDeviceManager().getCurrentAudioDevice();
         if (d == nullptr)
-            return tr ("No audio output device is open.");
+            return tr ("No audio device is open: choose an output device."); // (round 190zp-B, abdf26: Settings' words)
         return tr ("Output: {0} > {1} ({2} Hz, {3} samples)", { d->getTypeName(), d->getName(), juce::String ((int) d->getCurrentSampleRate()),
                                                                 juce::String (d->getCurrentBufferSizeSamples()) });
     }
@@ -242,7 +244,7 @@ private:
         if (v != audiocheck::Verdict::works)
             for (const auto& c : alternatives())
             {
-                auto b = std::make_unique<juce::TextButton> (tr ("Try {0}: {1}", { juce::String::fromUTF8 (c.type.c_str()), juce::String::fromUTF8 (c.name.c_str()) }));
+                auto b = std::make_unique<juce::TextButton> (tr ("Try {0}: {1}", { lynx::utf8text::toJuce (c.type), lynx::utf8text::toJuce (c.name) }));
                 b->setTooltip (tr ("Switches the output to this device and plays the tone again"));
                 b->onClick = [this, c] { switchTo (c); };
                 addAndMakeVisible (*b);
@@ -285,11 +287,11 @@ private:
         if (! persistent || sampleDevice)
             return;
         auto& dm = engine.getDeviceManager();
-        const auto type = juce::String::fromUTF8 (c.type.c_str());
+        const auto type = lynx::utf8text::toJuce (c.type);
         if (dm.getCurrentAudioDeviceType() != type)
             dm.setCurrentAudioDeviceType (type, true);
         auto setup = dm.getAudioDeviceSetup();
-        setup.outputDeviceName = juce::String::fromUTF8 (c.name.c_str());
+        setup.outputDeviceName = lynx::utf8text::toJuce (c.name);
         setup.useDefaultOutputChannels = true;
         pendingReplay = true;
         const auto error = dm.setAudioDeviceSetup (setup, true);
@@ -423,7 +425,7 @@ void showAudioCheck (AudioEngine& engine)
     options.useNativeTitleBar = true;
     options.resizable = false;
     options.escapeKeyTriggersCloseButton = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 

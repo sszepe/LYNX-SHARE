@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![La finestra principale con il progetto demo: barra degli strumenti in alto, Browser a sinistra, Playlist dietro e Channel Rack che le fluttua sopra](/assets/img/wiki/desktop.webp)
 
@@ -48,7 +48,7 @@ Esiste anche un gruppo chiamato `Multilink ai controller`, nascosto di default.
 
 ## La barra dei suggerimenti
 
-A riposo la barra dei suggerimenti dice `Point at anything for help`, con `F1` per il foglio delle scorciatoie, da `F5` a `F9` per le finestre e `Space` per riprodurre e fermare. Sopra un controllo ne dice il nome ed elenca cosa fanno lì il trascinamento, `Ctrl`, `Alt` e il clic destro. I lavori lunghi come la scansione dei plugin in background vi riportano il loro avanzamento.
+A riposo la barra dei suggerimenti dice `Punta qualsiasi cosa per l'aiuto`, con `F1` per il foglio delle scorciatoie, da `F5` a `F9` per le finestre e `Space` per riprodurre e fermare. Sopra un controllo ne dice il nome ed elenca cosa fanno lì il trascinamento, `Ctrl`, `Alt` e il clic destro. I lavori lunghi come la scansione dei plugin in background vi riportano il loro avanzamento.
 
 ## Le cinque finestre
 
@@ -93,7 +93,7 @@ La Guida agli strumenti è anche nella tavolozza dei comandi (`?`). Non ha un ta
 - Finché non sposti, ridimensioni o separi qualcosa, le finestre riprendono le posizioni predefinite ogni volta che la finestra principale cambia dimensione. Dopo, la tua disposizione viene ricordata e si adatta alla finestra.
 - `F12` chiude le finestre dei plugin, delle impostazioni del canale e degli strumenti. Non chiude le cinque finestre principali.
 - Mentre il pianoforte sulla tastiera del PC è attivo (`Ctrl+T`), i tasti lettera suonano note e la maggior parte delle scorciatoie a lettera singola è in pausa.
-- `Vista › Stile del layout` passa dal flusso a pattern (predefinito) al flusso a lancio di clip, che aggiunge una griglia di clip accanto alla Playlist.
+- `Vista › Layout` passa dal flusso a pattern (predefinito) al flusso a lancio di clip, che aggiunge una griglia di clip accanto alla Playlist.
 
 ## Correlati
 

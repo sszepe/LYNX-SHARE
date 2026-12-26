@@ -1,4 +1,5 @@
 #include "core/MaximusFx.h"
+#include "core/FxSleep.h"
 
 #include <cmath>
 #include <cstdio>
@@ -39,9 +40,9 @@ std::optional<Blob> unpack (const std::vector<std::uint8_t>& bytes)
     return b;
 }
 
-std::shared_ptr<const hlfx::MaximusPreset> presetOf (const Blob& blob)
+std::shared_ptr<const hlfx::MaximusPreset> presetOf (const Blob& blob, bool allCurveTypes)
 {
-    return hlfx::makeMaximusPreset (blob.state, blob.build);
+    return hlfx::makeMaximusPreset (blob.state, blob.build, allCurveTypes, true); // (round 190ym: mid mode too; MaximusEffect runs it from revision 10)
 }
 
 std::optional<SoundgoodizerState> parseSoundgoodizer (const std::vector<std::uint8_t>& state)
@@ -66,24 +67,40 @@ namespace
 {
 class MaximusEffect final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     MaximusEffect (const std::vector<std::uint8_t>& slotState, int rev) : engineRev (rev)
     {
         if (const auto blob = unpack (slotState))
-            if ((preset = presetOf (*blob)) != nullptr)
-                mix = blob->mix >= 0 ? blob->mix : hlfx::maximusMixParameter (*preset);
+            if ((preset = presetOf (*blob, rev >= 4)) != nullptr) // (round 190wp: engineRev 4 plays every curve shape)
+            {
+                // round 190ym: "Master mid mode" from EffectSlot::engineRev 10; before, such a state was not supported
+                if (rev < 10 && hlfx::maximusMidMode (*preset))
+                    preset = nullptr;
+                else
+                    mix = blob->mix >= 0 ? blob->mix : hlfx::maximusMixParameter (*preset);
+            }
     }
 
     void prepare (double sampleRate) noexcept override
     {
+        restGuard.prepare (sampleRate); // round 190yf
         if (preset != nullptr)
             engine.prepare (preset, sampleRate, mix, engineRev); // allocates; called off the audio thread by the host
     }
 
-    void reset() noexcept override { engine.reset(); }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        engine.reset();
+    }
 
     void process (float* left, float* right, int n, const EffectParams&, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, left, right, n, fxsleep::noParams(), 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         engine.process (left, right, n);
     }
 

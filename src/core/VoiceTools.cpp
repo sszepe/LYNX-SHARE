@@ -9,6 +9,8 @@
 
 #include "core/Biquad.h"
 #include "core/Effects.h"
+#include "core/FastMath.h"
+#include "core/FxSleep.h"
 #include "core/LrCrossover.h"
 
 // REA_rodada119. Literature behind the two engines:
@@ -84,23 +86,46 @@ const Tuning& defaultTuning() noexcept
     return t;
 }
 
+namespace
+{
+// round 191a-C (CPU, the same bits): reductionDb's values that depend on the band and the Amount alone, worked out once
+// per block instead of per band and sample; reduce() is reductionDb's own arithmetic on them, in its order
+struct BandLaw
+{
+    double thr = 0.0, range = 0.0, cut = 0.0, half = 0.0, slope = 1.0, knee = 0.0;
+
+    BandLaw() = default;
+    BandLaw (const Tuning& t, int b, double amount) noexcept
+    {
+        b = std::clamp (b, 0, bands - 1);
+        amount = std::clamp (amount, 0.0, 1.0);
+        thr = t.thr0[b] + (t.thr1[b] - t.thr0[b]) * amount;
+        range = t.range0[b] + (t.range1[b] - t.range0[b]) * amount;
+        cut = t.floorCut0[b] + (t.floorCut1[b] - t.floorCut0[b]) * amount;
+        half = 0.5 * t.knee;
+        slope = t.slope;
+        knee = t.knee;
+    }
+
+    double reduce (double levelDb) const noexcept
+    {
+        // soft-knee downward expander: below the knee the reduction grows by `slope` dB per dB
+        const auto under = thr - levelDb;
+        double r;
+        if (under <= -half)
+            r = 0.0;
+        else if (under >= half || knee <= 0.0)
+            r = slope * under;
+        else
+            r = slope * (under + half) * (under + half) / (2.0 * knee);
+        return std::min (range, std::max (0.0, r)) + cut;
+    }
+};
+} // namespace
+
 double reductionDb (const Tuning& t, int b, double levelDb, double amount) noexcept
 {
-    b = std::clamp (b, 0, bands - 1);
-    amount = std::clamp (amount, 0.0, 1.0);
-    const auto thr = t.thr0[b] + (t.thr1[b] - t.thr0[b]) * amount;
-    const auto range = t.range0[b] + (t.range1[b] - t.range0[b]) * amount;
-    const auto cut = t.floorCut0[b] + (t.floorCut1[b] - t.floorCut0[b]) * amount;
-    // soft-knee downward expander: below the knee the reduction grows by `slope` dB per dB
-    const auto under = thr - levelDb, half = 0.5 * t.knee;
-    double r;
-    if (under <= -half)
-        r = 0.0;
-    else if (under >= half || t.knee <= 0.0)
-        r = t.slope * under;
-    else
-        r = t.slope * (under + half) * (under + half) / (2.0 * t.knee);
-    return std::min (range, std::max (0.0, r)) + cut;
+    return BandLaw (t, b, amount).reduce (levelDb);
 }
 
 namespace
@@ -636,7 +661,10 @@ private:
 class Quell final : public Effect
 {
 public:
-    explicit Quell (const Tuning& t, const Track* tr = nullptr) : tuning (t), track (tr != nullptr ? *tr : measuredTrack()) {}
+    explicit Quell (const Tuning& t, const Track* tr = nullptr) : tuning (t), track (tr != nullptr ? *tr : measuredTrack())
+    {
+        refreshPairs();
+    }
 
     void prepare (double sampleRate) noexcept override
     {
@@ -651,6 +679,8 @@ public:
         detR = coef (tuning.detReleaseMs, sr);
         openC = coef (tuning.openMs, sr);
         closeC = coef (tuning.closeMs, sr);
+        restGuard.prepare (sr); // round 190zk
+        refreshPairs(); // (round 191a-C)
         reset();
     }
 
@@ -664,10 +694,22 @@ public:
         power.fill (0.0);
         gainDb.fill (0.0);
         ns1On = false; // round 190mg: the NS1 law's engine restarts (prepared again at the current rate)
+        restGuard.reset(); // round 190zk
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): the classic engine (Matched off, the default) at rest — every split and
+    // all-pass state zero (either sign: a zero state only ever meets a zero input or is added to a non-zero product) and
+    // every band's power +0 — turns zeros in into zeros out (+0: the band sums start at +0). What still moves with time
+    // alone is each band's gain gliding to the target of a −300 dB level and the meters; a skipped block replays those
+    // with the loop's own operations (rest()). The matched / NS1 engines never sleep: a skip there runs the block.
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip() && ! on (p[matched]))
+        {
+            rest (n, p);
+            return;
+        }
         const auto amt = clamp01 (p[amount]);
         const bool listenOnly = on (p[listen]);
         const auto out = (float) dbToGain (outputDb (p[output]));
@@ -699,9 +741,34 @@ public:
         }
         matchedOn = false;
         std::array<double, bands> sumRed {};
+        std::array<BandLaw, bands> law; // round 191a-C: reductionDb's per-block part (the same bits)
+        for (int b = 0; b < bands; ++b)
+            law[(std::size_t) b] = BandLaw (tuning, b, amt);
+        const bool fast = engineRev >= 10;
         for (int i = 0; i < n; ++i)
         {
             float band[2][bands];
+           #if LYNX_BIQUAD_SSE2
+            // round 190zk (CPU, the same samples): both channels' splits side by side (LrSplit::run2 / allpass2)
+            {
+                auto rest = _mm_setr_ps (l[i], r[i], 0.0f, 0.0f);
+                alignas (16) float lanes[4];
+                for (int k = 0; k < bands - 1; ++k)
+                {
+                    __m128 lo, hi;
+                    splitters[(std::size_t) k].run2 (rest, lo, hi, splitPairs[(std::size_t) k]);
+                    for (int j = k + 1; j < bands - 1; ++j)
+                        lo = comp[(std::size_t) j][(std::size_t) k].allpass2 (lo, compPairs[(std::size_t) j][(std::size_t) k]);
+                    _mm_store_ps (lanes, lo);
+                    band[0][k] = lanes[0];
+                    band[1][k] = lanes[1];
+                    rest = hi;
+                }
+                _mm_store_ps (lanes, rest);
+                band[0][bands - 1] = lanes[0];
+                band[1][bands - 1] = lanes[1];
+            }
+           #else
             for (int c = 0; c < 2; ++c)
             {
                 float rest = c == 0 ? l[i] : r[i];
@@ -717,18 +784,22 @@ public:
                 }
                 band[c][bands - 1] = rest;
             }
+           #endif
             float yl = 0.0f, yr = 0.0f, dl = 0.0f, dr = 0.0f;
             for (int b = 0; b < bands; ++b)
             {
                 const auto e = 0.5 * ((double) band[0][b] * band[0][b] + (double) band[1][b] * band[1][b]);
                 auto& pw = power[(std::size_t) b];
                 pw = e + (pw - e) * (e > pw ? detA : detR);
-                const auto levelDb = 10.0 * std::log10 (2.0 * pw + 1e-30); // a sine reads its peak level
-                const auto target = -reductionDb (tuning, b, levelDb, amt);
+                // round 190ym (EffectSlot::engineRev 10, 190yf's D4): LYNX's own log10 / exp2 (under 1e-15 relative:
+                // the float gains match the C library's but for the last bit now and then) instead of two libm calls
+                // per band and sample
+                const auto levelDb = 10.0 * (fast ? fastmath::log10 (2.0 * pw + 1e-30) : std::log10 (2.0 * pw + 1e-30)); // a sine reads its peak level
+                const auto target = -law[(std::size_t) b].reduce (levelDb);
                 auto& g = gainDb[(std::size_t) b];
                 g = target + (g - target) * (target > g ? openC : closeC);
                 sumRed[(std::size_t) b] += -g;
-                const auto lin = (float) dbToGain (g);
+                const auto lin = (float) (fast ? fastmath::exp2 (g * 0.16609640474436811) : dbToGain (g));
                 yl += lin * band[0][b];
                 yr += lin * band[1][b];
                 dl += (1.0f - lin) * band[0][b];
@@ -737,6 +808,20 @@ public:
             l[i] = out * (listenOnly ? dl : yl);
             r[i] = out * (listenOnly ? dr : yr);
         }
+        storeMeters (sumRed, n);
+        if (atRest()) // round 190zk: a tail has died away (or nothing was heard): the guard may count towards its sleep
+            restGuard.rested();
+    }
+
+    float controlOutput (int k) const noexcept override
+    {
+        return k >= 0 && k <= bands ? meter[(std::size_t) k].load (std::memory_order_relaxed) : 0.0f;
+    }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
+
+private:
+    void storeMeters (const std::array<double, bands>& sumRed, int n) noexcept
+    {
         double mean = 0.0;
         for (int b = 0; b < bands; ++b)
         {
@@ -747,18 +832,81 @@ public:
         meter[0].store ((float) std::clamp (mean / 30.0, 0.0, 1.0), std::memory_order_relaxed);
     }
 
-    float controlOutput (int k) const noexcept override
+    // round 190zk: every band's power +0 and every filter state of the splits zero (a tail has died away under
+    // flush-to-zero). The powers first: they stay above zero for seconds after any sound, so the scan runs only then
+    bool atRest() const noexcept
     {
-        return k >= 0 && k <= bands ? meter[(std::size_t) k].load (std::memory_order_relaxed) : 0.0f;
+        for (const auto pw : power)
+            if (pw != 0.0)
+                return false;
+        const auto still = [] (const LrSplit& s) noexcept {
+            for (const auto* side : { &s.lp, &s.hp })
+                for (const auto& q : *side)
+                    if (q.z1[0] != 0.0 || q.z1[1] != 0.0 || q.z2[0] != 0.0 || q.z2[1] != 0.0)
+                        return false;
+            return true;
+        };
+        for (const auto& s : splitters)
+            if (! still (s))
+                return false;
+        for (const auto& row : comp)
+            for (const auto& a : row)
+                if (! still (a))
+                    return false;
+        return true;
     }
 
-private:
+    // round 190zk: a skipped block of the classic engine at rest (see process()): each band's gain glides to the target
+    // of its +0 power with the loop's operations, sample by sample, and the meters take what the loop would give them
+    void rest (int n, const EffectParams& p) noexcept
+    {
+        matchedOn = false;
+        const auto amt = clamp01 (p[amount]);
+        const bool fast = engineRev >= 10;
+        std::array<double, bands> sumRed {};
+        for (int b = 0; b < bands; ++b)
+        {
+            const auto pw = power[(std::size_t) b]; // (+0: at rest)
+            const auto levelDb = 10.0 * (fast ? fastmath::log10 (2.0 * pw + 1e-30) : std::log10 (2.0 * pw + 1e-30));
+            const auto target = -reductionDb (tuning, b, levelDb, amt);
+            auto g = gainDb[(std::size_t) b];
+            auto sum = sumRed[(std::size_t) b];
+            for (int i = 0; i < n; ++i)
+            {
+                g = target + (g - target) * (target > g ? openC : closeC);
+                sum += -g;
+            }
+            gainDb[(std::size_t) b] = g;
+            sumRed[(std::size_t) b] = sum;
+        }
+        storeMeters (sumRed, n);
+    }
+
+    // round 191a-C: the splits' coefficients broadcast once per design (LrSplit::pairs) for run2 / allpass2
+    void refreshPairs() noexcept
+    {
+       #if LYNX_BIQUAD_SSE2
+        for (int k = 0; k < bands - 1; ++k)
+        {
+            splitters[(std::size_t) k].pairs (splitPairs[(std::size_t) k]);
+            for (int j = 0; j < bands - 1; ++j)
+                comp[(std::size_t) j][(std::size_t) k].pairs (compPairs[(std::size_t) j][(std::size_t) k]);
+        }
+       #endif
+    }
+
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+    int engineRev = 0;
     Tuning tuning;
     Track track;
     double sr = 48000.0, detA = 0.0, detR = 0.0, openC = 0.0, closeC = 0.0;
     std::array<LrSplit, bands - 1> splitters;
     // comp[j][k]: split j's all-pass applied to band k (k < j)
     std::array<std::array<LrSplit, bands - 1>, bands - 1> comp;
+   #if LYNX_BIQUAD_SSE2
+    std::array<LrSplit::Pairs, bands - 1> splitPairs {}; // round 191a-C: their coefficients broadcast (prepare)
+    std::array<std::array<LrSplit::Pairs, bands - 1>, bands - 1> compPairs {};
+   #endif
     std::array<double, bands> power {}, gainDb {};
     std::array<std::atomic<float>, bands + 1> meter {};
     fitted::Engine matchedEngine;
@@ -807,6 +955,16 @@ const Track& measuredTrack() noexcept
 // =====================================================================================================================
 namespace gemini
 {
+// Round 191g-A (CPU, the same bits): x − floor (x) for a phase just stepped. In (0, 2) floor (x) is 0 or 1 and in
+// (−1, 0) it is −1, so the difference is x, x − 1 or x + 1 exactly; anywhere else (±0, ≤ −1, ≥ 2, inf / NaN) floor itself
+inline double wrapPhase (double x) noexcept
+{
+    if (x > 0.0 && x < 2.0)
+        return x >= 1.0 ? x - 1.0 : x;
+    if (x > -1.0 && x < 0.0) // (floor −1: x − (−1))
+        return x + 1.0;
+    return x - std::floor (x);
+}
 double outputDb (float v) noexcept { return -24.0 + 24.0 * clamp01 (v); }
 double gainDb (float v) noexcept { return -48.0 + 48.0 * clamp01 (v); }
 double panDegrees (float v) noexcept { return -45.0 + 90.0 * clamp01 (v); }
@@ -917,6 +1075,7 @@ public:
             v.line.allocate (n);
         for (auto& d : direct)
             d.allocate ((int) std::ceil (0.03 * sr) + 8);
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -947,12 +1106,25 @@ public:
         lowShelf.reset();
         highShelf.reset();
         designed = false;
+        restGuard.reset(); // round 190zk
+        restKnown = true;
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): at rest — every line and both direct lines all +0, the voices' last
+    // outputs and every filter state zero — zeros in give zeros out (each voice reads +0 and pushes +0: its source is +0
+    // and its feedback a zero product added to it). What still moves with time alone are the lines' write positions, the
+    // pitch LFOs and the read heads (offset / head / grain phase) and the meters; a skipped block replays those with the
+    // loop's own operations (rest()). The splice law (the Waves translator's) does not sleep: a skip there runs the block.
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
         if (voice[0].line.buf.empty())
             return;
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip() && p[gemini::spliceLaw] < 0.5f)
+        {
+            rest (n, p);
+            return;
+        }
         design (p);
         // round 135w: RESET — a flip of the momentary value restarts every LFO at the same phase
         if (const auto r = p[modReset] >= 0.5f; r != lastReset)
@@ -987,31 +1159,12 @@ public:
         }
         const auto headRange = 252.0 * sr / 48000.0; // round 190do [EXEC]: the measured head's range (samples at 48 kHz)
 
-        struct VoiceSetup
-        {
-            bool active;
-            float gl, gr, fb;
-            double delay, cents, depth, lfoInc;
-            bool octave;
-            int source;
-        } vs[voices];
+        VoiceSetup vs[voices];
         for (int k = 0; k < voices; ++k)
-        {
-            auto& s = vs[k];
-            s.active = on (p[(std::size_t) voiceParam (k, vOn)]);
-            const auto g = dbToGain (gainDb (p[(std::size_t) voiceParam (k, vGain)]));
-            // equal-power pan over ±45°: −45 = left only, 0 = −3 dB on each side
-            const auto a = (panDegrees (p[(std::size_t) voiceParam (k, vPan)]) + 45.0) * pi / 180.0;
-            s.gl = (float) (g * std::cos (a));
-            s.gr = (float) (g * std::sin (a));
-            s.fb = (float) feedback (p[(std::size_t) voiceParam (k, vFeedback)]);
-            s.delay = delayMs (p[(std::size_t) voiceParam (k, vDelay)]) * 0.001 * sr;
-            s.cents = detuneCents (p[(std::size_t) voiceParam (k, vDetune)]);
-            s.depth = depthCents (p[(std::size_t) voiceParam (k, vDepth)]);
-            s.lfoInc = 0.5 * rateValue (p[(std::size_t) voiceParam (k, vRate)]) / sr;
-            s.octave = on (p[(std::size_t) voiceParam (k, vOctave)]);
-            s.source = sourceOf (p[(std::size_t) voiceParam (k, vSource)]);
-        }
+            vs[k] = setup (p, k);
+       #if LYNX_BIQUAD_SSE2
+        const auto lowPair = lowShelf.pair(), highPair = highShelf.pair(); // (round 191a-C: this block's coefficients)
+       #endif
 
         // round 190mg: the sample loop is instantiated twice, so the paths without the splice law compile as before
         const auto run = [&]<bool kSplice>() {
@@ -1034,7 +1187,7 @@ public:
                     }
                     // triangle LFO on the pitch
                     v.lfo += s.lfoInc;
-                    v.lfo -= std::floor (v.lfo);
+                    v.lfo = wrapPhase (v.lfo); // (round 191g-A: − floor, exact)
                     const auto tri = v.lfo < 0.5 ? 4.0 * v.lfo - 1.0 : 3.0 - 4.0 * v.lfo;
                     auto ratio = std::pow (2.0, (s.cents + s.depth * tri) / 1200.0);
                     if (s.octave)
@@ -1110,12 +1263,12 @@ public:
                     }
                     // two read taps half a window apart sweep the window at (1 − ratio) samples per sample
                     v.phase += (1.0 - ratio) / window;
-                    v.phase -= std::floor (v.phase);
+                    v.phase = wrapPhase (v.phase); // (round 191g-A: − floor, exact)
                     float y = 0.0f;
                     for (int t = 0; t < 2; ++t)
                     {
                         auto ph = v.phase + 0.5 * t;
-                        ph -= std::floor (ph);
+                        ph = wrapPhase (ph); // (round 191g-A: − floor, exact)
                         const auto w = (float) std::sin (pi * ph); // power-complementary crossfade of the two grains
                         y += w * v.line.at (1.0 + s.delay + voiceExtra + ph * window);
                     }
@@ -1123,6 +1276,20 @@ public:
                     wetL += s.gl * y;
                     wetR += s.gr * y;
                 }
+               #if LYNX_BIQUAD_SSE2
+                if (lowOnV || highOnV) // (round 191a-C: both channels of each shelf at once, Biquad::process2: the same bits)
+                {
+                    auto w = _mm_setr_ps (wetL, wetR, 0.0f, 0.0f);
+                    if (lowOnV)
+                        w = lowShelf.process2 (w, lowPair);
+                    if (highOnV)
+                        w = highShelf.process2 (w, highPair);
+                    alignas (16) float lanes[4];
+                    _mm_store_ps (lanes, w);
+                    wetL = lanes[0];
+                    wetR = lanes[1];
+                }
+               #else
                 if (lowOnV)
                 {
                     wetL = lowShelf.process (wetL, 0);
@@ -1133,6 +1300,7 @@ public:
                     wetL = highShelf.process (wetL, 0);
                     wetR = highShelf.process (wetR, 1);
                 }
+               #endif
                 // the direct signal: rotated in the stereo field, delayed by half a window when aligned with the voices
                 direct[0].push (inL);
                 direct[1].push (inR);
@@ -1150,6 +1318,15 @@ public:
             run.template operator()<false>();
         meterIn.store (std::min (peakIn, 1.0f), std::memory_order_relaxed);
         meterOut.store (std::min (peakOut, 1.0f), std::memory_order_relaxed);
+        // round 190zk: sound ends what is known about the rest; a block with nothing in or out looks again (the
+        // splice law's detector keeps moving: it never counts as at rest)
+        if (peakIn != 0.0f)
+            restKnown = false;
+        else if (! restKnown && peakOut == 0.0f && ! splice && atRest())
+        {
+            restKnown = true;
+            restGuard.rested();
+        }
     }
 
     // 2 / 3 = input / output peak (round 129)
@@ -1159,6 +1336,132 @@ public:
     }
 
 private:
+    struct VoiceSetup
+    {
+        bool active;
+        float gl, gr, fb;
+        double delay, cents, depth, lfoInc;
+        bool octave;
+        int source;
+    };
+    VoiceSetup setup (const EffectParams& p, int k) const noexcept
+    {
+        VoiceSetup s;
+        s.active = on (p[(std::size_t) voiceParam (k, vOn)]);
+        const auto g = dbToGain (gainDb (p[(std::size_t) voiceParam (k, vGain)]));
+        // equal-power pan over ±45°: −45 = left only, 0 = −3 dB on each side
+        const auto a = (panDegrees (p[(std::size_t) voiceParam (k, vPan)]) + 45.0) * pi / 180.0;
+        s.gl = (float) (g * std::cos (a));
+        s.gr = (float) (g * std::sin (a));
+        s.fb = (float) feedback (p[(std::size_t) voiceParam (k, vFeedback)]);
+        s.delay = delayMs (p[(std::size_t) voiceParam (k, vDelay)]) * 0.001 * sr;
+        s.cents = detuneCents (p[(std::size_t) voiceParam (k, vDetune)]);
+        s.depth = depthCents (p[(std::size_t) voiceParam (k, vDepth)]);
+        s.lfoInc = 0.5 * rateValue (p[(std::size_t) voiceParam (k, vRate)]) / sr;
+        s.octave = on (p[(std::size_t) voiceParam (k, vOctave)]);
+        s.source = sourceOf (p[(std::size_t) voiceParam (k, vSource)]);
+        return s;
+    }
+
+    // round 190zk: every line, the voices' last outputs and every filter state zero (the lines as bits: +0 only)
+    bool atRest() const noexcept
+    {
+        const auto still = [] (const Biquad& b) noexcept { return b.z1[0] == 0.0 && b.z1[1] == 0.0 && b.z2[0] == 0.0 && b.z2[1] == 0.0; };
+        if (! still (lowShelf) || ! still (highShelf))
+            return false;
+        for (const auto& v : voice)
+            if (v.last != 0.0f || ! still (v.fbHp))
+                return false;
+        const auto clear = [] (const Line& line) noexcept {
+            const auto size = (int) line.buf.size(), half = size / 2;
+            return fxsleep::zeros (line.buf.data(), line.buf.data() + half, half) && (size % 2 == 0 || line.buf.back() == 0.0f);
+        };
+        for (const auto& v : voice)
+            if (! clear (v.line))
+                return false;
+        return clear (direct[0]) && clear (direct[1]);
+    }
+
+    // round 190zk: a skipped block at rest (see process()): the settings are the last block's (the guard's), so the
+    // filters are designed and the modulation reset seen; per voice the same updates as the loop, sample by sample
+    void rest (int n, const EffectParams& p) noexcept
+    {
+        const auto window = windowMs (p[range]) * 0.001 * sr;
+        const bool aligned = on (p[align]);
+        const bool headLaw = p[gemini::headLaw] >= 0.5f;
+        const auto headRange = 252.0 * sr / 48000.0;
+        for (int k = 0; k < voices; ++k)
+        {
+            auto& v = voice[k];
+            const auto s = setup (p, k);
+            const auto size = (int) v.line.buf.size();
+            v.line.pos = (int) (((std::int64_t) v.line.pos + n) % size); // (n pushes of +0 into a line of +0)
+            if (! s.active)
+                continue; // (v.last is +0 already)
+            // (no depth: cents + ±0 · tri is cents, or a zero of either sign when cents is one, so the ratio is the
+            // same value every sample: worked out once, with the loop's expression)
+            const bool still = s.depth == 0.0;
+            double held = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                v.lfo += s.lfoInc;
+                v.lfo = wrapPhase (v.lfo); // (round 191g-A: − floor, exact)
+                double ratio = held;
+                if (! still || i == 0)
+                {
+                    const auto tri = v.lfo < 0.5 ? 4.0 * v.lfo - 1.0 : 3.0 - 4.0 * v.lfo;
+                    ratio = std::pow (2.0, (s.cents + s.depth * tri) / 1200.0);
+                    if (s.octave)
+                        ratio *= 0.5;
+                    held = ratio;
+                }
+                if (! s.octave && aligned)
+                {
+                    const auto drift = 1.0 - ratio;
+                    if (drift >= 0.0)
+                    {
+                        v.offset += drift;
+                        if (v.offset >= downMax)
+                            v.offset -= downMax - downMin;
+                        v.second = -1.0;
+                    }
+                    else
+                    {
+                        v.offset += drift;
+                        if (v.second < 0.0 && v.offset <= upMin + upOverlap)
+                            v.second = v.offset + (upMax - upMin - upOverlap);
+                        if (v.second >= 0.0)
+                            v.second += drift;
+                        if (v.offset <= upMin)
+                        {
+                            v.offset = v.second >= 0.0 ? v.second : v.offset + (upMax - upMin);
+                            v.second = -1.0;
+                        }
+                    }
+                }
+                else if (! s.octave && headLaw)
+                {
+                    v.head += 1.0 - ratio;
+                    if (v.head >= headRange)
+                        v.head -= headRange;
+                    else if (v.head <= -headRange)
+                        v.head += headRange;
+                }
+                else
+                {
+                    v.phase += (1.0 - ratio) / window;
+                    v.phase = wrapPhase (v.phase); // (round 191g-A: − floor, exact)
+                }
+            }
+        }
+        for (auto& d : direct)
+            d.pos = (int) (((std::int64_t) d.pos + n) % (int) d.buf.size());
+        meterIn.store (0.0f, std::memory_order_relaxed); // (the loop's peaks of +0 in and out)
+        meterOut.store (0.0f, std::memory_order_relaxed);
+    }
+
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+    bool restKnown = true;    // round 190zk: nothing heard since reset() or atRest() last held
     std::atomic<float> meterIn { 0.0f }, meterOut { 0.0f };
     bool lastReset = false;
     static constexpr double headFade = 2.0; // round 190do: the measured head's crossfade at a jump (samples of offset)

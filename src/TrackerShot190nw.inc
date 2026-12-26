@@ -306,6 +306,8 @@
                 {
                     ui.getPlaylistForSnapshot().selectTrack (track);
                     simple->trackSelected (track);
+                    const auto trackerTabWas = simpletracks::trackerTab;
+                    simpletracks::trackerTab = true; // (round 190yl: a LYNX extra, off by default)
                     dock->showTrack (track);
                     dock->setTab (SimpleDock::Tab::tracker);
                     engine.dispatchPendingMessages();
@@ -315,6 +317,8 @@
                                                                                           && ! t->layoutForCheck().placed.empty());
                     savePng (shot::paint (*dock, theme::colour::bg1), prefix + "-08-simple-tracker-tab.png");
                     savePng (shot::snapshot (ui), prefix + "-09-simple-layout.png");
+                    simpletracks::trackerTab = trackerTabWas;
+                    dock->showTrack (track);
                 }
                 else
                     check ("the Simple dock", false);
@@ -334,13 +338,13 @@
             {
                 moduleEngine.dispatchPendingMessages();
                 const auto& s = moduleEngine.getSong();
-                line ("module: " + juce::String::fromUTF8 (s.info.comments.c_str()) + ", " + juce::String ((int) s.channels.size()) + " channels, "
+                line ("module: " + lynx::utf8text::toJuce (s.info.comments) + ", " + juce::String ((int) s.channels.size()) + " channels, "
                       + juce::String ((int) s.patterns.size()) + " patterns, " + juce::String ((int) s.playlist.size()) + " clips, " + juce::String (s.bpm, 2) + " BPM, "
                       + juce::String (s.tracker.rowsPerBeat) + " rows a beat");
                 const auto& r = moduleEngine.getImportReport();
                 for (const auto* list : { &r.converted, &r.approximated, &r.notReproduced })
                     for (const auto& [what, n] : *list)
-                        line ("report: " + juce::String::fromUTF8 (what.c_str()) + " x" + juce::String (n));
+                        line ("report: " + lynx::utf8text::toJuce (what) + " x" + juce::String (n));
                 TrackerComponent mt (moduleEngine);
                 mt.setSize (1280, 760);
                 moduleEngine.dispatchPendingMessages();

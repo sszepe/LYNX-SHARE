@@ -24,6 +24,10 @@
 
 namespace lynx::toolsguide
 {
+// Round 190zp-a (audit K-icons 987a9c): the glyph (Icon, as an int; 0 = none) a row shows, for the wiki's page titles
+// (LYNX --toolsguideglyphs writes them as pictures)
+int glyphOf (const std::string& rowId);
+
 struct Host
 {
     std::function<juce::Component*()> window;                      // the main window's content
@@ -33,6 +37,7 @@ struct Host
     std::function<juce::String (const std::string&)> keys;          // a key-map action's keys as shown ("" = none)
     std::function<void (int)> howto;                                // a window's How to use... card (howto::Window)
     std::function<std::vector<Row>()> pluginRows;                   // the built-in instruments and effects (MainToolsGuide.cpp)
+    std::function<void (const std::string&)> tryIt;                 // (round 191u) a FeatureMap entry's Try it (its tryIt text)
 };
 
 class Guide
@@ -48,10 +53,11 @@ public:
     const State& state() const noexcept { return saved; }
 
     // every row of the layout shown now: the hand-written ones, the editing tools, the plugins
-    std::vector<Row> rows() const;
+    std::vector<Row> rows (bool withPlugins = true) const; // (round 191u: false = without the plugins, the palette's guide rows)
 
     // --- the window
     void showWindow();
+    void showWindowOn (int group); // (round 191u: Help › What LYNX can do... opens it on Group::lynxOwn, the search cleared)
     void closeWindow();
     juce::Component* windowContent() const; // (null: closed)
 
@@ -76,6 +82,9 @@ public:
     void clickForCheck (const juce::String& button);             // "gotIt", "guide", "next", "back", "skip", "start", "noThanks"
     void setQueryForCheck (const juce::String& query, int group); // in the open window
     int listedForCheck() const;                                  // rows the open window lists
+    juce::StringArray rowMenuForCheck (int row) const;           // round 190yv (cc2a29): a listed row's right-click menu items
+    juce::StringArray detailsForCheck() const;                   // round 190zc-D (9df309): the detail pane's what / when / where
+    bool chipEnabledForCheck (int group) const;                  // round 190zc-D (f8d158): a group chip can be clicked (-1 = All)
     void settleForCheck();                                       // runs a pending Show me retry now
 
     class Window;

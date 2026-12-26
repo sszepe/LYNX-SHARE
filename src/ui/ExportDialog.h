@@ -11,10 +11,28 @@ namespace lynx
 // format(s) of the last export (FL's File › Export › "Last exported format(s)"), 0 WAV, 1 MP3, 2 OGG, 3 FLAC = that
 // format alone (FL's "Wave file...", "MP3 file"...; REA round 139).
 void showExportDialog (AudioEngine& engine, const juce::File& suggestedFolder, const juce::String& suggestedName, int format = -1);
+// Round 190zz-b (G-audioExport e3c13c): `format` for the window opened on FL's MID box alone (FL's File › Export › "MIDI
+// file..." opens its render form so; FL's format number 7). Also makeExportPanel's.
+constexpr int exportFormatMidi = 7;
+// Round 190zz-b: the window's MID box: a check of the button, the "Also save" tick, what is greyed, the file it writes
+// (a .mid in `folder` read back: the notes File › Export › MIDI file writes). "OK" or "ERROR ..."; with `shotPrefix`,
+// pictures of the window with MID chosen at 100 % and 150 % (<prefix>-export-mid.png / @150).
+juce::String exportMidiCheck (AudioEngine& engine, const juce::File& folder, const juce::String& shotPrefix = {});
 // Round 190pl (--demo file.export): the song (or the pattern, as the window picks) rendered into `file` in `format` (0 WAV,
 // 1 MP3...) with the Export window's remembered choices, on the calling (message) thread, without a window. `seconds` and
 // `peak` (linear) of the render. Empty = written, else why not.
 juce::String exportAudioNow (AudioEngine& engine, int format, const juce::File& file, double& seconds, float& peak);
+// Round 190xt (audit UX-exportDialog-A27, the Simple layout's Finish dock): BandLab's "Mixdown As" way, one format
+// picked and the song saved: the system's save dialog (named after the project, in the last folder used here), then the
+// render with the Export window's remembered choices for that one format, in the progress window as every export; no
+// settings window. The Finish dock's "More options..." still opens the full Export window.
+void exportAudioQuick (AudioEngine& engine, const juce::File& suggestedFolder, const juce::String& suggestedName, int format);
+// Round 190zn (issue #517 check, src/ExportFreeze190zn.inc): the Export window's own start of a plain export (the backup
+// hook, the hold of the playing plugins, the job, the progress window and its thread), the result told to `done` (message
+// thread) instead of the hint bar or a box. Tests.
+// `hold` false: without the hold (the export makes its own plugin instances, as when the live engine can't lend them).
+void startWindowExportForCheck (AudioEngine& engine, const exportopts::Options& options, const juce::File& file, std::function<void (bool)> done,
+                                bool hold = true);
 // File › Export › "Master..." (Ctrl+Alt+M; round 168e): the Export window with the render mastered on the computer
 // (core/Mastering.h: a loudness target, −1 dBTP ceiling) where FL sends it to FL Cloud; "<project> (mastered)".
 // File › Export › "Project bones..." (REA round 168e, FUN_011edb50): the project's parts as files in a sub-folder of a

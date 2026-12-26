@@ -1,4 +1,5 @@
 #include "engine/Exporter.h"
+#include "engine/SafeText.h"
 #include "core/ExportNaming.h"
 #include "engine/SafeWrite.h"
 #include "core/AraRegions.h"
@@ -13,6 +14,7 @@
 #include "engine/AacEncoder.h"
 #include "engine/AudioEngine.h"
 #include "core/Patcher.h"
+#include "core/Surround.h"
 #include "engine/PluginHost.h"
 #include "engine/PowerHints.h"
 #include "engine/SessionPack.h"
@@ -54,13 +56,33 @@ Options ExportSettings::toOptions() const
 
 namespace
 {
+// The file of format `f` in an export whose first file is `main`: the same name with f's extension, and, issue #483
+// (round 191m), the wildcards that depend on the format ($bitdepth, $format...) filled for f (Options::formatRenames,
+// from the Export window)
+juce::File fileOfFormat (const Options& o, const juce::File& main, exportopts::Format f)
+{
+    if (f == o.format)
+        return main;
+    const auto file = main.withFileExtension (extension (f));
+    const auto index = (std::size_t) f;
+    if (index >= o.formatRenames.size() || o.formatRenames[index].first.empty())
+        return file;
+    const auto sep = juce::File::getSeparatorString();
+    const auto path = file.getFullPathName().replace (sep, "/").toStdString();
+    const auto renamed = exportnaming::applyRename (path, { o.formatRenames[index].first, o.formatRenames[index].second });
+    if (renamed == path)
+        return file;
+    const auto result = juce::File (lynx::utf8text::toJuce (renamed).replace ("/", sep));
+    return result.getParentDirectory().exists() || result.getParentDirectory().createDirectory() ? result : file;
+}
+
 // M4A without a system AAC encoder (Linux; a Windows N edition without the Media Feature Pack): said before the render
 bool formatsWritable (const Options& o, juce::String& error)
 {
     for (const auto f : formatsOf (o))
         if (f == exportopts::Format::aac && ! aac::available())
         {
-            error = juce::String::fromUTF8 (aac::unavailableReason().c_str());
+            error = lynx::utf8text::toJuce (aac::unavailableReason());
             return false;
         }
     return true;
@@ -227,7 +249,7 @@ std::shared_ptr<Instrument> LiveExportHold::lendInstrument (const ChannelDef& ch
             at = i;
     if (at == song.channels.size() || song.channels[at].instrument != channel.instrument)
     {
-        refusal = "channel " + juce::String::fromUTF8 (channel.name.c_str()) + ": not in the live project";
+        refusal = "channel " + lynx::utf8text::toJuce (channel.name) + ": not in the live project";
         return nullptr;
     }
     const auto& mine = song.channels[at];
@@ -235,10 +257,12 @@ std::shared_ptr<Instrument> LiveExportHold::lendInstrument (const ChannelDef& ch
     // round 190kx: an audio clip channel edited in an ARA plugin renders with the live instance (its edits as they are now)
     if (channel.instrument == InstrumentKind::audioClip && channel.ara.active())
     {
+        if (auto* host = live.getAraHost(); host != nullptr && juce::MessageManager::existsAndIsCurrentThread())
+            host->flush(); // (round 190xk: region moves still held after a drag are in the render)
         if (! AraHost::isAraInstrument (unit.get()) || ara::effectiveLink (song, (int) at) != channel.ara // (round 190oq: or its ARA insert's)
             || live.getTransport().sampleRate.load() != sampleRate)
         {
-            refusal = "channel " + juce::String::fromUTF8 (channel.name.c_str()) + ": ARA plugin not lent";
+            refusal = "channel " + lynx::utf8text::toJuce (channel.name) + ": ARA plugin not lent";
             return nullptr;
         }
         return unit;
@@ -248,13 +272,13 @@ std::shared_ptr<Instrument> LiveExportHold::lendInstrument (const ChannelDef& ch
         auto* p = dynamic_cast<PluginInstrument*> (unit.get());
         if (p == nullptr || p->hasCrashed() || mine.plugin.id != channel.plugin.id)
         {
-            refusal = "channel " + juce::String::fromUTF8 (channel.name.c_str()) + ": no running plugin";
+            refusal = "channel " + lynx::utf8text::toJuce (channel.name) + ": no running plugin";
             return nullptr;
         }
         note (unit, p, nullptr); // (its state and rate before the export, before fitRate changes the rate)
         if (! fitRate (sampleRate, p, nullptr))
         {
-            refusal = "channel " + juce::String::fromUTF8 (channel.name.c_str()) + ": the plugin does not take " + juce::String (sampleRate) + " Hz";
+            refusal = "channel " + lynx::utf8text::toJuce (channel.name) + ": the plugin does not take " + juce::String (sampleRate) + " Hz";
             return nullptr;
         }
         return unit;
@@ -264,7 +288,7 @@ std::shared_ptr<Instrument> LiveExportHold::lendInstrument (const ChannelDef& ch
     hostedInGraph (patcher::graphOf (unit.get()), inside);
     if (inside.empty() || ! patcher::sameStructure (mine.patcher, channel.patcher) || live.getTransport().sampleRate.load() != sampleRate)
     {
-        refusal = "channel " + juce::String::fromUTF8 (channel.name.c_str()) + ": Patcher not lent";
+        refusal = "channel " + lynx::utf8text::toJuce (channel.name) + ": Patcher not lent";
         return nullptr;
     }
     for (const auto& [keep, adapter] : inside)
@@ -286,7 +310,7 @@ std::shared_ptr<Effect> LiveExportHold::lendEffect (const EffectSlot& slot, doub
             }
     if (track < 0 || song.mixer[(std::size_t) track].effects[(std::size_t) index].kind != slot.kind)
     {
-        refusal = "effect " + juce::String::fromUTF8 (slot.plugin.name.c_str()) + ": not in the live project";
+        refusal = "effect " + lynx::utf8text::toJuce (slot.plugin.name) + ": not in the live project";
         return nullptr;
     }
     const auto& mine = song.mixer[(std::size_t) track].effects[(std::size_t) index];
@@ -296,13 +320,13 @@ std::shared_ptr<Effect> LiveExportHold::lendEffect (const EffectSlot& slot, doub
         auto* p = dynamic_cast<PluginEffect*> (unit.get());
         if (p == nullptr || p->hasCrashed() || mine.plugin.id != slot.plugin.id)
         {
-            refusal = "effect " + juce::String::fromUTF8 (slot.plugin.name.c_str()) + ": no running plugin";
+            refusal = "effect " + lynx::utf8text::toJuce (slot.plugin.name) + ": no running plugin";
             return nullptr;
         }
         note (unit, nullptr, p);
         if (! fitRate (sampleRate, nullptr, p))
         {
-            refusal = "effect " + juce::String::fromUTF8 (slot.plugin.name.c_str()) + ": the plugin does not take " + juce::String (sampleRate) + " Hz";
+            refusal = "effect " + lynx::utf8text::toJuce (slot.plugin.name) + ": the plugin does not take " + juce::String (sampleRate) + " Hz";
             return nullptr;
         }
         return unit;
@@ -336,7 +360,7 @@ LiveExportHold::~LiveExportHold()
             if (u.plugin->isNonRealtime())
                 in != nullptr ? in->setRenderMode (false) : fx->setRenderMode (false);
             if (u.state.has_value())
-                if (const auto now = in != nullptr ? in->captureState() : fx->captureState(); now.has_value() && *now != *u.state)
+                if (const auto now = in != nullptr ? in->captureState() : fx->captureState(); ! now.has_value() || *now != *u.state) // (round 191p: not read: put back)
                     in != nullptr ? (void) in->restoreState (*u.state) : (void) fx->restoreState (*u.state);
             in != nullptr ? in->resetForExport() : fx->resetForExport();
         }
@@ -462,7 +486,7 @@ bool ExportJob::runRealtime (const std::function<bool (double)>& progress, juce:
     if (! formatsWritable (options, error))
         return false;
     for (const auto f : formatsOf (options))
-        if (const auto file = f == options.format ? output : output.withFileExtension (extension (f)); ! canReplace (file))
+        if (const auto file = fileOfFormat (options, output, f); ! canReplace (file))
         {
             error = inUseMessage (file);
             return false;
@@ -578,6 +602,8 @@ bool ExportJob::run (const std::function<bool (double)>& progress, juce::String&
     const powerhints::BelowNormalPriority background;
     if (options.channels == Channels::hardwareOutputs)
         return runHardwareOutputs (progress, error);
+    if (options.channels == Channels::masterChannels && surround::layoutOf (engine->getSong().masterChannels) > 2)
+        return runMasterChannels (progress, error); // (round 190ya; a stereo Master: the stereo mix below)
 
     Sink sink;
     if (! openSink (sink, error))
@@ -616,6 +642,7 @@ bool ExportJob::runHardwareOutputs (const std::function<bool (double)>& progress
     render.tailSeconds = tailSecondsFor (options);
     render.trimPdc = options.trimPdc;
     render.hqAllPlugins = options.hqAllPlugins;
+    render.interpolation = options.resampling; // (round 190zb_c: FL's Quality › Resampling)
     render.pluginWarmUp = options.pluginWarmUp;
     render.exactSamples = exactFrames;
     render.keepOvers = true;
@@ -648,6 +675,12 @@ bool ExportJob::runHardwareOutputs (const std::function<bool (double)>& progress
         return false;
     }
 
+    return writeChannelsFile (data, {}, error);
+}
+
+// (round 190ya, from runHardwareOutputs) the dither per channel, the peak, then the file
+bool ExportJob::writeChannelsFile (std::vector<std::vector<float>>& data, const juce::AudioChannelSet& layout, juce::String& error)
+{
     auto frames = data.empty() ? (std::size_t) 0 : data.front().size();
     for (const auto& d : data)
         frames = std::min (frames, d.size());
@@ -658,12 +691,22 @@ bool ExportJob::runHardwareOutputs (const std::function<bool (double)>& progress
     {
         if (usesDither (options))
         {
-            Dither dither (bits, options.dither == DitherMode::shaped);
+            Dither dither (bits, (DitherKind) exportopts::ditherKindOf (options.dither), options.sampleRate); // (round 190zu-C: the kind)
             for (std::size_t done = 0; done < frames; done += 512)
                 dither.process (d.data() + done, (int) std::min<std::size_t> (512, frames - done), 0);
         }
         for (std::size_t i = 0; i < frames; ++i)
             peak = juce::jmax (peak, std::abs (d[i]));
+    }
+    // issue #508 (round 190yr): the silence at the start, in front of every channel (exact zeros)
+    if (const auto lead = (std::size_t) leadFrames (options, options.sampleRate); lead > 0)
+    {
+        for (auto& d : data)
+        {
+            d.resize (frames);
+            d.insert (d.begin(), lead, 0.0f);
+        }
+        frames += lead;
     }
 
     juce::TemporaryFile temp (output);
@@ -681,8 +724,12 @@ bool ExportJob::runHardwareOutputs (const std::function<bool (double)>& progress
         error = tr ("could not create {0}", { output.getFullPathName() });
         return false;
     }
-    std::unique_ptr<juce::AudioFormatWriter> writer (format->createWriterFor (stream.get(), options.sampleRate, (unsigned int) layout.channels, bits, {},
-                                                                              options.format == exportopts::Format::flac ? options.flacLevel : 0));
+    const auto channelCount = (int) data.size();
+    std::unique_ptr<juce::AudioFormatWriter> writer (
+        layout.size() == channelCount && options.format == exportopts::Format::wav
+            ? format->createWriterFor (stream.get(), options.sampleRate, layout, bits, {}, 0)
+            : format->createWriterFor (stream.get(), options.sampleRate, (unsigned int) channelCount, bits, {},
+                                       options.format == exportopts::Format::flac ? options.flacLevel : 0));
     if (writer == nullptr)
     {
         error = utf8 ("the format does not accept these settings");
@@ -692,19 +739,111 @@ bool ExportJob::runHardwareOutputs (const std::function<bool (double)>& progress
     std::vector<const float*> pointers;
     for (const auto& d : data)
         pointers.push_back (d.data());
-    const auto ok = writer->writeFromFloatArrays (pointers.data(), layout.channels, (int) frames);
+    const auto ok = writer->writeFromFloatArrays (pointers.data(), channelCount, (int) frames);
     writer.reset();
     if (state->failed)
     {
         error = tr ("Not written: {0}. {1} was not changed.", { tr (state->reason), output.getFileName() });
         return false;
     }
-    if (! ok)
+    // round 190yw: the Project info's LIST/INFO (only that: these files never carried FL's markers / loop)
+    if (! ok || (extraData && options.format == exportopts::Format::wav
+                 && ! exportopts::appendWavChunks (temp.getFile().getFullPathName().toStdString(), exportopts::wavInfoChunk (fileExtras().info))))
     {
         error = tr ("could not write {0}", { output.getFullPathName() });
         return false;
     }
     return replaceTarget (temp, output, error);
+}
+
+exportopts::WavExtras ExportJob::fileExtras() const
+{
+    auto x = extras;
+    if (! wavInfo)
+        x.info = {};
+    else
+#ifdef JUCE_APPLICATION_VERSION_STRING
+        x.info.software = std::string ("LYNX SHARE ") + JUCE_APPLICATION_VERSION_STRING;
+#else
+        x.info.software = "LYNX SHARE";
+#endif
+    return x;
+}
+
+// Issue #289 (round 190ya): the N-channel Master's channels as one file. One render, as the mix's; channels 1-2 are the
+// Master's output, channels 3… its buses after its first output (unfolded: the render's hardware path). WAV gets the
+// layout's speaker mask, the channels in the mask's order (core/Surround.h); FLAC (up to 8) and AIFF the Master's order.
+// The dither (when chosen) runs per channel; normalising and the mastering chain are left out (stereo processes).
+bool ExportJob::runMasterChannels (const std::function<bool (double)>& progress, juce::String& error)
+{
+    const auto& song = engine->getSong();
+    const auto channels = surround::layoutOf (song.masterChannels);
+    const auto formatOk = options.format == exportopts::Format::wav || options.format == exportopts::Format::aiff
+                          || (options.format == exportopts::Format::flac && channels <= 8);
+    if (! formatOk)
+    {
+        error = tr ("The Master channels export writes WAV or AIFF files (FLAC up to 8 channels): choose one of them");
+        return false;
+    }
+    if (! formatsWritable (options, error))
+        return false;
+    if (! canReplace (output))
+    {
+        error = inUseMessage (output);
+        return false;
+    }
+    const auto target = song.mixer.empty() ? outputDefault : song.mixer[0].outputChannel;
+    const auto first = target == outputDefault ? 0 : target; // (−1: the Master has no output: channels 3… stay silent)
+
+    std::vector<std::vector<float>> data ((std::size_t) channels);
+    AudioEngine::RenderOptions render;
+    render.seconds = musicSeconds;
+    render.sampleRate = options.sampleRate;
+    render.tailSeconds = tailSecondsFor (options);
+    render.trimPdc = options.trimPdc;
+    render.hqAllPlugins = options.hqAllPlugins;
+    render.interpolation = options.resampling; // (round 190zb_c: FL's Quality › Resampling)
+    render.pluginWarmUp = options.pluginWarmUp;
+    render.exactSamples = exactFrames;
+    render.keepOvers = true;
+    render.progress = progress;
+    render.hardware = [&data, channels, first] (const juce::AudioBuffer<float>& master, const HardwareOutput& buses, std::int64_t done, int n, std::int64_t trim) {
+        const auto skip = (int) juce::jlimit<std::int64_t> (0, n, trim - done);
+        const auto m = n - skip;
+        if (m <= 0)
+            return;
+        for (int c = 0; c < channels; ++c)
+        {
+            auto& d = data[(std::size_t) c];
+            const auto at = d.size();
+            d.resize (at + (std::size_t) m, 0.0f);
+            const float* w = c < 2 ? master.getReadPointer (juce::jmin (c, master.getNumChannels() - 1), skip)
+                                   : first >= 0 ? buses.written (first + c) : nullptr;
+            if (w != nullptr)
+                std::copy (w + (c < 2 ? 0 : skip), w + (c < 2 ? m : n), d.begin() + (std::ptrdiff_t) at);
+        }
+    };
+    const auto rendered = engine->renderOffline (render);
+    if (rendered < 0.0f)
+    {
+        error = "cancelled";
+        return false;
+    }
+    juce::AudioChannelSet layout;
+    if (options.format == exportopts::Format::wav)
+    {
+        // the file lists its channels in the order of the mask's bits (WAVE_FORMAT_EXTENSIBLE); JUCE's channel types are
+        // those bits + 1
+        std::vector<std::vector<float>> ordered ((std::size_t) channels);
+        for (int f = 0; f < channels; ++f)
+            ordered[(std::size_t) f] = std::move (data[(std::size_t) surround::fileChannelSource (channels, f)]);
+        data = std::move (ordered);
+        const auto mask = surround::channelMask (channels);
+        for (int bit = 0; bit < 32; ++bit)
+            if ((mask & (1u << bit)) != 0)
+                layout.addChannel ((juce::AudioChannelSet::ChannelType) (bit + 1));
+    }
+    return writeChannelsFile (data, layout, error);
 }
 
 bool ExportJob::openSink (Sink& sink, juce::String& error)
@@ -715,6 +854,7 @@ bool ExportJob::openSink (Sink& sink, juce::String& error)
     render.tailSeconds = tailSecondsFor (options);
     render.trimPdc = options.trimPdc; // the latency as reported after the plugins' warm-up
     render.hqAllPlugins = options.hqAllPlugins;
+    render.interpolation = options.resampling; // (round 190zb_c: FL's Quality › Resampling)
     render.pluginWarmUp = options.pluginWarmUp;
     render.exactSamples = exactFrames; // (round 190gh: every stem as long as the mix)
     writtenFrames = 0;
@@ -722,7 +862,7 @@ bool ExportJob::openSink (Sink& sink, juce::String& error)
     if (! formatsWritable (options, error))
         return false;
     for (const auto f : formatsOf (options))
-        if (const auto file = f == options.format ? output : output.withFileExtension (extension (f)); ! canReplace (file))
+        if (const auto file = fileOfFormat (options, output, f); ! canReplace (file))
         {
             error = inUseMessage (file);
             return false;
@@ -783,11 +923,28 @@ bool ExportJob::openSink (Sink& sink, juce::String& error)
     }
 
     stream.release(); // now owned by the writer
+    // issue #508 (round 190yr): the silence at the start, written before the render streams in (exact zeros, no dither)
+    if (const auto lead = leadFrames (options, options.sampleRate); lead > 0)
+    {
+        std::vector<float> zeros ((std::size_t) std::min<std::int64_t> (lead, 8192), 0.0f);
+        const float* both[] = { zeros.data(), zeros.data() };
+        for (std::int64_t done = 0; done < lead;)
+        {
+            const auto n = (int) std::min<std::int64_t> ((std::int64_t) zeros.size(), lead - done);
+            if (! sink.writer->writeFromFloatArrays (both, 2, n))
+            {
+                error = tr ("could not write {0}", { output.getFullPathName() });
+                return false;
+            }
+            done += n;
+        }
+    }
     render.output = sink.writer.get();
     render.capture = [this] (const float*, const float*, int n) { writtenFrames += n; };
     render.ditherBits = usesDither (options) ? bits : 0;
     render.keepOvers = options.format == exportopts::Format::wav && bits == 32; // 32-bit float WAV keeps overs, as FL
     render.ditherShaping = options.dither == DitherMode::shaped;
+    render.ditherKind = exportopts::ditherKindOf (options.dither); // (round 190zu-C)
     return true;
 }
 
@@ -816,7 +973,7 @@ bool ExportJob::closeSink (Sink& sink, float renderedPeak, juce::String& error)
         error = tr ("Not written: {0}. {1} was not changed.", { tr (state->reason), output.getFileName() });
         return false;
     }
-    if (extraData && options.format == exportopts::Format::wav && ! appendWavExtras (sink.temp->getFile().getFullPathName().toStdString(), extras, options.sampleRate))
+    if (extraData && options.format == exportopts::Format::wav && ! appendWavExtras (sink.temp->getFile().getFullPathName().toStdString(), fileExtras(), options.sampleRate))
     {
         error = tr ("could not write {0}", { output.getFullPathName() });
         return false;
@@ -860,13 +1017,13 @@ bool ExportJob::writeBuffered (std::vector<float>& left, std::vector<float>& rig
     toChannels (left.data(), right.data(), frames, options.channels);
 
     // FL writes every ticked format from the one render (REA round 139): the first file is `output`, the others the
-    // same name with their extension
+    // same name with their extension (and, issue #483, their own values of the format's wildcards)
     peak = 0.0f;
     for (const auto f : formatsOf (options))
     {
         auto o = options;
         o.format = f;
-        const auto file = f == options.format ? output : output.withFileExtension (extension (f));
+        const auto file = fileOfFormat (options, output, f); // (issue #483: each format fills its own name)
         std::vector<float> dl, dr;
         float* l = left.data();
         float* r = right.data();
@@ -876,7 +1033,7 @@ bool ExportJob::writeBuffered (std::vector<float>& left, std::vector<float>& rig
             dr = right;
             l = dl.data();
             r = dr.data();
-            Dither dither (fileBits (o), o.dither == DitherMode::shaped);
+            Dither dither (fileBits (o), (DitherKind) exportopts::ditherKindOf (o.dither), o.sampleRate); // (round 190zu-C: the kind)
             constexpr int block = 512; // the same block order as a streamed render
             for (int done = 0; done < frames; done += block)
             {
@@ -890,6 +1047,16 @@ bool ExportJob::writeBuffered (std::vector<float>& left, std::vector<float>& rig
         for (int i = 0; i < frames; ++i)
             peak = juce::jmax (peak, std::abs (l[i]), channels == 2 ? std::abs (r[i]) : 0.0f);
 
+        // issue #508 (round 190yr): the silence at the start goes in front of the dithered music (exact zeros)
+        if (const auto lead = (std::size_t) leadFrames (o, o.sampleRate); lead > 0)
+        {
+            std::vector<float> ll (lead, 0.0f), lr (lead, 0.0f);
+            ll.insert (ll.end(), l, l + frames);
+            lr.insert (lr.end(), r, r + frames);
+            if (! writeFile (o, file, ll.data(), lr.data(), (int) ll.size(), channels, error))
+                return false;
+            continue;
+        }
         if (! writeFile (o, file, l, r, frames, channels, error))
             return false;
     }
@@ -904,7 +1071,7 @@ bool ExportJob::writeFile (const Options& o, const juce::File& file, float* left
     {
         Mp3Encoder encoder;
         std::string message;
-        if (! encoder.open ((int) o.sampleRate, (int) mp3SampleRate (o.sampleRate), channels, o.mp3Kbps, message, title, artist))
+        if (! encoder.open ((int) o.sampleRate, (int) mp3SampleRate (o.sampleRate), channels, o.mp3Kbps, message, title, artist, o.mp3Vbr)) // (VBR: round 190yw)
         {
             error = utf8 (message.c_str());
             return false;
@@ -1006,7 +1173,7 @@ bool ExportJob::writeFile (const Options& o, const juce::File& file, float* left
         error = tr ("Not written: {0}. {1} was not changed.", { tr (state->reason), file.getFileName() });
         return false;
     }
-    if (! ok || (extraData && o.format == exportopts::Format::wav && ! appendWavExtras (temp.getFile().getFullPathName().toStdString(), extras, o.sampleRate)))
+    if (! ok || (extraData && o.format == exportopts::Format::wav && ! appendWavExtras (temp.getFile().getFullPathName().toStdString(), fileExtras(), o.sampleRate)))
     {
         error = tr ("could not write {0}", { file.getFullPathName() });
         return false;
@@ -1092,7 +1259,7 @@ struct StemPass::Shared final : AudioEngine::RenderOptions::Shared
                 o->plan = exportopts::planStemTap (song, o->target.track, channelLatency, slotLatency, pass.options.sampleRate);
                 if (! o->plan.ok)
                 {
-                    o->leave (juce::String::fromUTF8 (o->plan.why.c_str()));
+                    o->leave (lynx::utf8text::toJuce (o->plan.why));
                     continue;
                 }
                 stemLatency = o->plan.latency;
@@ -1294,7 +1461,7 @@ bool StemPass::run (const std::function<bool (double)>& progress, juce::String& 
     for (auto& o : outs) // (as each file's own render checks first)
         if (o->inPass)
             for (const auto f : formatsOf (options))
-                if (const auto file = f == options.format ? o->target.file : o->target.file.withFileExtension (extension (f)); ! canReplace (file))
+                if (const auto file = fileOfFormat (options, o->target.file, f); ! canReplace (file))
                 {
                     o->leave ({});
                     o->result = Result::failed;
@@ -1311,6 +1478,7 @@ bool StemPass::run (const std::function<bool (double)>& progress, juce::String& 
     render.tailSeconds = tailSecondsFor (options);
     render.trimPdc = options.trimPdc;
     render.hqAllPlugins = options.hqAllPlugins;
+    render.interpolation = options.resampling; // (round 190zb_c: FL's Quality › Resampling)
     render.pluginWarmUp = options.pluginWarmUp;
     render.shared = &shared;
     const auto rendered = engine.renderOffline (render);
@@ -1359,7 +1527,7 @@ juce::File recordToFile (const Song& song, int t)
 {
     if (t <= 0 || t >= (int) song.mixer.size())
         return {};
-    const auto path = juce::String::fromUTF8 (song.mixer[(std::size_t) t].recordTo.c_str());
+    const auto path = lynx::utf8text::toJuce (song.mixer[(std::size_t) t].recordTo);
     return path.isNotEmpty() && juce::File::isAbsolutePath (path) ? juce::File (path) : juce::File();
 }
 
@@ -1372,10 +1540,10 @@ void addStemItems (StemPlan& plan, int set, const Song& from, const Options& o, 
     const auto baseName = base.getFileNameWithoutExtension().toStdString();
     // (round 190ri: a "$track" name of two inserts called the same gets "_2"; one file would overwrite the other)
     auto file = [&] (int number, const std::string& name) {
-        auto f = base.getSiblingFile (juce::String::fromUTF8 (stemFileName (baseName, number, name, ext).c_str()));
+        auto f = base.getSiblingFile (lynx::utf8text::toJuce (stemFileName (baseName, number, name, ext)));
         const auto used = [&plan] (const juce::File& x) { return std::any_of (plan.items.begin(), plan.items.end(), [&x] (const StemPlan::Item& i) { return i.file == x; }); };
         for (int n = 2; used (f); ++n)
-            f = base.getSiblingFile (juce::String::fromUTF8 (stemFileName (baseName, number, name, "").c_str()) + "_" + juce::String (n) + ext);
+            f = base.getSiblingFile (lynx::utf8text::toJuce (stemFileName (baseName, number, name, "")) + "_" + juce::String (n) + ext);
         return f;
     };
 
@@ -1391,11 +1559,11 @@ void addStemItems (StemPlan& plan, int set, const Song& from, const Options& o, 
 
     if (o.stems == Stems::channels || o.stems == Stems::channelsDry)
         for (auto c : stemChannels (from, o.range))
-            plan.items.push_back ({ prefix + juce::String::fromUTF8 (from.channels[(std::size_t) c].name.c_str()), file (c + 1, from.channels[(std::size_t) c].name), set,
+            plan.items.push_back ({ prefix + lynx::utf8text::toJuce (from.channels[(std::size_t) c].name), file (c + 1, from.channels[(std::size_t) c].name), set,
                                     -1, makeChannelStemSong (from, c, o.stems == Stems::channelsDry), o });
     else
         for (auto t : stemTracks (from, onlyTracks))
-            plan.items.push_back ({ prefix + juce::String::fromUTF8 (from.mixer[(std::size_t) t].name.c_str()),
+            plan.items.push_back ({ prefix + lynx::utf8text::toJuce (from.mixer[(std::size_t) t].name),
                                     ! onlyTracks.empty() && recordToFile (from, t) != juce::File() ? recordToFile (from, t).withFileExtension (ext)
                                                                                                    : file (t, from.mixer[(std::size_t) t].name),
                                     set, t, makeBounceSong (from, t), o });
@@ -1417,14 +1585,14 @@ StemPlan planStemExport (const Song& song, const Options& options, const juce::F
         for (std::size_t i = 0; i < sections.size(); ++i)
         {
             const auto name = sectionBaseName (baseName, (int) i + 1, (int) sections.size(), sections[i].name);
-            const auto file = base.getSiblingFile (juce::String::fromUTF8 (name.c_str()) + ext);
+            const auto file = base.getSiblingFile (lynx::utf8text::toJuce (name) + ext);
             const auto part = makeSectionSong (song, sections[i]);
             plan.sets.push_back ({ part, each, each.stems != Stems::none && each.tail == TailMode::leave });
             const auto set = (int) plan.sets.size() - 1;
             if (each.stems == Stems::none)
-                plan.items.push_back ({ juce::String::fromUTF8 (sections[i].name.c_str()), file, set, 0, part, each });
+                plan.items.push_back ({ lynx::utf8text::toJuce (sections[i].name), file, set, 0, part, each });
             else
-                addStemItems (plan, set, part, each, file, onlyTracks, juce::String::fromUTF8 (sections[i].name.c_str()) + ": ");
+                addStemItems (plan, set, part, each, file, onlyTracks, lynx::utf8text::toJuce (sections[i].name) + ": ");
         }
         return plan;
     }

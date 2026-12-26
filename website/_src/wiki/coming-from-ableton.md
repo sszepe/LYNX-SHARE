@@ -11,7 +11,7 @@ This page is for Bitwig Studio users too: the clip grid works the same way, and 
 
 ## Your first steps
 
-1. **Pick the layout.** The first time LYNX SHARE starts, a welcome card asks where you are coming from. Click `Ableton Live or Bitwig`: the Clip-launch layout opens. Later, `View › Layout style › Clip-launch layout` switches to it at any time.
+1. **Pick the layout.** The first time LYNX SHARE starts, a welcome card asks where you are coming from. Click `Ableton Live or Bitwig`: the Clip-launch layout opens. Later, `View › Layout › Clip-launch (Ableton Live)` switches to it at any time.
 2. **Fill a slot.** Drag a sample or a pattern from the Browser into a slot, or right-click an empty slot and choose `Put a pattern here`.
 3. **Launch.** Click the triangle at the left of a clip, or the triangle of a scene in the `Scenes` column to launch the whole row. Or open one of your `.als` sets (below).
 
@@ -25,11 +25,11 @@ What is different from Live:
 ## Open a Live set
 
 1. Choose `File › Open...` (`Ctrl+O`) and pick the `.als`. Sets saved by Live 11 and Live 12 are read.
-2. Choose `View › Layout style › Clip-launch layout` to work with the clip grid, where the set's Session clips and scenes go.
+2. Choose `View › Layout › Clip-launch (Ableton Live)` to work with the clip grid, where the set's Session clips and scenes go.
 3. Use the `Grid / Both / Song` switch in the Playlist's title bar to show the grid, the Playlist, or both.
 4. Choose `File › Save`. It asks where to write a `.lynx` file. The `.als` is not changed.
 
-`View › Layout style › Pattern layout (default)` goes back. The same choice is in `Options › General settings...`. Patterns and the Channel rack stay available in both layouts.
+`View › Layout › Pattern (FL Studio)` goes back. The same choice is in `Options › General settings...`. Patterns and the Channel rack stay available in both layouts.
 
 ## What maps to what
 
@@ -44,7 +44,7 @@ What is different from Live:
 | Follow actions | Action A and Action B with a chance for each |
 | Clip stop buttons | An empty slot can have a stop button |
 | Back to Arrangement | `Back to Playlist` |
-| Warp modes | `Beats`, `Tones`, `Texture` and `Complex` in `Channel settings › Time stretch` |
+| Warp modes | `Beats`, `Tones`, `Texture`, `Re-Pitch`, `Complex` and `Complex Pro` in the Clip-launch layout's clip view; see [Stretch and warp modes](/wiki/stretch-and-warp-modes/) |
 | Simpler, Sampler and drum racks | LYNX SHARE samplers |
 | `.als` set | `.lynx` project file |
 
@@ -90,9 +90,61 @@ Select several clips and choose `Create Follow Action Chain` in their menu (`Ctr
 
 A report after the export lists what was left out.
 
+## Live's devices and what they become
+
+When you open a `.als` set, each Live device is looked up in this table. The device's settings and automation come across where the table says so; the import report lists anything that was left out.
+
+| Live device | Becomes in LYNX SHARE |
+|---|---|
+| Simpler, Sampler | A Sampler channel, with its zones, envelopes, filter and loop |
+| Drum Rack, Instrument Rack, Audio Effect Rack | The Drum Rack, Instrument Rack and Audio Effect Rack, with chains and macros |
+| Operator | Tetra |
+| Wavetable | Helix |
+| Meld | Braid |
+| Drift | The built-in Synth |
+| EQ Eight | Facet EQ |
+| EQ Three | Prism Multiband (3 bands) |
+| Channel EQ | EQ |
+| Utility | Utility |
+| Delay, Echo | Echoform |
+| Grain Delay | Echoform in Pitch mode |
+| Reverb | Atrium |
+| Hybrid Reverb | An Audio Effect Rack built from Atrium (Halo for Shimmer), Fruity Convolver, Facet EQ and Utility |
+| Compressor | Crest Compressor (Sentry Gate in Expand mode) |
+| Glue Compressor | Crest Compressor, Bus style |
+| Multiband Dynamics | Prism Multiband |
+| Limiter | Apex Limiter |
+| Gate | Sentry Gate |
+| Saturator | Ember Saturator |
+| Overdrive | Distortion |
+| Amp | Fret Channel, approximated |
+| Cabinet | Facet EQ, approximated |
+| Pedal, Dynamic Tube | Ember Saturator, approximated |
+| Drum Buss | Anvil Bus |
+| Roar | An Audio Effect Rack built from Ember Saturator or Lo-fi, Filter, Facet EQ, Crest Compressor and Utility |
+| Auto Filter, Auto Filter Legacy | Filter, with a Peak Controller for its LFO or envelope follower |
+| Chorus-Ensemble, Chorus Legacy | Chorus |
+| Auto Pan-Tremolo | Auto-pan, approximated |
+| Auto Pan Legacy | Auto-pan, when it is used as a panner |
+| Phaser-Flanger | Fruity Phaser, Fruity Flanger or Orbit (Doubler), by its mode |
+| Spectrum | Wave Candy |
+| Redux | Lo-fi |
+| Erosion, Erosion Legacy | Corrode |
+| Vinyl Distortion | Platter |
+| Corpus | Soundboard |
+| Spectral Time | Timeprism |
+| Spectral Resonator | Harmonia |
+| Looper | An empty Edison, or a muted Utility |
+| Arpeggiator | The channel's arpeggiator |
+| Chord, Pitch, Velocity, Note Length | Written into the clips' notes |
+| MIDI Effect Rack | Its devices as on the track, or written into the notes |
+| VST, VST3 and AU plugins | The same plugin, with its saved state |
+
+These Live devices have no match yet. They are dropped, and the import report lists them: Analog, Electric, Tension, Collision, Impulse, Drum Sampler, External Instrument, Beat Repeat, Vocoder, Auto Shift, Shifter, Resonators, Redux Legacy, Filter Delay, Tuner, External Audio Effect, the legacy Phaser, Flanger and Frequency Shifter, the Scale, Random and CC Control MIDI effects, and Max for Live devices. An instrument that is dropped leaves its track with the built-in Synth, so the notes still play.
+
 ## Good to know
 
-- Many of Live's own devices come in as LYNX SHARE's own, with their settings and automation: EQ Eight, EQ Three, Channel EQ, Compressor, Glue Compressor, Multiband Dynamics, Limiter, Gate, Utility, Reverb, Hybrid Reverb, Delay, Echo, Grain Delay, Auto Filter, Saturator, Overdrive, Roar, Erosion, Vinyl Distortion, Corpus, Chorus-Ensemble, Redux, Auto Pan, Drum Buss, Spectral Time, Spectral Resonator, Looper, Simpler, Sampler, Drift, Operator, Wavetable and Meld. The others are dropped and listed in the import report.
+- Many of Live's own devices come in as LYNX SHARE's own, with their settings and automation: EQ Eight, EQ Three, Channel EQ, Compressor, Glue Compressor, Multiband Dynamics, Limiter, Gate, Utility, Reverb, Hybrid Reverb, Delay, Echo, Grain Delay, Auto Filter, Saturator, Overdrive, Roar, Erosion, Vinyl Distortion, Corpus, Chorus-Ensemble, Redux, Auto Pan, Drum Buss, Spectral Time, Spectral Resonator, Looper, Simpler, Sampler, Drift, Operator, Wavetable and Meld, and, approximated, Amp, Cabinet, Pedal, Dynamic Tube, Auto Pan-Tremolo and Phaser-Flanger. The others are dropped and listed in the import report.
 - Instrument and Audio Effect Racks come in with their chains, zones and macros, and a Drum Rack becomes LYNX SHARE's Drum Rack. Live's Arpeggiator becomes the channel's arpeggiator. Pitch, Velocity, Chord, Note Length and MIDI Effect Racks are written into the notes.
 - The import report lists what was left out.
 - In the Device View a rack shows its chains' devices inline, and Macro Map mode (the rack's `Map` buttons) gives a device parameter to a macro, as in Live.

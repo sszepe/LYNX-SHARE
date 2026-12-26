@@ -7,10 +7,13 @@
 #include "core/FadeDefaults.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include "core/SafeNumbers.h"
 
 #if defined(_WIN32)
  #include <io.h>
@@ -397,10 +400,12 @@ void placeTakeClips (Song& song, const std::vector<TakeFile>& files, const std::
         }
 
         // one track per pass, in order, each on the next track free in its own range. The first keeps what it was (the header
-        // of a new group, or a member of the group it landed in); the others join it, open, and take its name if it has one
-        // (FL shows "Track N" otherwise: the insert's name is not used)
+        // of a new group, or a member of the group it landed in); the others join it, open ("Group loop recorded takes"),
+        // and take its name and colour ("Auto name playlist tracks": FL's FUN_012e60f0 sets both, also an empty name, so
+        // FL shows "Track N" then; the insert's name is not used)
         auto previous = -1;
         std::string firstName;
+        std::uint32_t firstColour = 0;
         for (std::size_t k = 0; k < parts.size(); ++k)
         {
             const auto& part = parts[k];
@@ -411,12 +416,13 @@ void placeTakeClips (Song& song, const std::vector<TakeFile>& files, const std::
             auto& pt = song.playlistTracks[(std::size_t) track];
             pt.collapsed = false;
             if (k == 0)
-                firstName = pt.name;
+                firstName = pt.name, firstColour = pt.colour;
             else
             {
-                pt.grouped = true;
-                if (pt.name.empty())
-                    pt.name = firstName;
+                if (options.groupPasses)
+                    pt.grouped = true;
+                if (options.namePasses)
+                    pt.name = firstName, pt.colour = firstColour;
             }
             previous = track;
         }
@@ -467,9 +473,19 @@ constexpr std::array<float, 5> clickShape { 0.25f, 0.75f, 1.0f, 0.75f, 0.25f };
 constexpr int clickPeak = 2;
 } // namespace
 
-void LatencyPing::start (int numClicks, int clickPeriod, float clickLevel)
+void LatencyPing::start (int numClicks, int clickPeriod, float clickLevel, double noiseSeconds, double sampleRate, float noiseAt,
+                         double maxLagSeconds)
 {
     running.store (false);
+    // (round 190zn) the noise that follows clicks that did not come back, its input kept here (no allocation later)
+    noisePhase.store (false);
+    noiseDone = false;
+    noiseFrom = -1;
+    noiseLevel = std::clamp (noiseAt, 0.001f, 0.5f);
+    const auto rate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    noiseLength = noiseSeconds > 0.0 ? (std::int64_t) (std::min (noiseSeconds, 10.0) * rate) : 0;
+    noiseLag = noiseLength > 0 ? std::max<std::int64_t> (1024, (std::int64_t) (std::clamp (maxLagSeconds, 0.05, 2.0) * rate)) : 0;
+    noiseRec.assign ((std::size_t) (noiseLength > 0 ? noiseLength + noiseLag : 0), 0.0f);
     clicks = std::clamp (numClicks, 1, maxClicks);
     period = std::max (256, clickPeriod);
     level = std::clamp (clickLevel, 0.01f, 1.0f);
@@ -492,6 +508,25 @@ void LatencyPing::process (const float* in, float* const* outs, int numOuts, int
     for (int i = 0; i < n; ++i)
     {
         const auto at = position + i;
+        // (round 190zn) the noise, once the clicks did not come back: played, and the input kept until the longest lag
+        if (noiseFrom >= 0)
+        {
+            const auto k = at - noiseFrom;
+            if (k >= (std::int64_t) noiseRec.size())
+            {
+                noiseDone = true;
+                noisePhase.store (false, std::memory_order_release);
+                running.store (false, std::memory_order_release);
+                position = at;
+                return;
+            }
+            noiseRec[(std::size_t) k] = in != nullptr ? in[i] : 0.0f;
+            if (k < noiseLength)
+                for (int c = 0; c < numOuts; ++c)
+                    if (outs[c] != nullptr)
+                        outs[c][i] += noiseLevel * noiseSign (k);
+            continue;
+        }
         const auto x = in != nullptr ? std::abs (in[i]) : 0.0f;
 
         // the first period: the input's noise floor
@@ -530,6 +565,12 @@ void LatencyPing::process (const float* in, float* const* outs, int numOuts, int
                 lastClick = at;
                 ++sent;
             }
+            else if (noiseLength > 0 && found < std::max (3, (sent * 3) / 4))
+            {
+                // (round 190zn) too few clicks came back: the noise, from the next sample
+                noiseFrom = at + 1;
+                noisePhase.store (true, std::memory_order_release);
+            }
             else
             {
                 running.store (false, std::memory_order_release);
@@ -553,6 +594,23 @@ LatencyPing::Result LatencyPing::result() const
     r.sent = sent;
     r.found = found;
     r.noise = noiseCount > 0 ? (float) std::sqrt (noiseSum / (double) noiseCount) : 0.0f;
+    if (noiseDone) // (round 190zn) the clicks did not come back: the noise's correlation
+    {
+        r.method = Method::noise;
+        std::vector<float> reference ((std::size_t) noiseLength);
+        for (std::int64_t k = 0; k < noiseLength; ++k)
+            reference[(std::size_t) k] = noiseSign (k);
+        float margin = 0.0f, gain = 0.0f;
+        const auto lag = correlationLag (noiseRec.data(), (std::int64_t) noiseRec.size(), reference.data(), noiseLength, noiseLag, margin, gain);
+        r.samples = std::max (0, lag);
+        r.marginDb = margin;
+        r.peak = std::abs (gain) / noiseLevel;
+        // (an 8 dB margin: with nothing coming back, the two largest of the lags' correlations lie within ~1 dB)
+        if (lag < 0 || margin < 8.0f)
+            r.problem = "no signal";
+        r.ok = r.problem.empty();
+        return r;
+    }
     if (found == 0)
     {
         r.problem = "no signal";
@@ -573,6 +631,85 @@ LatencyPing::Result LatencyPing::result() const
         r.problem = "no signal";
     r.ok = r.problem.empty();
     return r;
+}
+
+namespace
+{
+// in-place radix-2 FFT (size a power of two); the inverse is scaled by 1/n
+void fft (std::vector<std::complex<double>>& a, bool inverse)
+{
+    const auto n = a.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i)
+    {
+        auto bit = n >> 1;
+        for (; (j & bit) != 0; bit >>= 1)
+            j ^= bit;
+        j ^= bit;
+        if (i < j)
+            std::swap (a[i], a[j]);
+    }
+    std::vector<std::complex<double>> twiddle (n / 2);
+    const auto pi = 3.14159265358979323846;
+    for (std::size_t k = 0; k < n / 2; ++k)
+        twiddle[k] = std::polar (1.0, (inverse ? 2.0 : -2.0) * pi * (double) k / (double) n);
+    for (std::size_t len = 2; len <= n; len <<= 1)
+    {
+        const auto step = n / len;
+        for (std::size_t i = 0; i < n; i += len)
+            for (std::size_t j = 0; j < len / 2; ++j)
+            {
+                const auto u = a[i + j];
+                const auto v = a[i + j + len / 2] * twiddle[j * step];
+                a[i + j] = u + v;
+                a[i + j + len / 2] = u - v;
+            }
+    }
+    if (inverse)
+        for (auto& x : a)
+            x /= (double) n;
+}
+} // namespace
+
+int correlationLag (const float* recorded, std::int64_t recordedLength, const float* reference, std::int64_t referenceLength,
+                    std::int64_t maxLag, float& marginDb, float& gain)
+{
+    marginDb = 0.0f;
+    gain = 0.0f;
+    maxLag = std::min (maxLag, recordedLength - referenceLength + 1);
+    if (recordedLength <= 0 || referenceLength <= 0 || maxLag <= 0)
+        return -1;
+    // c[L] = sum over k of recorded[k + L] * reference[k] = IFFT (R * conj (S)) (no wrap: L + k < recordedLength <= n)
+    std::size_t n = 1;
+    while ((std::int64_t) n < recordedLength)
+        n <<= 1;
+    std::vector<std::complex<double>> r (n), s (n);
+    double energy = 0.0;
+    for (std::int64_t k = 0; k < recordedLength; ++k)
+        r[(std::size_t) k] = recorded[k];
+    for (std::int64_t k = 0; k < referenceLength; ++k)
+    {
+        s[(std::size_t) k] = reference[k];
+        energy += (double) reference[k] * reference[k];
+    }
+    fft (r, false);
+    fft (s, false);
+    for (std::size_t k = 0; k < n; ++k)
+        r[k] *= std::conj (s[k]);
+    fft (r, true);
+    std::int64_t best = 0;
+    for (std::int64_t L = 1; L < maxLag; ++L)
+        if (std::abs (r[(std::size_t) L].real()) > std::abs (r[(std::size_t) best].real()))
+            best = L;
+    double second = 0.0;
+    for (std::int64_t L = 0; L < maxLag; ++L)
+        if (std::abs (L - best) > 8)
+            second = std::max (second, std::abs (r[(std::size_t) L].real()));
+    const auto peak = std::abs (r[(std::size_t) best].real());
+    if (! (peak > 0.0) || ! std::isfinite (peak))
+        return -1;
+    marginDb = second > 0.0 ? (float) (20.0 * std::log10 (peak / second)) : 200.0f;
+    gain = energy > 0.0 ? (float) (r[(std::size_t) best].real() / energy) : 0.0f;
+    return (int) best;
 }
 
 // --- take stream ----------------------------------------------------------------------------------------------------
@@ -779,9 +916,12 @@ bool WavTakeWriter::open (const std::string& path, double sampleRate, int channe
     syncFrames = std::max<std::int64_t> (1024, (std::int64_t) (syncSeconds * rate));
     durableFrames = std::max (syncFrames, (std::int64_t) (durableSeconds * rate));
     sinceDurable = (std::int64_t) (std::clamp (durablePhase, 0.0, 1.0) * (double) (durableFrames - 1));
+    systemError = {};
+    writeblock::clearLastError(); // (round 191s: the code read below is this open's)
     file = openFile (path, "wb");
     if (file == nullptr)
     {
+        systemError = writeblock::lastError();
         problem = "could not create the file";
         return false;
     }
@@ -872,6 +1012,8 @@ bool WavTakeWriter::write (const float* const* data, int n)
         }
     if (std::fwrite (buffer.data(), 1, buffer.size(), file) != buffer.size())
     {
+        if (! systemError.failed())
+            systemError = { errno, false }; // (round 191s; fwrite sets errno)
         problem = "the disk is full or the file could not be written";
         return false;
     }
@@ -1080,6 +1222,13 @@ bool parseJournal (const std::string& text, Journal& j)
         if (eq == std::string::npos)
             continue;
         const auto key = line.substr (0, eq), v = line.substr (eq + 1);
+        // (round 190xd: the whole numbers without std::stoi; a damaged one still rejects the journal, below)
+        struct Damaged {};
+        const auto whole = [] (const std::string& text) {
+            if (const auto n = safenum::readInt (text))
+                return *n;
+            throw Damaged {};
+        };
         try
         {
             if (key == "lynxrec")
@@ -1093,13 +1242,13 @@ bool parseJournal (const std::string& text, Journal& j)
             else if (key == "sampleRate")
                 j.sampleRate = std::stod (v);
             else if (key == "latency")
-                j.latency = std::stoi (v);
+                j.latency = whole (v);
             else if (key == "insert" && ! through) // (older journals: 0 = a new insert)
-                j.insert = std::stoi (v) > 0 ? std::stoi (v) : -1;
+                j.insert = whole (v) > 0 ? whole (v) : -1;
             else if (key == "playsThrough")
-                j.insert = std::stoi (v), through = true;
+                j.insert = whole (v), through = true;
             else if (key == "playlistTrack")
-                j.playlistTrack = std::stoi (v);
+                j.playlistTrack = whole (v);
             else if (key == "project")
                 j.project = v;
         }

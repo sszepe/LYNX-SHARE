@@ -19,8 +19,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
+
+#if ! defined(_WIN32)
+ #include <fcntl.h>
+ #include <unistd.h>
+#endif
 
 namespace lynx::safewrite
 {
@@ -84,6 +94,16 @@ inline bool writeWith (const juce::File& target, const std::function<bool (juce:
         error = "the file could not be replaced (in use by another program, or the folder can't be written to)";
         return false;
     }
+#if ! defined(_WIN32)
+    // the rename itself to the disk (round 190xq, audit J-saveSafety): POSIX keeps a rename in the folder's own entry,
+    // which a power cut can lose though the file's bytes were flushed; best effort (some file systems refuse a folder's
+    // fsync, and the file is in place either way). Windows' MoveFileEx is written through by NTFS's journal.
+    if (const auto dir = ::open (target.getParentDirectory().getFullPathName().toRawUTF8(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0)
+    {
+        ::fsync (dir);
+        ::close (dir);
+    }
+#endif
     return true;
 }
 
@@ -215,4 +235,139 @@ private:
     juce::File path;
     std::shared_ptr<StreamState> state;
 };
+
+// Round 190wv (W4 P3): a settings / layout file written off the message thread. Every write above flushes the file to the
+// disk (FlushFileBuffers on Windows), and on a busy disk that waits: maximising the Mixer saved the workspace layout at
+// once (issue #62) and the message thread spent 241 ms of a 367 ms show in FlushFileBuffers (W4 stall sampler). Files the
+// user does not wait for (layouts, view settings) go through replaceWithTextLater: one writer thread takes the newest
+// text per file ~0.3 s after the last request (a burst of saves is one write) and writes it the checked way above.
+// flushPendingWrites() waits until everything asked for is on disk (shut-down, tests). Thread-safe.
+class LaterWriter final
+{
+public:
+    static LaterWriter& get()
+    {
+        static LaterWriter writer; // (its destructor writes what is still pending, then ends the thread)
+        return writer;
+    }
+
+    void request (const juce::File& target, const juce::String& text, bool asUnicode, bool writeHeaderBytes, const char* lineFeed)
+    {
+        {
+            const std::lock_guard<std::mutex> lock (mutex);
+            pending[target.getFullPathName().toStdString()] = Job { target, text, asUnicode, writeHeaderBytes, lineFeed };
+            latest[target.getFullPathName().toStdString()] = text; // (round 190zs-B: readers see it before it is on disk)
+            ++requested;
+            if (! worker.joinable())
+                worker = std::thread ([this] { run(); });
+        }
+        wake.notify_all();
+    }
+
+    // true when every write asked for before this call is done (false: still busy after `timeoutMs`)
+    bool flush (int timeoutMs = 10000)
+    {
+        std::unique_lock<std::mutex> lock (mutex);
+        const auto target = requested;
+        hurry = true;
+        wake.notify_all();
+        const auto ok = done.wait_for (lock, std::chrono::milliseconds (timeoutMs), [this, target] { return written >= target; });
+        hurry = false;
+        return ok;
+    }
+
+    ~LaterWriter()
+    {
+        {
+            const std::lock_guard<std::mutex> lock (mutex);
+            quit = true;
+        }
+        wake.notify_all();
+        if (worker.joinable())
+            worker.join();
+    }
+
+    static constexpr int debounceMs = 300;
+
+    // Round 190zs-B (follow-up 5c): the newest text asked for `target` that is not on the disk yet (pending, or being
+    // written): a reader of a file written through here (a view setting read back while its write waits) gets that
+    // instead of the older bytes on the disk. False: nothing waiting, the file is as written.
+    bool waitingText (const juce::File& target, juce::String& text)
+    {
+        const std::lock_guard<std::mutex> lock (mutex);
+        if (const auto it = latest.find (target.getFullPathName().toStdString()); it != latest.end())
+        {
+            text = it->second;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    struct Job
+    {
+        juce::File target;
+        juce::String text;
+        bool asUnicode = false, writeHeaderBytes = false;
+        const char* lineFeed = "\r\n";
+    };
+
+    void run()
+    {
+        std::unique_lock<std::mutex> lock (mutex);
+        for (;;)
+        {
+            wake.wait (lock, [this] { return quit || ! pending.empty(); });
+            if (pending.empty())
+                return; // (quit, nothing left)
+            // a burst of requests is one write: wait until none came for debounceMs (unless someone waits or we quit)
+            for (auto seen = requested; ! quit && ! hurry; seen = requested)
+                if (! wake.wait_for (lock, std::chrono::milliseconds (debounceMs), [this, seen] { return quit || hurry || requested != seen; }))
+                    break;
+            auto jobs = std::move (pending);
+            pending.clear();
+            const auto upTo = requested;
+            lock.unlock();
+            for (auto& [path, job] : jobs)
+            {
+                juce::String error;
+                writeText (job.target, job.text, error, job.asUnicode, job.writeHeaderBytes, job.lineFeed);
+            }
+            lock.lock();
+            for (auto& [path, job] : jobs) // (on the disk now, unless a newer text for it waits)
+                if (! pending.contains (path))
+                    latest.erase (path);
+            written = upTo; // (everything asked for up to the jobs taken; newer requests are pending)
+            done.notify_all();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake, done;
+    std::map<std::string, Job> pending;
+    std::map<std::string, juce::String> latest; // (round 190zs-B: asked for, not yet on the disk)
+    std::uint64_t requested = 0, written = 0;
+    bool quit = false, hurry = false;
+    std::thread worker;
+};
+
+// replaceWithText's arguments; returns at once (the write happens on LaterWriter's thread)
+inline void replaceWithTextLater (const juce::File& target, const juce::String& text, bool asUnicode = false, bool writeHeaderBytes = false,
+                                  const char* lineFeed = "\r\n")
+{
+    LaterWriter::get().request (target, text, asUnicode, writeHeaderBytes, lineFeed);
+}
+
+inline bool flushPendingWrites (int timeoutMs = 10000)
+{
+    return LaterWriter::get().flush (timeoutMs);
+}
+
+// Round 190zs-B (follow-up 5c): a file written through replaceWithTextLater, read as it will be: the text still waiting
+// for the writer thread, else the file on the disk (juce::File::loadFileAsString)
+inline juce::String loadTextLatest (const juce::File& file)
+{
+    juce::String text;
+    return LaterWriter::get().waitingText (file, text) ? text : file.loadFileAsString();
+}
 } // namespace lynx::safewrite

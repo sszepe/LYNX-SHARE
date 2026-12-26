@@ -1,4 +1,5 @@
 #include "core/LmmsImport.h"
+#include "core/SafeLimits.h"
 
 // Round 190tx (issue #362): LMMS .mmp / .mmpz import. Clean-room reader, format notes in docs/analise/REA_rodada190tx.md
 // (written from LMMS's own demo projects, projects made for the round and their `lmms render` output; the meaning of a
@@ -6,12 +7,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <set>
 #include <utility>
 
+#include "core/DynamicsSuite.h"
 #include "core/Effects.h"
 #include "core/FlCurve.h"
 #include "core/FlpExport.h"
@@ -456,7 +459,7 @@ struct Imp
             auto slot = effectSlot (e, title, owner);
             if (! slot)
                 continue;
-            if (preGainDb < 0.0 && (int) m.effects.size() + 1 < maxEffectSlots)
+            if (preGainDb != 0.0 && (int) m.effects.size() + 1 < maxEffectSlots) // (round 190zz-b: a boost too, for a linear effect)
             {
                 auto pre = makeEffectSlot (EffectKind::utility);
                 pre.params[0] = (float) std::clamp ((preGainDb + 24.0) / 48.0, 1.0e-4, 1.0);
@@ -477,6 +480,264 @@ struct Imp
     }
 
     double preGainDb = 0.0; // effectSlot: a gain cut to put on a Utility in front of the slot it returns (0 = none)
+
+    // ---- round 190zz-b (audit G-lmms b3400d: "LADSPA effects (caps / calf / cmt) dropped"): the LADSPA effects LMMS's demo
+    // songs use most, on LYNX natives. LMMS saves a LADSPA effect's control ports as <port{p}{i}>: p = the processor (0, or 1
+    // for the right channel of a mono plugin on a stereo track), i = the plugin's LADSPA port index; the value in a "data"
+    // attribute or a <data value> child (an automatable port). Counts in LMMS 1.2.2's 42 bundled projects: calf Reverb 44,
+    // caps Plate2x2 39, cmt freeverb3 21, cmt amp_stereo / amp_mono 19. The others stay dropped, each named in the report.
+    static double ladspaPort (const Element& controls, int processor, int index, double fallback)
+    {
+        if (! controls)
+            return fallback;
+        const auto tag = "port" + std::to_string (processor) + std::to_string (index);
+        if (controls.hasAttr (tag))
+            return numberOf (controls.attr (tag), fallback);
+        const auto port = controls.child (tag);
+        if (! port)
+            return fallback;
+        if (port.hasAttr ("data"))
+            return numberOf (port.attr ("data"), fallback);
+        if (const auto data = port.child ("data"); data && data.hasAttr ("value"))
+            return numberOf (data.attr ("value"), fallback);
+        return fallback;
+    }
+
+    std::optional<EffectSlot> ladspaSlot (const Element& e, const std::string& title)
+    {
+        const auto c = e.child ("ladspacontrols");
+        const auto is = [&title] (const char* plugin, const char* library) {
+            return title.rfind (std::string ("LADSPA ") + plugin + " (", 0) == 0 && title.find (library) != std::string::npos;
+        };
+        const auto unity = [] (EffectSlot& slot) { // a Utility at 0 dB with the plain matrix
+            slot.params[0] = 0.5f, slot.params[1] = 0.5f;
+            slot.params[2] = slot.params[5] = 0.75f;
+            slot.params[3] = slot.params[4] = 0.5f;
+        };
+        // cmt's Simple Amplifier (amp_mono 1067 / amp_stereo 1068): port 0 = the gain, linear. A mono one on a stereo track
+        // runs twice (port0 / port1 of each side) → LYNX's Utility: the louder side as its gain, the other through the matrix
+        if (is ("amp_mono", "cmt") || is ("amp_stereo", "cmt"))
+        {
+            const auto left = std::max (0.0, ladspaPort (c, 0, 0, 1.0));
+            const auto right = is ("amp_mono", "cmt") ? std::max (0.0, ladspaPort (c, 1, 0, left)) : left;
+            const auto louder = std::max (left, right);
+            auto slot = makeEffectSlot (EffectKind::utility);
+            unity (slot);
+            const auto db = louder > 1.0e-6 ? 20.0 * std::log10 (louder) : -24.0;
+            slot.params[0] = (float) std::clamp ((db + 24.0) / 48.0, 0.0, 1.0);
+            if (louder > 1.0e-6)
+            {
+                slot.params[2] = (float) std::clamp ((left / louder + 2.0) / 4.0, 0.0, 1.0);
+                slot.params[5] = (float) std::clamp ((right / louder + 2.0) / 4.0, 0.0, 1.0);
+            }
+            slot.title = "Amplifier";
+            note (db < -24.0 || db > 24.0 ? &FlpImportReport::partialEffects : &FlpImportReport::converted,
+                  db < -24.0 || db > 24.0 ? "LADSPA amp (cmt; a gain past 24 dB, cut to the Utility's range)" : "LADSPA amp (cmt) (as LYNX's Utility)");
+            return slot;
+        }
+        // Jezar's Freeverb (cmt freeverb3, 1123): ports 4 freeze, 5 room size, 6 damping, 7 wet, 8 dry, 9 width; Freeverb's own
+        // scaling (room × 0.28 + 0.7, damping × 0.4, wet × 3, dry × 2). LYNX's Reverb is that network (its room, damping and
+        // width the same; Mix and Dry plain gains): the wet × 3 and dry × 2 as its Mix and Dry, scaled into 0…1, the rest of
+        // the level on a Utility in front (a reverb is linear)
+        const auto reverbSlot = [this] (double room, double damping, double width, double wetGain, double dryGain, double predelayMs, const char* what,
+                                        bool approximated) {
+            auto slot = makeEffectSlot (EffectKind::reverb);
+            const auto scale = std::max ({ 1.0, wetGain, dryGain });
+            slot.params[0] = (float) std::clamp (room, 0.0, 1.0);
+            slot.params[1] = (float) std::clamp (damping, 0.0, 1.0);
+            slot.params[2] = (float) std::clamp (width, 0.0, 1.0);
+            slot.params[3] = (float) std::clamp (wetGain / scale, 0.0, 1.0);
+            slot.params[4] = (float) std::clamp (dryGain / scale, 0.0, 1.0);
+            slot.params[5] = 0.0f, slot.params[6] = 1.0f; // (no low / high cut)
+            slot.params[7] = (float) std::clamp (predelayMs / 1000.0, 0.0, 1.0);
+            slot.title = "Reverb";
+            if (scale > 1.0)
+                preGainDb = std::min (24.0, 20.0 * std::log10 (scale));
+            note (approximated ? &FlpImportReport::approximated : &FlpImportReport::converted, std::string (what));
+            return slot;
+        };
+        if (is ("freeverb3", "cmt"))
+        {
+            if (ladspaPort (c, 0, 4, 0.0) > 0.5)
+                note (&FlpImportReport::notReproduced, "LADSPA freeverb3's Freeze mode (the reverb plays on its input)");
+            return reverbSlot (ladspaPort (c, 0, 5, 0.5), ladspaPort (c, 0, 6, 0.5), ladspaPort (c, 0, 9, 0.5), 3.0 * ladspaPort (c, 0, 7, 0.33),
+                               2.0 * ladspaPort (c, 0, 8, 0.5), 0.0, "LADSPA freeverb3 (cmt) (as LYNX's Reverb, the same Freeverb network)", false);
+        }
+        // Freeverb's decay for a reverb time: its combs average 1378 samples at 44.1 kHz (31.2 ms), so a time T (60 dB)
+        // needs a feedback g = 10^(−3 · 0.0312 / T); room = (g − 0.7) / 0.28
+        const auto roomFor = [] (double seconds) {
+            const auto g = std::pow (10.0, -3.0 * 0.0312 / std::max (0.05, seconds));
+            return std::clamp ((g - 0.7) / 0.28, 0.0, 1.0);
+        };
+        // caps Plate2x2 / Plate (Dattorro's plate; ports 2 bandwidth, 3 tail 0…0.749, 4 damping, 5 blend = the wet share):
+        // tail → room, damping → damping, blend → the wet / dry balance (an approximation: another network)
+        if (is ("Plate2x2", "caps") || is ("Plate", "caps"))
+        {
+            const auto tail = ladspaPort (c, 0, 3, 0.6), blend = std::clamp (ladspaPort (c, 0, 5, 0.25), 0.0, 1.0);
+            return reverbSlot (std::clamp (tail / 0.749, 0.0, 1.0), std::clamp (ladspaPort (c, 0, 4, 0.25), 0.0, 1.0), 1.0, 3.0 * blend, 1.0 - blend, 0.0,
+                               "LADSPA Plate2x2 (caps) (approximated by LYNX's Reverb: another reverb network)", true);
+        }
+        // calf Reverb (ports 7 decay time s, 8 high-frequency damping Hz, 9 room size, 10 diffusion, 11 wet amount, 12 dry, 13
+        // pre-delay ms; 14 / 15 bass / treble cut): decay → room, damping from the damping frequency, amount → the wet level
+        if (is ("Reverb", "calf"))
+        {
+            const auto hf = std::clamp (ladspaPort (c, 0, 8, 5000.0), 2000.0, 20000.0);
+            return reverbSlot (roomFor (ladspaPort (c, 0, 7, 1.5)), std::clamp ((20000.0 - hf) / 18000.0, 0.0, 1.0), 1.0, ladspaPort (c, 0, 11, 0.25),
+                               ladspaPort (c, 0, 12, 1.0), std::clamp (ladspaPort (c, 0, 13, 0.0), 0.0, 1000.0),
+                               "LADSPA Reverb (calf) (approximated by LYNX's Reverb: another reverb network)", true);
+        }
+        // ---- round 191h-B (audit G-lmms b3400d, the next by use in LMMS 1.2.2's 42 bundled projects: caps Eq 50, sc4 20,
+        // VintageDelay 15, singlePara 14, tap_stereo_echo 33)
+        // caps Eq (mono; ports 1…10 = the 31 Hz … 16 kHz band gains, −48…+24 dB) / Eq2x2 (stereo; ports 2…11): parallel
+        // octave band-passes, fitted with LYNX's Parametric EQ (7 bands, cuts below −18 dB as cut filters; lmms::capsEqOnParametricEq)
+        if (is ("Eq", "caps") || is ("Eq2x2", "caps"))
+        {
+            const auto first = is ("Eq2x2", "caps") ? 2 : 1;
+            std::array<double, 10> left {}, right {};
+            for (int i = 0; i < 10; ++i)
+            {
+                left[(std::size_t) i] = std::clamp (ladspaPort (c, 0, first + i, 0.0), -48.0, 24.0);
+                right[(std::size_t) i] = std::clamp (ladspaPort (c, 1, first + i, left[(std::size_t) i]), -48.0, 24.0);
+            }
+            auto slot = makeEffectSlot (EffectKind::parametricEq);
+            double rms = 0.0, worst = 0.0;
+            slot.params = lmms::capsEqOnParametricEq (left, &rms, &worst);
+            slot.title = "Parametric EQ";
+            note (&FlpImportReport::approximated, "LADSPA Eq (caps) (approximated by LYNX's Parametric EQ: ten octave bands fitted with seven)");
+            if (left != right)
+                note (&FlpImportReport::approximated, "LADSPA Eq (caps) with other band gains on the right channel (the left channel's used for both)");
+            return slot;
+        }
+        // swh singlePara (ports 0 gain dB, 1 frequency Hz, 2 bandwidth in octaves): the cookbook's peaking biquad with the
+        // bandwidth form, alpha = sin w · sinh (ln 2 / 2 · bw · w / sin w) — LYNX's Parametric EQ peak band is the same biquad
+        // with alpha = sin w / (2Q), so Q = 1 / (2 sinh (ln 2 / 2 · bw · w / sin w)) at 44.1 kHz is exact there
+        if (is ("singlePara", "single_para"))
+        {
+            const auto db = ladspaPort (c, 0, 0, 0.0), f = std::clamp (ladspaPort (c, 0, 1, 440.0), 20.0, 19845.0);
+            const auto bw = std::clamp (ladspaPort (c, 0, 2, 1.0), 0.0001, 4.0);
+            constexpr double pi = 3.14159265358979323846;
+            const auto w = 2.0 * pi * f / 44100.0;
+            const auto q = 1.0 / (2.0 * std::sinh (std::log (2.0) / 2.0 * bw * w / std::sin (w)));
+            auto slot = makeEffectSlot (EffectKind::parametricEq);
+            for (int b = 0; b < peq::bands; ++b)
+                slot.params[(std::size_t) peq::param (b, 0)] = peq::typeValue (peq::BandType::off);
+            slot.params[(std::size_t) peq::param (0, 0)] = peq::typeValue (peq::BandType::peak);
+            slot.params[(std::size_t) peq::param (0, 1)] = peq::hzValue (f);
+            slot.params[(std::size_t) peq::param (0, 2)] = peq::gainValue (db);
+            slot.params[(std::size_t) peq::param (0, 3)] = peq::qValue (q);
+            slot.params[(std::size_t) peq::outputParam] = peq::gainValue (0.0);
+            slot.title = "Parametric EQ";
+            const auto exact = std::abs (db) <= 18.0 && q >= 0.1 && q <= 18.0 && ladspaPort (c, 1, 0, db) == db && ladspaPort (c, 1, 1, f) == f
+                               && ladspaPort (c, 1, 2, bw) == bw;
+            note (exact ? &FlpImportReport::converted : &FlpImportReport::approximated,
+                  exact ? "LADSPA singlePara (swh) (as a peak band of LYNX's Parametric EQ, the same biquad)"
+                        : "LADSPA singlePara (swh) (a gain past ±18 dB, a width past the band's Q, or other settings on the right: approximated)");
+            return slot;
+        }
+        // swh SC4 (ports 0 RMS / peak 0…1, 1 attack ms, 2 release ms, 3 threshold dB, 4 ratio, 5 knee radius dB, 6 makeup
+        // dB): LYNX's Crest, Clean style (it follows the peak; SC4's RMS share is not reproduced), the knee's width = 2 · radius
+        if (is ("sc4", "sc4_1882"))
+        {
+            using namespace dyn::crest;
+            auto slot = makeEffectSlot (EffectKind::crestCompressor);
+            auto& p = slot.params;
+            p[revision] = 0.0f; // (the fitted laws, as the .als Compressor map)
+            p[style] = styleValue (Style::clean);
+            p[voicing] = 0.0f;
+            const auto lin = [] (double v, double lo, double hi) { return (float) std::clamp ((v - lo) / (hi - lo), 0.0, 1.0); };
+            p[threshold] = lin (ladspaPort (c, 0, 3, 0.0), -60.0, 0.0);
+            p[ratio] = ratioValue (std::clamp (ladspaPort (c, 0, 4, 1.0), 1.0, 20.0));
+            p[knee] = lin (2.0 * std::clamp (ladspaPort (c, 0, 5, 3.25), 1.0, 10.0), 0.0, 72.0);
+            p[attack] = attackValue (std::clamp (ladspaPort (c, 0, 1, 101.5), 1.5, 400.0));
+            p[release] = releaseValue (std::clamp (ladspaPort (c, 0, 2, 401.0), 2.0, 800.0));
+            p[range] = 1.0f;
+            p[output] = lin (std::clamp (ladspaPort (c, 0, 6, 0.0), 0.0, 24.0), -36.0, 36.0);
+            p[mix] = 1.0f;
+            p[dryGain] = 0.0f;
+            slot.title = "Crest";
+            note (&FlpImportReport::approximated, "LADSPA sc4 (swh) (approximated by LYNX's Crest compressor, Clean style)");
+            return slot;
+        }
+        // Delays on LYNX's Delay (tempo divisions 1/16 … 1 bar, feedback × 0.95, the echo added at Mix, ping-pong,
+        // feedback damping): the division nearest the time at the song's tempo
+        const auto delaySlot = [this] (double seconds, double feedback, double wet, bool pingPong, double damping, const char* what) {
+            auto slot = makeEffectSlot (EffectKind::delay);
+            const auto beats = seconds * std::max (10.0, song.bpm) / 60.0;
+            constexpr double divisions[] = { 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0 }; // (Effects.cpp delayDivisions)
+            int index = 0;
+            for (int i = 1; i < 8; ++i)
+                if (std::abs (std::log (divisions[i] / std::max (beats, 1.0e-3))) < std::abs (std::log (divisions[index] / std::max (beats, 1.0e-3))))
+                    index = i;
+            slot.params[0] = ((float) index + 0.5f) / 8.0f;
+            slot.params[1] = (float) std::clamp (feedback / 0.95, 0.0, 1.0);
+            slot.params[2] = (float) std::clamp (wet, 0.0, 1.0);
+            slot.params[3] = pingPong ? 1.0f : 0.0f;
+            slot.params[4] = (float) std::clamp (damping, 0.0, 1.0);
+            slot.title = "Delay";
+            note (&FlpImportReport::approximated, std::string (what));
+            return slot;
+        };
+        // calf VintageDelay (ports 4 bpm, 5 subdivide, 6 / 7 time L / R in subdivisions, 8 feedback, 9 amount 0…4, 10 mix
+        // mode (0 stereo, 1 ping-pong, 2 L then R, 3 R then L), 11 medium (plain, tape, old tape), 12 dry, 13 width):
+        // the left time = 60 / bpm / subdivide · time L seconds
+        if (is ("VintageDelay", "calf"))
+        {
+            const auto bpm = std::clamp (ladspaPort (c, 0, 4, 120.0), 30.0, 300.0), subdivide = std::clamp (ladspaPort (c, 0, 5, 4.0), 1.0, 16.0);
+            const auto seconds = 60.0 / bpm / subdivide * std::clamp (ladspaPort (c, 0, 6, 3.0), 1.0, 16.0);
+            const auto medium = (int) std::lround (ladspaPort (c, 0, 11, 1.0));
+            return delaySlot (seconds, std::clamp (ladspaPort (c, 0, 8, 0.5), 0.0, 1.0), ladspaPort (c, 0, 9, 0.25),
+                              (int) std::lround (ladspaPort (c, 0, 10, 1.0)) == 1, medium <= 0 ? 0.0 : medium == 1 ? 0.3 : 0.6,
+                              "LADSPA VintageDelay (calf) (approximated by LYNX's Delay: the nearest tempo division, one time for both sides)");
+        }
+        // TAP Stereo Echo (ports 0 / 2 L / R delay ms, 1 / 3 feedback %, 4 / 5 echo level dB, 6 dry level dB, 7 cross mode)
+        if (is ("tap_stereo_echo", "tap_echo"))
+        {
+            const auto level = std::clamp (ladspaPort (c, 0, 4, 0.0), -70.0, 10.0);
+            return delaySlot (std::clamp (ladspaPort (c, 0, 0, 100.0), 0.0, 2000.0) / 1000.0, std::clamp (ladspaPort (c, 0, 1, 0.0), 0.0, 100.0) / 100.0,
+                              std::pow (10.0, level / 20.0), ladspaPort (c, 0, 7, 0.0) > 0.5, 0.0,
+                              "LADSPA tap_stereo_echo (TAP) (approximated by LYNX's Delay: the nearest tempo division, one time for both sides)");
+        }
+        // cmt's delay lines (delay_* / fbdelay_*: ports 0 delay (LMMS saves it in ms), 1 dry / wet balance, 4 feedback on the
+        // fb ones): out = (1 − balance) · in + balance · echo → LYNX's Delay at Mix balance / (1 − balance) after a Utility of
+        // (1 − balance) in front (exact levels up to a balance of 0.5)
+        if ((title.rfind ("LADSPA delay_", 0) == 0 || title.rfind ("LADSPA fbdelay_", 0) == 0) && title.find ("cmt") != std::string::npos)
+        {
+            const auto balance = std::clamp (ladspaPort (c, 0, 1, 0.5), 0.0, 1.0);
+            const auto feedback = title.rfind ("LADSPA fbdelay_", 0) == 0 ? std::clamp (ladspaPort (c, 0, 4, 0.0), -1.0, 1.0) : 0.0;
+            auto slot = delaySlot (std::max (0.0, ladspaPort (c, 0, 0, 500.0)) / 1000.0, std::abs (feedback), balance < 1.0 ? balance / (1.0 - balance) : 1.0,
+                                   false, 0.0, "LADSPA delay (cmt) (approximated by LYNX's Delay: the nearest tempo division)");
+            if (balance > 0.0 && balance < 1.0)
+                preGainDb = std::max (-24.0, 20.0 * std::log10 (1.0 - balance));
+            return slot;
+        }
+        // calf Compressor (ports 5 input level, 10 threshold (a gain), 11 ratio, 12 / 13 attack / release ms, 14 makeup (a
+        // gain), 15 knee (a gain), 16 detection (0 RMS, 1 peak)): LYNX's Crest, Clean style
+        if (is ("Compressor", "calf"))
+        {
+            using namespace dyn::crest;
+            const auto dbOf = [] (double gain) { return 20.0 * std::log10 (std::max (gain, 1.0e-6)); };
+            const auto lin = [] (double v, double lo, double hi) { return (float) std::clamp ((v - lo) / (hi - lo), 0.0, 1.0); };
+            auto slot = makeEffectSlot (EffectKind::crestCompressor);
+            auto& p = slot.params;
+            p[revision] = 0.0f;
+            p[style] = styleValue (Style::clean);
+            p[voicing] = 0.0f;
+            p[threshold] = lin (dbOf (ladspaPort (c, 0, 10, 0.125)), -60.0, 0.0);
+            p[ratio] = ratioValue (std::clamp (ladspaPort (c, 0, 11, 2.0), 1.0, 20.0));
+            p[attack] = attackValue (ladspaPort (c, 0, 12, 20.0));
+            p[release] = releaseValue (ladspaPort (c, 0, 13, 250.0));
+            p[knee] = lin (dbOf (ladspaPort (c, 0, 15, 2.828427125)), 0.0, 72.0);
+            p[input] = lin (dbOf (ladspaPort (c, 0, 5, 1.0)), -36.0, 36.0);
+            p[output] = lin (dbOf (ladspaPort (c, 0, 14, 2.0)), -36.0, 36.0);
+            p[range] = 1.0f;
+            p[mix] = 1.0f;
+            p[dryGain] = 0.0f;
+            slot.title = "Crest";
+            note (&FlpImportReport::approximated, "LADSPA Compressor (calf) (approximated by LYNX's Crest compressor, Clean style)");
+            return slot;
+        }
+        return std::nullopt;
+    }
 
     std::optional<EffectSlot> effectSlot (const Element& e, const std::string& title, const std::string& owner)
     {
@@ -540,6 +801,9 @@ struct Imp
                 note (&FlpImportReport::converted, "LADSPA fastLookaheadLimiter (as LYNX's Limiter)");
             return slot;
         }
+        if (name == "ladspaeffect")
+            if (auto slot = ladspaSlot (e, title))
+                return slot;
         if (name == "vsteffect")
         {
             const auto c = e.child ("vsteffectcontrols");
@@ -955,12 +1219,15 @@ struct Imp
         }
         const auto maxHz = startNote ? noteHz : start, minHz = endNote ? noteHz : end;
         // LMMS's sweep f = end + (start − end)(1 − (t / L)^slope) and level 1 − (t / L)^env; LYNX's Kick falls 60 dB in its
-        // decay times: matched where LMMS's curves have fallen 20 dB
-        const auto sweep20 = lengthMs * std::pow (0.9, 1.0 / slope), amp20 = lengthMs * std::pow (0.9, 1.0 / env);
-        lynxdrums::setValue (c, lynxdrums::param::maxFreq, (float) std::max (maxHz, minHz));
-        lynxdrums::setValue (c, lynxdrums::param::minFreq, (float) std::min (maxHz, minHz));
-        lynxdrums::setValue (c, lynxdrums::param::pitchDecay, (float) std::clamp (3.0 * sweep20, 1.0, 5000.0));
-        lynxdrums::setValue (c, lynxdrums::param::ampDecay, (float) std::clamp (std::min (3.0 * amp20, lengthMs), 5.0, 5000.0));
+        // decay times, exponentially. Round 191h-B (audit G-lmms 4e2063): its max / min / freq decay and amp decay fitted to
+        // LMMS's curves over the first 400 ms (lmms::kickerOnKick; LMMS 1.2.2's 58 bundled Kickers: the sweep 658 → 125 cents
+        // RMS, the level 6.9 → 3.7 dB RMS against round 190tx's match where LMMS's curves have fallen 20 dB)
+        const auto fit = lmms::kickerOnKick (maxHz, minHz, lengthMs, env, slope, startNote && endNote);
+        lynxdrums::setValue (c, lynxdrums::param::maxFreq, (float) fit.maxHz);
+        lynxdrums::setValue (c, lynxdrums::param::minFreq, (float) fit.minHz);
+        lynxdrums::setValue (c, lynxdrums::param::pitchDecay, (float) fit.pitchDecayMs);
+        lynxdrums::setValue (c, lynxdrums::param::ampDecay, (float) fit.ampDecayMs);
+        note (&FlpImportReport::approximated, "LMMS Kicker's power-law sweep and level (LYNX Kick's exponential ones fitted over the first 400 ms)");
         // LMMS's Kicker runs its sine through a soft clipper (Distortion 0.8 by default): 3 dB below LYNX's clean sweep at
         // the same settings (`lmms render` vs LYNX, round 190tx test t6)
         lynxdrums::setValue (c, lynxdrums::param::level, 70.0f);
@@ -1364,13 +1631,25 @@ struct Imp
             for (const auto& clip : track.children (clipTag))
             {
                 const auto pos = numberOf (clip.attr ("pos"), 0.0);
-                const auto len = ticks (std::max (0.0, numberOf (clip.attr ("len"), 0.0)));
+                auto len = ticks (std::clamp (numberOf (clip.attr ("len"), 0.0), 0.0, 1.0e12));
                 if (pos < 0.0 || len <= 0)
                     continue;
+                // round 190wx (G-3): a B/B clip's length came from the file unchecked; len = 1e12 pushed about 1e10
+                // playlist clips until the RAM ran out. 4096 repeats per clip (about 1000 bars of a 1-bar B/B)
+                if (len / length > 4096)
+                {
+                    len = length * 4096;
+                    note (&FlpImportReport::approximated, "Beat/Bassline clip longer than 4096 repeats (shortened)");
+                }
                 const auto muted = model (clip, "muted", 0.0) > 0.5;
                 // the Beat/Bassline repeats over the clip at its own length
                 for (std::int64_t at = 0; at < len; at += length)
                 {
+                    if (song.playlist.size() >= saferead::maxImportedClips)
+                    {
+                        note (&FlpImportReport::notReproduced, "Playlist clips past 1,000,000 (left out)");
+                        return;
+                    }
                     Clip c;
                     c.kind = ClipKind::pattern;
                     c.pattern = pattern;
@@ -1685,6 +1964,276 @@ double cutoffPeakHz (double cutoff, double amount) noexcept
 {
     return std::clamp (cutoff + 6000.0 * amount * std::abs (amount), 20.0, 20000.0);
 }
+
+// ---- round 191h-B (audit G-lmms b3400d): caps Eq. Its law, re-stated: ten band-passes at 31.25 Hz · 2^i (i = 0…9, the ones
+// under Nyquist), Q 1.414, each H_i(z) = 2a (1 − z⁻²) / (1 − 2c z⁻¹ + 2b z⁻²) with b = (Q − θ/2) / (2Q + θ), a = (½ − b) / 2,
+// c = (½ + b) cos θ (θ = 2π f / fs), run in parallel; the output is Σ trim_i · gain_i · H_i. The trims keep the sum flat with
+// every band at 0 dB: LYNX's own values, solved here (each trim scaled until the sum is 1 at its band's centre).
+namespace
+{
+std::complex<double> capsEqBand (int i, double sr, double hz) noexcept
+{
+    constexpr double pi = 3.14159265358979323846, q = 1.414;
+    const auto centre = 31.25 * std::pow (2.0, i);
+    if (centre >= sr * 0.5)
+        return 0.0;
+    const auto theta = 2.0 * pi * centre / sr;
+    const auto b = (q - theta * 0.5) / (2.0 * q + theta), a = (0.5 - b) / 2.0, c = (0.5 + b) * std::cos (theta);
+    const auto w = 2.0 * pi * std::clamp (hz, 1.0, sr * 0.499) / sr;
+    const auto z1 = std::polar (1.0, -w), z2 = std::polar (1.0, -2.0 * w);
+    return 2.0 * a * (1.0 - z2) / (1.0 - 2.0 * c * z1 + 2.0 * b * z2);
+}
+const std::array<double, 10>& capsEqTrims() noexcept
+{
+    static const std::array<double, 10> trims = [] {
+        std::array<double, 10> t;
+        t.fill (2.0 / 3.0);
+        for (int pass = 0; pass < 200; ++pass)
+            for (int k = 0; k < 10; ++k)
+            {
+                std::complex<double> sum = 0.0;
+                for (int i = 0; i < 10; ++i)
+                    sum += t[(std::size_t) i] * capsEqBand (i, 44100.0, 31.25 * std::pow (2.0, k));
+                t[(std::size_t) k] /= std::max (1.0e-6, std::abs (sum));
+            }
+        return t;
+    }();
+    return trims;
+}
+} // namespace
+
+double capsEqResponseDb (const std::array<double, 10>& bandDb, double sampleRate, double hz) noexcept
+{
+    const auto& trims = capsEqTrims();
+    std::complex<double> sum = 0.0;
+    for (int i = 0; i < 10; ++i)
+        sum += trims[(std::size_t) i] * std::pow (10.0, bandDb[(std::size_t) i] / 20.0) * capsEqBand (i, sampleRate, hz);
+    return 20.0 * std::log10 (std::max (std::abs (sum), 1.0e-9));
+}
+
+EffectParams capsEqOnParametricEq (const std::array<double, 10>& bandDb, double* rmsDb, double* maxDb)
+{
+    constexpr double sr = 44100.0, floorDb = -30.0;
+    constexpr int points = 37; // 31.25 Hz … 16 kHz, quarter octaves
+    std::array<double, points> hz {}, target {};
+    for (int k = 0; k < points; ++k)
+    {
+        hz[(std::size_t) k] = 31.25 * std::pow (2.0, 9.0 * k / (points - 1));
+        target[(std::size_t) k] = std::max (floorDb, capsEqResponseDb (bandDb, sr, hz[(std::size_t) k]));
+    }
+    auto params = makeEffectSlot (EffectKind::parametricEq).params;
+    for (int b = 0; b < peq::bands; ++b)
+        params[(std::size_t) peq::param (b, 0)] = peq::typeValue (peq::BandType::off);
+    // each band's curve on the grid, alone (one band on, output 0 dB)
+    using Curve = std::array<double, points>;
+    const auto curveOf = [&hz] (const EffectParams& p, int band) {
+        auto one = p;
+        for (int b = 0; b < peq::bands; ++b)
+            if (b != band)
+                one[(std::size_t) peq::param (b, 0)] = peq::typeValue (peq::BandType::off);
+        one[(std::size_t) peq::outputParam] = peq::gainValue (0.0);
+        Curve c {};
+        for (int k = 0; k < points; ++k)
+            c[(std::size_t) k] = peq::responseDb (one, sr, hz[(std::size_t) k]);
+        return c;
+    };
+    std::array<Curve, peq::bands> curves {};
+    auto output = 0.0;
+    const auto errorOf = [&] (int band, const Curve& candidate, double out, double* worst = nullptr) {
+        auto e = 0.0, m = 0.0;
+        for (int k = 0; k < points; ++k)
+        {
+            auto model = out;
+            for (int b = 0; b < peq::bands; ++b)
+                model += b == band ? candidate[(std::size_t) k] : curves[(std::size_t) b][(std::size_t) k];
+            const auto d = std::max (floorDb, model) - target[(std::size_t) k];
+            e += d * d;
+            m = std::max (m, std::abs (d));
+        }
+        if (worst != nullptr)
+            *worst = m;
+        return e;
+    };
+    // the broadband level: the output (−18…+18 dB)
+    {
+        auto mean = 0.0;
+        for (auto t : target)
+            mean += t;
+        output = std::clamp (mean / points, -18.0, 18.0);
+        params[(std::size_t) peq::outputParam] = peq::gainValue (output);
+        output = peq::gainDb (params[(std::size_t) peq::outputParam]);
+    }
+    const auto set = [] (EffectParams& p, int band, peq::BandType type, double f, double db, double q, int stages) {
+        p[(std::size_t) peq::param (band, 0)] = peq::typeValue (type);
+        p[(std::size_t) peq::param (band, 1)] = peq::hzValue (f);
+        p[(std::size_t) peq::param (band, 2)] = peq::gainValue (db);
+        p[(std::size_t) peq::param (band, 3)] = peq::qValue (q);
+        p[(std::size_t) peq::slopeParam + (std::size_t) band] = peq::slopeValue (stages);
+    };
+    // greedy: each band where it lowers the error most (a peak at a grid point with the residual there as its gain, three
+    // widths; a low / high cut of 1…4 stages; a low / high shelf with the residual at its end)
+    auto best = errorOf (-1, {}, output);
+    for (int band = 0; band < peq::bands; ++band)
+    {
+        Curve residual {};
+        for (int k = 0; k < points; ++k)
+        {
+            auto model = output;
+            for (int b = 0; b < band; ++b)
+                model += curves[(std::size_t) b][(std::size_t) k];
+            residual[(std::size_t) k] = target[(std::size_t) k] - model;
+        }
+        auto bestHere = best;
+        EffectParams chosen = params;
+        Curve chosenCurve {};
+        const auto tryOne = [&] (peq::BandType type, double f, double db, double q, int stages) {
+            auto p = params;
+            set (p, band, type, f, std::clamp (db, -18.0, 18.0), q, stages);
+            const auto c = curveOf (p, band);
+            const auto e = errorOf (band, c, output);
+            if (e < bestHere - 1.0e-9)
+                bestHere = e, chosen = p, chosenCurve = c;
+        };
+        for (int k = 0; k < points; ++k)
+        {
+            const auto f = hz[(std::size_t) k], r = residual[(std::size_t) k];
+            if (std::abs (r) > 0.25)
+                for (const auto q : { 0.7, 1.4, 2.8 })
+                    tryOne (peq::BandType::peak, f, r, q, 1);
+            if (k < points / 2 && residual.front() < -3.0)
+                for (int stages = 1; stages <= 4; ++stages)
+                    tryOne (peq::BandType::lowCut, f, 0.0, 0.7071, stages);
+            if (k > points / 2 && residual.back() < -3.0)
+                for (int stages = 1; stages <= 4; ++stages)
+                    tryOne (peq::BandType::highCut, f, 0.0, 0.7071, stages);
+            if (k > 0 && k < points / 2)
+                tryOne (peq::BandType::lowShelf, f, residual.front(), 0.7071, 1);
+            if (k > points / 2 && k < points - 1)
+                tryOne (peq::BandType::highShelf, f, residual.back(), 0.7071, 1);
+        }
+        if (bestHere >= best - 1.0e-6)
+            break; // (nothing left to gain)
+        params = chosen, curves[(std::size_t) band] = chosenCurve, best = bestHere;
+    }
+    // refinement: each band's frequency, gain and width (and the output) nudged while the error falls
+    for (int pass = 0; pass < 8; ++pass)
+    {
+        auto moved = false;
+        for (int band = 0; band < peq::bands; ++band)
+        {
+            const auto type = peq::type (params[(std::size_t) peq::param (band, 0)]);
+            if (type == peq::BandType::off)
+                continue;
+            for (int field = 1; field <= 3; ++field)
+                for (const auto step : { -1.0, 1.0 })
+                {
+                    auto p = params;
+                    auto& v = p[(std::size_t) peq::param (band, field)];
+                    const auto delta = field == 1 ? 1.0 / 60.0 : field == 2 ? 0.5 / 36.0 : 0.25 * std::log (2.0) / std::log (180.0);
+                    v = (float) std::clamp (v + step * delta, 0.0, 1.0);
+                    const auto c = curveOf (p, band);
+                    const auto e = errorOf (band, c, output);
+                    if (e < best - 1.0e-9)
+                        params = p, curves[(std::size_t) band] = c, best = e, moved = true;
+                }
+        }
+        for (const auto step : { -0.5, 0.5 })
+        {
+            const auto out = std::clamp (output + step, -18.0, 18.0);
+            const auto e = errorOf (-1, {}, out);
+            if (e < best - 1.0e-9)
+                output = out, best = e, moved = true;
+        }
+        if (! moved)
+            break;
+    }
+    params[(std::size_t) peq::outputParam] = peq::gainValue (output);
+    auto worst = 0.0;
+    best = errorOf (-1, {}, output, &worst);
+    if (rmsDb != nullptr)
+        *rmsDb = std::sqrt (best / points);
+    if (maxDb != nullptr)
+        *maxDb = worst;
+    return params;
+}
+
+KickerFit kickerOnKick (double startHz, double endHz, double lengthMs, double env, double slope, bool onePitch)
+{
+    constexpr int points = 400; // 0 … 399 ms
+    const auto lengthS = std::max (1.0e-3, lengthMs / 1000.0);
+    env = std::max (0.01, env), slope = std::max (0.001, slope);
+    std::array<double, points> f {}, g {};
+    for (int i = 0; i < points; ++i)
+    {
+        const auto x = std::min (1.0, i * 1.0e-3 / lengthS);
+        f[(std::size_t) i] = onePitch ? startHz : endHz + (startHz - endHz) * (1.0 - std::pow (x, slope));
+        g[(std::size_t) i] = 1.0 - std::pow (x, env);
+    }
+    const auto k = std::log (1000.0);
+    const auto sweepError = [&] (double mx, double mn, double tpMs) {
+        auto sum = 0.0, weight = 0.0;
+        for (int i = 0; i < points; ++i)
+            if (i * 1.0e-3 < lengthS && g[(std::size_t) i] > 1.0e-3)
+            {
+                const auto y = mn + (mx - mn) * std::exp (-k * i * 1.0e-3 / (tpMs / 1000.0));
+                const auto c = 1200.0 * std::log2 (std::max (y, 1.0) / std::max (f[(std::size_t) i], 1.0));
+                sum += g[(std::size_t) i] * c * c, weight += g[(std::size_t) i];
+            }
+        return weight > 0.0 ? std::sqrt (sum / weight) : 0.0;
+    };
+    const auto levelError = [&] (double taMs) {
+        auto sum = 0.0;
+        for (int i = 0; i < points; ++i)
+        {
+            const auto y = std::exp (-k * i * 1.0e-3 / (taMs / 1000.0));
+            const auto d = 20.0 * std::log10 (std::max (y, 1.0e-3)) - 20.0 * std::log10 (std::max (g[(std::size_t) i], 1.0e-3));
+            sum += d * d;
+        }
+        return std::sqrt (sum / points);
+    };
+    // coordinate descent in log units, the step halved when nothing moves
+    const auto descend = [] (std::vector<double> x, const std::vector<double>& lo, const std::vector<double>& hi, const auto& cost) {
+        auto best = cost (x);
+        for (auto step = 0.5; step > 0.002;)
+        {
+            auto moved = false;
+            for (std::size_t i = 0; i < x.size(); ++i)
+                for (const auto d : { -step, step })
+                {
+                    auto y = x;
+                    y[i] = std::clamp (y[i] + d, lo[i], hi[i]);
+                    const auto c = cost (y);
+                    if (c < best - 1.0e-12)
+                        x = y, best = c, moved = true;
+                }
+            if (! moved)
+                step *= 0.5;
+        }
+        return x;
+    };
+    KickerFit r;
+    // round 190tx's mapping (the start)
+    const auto sweep20 = lengthMs * std::pow (0.9, 1.0 / slope), amp20 = lengthMs * std::pow (0.9, 1.0 / env);
+    const auto mx0 = std::clamp (std::max (startHz, endHz), 30.0, 1000.0), mn0 = std::clamp (std::min (startHz, endHz), 20.0, 400.0);
+    const auto tp0 = std::clamp (3.0 * sweep20, 5.0, 1000.0), ta0 = std::clamp (std::min (3.0 * amp20, lengthMs), 20.0, 4000.0);
+    r.maxHz = onePitch ? std::clamp (startHz, 30.0, 1000.0) : mx0, r.minHz = onePitch ? std::clamp (startHz, 20.0, 400.0) : mn0, r.pitchDecayMs = tp0;
+    if (! onePitch)
+    {
+        r.sweepCentsBefore = sweepError (mx0, mn0, tp0);
+        const auto x = descend ({ std::log (mx0), std::log (mn0), std::log (tp0) }, { std::log (30.0), std::log (20.0), std::log (5.0) },
+                                { std::log (1000.0), std::log (400.0), std::log (1000.0) },
+                                [&] (const std::vector<double>& v) { return v[1] <= v[0] ? sweepError (std::exp (v[0]), std::exp (v[1]), std::exp (v[2])) : 1.0e9; });
+        // (clamped again: exp (log (1000)) may land a hair past LYNX Kick's range)
+        r.maxHz = std::clamp (std::exp (x[0]), 30.0, 1000.0), r.minHz = std::clamp (std::exp (x[1]), 20.0, std::min (400.0, r.maxHz));
+        r.pitchDecayMs = std::clamp (std::exp (x[2]), 5.0, 1000.0);
+        r.sweepCents = sweepError (r.maxHz, r.minHz, r.pitchDecayMs);
+    }
+    r.levelDbBefore = levelError (ta0);
+    r.ampDecayMs = std::clamp (std::exp (descend ({ std::log (ta0) }, { std::log (20.0) }, { std::log (4000.0) },
+                                                  [&] (const std::vector<double>& v) { return levelError (std::exp (v[0])); })[0]), 20.0, 4000.0);
+    r.levelDb = levelError (r.ampDecayMs);
+    return r;
+}
 } // namespace lmms
 
 bool isLmmsFileName (const std::string& name)
@@ -1827,7 +2376,7 @@ std::optional<Song> importLmms (const std::vector<std::uint8_t>& fileBytes, cons
     if (bpm < minTempo || bpm > maxTempo)
         imp.note (&FlpImportReport::approximated, "Tempo outside LYNX's 10 … 522 BPM (clamped)");
     imp.timeNum = std::clamp ((int) imp.model (head, "timesig_numerator", 4.0, nullptr, "Time signature"), 1, 32);
-    imp.timeDen = (int) imp.model (head, "timesig_denominator", 4.0, nullptr, "Time signature");
+    imp.timeDen = (int) std::clamp (imp.model (head, "timesig_denominator", 4.0, nullptr, "Time signature"), 1.0, 64.0); // (190wx: no UB cast)
     if (meterUnit (imp.timeDen) != imp.timeDen)
         imp.note (&FlpImportReport::approximated, "Time signature denominator LYNX does not have (the nearest one)");
     imp.timeDen = meterUnit (imp.timeDen);

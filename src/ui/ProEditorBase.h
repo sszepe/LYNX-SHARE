@@ -7,10 +7,16 @@
 // Only ProEditors.cpp includes it.
 
 #include <juce_dsp/juce_dsp.h>
+#include "ui/TextCache.h" // (round 190zx: widths shaped once, not at every paint)
+#include "engine/SafeText.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
 #include <functional>
 #include <vector>
 
@@ -40,6 +46,8 @@ class ProEditor : public juce::Component,
                   private juce::ChangeListener,
                   private juce::Timer
 {
+    skin::EditorCacheUse editorCacheUse; // (round 190zy-A: the skin's pictures emptied a while after the last editor closes)
+
 public:
     ProEditor (AudioEngine& e, int t, int s, EffectKind k, bool demoMode, int width, int height)
         : engine (e), track (t), slot (s), kind (k), demo (demoMode), accent (skin::accentFor (k)), fft (fftOrder)
@@ -106,7 +114,7 @@ protected:
         int size = 1;               // knobs: 0 small, 1 medium, 2 big
         bool bipolar = false;
         int id = 0;                 // custom / button identifiers
-        juce::Colour colour { theme::colour::accent };
+        theme::LiveColour colour { theme::colour::accent }; // (issue #454, round 190wm: follows a live accent change)
         juce::StringArray options;  // menu / tabs / barMenu
         std::vector<float> values;  // the value of each option (empty: i / (n − 1))
         juce::String hint;          // what it does (the hint bar)
@@ -259,7 +267,22 @@ protected:
     }
 
     // --- parameters ----------------------------------------------------------------------------------
-    int P (const char* name) const { return plugui::paramIndex (kind, name); }
+    // round 190zt (integration 5 fix list: Hush De-esser's paint +1.9 %): the editors look their parameters up by name in
+    // their paint loops (Hush: ~3,500 lookups a paint, a string compare over the whole parameter list each, and its list
+    // grew); the answer is kept per name (the text compared, so a reused pointer never takes another name's index)
+    int P (const char* name) const
+    {
+        if (name == nullptr)
+            return -1;
+        auto& e = paramMemo[(std::size_t) ((reinterpret_cast<std::uintptr_t> (name) >> 3) % paramMemo.size())];
+        if (e.key != name || std::strcmp (e.text.c_str(), name) != 0)
+        {
+            e.key = name;
+            e.text = name;
+            e.index = plugui::paramIndex (kind, name);
+        }
+        return e.index;
+    }
     float v (int p) const
     {
         const auto* fx = current();
@@ -296,7 +319,7 @@ protected:
     {
         const auto& mixer = engine.getSong().mixer;
         if (track == 0) return tr ("Master");
-        const auto name = track < (int) mixer.size() ? juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str()) : juce::String();
+        const auto name = track < (int) mixer.size() ? lynx::utf8text::toJuce (mixer[(std::size_t) track].name) : juce::String();
         return name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) });
     }
 
@@ -599,8 +622,28 @@ protected:
         const skin::StyleScope styleScope (editorStyle(), skin::artForEffect (kind));
         // round 170k: Themed draws in the effect's own art, and the editor's own drawing follows the art's accent
         accent = editorStyle() == skin::Style::themed ? skin::artAccent (skin::artForEffect (kind)) : skin::accentFor (kind);
-        skin::canvas (g, getLocalBounds().toFloat(), accent);
         const auto* fx = current();
+        // Round 190zo-B (audit 190zl finding 5): an editor whose body starts with its opaque backdrop draws the canvas
+        // only where the backdrop does not cover it (the canvas under it never showed), and the live refresh repaints
+        // the editor without its header and help line (timerCallback). The same pixels: the self-test paint190zoB
+        // compares every Pro editor in every style with these shortcuts off.
+        if (fx != nullptr && opaqueBody && paintShortcuts)
+        {
+            const auto all = getLocalBounds().toFloat();
+            // (round 190zs: 4 px in, not 2: a backdrop's rounded corner left the canvas showing 1 px past a 2 px inset at
+            // 150 % on Windows (CI paint190zoB, Shell Channel at 1161,82); the canvas is drawn under that ring too)
+            const auto inner = bodyArea().toNearestInt().reduced (4);
+            for (const auto& strip : { getLocalBounds().withBottom (inner.getY()), getLocalBounds().withTop (inner.getBottom()),
+                                       inner.withX (0).withRight (inner.getX()), inner.withLeft (inner.getRight()).withRight (getWidth()) })
+                if (! strip.isEmpty() && g.clipRegionIntersects (strip))
+                {
+                    const juce::Graphics::ScopedSaveState keep (g);
+                    g.reduceClipRegion (strip);
+                    skin::canvas (g, all, accent);
+                }
+        }
+        else
+            skin::canvas (g, getLocalBounds().toFloat(), accent);
         if (fx == nullptr)
         {
             g.setColour (colour::textSecondary);
@@ -609,7 +652,7 @@ protected:
             return;
         }
         paintBody (g, *fx);
-        paintHeader (g, *fx);
+        paintHeader (g, *fx); // (drawn even when the area painted is below it: the header's LED glow and shadows reach into the body)
         skin::bottomBar (g, barArea());
         const auto all = controls();
         for (int i = 0; i < (int) all.size(); ++i)
@@ -617,6 +660,29 @@ protected:
         paintOverlay (g, *fx);
         paintHelpLine (g, *fx);
     }
+
+public:
+    // Round 190zo-B: the paint shortcuts above and the live refresh's smaller repaint (off: the reference paint of the
+    // self-test paint190zoB, src/Paint190zoBCheck.inc)
+    // (macOS: off. There CoreGraphics' clipped redraw of Crest Compressor's live area differed from the whole paint by a
+    // few edge pixels in CI's paint190zoB; the shortcuts stay on where the check proves them pixel-exact: round 190zo)
+   #if JUCE_MAC
+    static inline bool paintShortcuts = false;
+   #else
+    static inline bool paintShortcuts = true;
+   #endif
+    // what the live refresh repaints (timerCallback): the header and the help line show no live value (an edit, a hover,
+    // automation and the demo repaint the whole editor)
+    juce::Rectangle<int> liveArea() const
+    {
+        // (6 px into the header and the help line: their text and glows overhang their own rows by a few pixels with some
+        // fonts and scales, CI's paint190zoB on Windows at 150 %; the overhang is then repainted with the rest: round 190zo)
+        constexpr int overhang = 6;
+        return getLocalBounds().withTrimmedTop (juce::jmax (0, (int) headerH - overhang)).withTrimmedBottom (juce::jmax (0, (int) helpH - overhang));
+    }
+
+protected:
+    bool opaqueBody = false; // paintBody starts with displayBackground (bodyArea()) (round 190zo-B)
 
     juce::String helpText (const EffectSlot& fx)
     {
@@ -650,7 +716,7 @@ protected:
         g.fillRect (area);
         g.setColour (colour::textSecondary);
         g.setFont (font (type::small));
-        g.drawFittedText (helpText (fx), area.reduced (10.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
+        lynx::textcache::drawFittedText (g, helpText (fx), area.reduced (10.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
     }
 
     void paintHeader (juce::Graphics& g, const EffectSlot& fx)
@@ -672,16 +738,52 @@ protected:
         g.setColour (colour::textSecondary);
         g.setFont (font (type::small));
         const auto where = trackName() + "  -  " + tr ("slot {0}", { juce::String (slot + 1) });
-        if (! plugui::hostedElsewhere && juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), where) <= text.getWidth()) // (round 188b)
+        if (! plugui::hostedElsewhere && lynx::textcache::stringWidth (g.getCurrentFont(), where) <= text.getWidth()) // (round 188b)
         {
             g.drawText (where, text, juce::Justification::centredLeft, true);
-            text.removeFromLeft (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), where) + 12.0f);
+            text.removeFromLeft (lynx::textcache::stringWidth (g.getCurrentFont(), where) + 12.0f);
         }
         bar.placeInGrid (h);
         bar.paint (g, accent);
         g.setColour (colour::textDisabled);
         g.setFont (font (type::caption));
-        g.drawText (gestures(), text.withTrimmedRight (8.0f), juce::Justification::centredRight, true);
+        g.drawText (fittingGestures (g.getCurrentFont(), text.getWidth() - 8.0f), text.withTrimmedRight (8.0f), juce::Justification::centredRight, true);
+    }
+
+    // Round 190zp-a (text-fit gate: Hush's "Drag the threshold line …", Prism's, Crest's, Sentry's): the gesture line's
+    // parts ("  -  " between them) that fit whole, from the first; none when not even the first fits (never a cut part)
+    juce::String fittingGestures (const juce::Font& f, float room) const
+    {
+        juce::StringArray parts;
+        auto rest = gestures();
+        while (rest.isNotEmpty())
+        {
+            parts.add (rest.upToFirstOccurrenceOf ("  -  ", false, false));
+            rest = rest.fromFirstOccurrenceOf ("  -  ", false, false);
+        }
+        while (! parts.isEmpty())
+        {
+            const auto line = parts.joinIntoString ("  -  ");
+            if (lynx::textcache::stringWidth (f, line) <= room)
+                return line;
+            parts.remove (parts.size() - 1);
+        }
+        return {};
+    }
+
+    // Round 190zp-a (text-fit gate: Crest's "72 …", Prism's "Sp…", the Pro editors' options in ru / pt-BR): drawText with
+    // its "…" as the last step: a text too wide for its box takes a smaller size first, down to 7 px (the current font
+    // stays set for what is drawn after it). A text that fits is drawn exactly as before.
+    static void drawTextFitting (juce::Graphics& g, const juce::String& text, juce::Rectangle<float> r, juce::Justification j)
+    {
+        const auto font = g.getCurrentFont();
+        if (lynx::textcache::stringWidth (font, text) <= r.getWidth())
+        {
+            g.drawText (text, r, j, true);
+            return;
+        }
+        ui::drawFittingText (g, text, r, j, font, juce::jmin (7.0f, font.getHeight()));
+        g.setFont (font);
     }
 
     // FL's ▸ at the far left of a plugin's header (round 190in)
@@ -695,7 +797,7 @@ protected:
     }
 
     // the colour a control is drawn in: the plugin's accent unless the editor gave it its own
-    juce::Colour tint (const Ctl& c) const { return c.colour == theme::colour::accent ? accent : c.colour; }
+    juce::Colour tint (const Ctl& c) const { return c.colour.get() == theme::colour::accent ? accent : c.colour.get(); }
 
     void paintControl (juce::Graphics& g, const Ctl& c, int index = -1)
     {
@@ -753,7 +855,7 @@ protected:
                                          : colour::textDisabled.interpolatedWith (colour::textSecondary, prefixHot ? 0.7f : 0.0f));
                         g.drawText ("AUTO", prefix, juce::Justification::centredLeft, false);
                         g.setColour (captionColour);
-                        g.drawText (caps (c.caption), capR.withLeft (prefix.getRight() + juce::GlyphArrangement::getStringWidth (f, " ")),
+                        g.drawText (caps (c.caption), capR.withLeft (prefix.getRight() + lynx::textcache::stringWidth (f, " ")),
                                     juce::Justification::centredLeft, false);
                     }
                     else
@@ -815,7 +917,7 @@ protected:
                 }
                 g.setColour (lit ? colour::textPrimary : colour::textSecondary);
                 g.setFont (font (type::small, lit));
-                g.drawText (c.caption, c.r.withTrimmedLeft (20.0f).withTrimmedRight (4.0f), juce::Justification::centred, true);
+                drawTextFitting (g, c.caption, c.r.withTrimmedLeft (20.0f).withTrimmedRight (4.0f), juce::Justification::centred);
                 break;
             }
             case K::button:
@@ -825,7 +927,7 @@ protected:
                 skin::button (g, c.r, c.lit, hover, ac);
                 g.setColour (c.lit || hover ? colour::textPrimary : colour::textSecondary);
                 g.setFont (font (type::small, c.lit));
-                g.drawText (c.caption, c.r.reduced (4.0f, 0.0f), juce::Justification::centred, true);
+                drawTextFitting (g, c.caption, c.r.reduced (4.0f, 0.0f), juce::Justification::centred);
                 break;
             }
             case K::menu:
@@ -835,7 +937,7 @@ protected:
                     skin::button (g, c.r, false, hover, ac);
                     g.setColour (colour::textPrimary);
                     g.setFont (font (c.r.getHeight() < 20.0f ? type::small : type::body, false));
-                    g.drawText (tr (c.options[optionIndex (c)]), c.r.reduced (6.0f, 0.0f), juce::Justification::centred, true);
+                    drawTextFitting (g, tr (c.options[optionIndex (c)]), c.r.reduced (6.0f, 0.0f), juce::Justification::centred);
                     if (c.caption.isNotEmpty())
                     {
                         g.setColour (skin::captionColour());
@@ -848,7 +950,7 @@ protected:
                 g.setColour (colour::textPrimary);
                 g.setFont (font (type::body, true));
                 const auto i = optionIndex (c);
-                g.drawText (tr (c.options[i]), c.r.reduced (12.0f, 0.0f).withTrimmedRight (6.0f), juce::Justification::centred, true);
+                drawTextFitting (g, tr (c.options[i]), c.r.reduced (12.0f, 0.0f).withTrimmedRight (6.0f), juce::Justification::centred);
                 juce::Path tri;
                 const auto ax = c.r.getRight() - 11.0f, ay = c.r.getCentreY();
                 tri.addTriangle (ax - 3.5f, ay - 1.5f, ax + 3.5f, ay - 1.5f, ax, ay + 2.5f);
@@ -889,7 +991,7 @@ protected:
                         }
                         g.setColour (juce::Colour (on ? 0xffd2d2d2u : 0xff8a8a8au)); // (the reference prints both options alike: the marker tells)
                         g.setFont (font (type::small));
-                        g.drawText (c.keepCase ? tr (c.options[i]) : caps (tr (c.options[i])), cell, juce::Justification::centred, true);
+                        drawTextFitting (g, c.keepCase ? tr (c.options[i]) : caps (tr (c.options[i])), cell, juce::Justification::centred);
                     }
                     const auto mx = sel <= 0 ? pill.getX() : pill.getRight() - marker;
                     g.setColour (on ? juce::Colour (0xffdca103) : colour::textDisabled);
@@ -917,7 +1019,7 @@ protected:
                         }
                         g.setColour (i == sel && on ? juce::Colours::white : juce::Colours::white.withAlpha (hot ? 0.95f : 0.75f));
                         g.setFont (font (juce::jmax (7.0f, juce::jmin (c.r.getHeight() * 0.58f, 8.5f)), true));
-                        g.drawFittedText (caps (tr (c.options[i])), cell.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        ui::drawFittingText (g, caps (tr (c.options[i])), cell, juce::Justification::centred, g.getCurrentFont(), 7.0f); // (round 190zp-a)
                     }
                     break;
                 }
@@ -935,7 +1037,7 @@ protected:
                     }
                     g.setColour (sel1 ? colour::textPrimary : colour::textSecondary);
                     g.setFont (font (type::small, sel1));
-                    g.drawText (caps (tr (c.options[i])), cell, juce::Justification::centred, true);
+                    drawTextFitting (g, caps (tr (c.options[i])), cell, juce::Justification::centred);
                 }
                 break;
             }
@@ -949,12 +1051,12 @@ protected:
                 g.setFont (font (type::small));
                 g.setColour (colour::textDisabled);
                 const auto cap = c.caption + ":";
-                const auto cw = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), cap) + 6.0f;
+                const auto cw = lynx::textcache::stringWidth (g.getCurrentFont(), cap) + 6.0f;
                 g.drawText (cap, c.r.withWidth (cw).translated (6.0f, 0.0f), juce::Justification::centredLeft);
                 g.setColour (dragCtl == c.param && c.param >= 0 ? ac : colour::textPrimary);
                 g.setFont (font (type::small, true));
                 const auto value = c.type == K::barMenu ? tr (c.options[optionIndex (c)]) + juce::String::fromUTF8 (" \xe2\x96\xbe") : text (c.param);
-                g.drawText (value, c.r.withTrimmedLeft (cw + 6.0f), juce::Justification::centredLeft, true);
+                drawTextFitting (g, value, c.r.withTrimmedLeft (cw + 6.0f), juce::Justification::centredLeft);
                 break;
             }
             case K::custom: paintCustom (g, c); break;
@@ -973,8 +1075,8 @@ protected:
     {
         using namespace theme;
         const auto f = font (c.size == 2 ? type::small : type::caption, true);
-        const auto prefixW = juce::GlyphArrangement::getStringWidth (f, "AUTO");
-        const auto total = juce::GlyphArrangement::getStringWidth (f, "AUTO " + caps (c.caption));
+        const auto prefixW = lynx::textcache::stringWidth (f, "AUTO");
+        const auto total = lynx::textcache::stringWidth (f, "AUTO " + caps (c.caption));
         return { captionRow.getCentreX() - total * 0.5f, captionRow.getY(), prefixW, captionRow.getHeight() };
     }
     juce::Rectangle<float> autoPrefixAt (const Ctl& c) const // (the same row paintControl uses for a hoverValues knob)
@@ -1472,6 +1574,13 @@ protected:
     AudioEngine& engine;
     int track, slot;
     EffectKind kind;
+    struct ParamMemo
+    {
+        const char* key = nullptr;
+        std::string text;
+        int index = -1;
+    };
+    mutable std::array<ParamMemo, 64> paramMemo; // (round 190zt: P's answers, see P)
     bool demo = false;
     pluginheader::PresetBar bar { engine, track, slot }; // undo / redo, A / B, presets (round 129)
     juce::Colour accent;   // the plugin family's accent (ui/PluginSkin.h)
@@ -1511,14 +1620,17 @@ private:
         if (std::abs (meters - lastMeters) > 1e-5f) live = true;
         lastMeters = meters;
         // knobs following their automation (issue #12)
+        auto whole = demo;
         if (const auto& shown = engine.getAutomationDisplay(); shown.getGeneration() != shownAutomation)
         {
             shownAutomation = shown.getGeneration();
             for (const auto& t : shown.automatedTargets())
                 if (t.kind == AutomationTargetKind::effectParam && t.index == track && t.slot == slot)
-                    live = true;
+                    whole = true;
         }
-        if (live || demo) repaint();
+        // (round 190zo-B: the live displays alone repaint the editor without its header and help line)
+        if (whole || ! paintShortcuts) { if (live || whole) repaint(); }
+        else if (live) repaint (liveArea());
     }
     float lastMeters = 0.0f;
     std::uint32_t shownAutomation = 0;

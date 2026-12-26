@@ -1,4 +1,6 @@
 #include "core/SampleFiles.h"
+#include "ui/BrowserFileDrop.h" // (round 190zx, issue #526)
+#include "engine/SafeText.h"
 #include "ui/SlicexEditor.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "core/EditorGestures.h" // (issue #290, round 190sv: gesture::pinchZoomFactor)
@@ -29,6 +31,7 @@
 #include "ui/MotionOverlay.h"
 #include "ui/Theme.h"
 #include "ui/ValueControl.h"
+#include "ui/SmartJob.h" // round 190wr (audit W2 X3)
 
 namespace lynx
 {
@@ -51,7 +54,7 @@ juce::String keyName (int key)
 
 juce::String fileName (const std::string& path)
 {
-    return juce::String::fromUTF8 (path.c_str()).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
+    return lynx::utf8text::toJuce (path).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
 }
 
 // A WAV's title (LIST/INFO INAM), "" when it has none: what FL shows as the deck's title
@@ -146,6 +149,14 @@ class Led final : public juce::ToggleButton
 public:
     bool ledRight = false;
 
+    // (round 190zg) the text-fit check measures what paintButton draws: the caption font beside the LED
+    void resized() override
+    {
+        const auto d = std::min ((float) getHeight() - 2.0f, 11.0f * scale);
+        getProperties().set ("lynxTextFitFont", (double) theme::type::caption);
+        getProperties().set ("lynxTextFitArea", juce::roundToInt (d + 2.0f + 3.0f));
+    }
+
     void paintButton (juce::Graphics& g, bool over, bool) override
     {
         auto r = getLocalBounds().toFloat();
@@ -165,7 +176,9 @@ public:
         if (text.isNotEmpty())
         {
             g.setColour (isEnabled() ? theme::colour::textPrimary : theme::colour::textDisabled);
-            ui::drawFittingText (g, text, r.reduced (3.0f, 0.0f), ledRight ? juce::Justification::centredRight : juce::Justification::centredLeft,
+            // (round 190zg: 1 px on the LED's side, the LED has its own 2 px gap; "TEMPO" was squeezed by 2 px)
+            const auto textArea = ledRight ? r.withTrimmedLeft (2.0f).withTrimmedRight (1.0f) : r.withTrimmedLeft (1.0f).withTrimmedRight (2.0f);
+            ui::drawFittingText (g, text, textArea, ledRight ? juce::Justification::centredRight : juce::Justification::centredLeft,
                                  juce::Font (theme::font (theme::type::caption)));
         }
     }
@@ -1206,7 +1219,7 @@ public:
                 if (next - textX > 10.0f)
                 {
                     g.setColour (lit ? theme::colour::textPrimary : theme::colour::textSecondary);
-                    const auto name = juce::String::fromUTF8 (slicex::regionName ((*list)[i], (int) i).c_str());
+                    const auto name = lynx::utf8text::toJuce (slicex::regionName ((*list)[i], (int) i));
                     g.drawText (name, juce::Rectangle<float> (textX, tabs.getY(), next - textX - 1.0f, tabs.getHeight()), juce::Justification::centredLeft, false);
                     if ((*list)[i].key >= 0) // a region with a trigger note of its own shows it
                     {
@@ -1572,7 +1585,7 @@ private:
                         next = std::min (next, xOf ((double) (*list)[j].start));
                         break;
                     }
-                const auto name = juce::String::fromUTF8 (slicex::regionName ((*list)[i], (int) i).c_str());
+                const auto name = lynx::utf8text::toJuce (slicex::regionName ((*list)[i], (int) i));
                 reach = std::min (next - tabWidth - 3.0f, at + tabWidth + 2.0f + (float) juce::GlyphArrangement::getStringWidthInt (font, name));
             }
             if (x >= at - 2.0f && x <= reach)
@@ -1776,6 +1789,7 @@ private:
 
 class SlicexEditor final : public juce::Component,
                            public juce::FileDragAndDropTarget,
+                           public ui::BrowserFileDropTarget, // (round 190zx, issue #526: the Browser's own drag too)
                            private juce::ChangeListener,
                            private juce::Timer
 {
@@ -2461,7 +2475,7 @@ public:
         // regions kept their settings, the added ones get the defaults
         const auto folder = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("LYNX/Edits");
         folder.createDirectory();
-        const auto base = juce::File (juce::String::fromUTF8 (paths[(std::size_t) deck].c_str())).getFileNameWithoutExtension();
+        const auto base = juce::File (lynx::utf8text::toJuce (paths[(std::size_t) deck])).getFileNameWithoutExtension();
         const auto file = folder.getNonexistentChildFile ((base.isNotEmpty() ? base : juce::String ("Slicex")) + " (appended)", ".wav");
         if (! safewrite::replaceWithData (file, wav.data(), wav.size()))
             return false;
@@ -2815,7 +2829,7 @@ private:
         for (int k = 0; k < 2; ++k)
         {
             const auto i = (std::size_t) k;
-            samples[i] = paths[i].empty() ? nullptr : engine.getSampleLibrary().load (juce::String::fromUTF8 (paths[i].c_str()));
+            samples[i] = paths[i].empty() ? nullptr : engine.getSampleLibrary().load (lynx::utf8text::toJuce (paths[i]));
             regions[i].clear();
             loopShown[i] = false;
             const auto fresh = samples[i].get() != viewOf[i];
@@ -2906,7 +2920,7 @@ private:
             if (bothDecks)
                 regionSel.addSectionHeading (d == 0 ? tr ("Deck A") : tr ("Deck B"));
             for (std::size_t i = 0; i < regions[(std::size_t) d].size(); ++i)
-                regionSel.addItem (juce::String::fromUTF8 (slicex::regionName (regions[(std::size_t) d][i], (int) i).c_str()), ((d << 16) | (int) i) + 1);
+                regionSel.addItem (lynx::utf8text::toJuce (slicex::regionName (regions[(std::size_t) d][i], (int) i)), ((d << 16) | (int) i) + 1);
         }
         const auto* rec = record();
         const auto has = rec != nullptr && regionIndex() < (int) regions[(std::size_t) regionDeck()].size();
@@ -3443,19 +3457,38 @@ private:
         // 190ac). It is the framework's auto slicer LYNX already has (flslice, decoded in round 165g): on FL's own save
         // of such a load the markers are its output to the frame (round 190aj). The markers live in the deck's WAV, as
         // in FL, so only a WAV file gets them.
-        if (sample->markerStarts.empty() && canEmbed (deck) && sample->left.size() == sample->frames())
+        // Round 190wr (audit W2 D-slicing lead 7, X3; REA: Slicex_x64.dll's deck handler 0x8815a0, event 5 "sample
+        // loaded"): FL auto-slices (Medium, 0x86f680) only a sample of 1 to 30 seconds (frames × 1000 / rate in
+        // [1000, 30000], 0x62bcd0) that has no regions. LYNX skipped every file over 30 s only by accident (a mapped
+        // file's `left` stays empty) and sliced the short ones; the length rule is now FL's, read through
+        // leftData() / rightData(). The slicer runs on a worker behind a progress window; the markers go to the deck while
+        // it still holds the file.
+        if (sample->markerStarts.empty() && canEmbed (deck) && slicex::autoSlicesOnLoad ((std::int64_t) sample->frames(), sample->sampleRate)
+            && sample->leftData() != nullptr)
         {
-            const auto starts = flslice::autoSlice (sample->left.data(), sample->right.size() == sample->left.size() ? sample->right.data() : nullptr,
-                                                    (std::int64_t) sample->frames(), sample->sampleRate);
-            std::vector<slicex::WavRegion> list;
-            for (const auto start : starts)
-            {
-                slicex::WavRegion marker;
-                marker.start = start;
-                list.push_back (marker);
-            }
-            if (! list.empty())
-                setRegions (deck, std::move (list), std::vector<int> (starts.size(), -1), 0);
+            auto starts = std::make_shared<std::vector<std::int64_t>>();
+            juce::Component::SafePointer<SlicexEditor> safe (this);
+            ui::runSmartJob (tr ("Slicex"), tr ("Finding the slices..."),
+                             [sample, starts] (const ui::SmartJobContext&) {
+                                 const auto found = flslice::autoSlice (sample->leftData(), sample->isStereo() ? sample->rightData() : nullptr,
+                                                                        (std::int64_t) sample->frames(), sample->sampleRate);
+                                 starts->assign (found.begin(), found.end());
+                             },
+                             [safe, starts, deck, sample] {
+                                 // (the deck still holds the file: the library's copy of it, or the same audio)
+                                 const auto& now = safe != nullptr ? safe->samples[(std::size_t) deck] : nullptr;
+                                 if (now == nullptr || (now != sample && now->frames() != sample->frames()))
+                                     return;
+                                 std::vector<slicex::WavRegion> list;
+                                 for (const auto start : *starts)
+                                 {
+                                     slicex::WavRegion marker;
+                                     marker.start = start;
+                                     list.push_back (marker);
+                                 }
+                                 if (! list.empty())
+                                     safe->setRegions (deck, std::move (list), std::vector<int> (starts->size(), -1), 0);
+                             });
         }
     }
 
@@ -3675,7 +3708,7 @@ private:
         keys.addSeparator();
         for (int k = 0; k < 128; ++k)
             keys.addItem (1000 + k, keyName (k), true, own == k);
-        m.addSectionHeader (juce::String::fromUTF8 (slicex::regionName (region, index).c_str()));
+        m.addSectionHeader (lynx::utf8text::toJuce (slicex::regionName (region, index)));
         m.addItem (2, tr ("Delete"), can);
         m.addItem (3, tr ("Clone as region"), can);
         m.addItem (4, tr ("Turn into marker"), can && ! region.marker);
@@ -3710,7 +3743,7 @@ private:
         const auto& d = state.decks[(std::size_t) deck];
         if (! d.wav.empty())
             return d.wav;
-        const juce::File file (juce::String::fromUTF8 (paths[(std::size_t) deck].c_str()));
+        const juce::File file (lynx::utf8text::toJuce (paths[(std::size_t) deck]));
         juce::MemoryBlock data;
         if (! file.existsAsFile() || file.getSize() > 512 * 1024 * 1024 || ! file.loadFileAsData (data))
             return {};
@@ -3972,7 +4005,7 @@ private:
         if (all)
             selectRegion (deck, index, false);
         auto* box = new juce::AlertWindow (tr ("Rename"), {}, juce::MessageBoxIconType::NoIcon, this);
-        box->addTextEditor ("name", juce::String::fromUTF8 (slicex::regionName (list[(std::size_t) index], index).c_str()));
+        box->addTextEditor ("name", lynx::utf8text::toJuce (slicex::regionName (list[(std::size_t) index], index)));
         box->addButton (tr ("Accept"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         box->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<SlicexEditor> self (this);

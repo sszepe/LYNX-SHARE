@@ -1,4 +1,5 @@
 #include "core/Song.h"
+#include "core/UnitSplit.h"
 #include "core/TempoMap.h"
 #include "core/ModelParams.h"
 #include "core/FlSynths.h"
@@ -8,6 +9,7 @@
 #include "core/MidiControls.h"
 #include "core/SessionIds.h"
 #include "core/FlCurve.h"
+#include "core/Surround.h"
 #include "core/SynthParams.h"
 #include "core/SoundFont.h"
 #include "core/FadeDefaults.h" // round 190tr (#349): a Playlist cut's fades / crossfade
@@ -74,22 +76,22 @@ std::int64_t Pattern::effectiveLength (Meter meter) const noexcept
     return std::max<std::int64_t> (bar, (end + bar - 1) / bar * bar);
 }
 
-bool Pattern::hasStep (int channel, int step) const noexcept
+bool Pattern::hasStep (int channel, int step, int unit) const noexcept
 {
-    const auto tick = (std::int64_t) step * ticksPerStep;
+    const auto tick = (std::int64_t) step * unit;
     return std::any_of (notes.begin(), notes.end(),
                         [&] (const Note& n) { return n.channel == channel && n.start == tick && ! n.muted; });
 }
 
-void Pattern::toggleStep (int channel, int step, bool muteRemoved)
+void Pattern::toggleStep (int channel, int step, bool muteRemoved, int unit)
 {
     // FL's SetStep (FLEngine FUN_012d4140, REA round 169f): with "Mute removed steps" on, turning a step off mutes its
     // notes and turning it on unmutes them; with the option off, turning it off deletes them (muted ones too) and
     // turning it on adds a new note (a muted one there stays as it is).
-    const auto tick = (std::int64_t) step * ticksPerStep;
+    const auto tick = (std::int64_t) step * unit;
     const auto onStep = [&] (const Note& n) { return n.channel == channel && n.start == tick; };
 
-    if (hasStep (channel, step))
+    if (hasStep (channel, step, unit))
     {
         if (muteRemoved)
             for (auto& n : notes)
@@ -109,6 +111,7 @@ void Pattern::toggleStep (int channel, int step, bool muteRemoved)
 
     Note n;
     n.start = tick;
+    n.length = unit; // (one step of the row: FL's 1/16 by default)
     n.channel = channel;
     notes.push_back (n);
     sortNotes();
@@ -359,7 +362,8 @@ bool Song::insertInUse (int t) const
     return std::any_of (automations.begin(), automations.end(), [t] (const Automation& a) {
         const auto onTrack = a.target.kind == AutomationTargetKind::mixerVolume || a.target.kind == AutomationTargetKind::mixerPan
                              || a.target.kind == AutomationTargetKind::effectParam || a.target.kind == AutomationTargetKind::effectMix
-                             || a.target.kind == AutomationTargetKind::mixerSend;
+                             || a.target.kind == AutomationTargetKind::mixerSend || a.target.kind == AutomationTargetKind::effectEnabled // (round 190zh)
+                             || a.target.kind == AutomationTargetKind::mixerEq || a.target.kind == AutomationTargetKind::mixerStereo;
         return a.source.track == t || (onTrack && a.target.index == t);
     });
 }
@@ -491,7 +495,8 @@ void Song::removeDeadMidiLinks()
                          initialValues.end());
     remoteMappings.erase (std::remove_if (remoteMappings.begin(), remoteMappings.end(), // (round 190ef)
                                           [] (const RemoteMapping& m) {
-                                              return m.action == RemoteAction::parameter && m.target.kind == AutomationTargetKind::none;
+                                              return (m.action == RemoteAction::parameter || isRackCommand (m.action)) // (190yz: its rack went)
+                                                     && m.target.kind == AutomationTargetKind::none;
                                           }),
                           remoteMappings.end());
 }
@@ -621,6 +626,14 @@ int fruitySendTarget (const EffectSlot& slot) noexcept
 
 int slotSendTarget (const EffectSlot& slot, int output) noexcept
 {
+    if (slot.kind == EffectKind::surroundPanner) // issue #289 (round 190ya): one output per channel; 0 = the Master's channels
+    {
+        namespace p = surround::panner;
+        if (output < 0 || output >= p::layoutChannels (slot.params[p::layout]))
+            return -1;
+        const auto first = p::firstInsert (slot.params[p::sendTo]);
+        return first == 0 ? 0 : first + output;
+    }
     if (slot.kind == EffectKind::transmitter || (slot.kind == EffectKind::equo && output == 0)) // (EQUO: its band sends, round 173d3)
         return output >= 0 && output < (int) slot.sendTracks.size() && slot.sendTracks[(std::size_t) output] > 0 ? slot.sendTracks[(std::size_t) output] : -1;
     return output == 0 ? fruitySendTarget (slot) : -1;
@@ -645,7 +658,21 @@ std::vector<SlotSendTap> fruitySendsOf (const Song& song, int track)
                     out.push_back ({ s, target, o, true });
             continue;
         }
-        for (int o = 0; o < maxSlotSends; ++o)
+        if (slot.kind == EffectKind::surroundPanner) // issue #289 (round 190ya): every output, or none (it folds to stereo itself)
+        {
+            const auto channels = surround::panner::layoutChannels (slot.params[surround::panner::layout]);
+            const auto toMaster = slotSendTarget (slot, 0) == 0;
+            if (toMaster ? surround::layoutOf (song.masterChannels) < channels : slotSendTarget (slot, channels - 1) >= n)
+                continue;
+            for (int o = 0; o < channels && o < maxSlotSends; ++o)
+                if (const auto target = slotSendTarget (slot, o); target >= 0 && target != track)
+                    out.push_back ({ s, target, o, true });
+            continue;
+        }
+        // (round 190zu, an edit's snapshot cost: only Transmitter and EQUO have outputs past the first; slotSendTarget gives
+        // every other kind -1 there)
+        const auto outputs = slot.kind == EffectKind::transmitter || slot.kind == EffectKind::equo ? maxSlotSends : 1;
+        for (int o = 0; o < outputs; ++o)
             if (const auto target = slotSendTarget (slot, o); target > 0 && target < n && target != track)
                 out.push_back ({ s, target, o, slot.kind == EffectKind::transmitter || slot.kind == EffectKind::equo });
     }
@@ -1047,7 +1074,9 @@ void Song::swapEffectSlots (int track, int a, int b)
             automation.source.slot = automation.source.slot == a ? b : automation.source.slot == b ? a : automation.source.slot;
 
     forEachTarget ([track, a, b] (AutomationTarget& t) {
-        if ((t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix) && t.index == track)
+        if ((t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix
+             || t.kind == AutomationTargetKind::effectEnabled) // (round 190zh: the slot switch too)
+            && t.index == track)
             t.slot = t.slot == a ? b : t.slot == b ? a : t.slot;
     });
 }
@@ -1070,7 +1099,9 @@ void Song::removeEffectSlot (int track, int slot)
         }
 
     forEachTarget ([track, slot] (AutomationTarget& t) {
-        if ((t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix) && t.index == track)
+        if ((t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix
+             || t.kind == AutomationTargetKind::effectEnabled) // (round 190zh: the slot switch too)
+            && t.index == track)
         {
             if (t.slot == slot)
                 t.kind = AutomationTargetKind::none;
@@ -1248,6 +1279,7 @@ void Song::selectArrangement (int index)
     loopStart = to.loopStart;
     loopEnd = to.loopEnd;
     trackRange = {}; // (round 190pa: a range on tracks belongs to the arrangement it was drawn in)
+    moreRanges.clear();
     currentArrangement = index;
 }
 
@@ -1443,6 +1475,7 @@ float Song::targetValue (const AutomationTarget& t) const noexcept
         }
         case AutomationTargetKind::mixerVolume: return validTrack ? mixer[(std::size_t) t.index].volume : -1.0f;
         case AutomationTargetKind::mixerPan: return validTrack ? (mixer[(std::size_t) t.index].pan + 1.0f) * 0.5f : -1.0f;
+        case AutomationTargetKind::mixerStereo: return validTrack ? std::clamp ((mixer[(std::size_t) t.index].stereo + 1.0f) * 0.5f, 0.0f, 1.0f) : -1.0f; // (round 190zc)
         case AutomationTargetKind::effectParam:
             if (validTrack && t.slot >= 0 && t.slot < (int) mixer[(std::size_t) t.index].effects.size()
                 && mixer[(std::size_t) t.index].effects[(std::size_t) t.slot].kind != EffectKind::plugin && t.param >= 0
@@ -1490,6 +1523,22 @@ float Song::targetValue (const AutomationTarget& t) const noexcept
                        : -1.0f;
         case AutomationTargetKind::tempo: return valueFromTempo (bpm);
         case AutomationTargetKind::crossfader: return std::clamp ((crossfader + 1.0f) * 0.5f, 0.0f, 1.0f); // (round 190kc)
+        // round 190zh (a324c5): FL's slot switch, the track EQ, the master pitch and the main swing
+        case AutomationTargetKind::effectEnabled:
+            return validTrack && t.slot >= 0 && t.slot < (int) mixer[(std::size_t) t.index].effects.size()
+                       ? (mixer[(std::size_t) t.index].effects[(std::size_t) t.slot].enabled ? 1.0f : 0.0f)
+                       : -1.0f;
+        case AutomationTargetKind::mixerEq:
+        {
+            if (! validTrack || ! fltarget::eqValid (t.param))
+                return -1.0f;
+            const auto& eq = mixer[(std::size_t) t.index].eq;
+            const auto band = (std::size_t) (t.param % 3);
+            const auto x = t.param / 3 == 0 ? eq.gainDb[band] : t.param / 3 == 1 ? eq.hz[band] : eq.width[band];
+            return fltarget::eqToValue (t.param, x);
+        }
+        case AutomationTargetKind::masterPitch: return fltarget::masterPitchValue (masterPitch);
+        case AutomationTargetKind::swing: return fltarget::swingValue (swing);
         case AutomationTargetKind::modulatorMacro: // (round 190ox: a Macro modulator's knob)
             return t.index >= 0 && t.index < (int) modulators.size() && modulators[(std::size_t) t.index].kind == ModKind::macro
                        ? modulators[(std::size_t) t.index].macro
@@ -1545,8 +1594,26 @@ bool Song::setTargetValue (const AutomationTarget& t, float v) noexcept
         }
         case AutomationTargetKind::mixerVolume: if (! validTrack) return false; mixer[(std::size_t) t.index].volume = v; return true;
         case AutomationTargetKind::mixerPan: if (! validTrack) return false; mixer[(std::size_t) t.index].pan = v * 2.0f - 1.0f; return true;
+        case AutomationTargetKind::mixerStereo: if (! validTrack) return false; mixer[(std::size_t) t.index].stereo = v * 2.0f - 1.0f; return true; // (round 190zc)
         case AutomationTargetKind::tempo: bpm = tempoFromValue (v); return true;
         case AutomationTargetKind::crossfader: crossfader = v * 2.0f - 1.0f; return true; // (round 190kc)
+        // round 190zh (a324c5): as FL's setter takes a clip's value (fltarget)
+        case AutomationTargetKind::effectEnabled:
+            if (! validTrack || t.slot < 0 || t.slot >= (int) mixer[(std::size_t) t.index].effects.size())
+                return false;
+            mixer[(std::size_t) t.index].effects[(std::size_t) t.slot].enabled = fltarget::slotOn (v);
+            return true;
+        case AutomationTargetKind::mixerEq:
+        {
+            if (! validTrack || ! fltarget::eqValid (t.param))
+                return false;
+            auto& eq = mixer[(std::size_t) t.index].eq;
+            const auto band = (std::size_t) (t.param % 3);
+            (t.param / 3 == 0 ? eq.gainDb[band] : t.param / 3 == 1 ? eq.hz[band] : eq.width[band]) = fltarget::eqFromValue (t.param, v);
+            return true;
+        }
+        case AutomationTargetKind::masterPitch: masterPitch = fltarget::masterPitchCents (v); return true;
+        case AutomationTargetKind::swing: swing = fltarget::swingAmount (v); return true;
         case AutomationTargetKind::modulatorMacro: // (round 190ox)
             if (t.index < 0 || t.index >= (int) modulators.size() || modulators[(std::size_t) t.index].kind != ModKind::macro)
                 return false;
@@ -2257,7 +2324,11 @@ std::int64_t swingDelay (std::int64_t start, float swing, float channelMix) noex
     if (swing <= 0.0f || channelMix <= 0.0f)
         return 0;
 
-    constexpr std::int64_t s = ticksPerStep;
+    // issue #479 (round 190yt): 1 + amount = the same law on a grid of eighths (scheduledSwing)
+    const auto eighths = swing > 1.0f;
+    if (eighths)
+        swing -= 1.0f;
+    const std::int64_t s = eighths ? 2 * ticksPerStep : ticksPerStep;
     const auto k = (start + s / 2) / s;
 
     if (k % 2 == 0)
@@ -2265,6 +2336,31 @@ std::int64_t swingDelay (std::int64_t start, float swing, float channelMix) noex
 
     const auto w = s - 2 * std::abs (start - k * s);
     return (std::int64_t) std::llround ((double) w * std::clamp (swing, 0.0f, 1.0f) * std::clamp (channelMix, 0.0f, 1.0f) * 0.5);
+}
+
+SwingReach swingReach (const Song& song, int pattern) noexcept
+{
+    if (pattern < 0 || pattern >= (int) song.patterns.size())
+        return SwingReach::noNotes;
+    // (integration 190yx: with Song::swingEighths on (round 190yt) the swing moves the off-beat eighths, swingDelay's grid of
+    // two steps, so the reach is asked on that grid; scheduledSwing / swingDelay read it the same way)
+    const std::int64_t s = song.swingEighths ? 2 * ticksPerStep : ticksPerStep;
+    bool any = false, offbeat = false;
+    for (const auto& n : song.patterns[(std::size_t) pattern].notes)
+    {
+        if (n.muted)
+            continue;
+        any = true;
+        // (swingDelay's own test: the nearest step is odd and the note is not exactly between two steps)
+        const auto k = (n.start + s / 2) / s;
+        if (k % 2 == 0 || s - 2 * std::abs (n.start - k * s) <= 0)
+            continue;
+        offbeat = true;
+        const auto mix = n.channel >= 0 && n.channel < (int) song.channels.size() ? song.channels[(std::size_t) n.channel].swingMix : 1.0f;
+        if (mix > 0.0f)
+            return SwingReach::moves;
+    }
+    return ! any ? SwingReach::noNotes : offbeat ? SwingReach::swingMixZero : SwingReach::noOffbeatSixteenths;
 }
 
 bool PatcherDoc::operator== (const PatcherDoc& o) const
@@ -2287,10 +2383,10 @@ bool PatchNode::operator== (const PatchNode& o) const
 bool EffectSlot::operator== (const EffectSlot& o) const
 {
     if (kind != o.kind || enabled != o.enabled || params != o.params || mix != o.mix || ! (plugin == o.plugin) || sidechain != o.sidechain
-        || sidechain2 != o.sidechain2 || sendTracks != o.sendTracks || state != o.state || samplePath != o.samplePath || ! (substituteFor == o.substituteFor)
+        || sidechain2 != o.sidechain2 || sideTap != o.sideTap || sideMono != o.sideMono || sendTracks != o.sendTracks || state != o.state || samplePath != o.samplePath || ! (substituteFor == o.substituteFor)
         || presetName != o.presetName || abOther != o.abOther || abShowingB != o.abShowingB || branches.size() != o.branches.size()
         || links.size() != o.links.size() || ! (patcher == o.patcher) || row != o.row || look != o.look || goal != o.goal
-        || goalAmount != o.goalAmount || displayView != o.displayView || lockState != o.lockState || ara != o.ara || ! (flOrigin == o.flOrigin) || engineRev != o.engineRev)
+        || goalAmount != o.goalAmount || displayView != o.displayView || lockState != o.lockState || ara != o.ara || ! (flOrigin == o.flOrigin) || ! (liveOrigin == o.liveOrigin) || engineRev != o.engineRev)
         return false;
     for (std::size_t i = 0; i < branches.size(); ++i)
         if (branches[i].gain != o.branches[i].gain || branches[i].chain != o.branches[i].chain)
@@ -2380,6 +2476,12 @@ Song makeExportSong (const Song& song, bool wholeSong, std::int64_t tailTicks, s
         out.playlist.push_back (tail);
     }
 
+    // round 191k-A (Song::flRenderStop): an FL project's whole song stops one FL tick before its end
+    out.flRenderStop = wholeSong && song.flAutomationPpq > 0 && musicLength > 0
+                           ? std::max<std::int64_t> (1, musicLength - std::max<std::int64_t> (1, std::llround ((double) ppq / (double) song.flAutomationPpq)))
+                           : 0;
+    out.flRenderEnd = out.flRenderStop > 0 ? musicLength : 0;
+
     out.mode = PlayMode::song;
     out.loopStart = out.loopEnd = 0; // export ignores the loop region
     return out;
@@ -2394,6 +2496,7 @@ Song makeBounceSong (const Song& song, int track)
 
     for (auto& t : out.mixer)
         t.solo = false;
+    const auto mixHeard = out.soloAudible(); // (what the mix's own render hears: no solo)
 
     auto& insert = out.mixer[(std::size_t) track];
     insert.sends.clear();
@@ -2449,6 +2552,20 @@ Song makeBounceSong (const Song& song, int track)
                         inSet[(std::size_t) k] = 1;
                         stack.push_back (k);
                     }
+        // Round 190wr: an insert whose controller (Peak / Formula / X-Y / X-Y-Z Controller) moves other controls plays as
+        // in the mix too, unheard, so what it moves in the stem moves as it does in the mix (FL renders the split mixer
+        // tracks in one pass; until now the stem silenced it, its controller stopped, and every stem of such a song needed
+        // a render of its own: 46 renders for "Right Night feeling", 50 min)
+        for (int u = 1; u < n; ++u)
+            if (! heard[(std::size_t) u] && ! inSet[(std::size_t) u] && ! song.mixer[(std::size_t) u].muted && mixHeard[(std::size_t) u]
+                && std::any_of (out.mixer[(std::size_t) u].effects.begin(), out.mixer[(std::size_t) u].effects.end(), [] (const EffectSlot& fx) {
+                       return fx.kind == EffectKind::peakController || fx.kind == EffectKind::formulaController || fx.kind == EffectKind::xyController
+                              || fx.kind == EffectKind::xyzController;
+                   }))
+            {
+                inSet[(std::size_t) u] = 1;
+                stack.push_back (u);
+            }
         while (! stack.empty())
         {
             const auto u = stack.back();
@@ -2508,9 +2625,20 @@ Song makeBounceSong (const Song& song, int track)
     master.invertPhase = master.swapChannels = false;
     master.eq = {};
     auto onMaster = [] (const AutomationTarget& t) { return refs::targetsInsert (t) && t.index == 0; };
+    // (round 190wr: in the pieces the mix's render plays — the automation chunks while anything is automated, as the
+    // freeze's stems keep them since round 190ff, and FL's tick cuts: takeTargetAway — so the stem's own render and the
+    // split render's tap of the insert are the same samples when the Master's automation is the song's only one)
+    // (round 190zu-A: only for a song that plays the whole-mix grid, core/UnitSplit.h — one whose automation moves inside
+    // its units cuts no insert's pieces for the Master's automation)
+    out.automationChunks = out.automationChunks
+                           || (! unitSplitSong (song)
+                               && (std::any_of (out.automations.begin(), out.automations.end(), [] (const Automation& a) { return a.target.kind != AutomationTargetKind::none; })
+                                   || std::any_of (out.patterns.begin(), out.patterns.end(), [] (const Pattern& p) {
+                                          return std::any_of (p.events.begin(), p.events.end(), [] (const PatternEvents& lane) { return lane.target.kind != AutomationTargetKind::none; });
+                                      })));
     for (auto& a : out.automations)
         if (onMaster (a.target))
-            a.target = {};
+            takeTargetAway (a);
     for (auto& p : out.patterns)
         p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&] (const PatternEvents& lane) { return onMaster (lane.target); }),
                         p.events.end());

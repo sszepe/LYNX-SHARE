@@ -1,6 +1,7 @@
 #include "core/Toxic.h"
 #include "core/Utf8Path.h"
 #include "core/HostSlide.h"
+#include "core/FxSleep.h" // round 190yp: fxsleep::enabled()
 
 #include <algorithm>
 #include <array>
@@ -36,7 +37,9 @@
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE2__) || defined(_M_X64))
  #define LYNX_TOXIC_SSE 1
  #include <emmintrin.h>
+ #include <immintrin.h> // (round 190zy-B: Osc::renderAvx2)
  #include <cstdlib>
+ #include "core/CpuFeatures.h"
 #else
  #define LYNX_TOXIC_SSE 0
 #endif
@@ -153,6 +156,7 @@ struct Patch
     std::array<float, paramCount> P {};
     std::array<Spectrum, 8> drawn {}; // wave 0 of operators 1…6 and LFOs 1/2
     std::array<std::uint8_t, 294> link = filledLink(); // the CC link map: parameter → MIDI CC, 0xFF = none (§2.1)
+    bool oldTag = false; // the older "TBio" state tag (its modulation sources use the old numbering, see oldSources)
     static std::array<std::uint8_t, 294> filledLink() noexcept
     {
         std::array<std::uint8_t, 294> a {};
@@ -169,6 +173,7 @@ std::optional<Patch> parseState (const std::vector<std::uint8_t>& s)
     if (std::memcmp (tag, "2iBT", 4) != 0 && std::memcmp (tag, "oiBT", 4) != 0 && std::memcmp (tag, "DiBT", 4) != 0)
         return std::nullopt;
     Patch p;
+    p.oldTag = std::memcmp (tag, "oiBT", 4) == 0;
     std::memcpy (p.P.data(), s.data() + paramsAt, 4 * paramCount);
     for (int k = 0; k < 8; ++k)
     {
@@ -185,6 +190,20 @@ std::optional<Patch> parseState (const std::vector<std::uint8_t>& s)
 }
 
 int waveOf (const Patch& p, int slot) noexcept { return i32 ((double) p.P[(std::size_t) (306 + slot)]); }
+
+// Round 190zf (ChannelDef::engineRev >= 20): a state with the older "TBio" tag numbers the eight modulation slots'
+// sources the old way; FL's state load (SaveRestoreState FUN_180041520) renumbers every nonzero source before the
+// parameters are set: s -> s + 3 for s = 1, 2 and s -> s + 4 from 3 on (so the old "velocity" 1 becomes 4, aftertouch,
+// and the old 4 becomes 8, MIDI CC 1), and stores the new number as the raw value. Measured: Pads "Anti-Warm" (TBio, an
+// old velocity slot on the filter resonance) plays FL's level and tone only with the renumbering (190zf banks/NOTES.md).
+void renumberOldSources (Patch& p) noexcept
+{
+    if (! p.oldTag)
+        return;
+    for (std::size_t k = 316; k < 324; ++k)
+        if (const auto t = i32 ((double) p.P[k]); t != 0)
+            p.P[k] = (float) ((t < 3 ? t : t + 1) + 3);
+}
 
 // ------------------------------------------------------------------------------------------------ built-in spectra
 
@@ -431,9 +450,12 @@ struct Osc // FUN_180029da0 / FUN_180029ec0 / FUN_180029cc0 / FUN_180029fa0 (§3
         const auto g = (lanes + 3) / 4 * 4;
         const auto kk = k * 0.001f;
        #if LYNX_TOXIC_SSE
-        if (sseLanes())
+        if (sseLanes() && cpu::level() >= cpu::sse2) // (round 190zy-B: LYNX_CPU=baseline / tests: the scalar loop)
         {
-            renderSse (n, g, kk, outL, outR);
+            if (cpu::hasAvx2())
+                renderAvx2 (n, g, kk, outL, outR);
+            else
+                renderSse (n, g, kk, outL, outR);
             return;
         }
        #endif
@@ -550,6 +572,125 @@ struct Osc // FUN_180029da0 / FUN_180029ec0 / FUN_180029cc0 / FUN_180029fa0 (§3
                 M[(std::size_t) r.dst] = out[(std::size_t) r.src] * r.amount + M[(std::size_t) r.dst];
         }
     }
+
+    // Round 190zy-B: renderSse eight lanes at a time on a CPU with AVX2 (core/CpuFeatures.h: picked at run time; LYNX_CPU=sse2
+    // keeps renderSse). Every lane goes through the same operations in the same order as in renderSse (256-bit forms of the
+    // same instructions; "avx2" only, never "fma", and fp-contract is off in this file): vcvttps2dq, vminps (1, en) and the
+    // integer phase adds behave per element exactly as their 128-bit forms. The table rows of eight lanes are transposed
+    // in two 4 x 4 halves (the 128-bit lanes of the registers), and the pan sums keep renderSse's order: each group of four
+    // lanes summed ((1 + 0) + 2) + 3, the groups added in turn. A last group of four lanes (g not a multiple of 8) runs
+    // renderSse's 4-lane body (VEX-encoded here).
+    LYNX_TARGET_AVX2 void renderAvx2 (int n, int g, float kk, float* outL, float* outR) noexcept
+    {
+        static constexpr float zeros[4 * 256] {};
+        const auto scaleM = _mm256_set1_ps (16777215.0f), toFrac = _mm256_set1_ps (5.96046448e-08f), one = _mm256_set1_ps (1.0f),
+                   kkv = _mm256_set1_ps (kk);
+        const auto low24 = _mm256_set1_epi32 (0xffffff);
+        const auto scaleM4 = _mm_set1_ps (16777215.0f), toFrac4 = _mm_set1_ps (5.96046448e-08f), one4 = _mm_set1_ps (1.0f),
+                   kkv4 = _mm_set1_ps (kk);
+        const auto low24x4 = _mm_set1_epi32 (0xffffff);
+        alignas (32) float pl[8], pr[8];
+        alignas (32) std::int32_t seg[8];
+        const int g8 = g & ~7;
+        for (int s = 0; s < n; ++s)
+        {
+            const auto tt = t;
+            const auto ttv = _mm256_set1_ps (tt);
+            float accL = 0.0f, accR = 0.0f;
+            int q = 0;
+            for (; q < g8; q += 8)
+            {
+                const auto Q = (std::size_t) q;
+                const auto iv = _mm256_cvttps_epi32 (_mm256_mul_ps (scaleM, _mm256_loadu_ps (&M[Q])));
+                const auto phv = _mm256_loadu_si256 ((const __m256i*) &ph[Q]);
+                const auto incv = _mm256_loadu_si256 ((const __m256i*) &inc[Q]);
+                const auto rd = _mm256_add_epi32 (_mm256_slli_epi32 (iv, 8), phv);
+                _mm256_storeu_si256 ((__m256i*) &ph[Q], _mm256_add_epi32 (phv, incv));
+                _mm256_storeu_si256 ((__m256i*) &inc[Q], _mm256_add_epi32 (incv, _mm256_loadu_si256 ((const __m256i*) &dinc[Q])));
+                _mm256_store_si256 ((__m256i*) seg, _mm256_srli_epi32 (rd, 24));
+                const auto fr = _mm256_mul_ps (_mm256_cvtepi32_ps (_mm256_and_si256 (rd, low24)), toFrac);
+                const auto eo = _mm256_loadu_ps (&e[Q]);
+                const auto en = _mm256_add_ps (_mm256_mul_ps (_mm256_sub_ps (_mm256_loadu_ps (&etgt[Q]), eo), _mm256_loadu_ps (&ecoef[Q])), eo);
+                _mm256_storeu_ps (&e[Q], _mm256_min_ps (one, en));
+                const float* c[8];
+                for (int j = 0; j < 8; ++j)
+                    c[j] = (tab[Q + (std::size_t) j] != nullptr ? tab[Q + (std::size_t) j] : zeros) + 4 * seg[j];
+                // rows: lane j (low half) and lane j + 4 (high half); the in-lane 4 x 4 transpose gives c0…c3 of all eight
+                const auto r0 = _mm256_insertf128_ps (_mm256_castps128_ps256 (_mm_loadu_ps (c[0])), _mm_loadu_ps (c[4]), 1);
+                const auto r1 = _mm256_insertf128_ps (_mm256_castps128_ps256 (_mm_loadu_ps (c[1])), _mm_loadu_ps (c[5]), 1);
+                const auto r2 = _mm256_insertf128_ps (_mm256_castps128_ps256 (_mm_loadu_ps (c[2])), _mm_loadu_ps (c[6]), 1);
+                const auto r3 = _mm256_insertf128_ps (_mm256_castps128_ps256 (_mm_loadu_ps (c[3])), _mm_loadu_ps (c[7]), 1);
+                const auto t0 = _mm256_unpacklo_ps (r0, r1), t1 = _mm256_unpacklo_ps (r2, r3);
+                const auto t2 = _mm256_unpackhi_ps (r0, r1), t3 = _mm256_unpackhi_ps (r2, r3);
+                const auto c0 = _mm256_shuffle_ps (t0, t1, _MM_SHUFFLE (1, 0, 1, 0)), c1 = _mm256_shuffle_ps (t0, t1, _MM_SHUFFLE (3, 2, 3, 2));
+                const auto c2 = _mm256_shuffle_ps (t2, t3, _MM_SHUFFLE (1, 0, 1, 0)), c3 = _mm256_shuffle_ps (t2, t3, _MM_SHUFFLE (3, 2, 3, 2));
+                const auto w = _mm256_add_ps (_mm256_mul_ps (_mm256_add_ps (_mm256_mul_ps (_mm256_add_ps (_mm256_mul_ps (c3, fr), c2), fr), c1), fr), c0);
+                const auto lev = _mm256_add_ps (_mm256_mul_ps (_mm256_add_ps (_mm256_mul_ps (_mm256_add_ps (_mm256_mul_ps (ttv, _mm256_loadu_ps (&L3[Q])),
+                                                                                                             _mm256_loadu_ps (&L2[Q])), ttv),
+                                                                             _mm256_loadu_ps (&L1[Q])), ttv),
+                                                _mm256_loadu_ps (&L0[Q]));
+                const auto y = _mm256_mul_ps (_mm256_mul_ps (w, eo), lev);
+                _mm256_storeu_ps (&out[Q], y);
+                const auto gl = _mm256_loadu_ps (&gL[Q]), gr = _mm256_loadu_ps (&gR[Q]);
+                _mm256_storeu_ps (&gL[Q], _mm256_add_ps (_mm256_mul_ps (_mm256_sub_ps (_mm256_loadu_ps (&gLt[Q]), gl), kkv), gl));
+                _mm256_storeu_ps (&gR[Q], _mm256_add_ps (_mm256_mul_ps (_mm256_sub_ps (_mm256_loadu_ps (&gRt[Q]), gr), kkv), gr));
+                _mm256_store_ps (pl, _mm256_mul_ps (gl, y));
+                _mm256_store_ps (pr, _mm256_mul_ps (y, gr));
+                const auto sl0 = ((pl[1] + pl[0]) + pl[2]) + pl[3], sl1 = ((pl[5] + pl[4]) + pl[6]) + pl[7];
+                const auto sr0 = ((pr[1] + pr[0]) + pr[2]) + pr[3], sr1 = ((pr[5] + pr[4]) + pr[6]) + pr[7];
+                if (q == 0)
+                    accL = sl0, accR = sr0;
+                else
+                    accL = sl0 + accL, accR = sr0 + accR;
+                accL = sl1 + accL, accR = sr1 + accR;
+            }
+            if (q < g) // the last four lanes: renderSse's body
+            {
+                const auto Q = (std::size_t) q;
+                const auto ttv4 = _mm_set1_ps (tt);
+                const auto iv = _mm_cvttps_epi32 (_mm_mul_ps (scaleM4, _mm_loadu_ps (&M[Q])));
+                const auto phv = _mm_loadu_si128 ((const __m128i*) &ph[Q]);
+                const auto incv = _mm_loadu_si128 ((const __m128i*) &inc[Q]);
+                const auto rd = _mm_add_epi32 (_mm_slli_epi32 (iv, 8), phv);
+                _mm_storeu_si128 ((__m128i*) &ph[Q], _mm_add_epi32 (phv, incv));
+                _mm_storeu_si128 ((__m128i*) &inc[Q], _mm_add_epi32 (incv, _mm_loadu_si128 ((const __m128i*) &dinc[Q])));
+                _mm_store_si128 ((__m128i*) seg, _mm_srli_epi32 (rd, 24));
+                const auto fr = _mm_mul_ps (_mm_cvtepi32_ps (_mm_and_si128 (rd, low24x4)), toFrac4);
+                const auto eo = _mm_loadu_ps (&e[Q]);
+                const auto en = _mm_add_ps (_mm_mul_ps (_mm_sub_ps (_mm_loadu_ps (&etgt[Q]), eo), _mm_loadu_ps (&ecoef[Q])), eo);
+                _mm_storeu_ps (&e[Q], _mm_min_ps (one4, en));
+                const float* c[4];
+                for (int j = 0; j < 4; ++j)
+                    c[j] = (tab[Q + (std::size_t) j] != nullptr ? tab[Q + (std::size_t) j] : zeros) + 4 * seg[j];
+                auto c0 = _mm_loadu_ps (c[0]), c1 = _mm_loadu_ps (c[1]), c2 = _mm_loadu_ps (c[2]), c3 = _mm_loadu_ps (c[3]);
+                _MM_TRANSPOSE4_PS (c0, c1, c2, c3);
+                const auto w = _mm_add_ps (_mm_mul_ps (_mm_add_ps (_mm_mul_ps (_mm_add_ps (_mm_mul_ps (c3, fr), c2), fr), c1), fr), c0);
+                const auto lev = _mm_add_ps (_mm_mul_ps (_mm_add_ps (_mm_mul_ps (_mm_add_ps (_mm_mul_ps (ttv4, _mm_loadu_ps (&L3[Q])),
+                                                                                                  _mm_loadu_ps (&L2[Q])), ttv4),
+                                                                    _mm_loadu_ps (&L1[Q])), ttv4),
+                                             _mm_loadu_ps (&L0[Q]));
+                const auto y = _mm_mul_ps (_mm_mul_ps (w, eo), lev);
+                _mm_storeu_ps (&out[Q], y);
+                const auto gl = _mm_loadu_ps (&gL[Q]), gr = _mm_loadu_ps (&gR[Q]);
+                _mm_storeu_ps (&gL[Q], _mm_add_ps (_mm_mul_ps (_mm_sub_ps (_mm_loadu_ps (&gLt[Q]), gl), kkv4), gl));
+                _mm_storeu_ps (&gR[Q], _mm_add_ps (_mm_mul_ps (_mm_sub_ps (_mm_loadu_ps (&gRt[Q]), gr), kkv4), gr));
+                _mm_store_ps (pl, _mm_mul_ps (gl, y));
+                _mm_store_ps (pr, _mm_mul_ps (y, gr));
+                const auto sl = ((pl[1] + pl[0]) + pl[2]) + pl[3];
+                const auto sr = ((pr[1] + pr[0]) + pr[2]) + pr[3];
+                if (q == 0)
+                    accL = sl, accR = sr;
+                else
+                    accL = sl + accL, accR = sr + accR;
+            }
+            outL[s] = accL, outR[s] = accR;
+            for (int i = 0; i < g; ++i)
+                M[(std::size_t) i] = 20.0f;
+            t = tt + dt;
+            for (const auto& r : routes)
+                M[(std::size_t) r.dst] = out[(std::size_t) r.src] * r.amount + M[(std::size_t) r.dst];
+        }
+    }
    #endif
 };
 
@@ -592,6 +733,9 @@ struct Voice
     void opsSetup (int n) noexcept;
     void filterSetup (int n) noexcept;
     float ladder (float x, int o, float k, float p, float R, float oneB, float b) noexcept;
+   #if LYNX_TOXIC_SSE
+    __m128 ladder2 (__m128 x, float k, float p, float R, float oneB, float b, __m128* S) const noexcept;
+   #endif
     void render (float* outL, float* outR, int n) noexcept;
 };
 
@@ -889,7 +1033,13 @@ public:
     }
 
     // instance as FL creates it: constructor values, the rate, then the saved state (§1.2)
-    void init (double rate, const Patch& p, std::shared_ptr<const BuiltinSpectra> spectra, bool withEffects)
+    // instance as FL creates it: constructor values, the rate, then the saved state (§1.2). Round 190zf (ChannelDef::engineRev
+    // >= 20, `rateAfterState`): FL's render then sets the rate once more after the state (as GMS's extra render resets,
+    // round 190yu), so the smoothed values (filter, frequency shifts) and the output gain start at the state's values,
+    // the voices are reset, the LFO phases are 0 and the effects are re-rated before the first note. FL's renders of the
+    // factory bank: Bassrdum 3 7 -> 10 (the first hit's frequency-shift ramp), Volume Pedal II / Momentum / KBD Sequence /
+    // MajorChord 8 -> 10, Blade / PAD Lore 9, nothing worse (190zf banks/NOTES.md). Below 20: as before.
+    void init (double rate, const Patch& p, std::shared_ptr<const BuiltinSpectra> spectra, bool withEffects, bool rateAfterState = false)
     {
         builtins = std::move (spectra);
         patch = p;
@@ -912,6 +1062,8 @@ public:
         load (defaults());
         rateSet (rate);
         load (p.P);
+        if (rateAfterState)
+            rateSet (rate);
     }
 
     // FUN_18002f9f0
@@ -1815,6 +1967,44 @@ float Voice::ladder (float x, int o, float k, float p, float R, float oneB, floa
     return (((c0 * u + c1 * s3) + c2 * s4) * oneB) + b * x;
 }
 
+#if LYNX_TOXIC_SSE
+// Round 190zy-B: ladder() for both channels at once (lane 0 left, lane 1 right; the eight states of each channel kept
+// in registers across the block as S[j] = { st[j], st[8 + j] }): every lane runs ladder()'s float operations in the same
+// order (saturate's |v| as andnot of the sign, its clamp "a >= 1 → 1" as minps (1, a): NaN kept as the scalar keeps it)
+__m128 Voice::ladder2 (__m128 x, float k, float p, float R, float oneB, float b, __m128* S) const noexcept
+{
+    const auto v = _mm_sub_ps (x, _mm_mul_ps (S[7], _mm_set1_ps (res * R)));
+    auto a = _mm_mul_ps (_mm_andnot_ps (_mm_set1_ps (-0.0f), v), _mm_set1_ps (0.0666666701f));
+    a = _mm_min_ps (_mm_set1_ps (1.0f), a);
+    const auto g = _mm_add_ps (_mm_mul_ps (_mm_sub_ps (_mm_mul_ps (_mm_sub_ps (_mm_set1_ps (4.0f), _mm_mul_ps (a, _mm_set1_ps (2.0f))), a),
+                                                       _mm_set1_ps (3.0f)),
+                                           a),
+                               _mm_set1_ps (1.0f));
+    const auto u = _mm_mul_ps (v, g);
+    const auto P = _mm_set1_ps (p), K = _mm_set1_ps (k);
+    const auto p0 = S[0];
+    S[0] = u;
+    const auto s1 = _mm_sub_ps (_mm_mul_ps (_mm_add_ps (u, p0), P), _mm_mul_ps (K, S[4]));
+    S[4] = s1;
+    const auto p1 = S[1];
+    S[1] = s1;
+    const auto s2 = _mm_sub_ps (_mm_mul_ps (_mm_add_ps (s1, p1), P), _mm_mul_ps (K, S[5]));
+    S[5] = s2;
+    const auto p2 = S[2];
+    S[2] = s2;
+    const auto s3 = _mm_sub_ps (_mm_mul_ps (_mm_add_ps (s2, p2), P), _mm_mul_ps (K, S[6]));
+    S[6] = s3;
+    const auto p3 = S[3];
+    S[3] = s3;
+    const auto s4 = _mm_sub_ps (_mm_mul_ps (_mm_add_ps (s3, p3), P), _mm_mul_ps (S[7], K));
+    S[7] = s4;
+    return _mm_add_ps (_mm_mul_ps (_mm_add_ps (_mm_add_ps (_mm_mul_ps (_mm_set1_ps (c0), u), _mm_mul_ps (_mm_set1_ps (c1), s3)),
+                                               _mm_mul_ps (_mm_set1_ps (c2), s4)),
+                                   _mm_set1_ps (oneB)),
+                       _mm_mul_ps (_mm_set1_ps (b), x));
+}
+#endif
+
 void Voice::render (float* outL, float* outR, int n) noexcept // FUN_180038d00
 {
     const auto& T = ladderTable().t;
@@ -1829,6 +2019,12 @@ void Voice::render (float* outL, float* outR, int n) noexcept // FUN_180038d00
             blk = blockLen;
         n -= m;
         osc.render (m, nl, bufL, bufR);
+       #if LYNX_TOXIC_SSE
+        const bool lanes = cpu::level() >= cpu::sse2; // (LYNX_CPU=baseline / tests: ladder() per channel)
+        __m128 S[8];
+        for (std::size_t j = 0; j < 8; ++j)
+            S[j] = _mm_unpacklo_ps (_mm_load_ss (&st[j]), _mm_load_ss (&st[8 + j]));
+       #endif
         for (int i = 0; i < m; ++i)
         {
             const auto xl = bufL[i], xr = bufR[i];
@@ -1841,8 +2037,19 @@ void Voice::render (float* outL, float* outR, int n) noexcept // FUN_180038d00
                 const auto ix = std::min (std::max (i32 ((double) (e * EA) + U), 0), 65535);
                 const auto* c = T.data() + 3 * (std::size_t) ix;
                 U = U + Uinc;
-                yl = ladder (xl, 0, c[0], c[1], c[2], oneB, b);
-                yr = ladder (xr, 8, c[0], c[1], c[2], oneB, b);
+               #if LYNX_TOXIC_SSE
+                if (lanes)
+                {
+                    const auto y = ladder2 (_mm_unpacklo_ps (_mm_set_ss (xl), _mm_set_ss (xr)), c[0], c[1], c[2], oneB, b, S);
+                    yl = _mm_cvtss_f32 (y);
+                    yr = _mm_cvtss_f32 (_mm_shuffle_ps (y, y, 1));
+                }
+                else
+               #endif
+                {
+                    yl = ladder (xl, 0, c[0], c[1], c[2], oneB, b);
+                    yr = ladder (xr, 8, c[0], c[1], c[2], oneB, b);
+                }
             }
             e = (fet - e) * fek + e;
             fe = e > 1.0f ? 1.0f : e;
@@ -1864,6 +2071,13 @@ void Voice::render (float* outL, float* outR, int n) noexcept // FUN_180038d00
             outR[p] = yr * a + outR[p];
             ++p;
         }
+       #if LYNX_TOXIC_SSE
+        for (std::size_t j = 0; lanes && j < 8; ++j)
+        {
+            _mm_store_ss (&st[j], S[j]);
+            _mm_store_ss (&st[8 + j], _mm_shuffle_ps (S[j], S[j], 1));
+        }
+       #endif
     }
 }
 
@@ -1909,9 +2123,9 @@ public:
     bool sliding = false;
     float chunkL[chunk] {}, chunkR[chunk] {};
 
-    void init (double fs, const Patch& p, std::shared_ptr<const BuiltinSpectra> spectra, bool withEffects)
+    void init (double fs, const Patch& p, std::shared_ptr<const BuiltinSpectra> spectra, bool withEffects, bool rateAfterState = false)
     {
-        eng.init (fs, p, std::move (spectra), withEffects);
+        eng.init (fs, p, std::move (spectra), withEffects, rateAfterState);
         for (auto& h : held)
             h = Held {};
     }
@@ -2027,6 +2241,7 @@ struct Setup
     Patch patch {};
     std::shared_ptr<const BuiltinSpectra> spectra;
     bool valid = false;
+    bool rev20 = false; // (round 190zf: ChannelDef::engineRev >= 20, the rate set again after the state)
 };
 
 class ToxicInstrument final : public Instrument
@@ -2048,6 +2263,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         (void) ladderTable(); // (built here, not by the first render on the audio thread: it allocates)
         rate = sr;
@@ -2059,20 +2275,25 @@ public:
         delete retired.exchange (nullptr);
         pitchCents.store (channel.sampler.pitch * 100.0f);
         tempo.store (bpm > 0.0 ? (float) bpm : 125.0f);
-        if (channel.pluginState == state && channel.samplePath == dllPath)
+        const bool rev20 = channel.engineRev >= 20; // (round 190zf: renumberOldSources, Engine::init's rateAfterState)
+        if (channel.pluginState == state && channel.samplePath == dllPath && rev20 == atRev20)
             return;
         // only plain parameters changed (a knob of the editor): the playing engine takes them, the notes go on
-        if (channel.samplePath == dllPath && liveChange (state, channel.pluginState))
+        if (channel.samplePath == dllPath && rev20 == atRev20 && liveChange (state, channel.pluginState))
         {
             state = channel.pluginState;
             return;
         }
         state = channel.pluginState;
         dllPath = channel.samplePath;
+        atRev20 = rev20;
         auto s = std::make_unique<Setup>();
+        s->rev20 = rev20;
         s->spectra = builtinSpectra (dllPath);
         if (auto p = parseState (state); p && (! needsDll (*p) || s->spectra->usable))
         {
+            if (rev20)
+                renumberOldSources (*p);
             s->patch = *p;
             s->valid = true;
             // build the tables here (UI thread); the audio thread then finds them in the cache
@@ -2094,6 +2315,7 @@ public:
     // automation of a parameter (round 168n): the clip's 0…1 over the parameter's range, as the editor's knob
     void setParameter (int index, float value) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (const auto* p = findEngineParam (toxicParams(), index); p != nullptr && std::isfinite (value) && isLive (index))
             applyLive (index, p->raw (value));
@@ -2101,6 +2323,7 @@ public:
 
     void noteOn (int key, float velocity) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         const auto vel = std::clamp ((double) velocity, 0.0, 1.0);
         const auto initVol = (std::pow (11.0, 1.28 * vel) - 1.0) / 10.0;
@@ -2118,6 +2341,7 @@ public:
 
     void noteOff (int key) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         // (round 190ej: FL's Toxic Biohazard keeps one note per key: a later note of the key takes it over and only the end of
         // the note holding it ends it; the earlier note's end does nothing [EXEC: /R render, round 190ej])
         if (! owners.ends (key, endingNoteId()))
@@ -2131,6 +2355,7 @@ public:
     // slots, the CC link map and the sustain pedal, as FL's wrapper delivers them (REA_rodada169h-toxic)
     void midiMessage (const std::uint8_t* bytes, int size) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         if (bytes == nullptr || size < 2)
             return;
         take();
@@ -2145,34 +2370,53 @@ public:
     void setChannelPitchNow (float knob, float rest) noexcept override
     {
         live.set (knob, rest);
-        if (plugin != nullptr)
+        if (plugin != nullptr && ! (idleKnown == 1 && fxsleep::enabled())) // (round 190yp: idle, no key on)
             plugin->followPitch (live.now());
     }
 
     bool followsChannelPorta() const noexcept override { return true; } // (round 168l: HostSlide::anchor)
     void slideTo (int key, float cents, float samples) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         plugin->slideTo (100.0 * (std::clamp (key, 0, 127) - 60) + (double) pitchCents.load() + (double) cents, samples);
     }
 
     void allNotesOff() noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         for (int k = 0; k < 128; ++k)
             if (plugin->held[k].on)
                 plugin->noteOff (k);
     }
 
-    bool idle() const noexcept override { return plugin->idle(); }
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
+    // round 190yp: with the sleep on, the plugin's answer is kept until a render, a note, a parameter or a new engine can
+    // change it (its scan of the voices and keys cost a few instructions per sample on an idle channel)
+    bool idle() const noexcept override
+    {
+        if (! fxsleep::enabled())
+            return plugin->idle();
+        if (idleKnown < 0)
+            idleKnown = plugin->idle() ? 1 : 0;
+        return idleKnown != 0;
+    }
+    mutable int idleKnown = -1;
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         plugin->eng.tempo = (double) tempo.load();
-        const auto vol = std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
-        auto pan = vol > 0.0 ? std::atan2 ((double) gr, (double) gl) * (4.0 / 3.141592653589793) - 1.0 : 0.0;
-        if (std::fabs (pan) < 1e-9)
-            pan = 0.0;
+        if (! (gl == gainL && gr == gainR)) // (round 190zf, every revision, bit-exact: only when the gains change)
+        {
+            gainL = gl, gainR = gr;
+            gainVol = std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
+            gainPan = gainVol > 0.0 ? std::atan2 ((double) gr, (double) gl) * (4.0 / 3.141592653589793) - 1.0 : 0.0;
+            if (std::fabs (gainPan) < 1e-9)
+                gainPan = 0.0;
+        }
+        const auto vol = gainVol, pan = gainPan;
         if (vol != channelVol || pan != channelPan)
         {
             channelVol = vol, channelPan = pan;
@@ -2193,10 +2437,11 @@ private:
     void applySetup() noexcept
     {
         // the engine is created like FL creates the plugin: constructor values, the rate, then the state (§1.2)
-        plugin->init (rate, setup->patch, setup->spectra, true);
+        plugin->init (rate, setup->patch, setup->spectra, true, setup->rev20);
     }
     void take() noexcept
     {
+        idleKnown = -1; // (round 190yp)
         if (retired.load() == nullptr)
             if (auto* s = incoming.exchange (nullptr))
             {
@@ -2229,7 +2474,7 @@ private:
         for (int i = 0; i < paramCount; ++i)
             if (std::memcmp (before.data() + paramsAt + 4 * i, after.data() + paramsAt + 4 * i, 4) != 0)
             {
-                if (! isLive (i))
+                if (! isLive (i) || (atRev20 && i >= 316 && i < 324 && after[8] == 'o')) // (an old-tag source: renumbered on a full load)
                     return false;
                 float x = 0.0f;
                 std::memcpy (&x, after.data() + paramsAt + 4 * i, 4);
@@ -2251,7 +2496,10 @@ private:
     LiveChannelPitch live; // (audio thread)
     std::vector<std::uint8_t> state;
     std::string dllPath;
+    bool atRev20 = false; // (round 190zf: the state was loaded at engine revision 20 or later)
     double rate = 44100.0, channelVol = 1.0, channelPan = 0.0;
+    float gainL = std::numeric_limits<float>::quiet_NaN(), gainR = 0.0f; // (round 190zf: the gains vol / pan were made from)
+    double gainVol = 0.0, gainPan = 0.0;
     float notePan[128] {};
     float nextPan = 0.0f, nextCents = 0.0f;
 };

@@ -214,8 +214,10 @@ FinishDock::FinishDock (AudioEngine& e, std::function<void()> close, Saving s)
       matchDb (std::make_shared<std::atomic<float>> (0.0f))
 {
     setComponentID ("simple.finishDock"); // (round 190dv: the first-song tour keeps its card off it)
-    setTitle (tr ("Master looks"));
-    title.setText (tr ("Master looks"), juce::dontSendNotification);
+    // round 190zc-W (C-finishDock 08cd58, UX-finishDock-C03 / B02): "Finish" (the top bar's step), "Master looks" (this
+    // title) and "look" were three names for BandLab's "Mastering": the dock is called that now, its presets stay looks
+    setTitle (tr ("Mastering"));
+    title.setText (tr ("Mastering"), juce::dontSendNotification);
     title.setFont (theme::font (theme::type::display, true)); // (round 190jc, SG-16: BandLab's "Mastering" title size)
     addAndMakeVisible (title);
     status.setFont (theme::font (theme::type::small));
@@ -325,7 +327,8 @@ FinishDock::FinishDock (AudioEngine& e, std::function<void()> close, Saving s)
     if (saving.referenceMatch)
     {
         matchButton.setButtonText (tr ("Match a reference track..."));
-        matchButton.setTooltip (tr ("Measures a finished track and your song, and suggests an EQ curve and a level"));
+        matchButton.setTooltip (tr ("Measures a finished track and your song, and suggests an EQ curve and a level") + "\n"
+                                + tr ("Or drop an audio file on this panel to use it as the reference."));
         matchButton.onClick = [this] { saving.referenceMatch(); };
         addAndMakeVisible (matchButton);
     }
@@ -370,6 +373,21 @@ FinishDock::FinishDock (AudioEngine& e, std::function<void()> close, Saving s)
             saveRows[i]->onClick = [this, i] { save (saveRowFormat (i)); };
             addAndMakeVisible (*saveRows[i]);
         }
+        if (saving.exportQuick) // (round 190xt: the rows save at once; the full Export window from here)
+        {
+            moreOptions.setButtonText (tr ("More options..."));
+            moreOptions.setTooltip (tr ("The Export window: sample rate, bit depth, quality and more"));
+            moreOptions.setComponentID ("simple.finish.moreOptions");
+            moreOptions.onClick = [this] {
+                if (looks::bypassed (engine.getSong()))
+                {
+                    engine.editSong ([] (Song& s) { looks::setBypassed (s, false); });
+                    refresh();
+                }
+                saving.exportAudio (0);
+            };
+            addAndMakeVisible (moreOptions);
+        }
         if (saving.exportOtherApps)
         {
             otherApps.setButtonText (tr ("For other apps..."));
@@ -391,6 +409,8 @@ void FinishDock::save (int format)
     }
     if (format < 0 && saving.exportOtherApps)
         saving.exportOtherApps();
+    else if (format >= 0 && saving.exportQuick)
+        saving.exportQuick (format);
     else if (format >= 0 && saving.exportAudio)
         saving.exportAudio (format);
 }
@@ -401,16 +421,76 @@ FinishDock::~FinishDock()
     engine.setListenGain (1.0f);
 }
 
+// round 190zc-W (C-finishDock f58db3): the dock's own right-click menu (on its background; its buttons click on a
+// right-click too, so they keep theirs): what
+// its buttons do, in one place, as BandLab's Mastering panel's "..." menu
+juce::PopupMenu FinishDock::dockMenu()
+{
+    juce::PopupMenu menu;
+    const auto has = looks::present (engine.getSong());
+    if (saving.referenceMatch)
+        menu.addItem (tr ("Match a reference track..."), [this] { saving.referenceMatch(); });
+    menu.addItem (tr ("Hear without"), has, looks::bypassed (engine.getSong()), [this] { hearWithout.triggerClick(); });
+    menu.addItem (tr ("Fade out the end"), true, fadeButton.getToggleState(), [this] { fadeButton.triggerClick(); });
+    menu.addSeparator();
+    menu.addItem (tr ("Remove look"), has, false, [this] { removeButton.triggerClick(); });
+    return menu;
+}
+
+bool FinishDock::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    if (! saving.referenceMatchWith)
+        return false;
+    for (const auto& f : files)
+        if (juce::File (f).hasFileExtension ("wav;mp3;flac;ogg;aif;aiff;m4a;aac;opus;wv"))
+            return true;
+    return false;
+}
+
+void FinishDock::fileDragEnter (const juce::StringArray&, int, int)
+{
+    dropping = true;
+    repaint();
+}
+
+void FinishDock::fileDragExit (const juce::StringArray&)
+{
+    dropping = false;
+    repaint();
+}
+
+void FinishDock::filesDropped (const juce::StringArray& files, int, int)
+{
+    dropping = false;
+    repaint();
+    for (const auto& f : files)
+        if (juce::File (f).hasFileExtension ("wav;mp3;flac;ogg;aif;aiff;m4a;aac;opus;wv"))
+        {
+            saving.referenceMatchWith (juce::File (f));
+            return;
+        }
+}
+
 void FinishDock::mouseDown (const juce::MouseEvent& e)
 {
+    if (e.mods.isPopupMenu() && e.eventComponent != &hearWithout)
+    {
+        dockMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (e.eventComponent).withMousePosition());
+        return;
+    }
     if (e.eventComponent != &hearWithout || ! e.mods.isPopupMenu())
         return;
+    hearMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&hearWithout));
+}
+
+juce::PopupMenu FinishDock::hearMenu()
+{
     juce::PopupMenu menu;
     menu.addItem (tr ("Same loudness as with the look"), true, matchLoudness, [this] {
         matchLoudness = ! matchLoudness;
         updateListenGain();
     });
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&hearWithout));
+    return menu;
 }
 
 // round 190ld (DS-44): while "Hear without" is on, the device plays the song at the look's loudness: the gain is the
@@ -511,7 +591,17 @@ void FinishDock::refresh()
     updateListenGain(); // (round 190ld: the A/B's loudness follows an undo or another project)
     refreshFade();
     for (auto* c : std::initializer_list<juce::Component*> { &hearWithout, &intensity, &tone[0], &tone[1], &tone[2], &autoButton, &removeButton })
+    {
         c->setEnabled (has);
+        // round 190zc-W (C-finishDock bec292, UX-finishDock-B03): greyed with the reason on hover
+        if (auto* tip = dynamic_cast<juce::SettableTooltipClient*> (c))
+        {
+            if (! c->getProperties().contains ("lynxOwnTip"))
+                c->getProperties().set ("lynxOwnTip", tip->getTooltip());
+            const auto own = c->getProperties()["lynxOwnTip"].toString();
+            tip->setTooltip (has ? own : tr ("Choose a look first: this works on the chosen look.") + (own.isNotEmpty() ? "\n" + own : juce::String()));
+        }
+    }
     if (measuring->load() == 0)
         levelInfo.setText (has ? tr ("Input level: {0}", { db (shown.inputDb) }) : juce::String(), juce::dontSendNotification);
     // about how big each file will be, from the song's length and the Export window's own defaults
@@ -567,9 +657,31 @@ void FinishDock::choose (int id)
     bool ok = true;
     // adds or replaces Master slots (another look may swap the Soft Clipper for the Stereo Enhancer): a structural edit
     engine.editSongStructural ([&ok, s] (Song& song) { ok = looks::apply (song, s); });
+    // round 190zc-W (C-finishDock 719bda, UX-finishDock-A28 / C01): the box says what to do and offers it (the Mixer on the
+    // Master, where effects can be removed); it had only OK
     if (! ok)
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Master looks"),
-                                                tr ("The Master has no room for the look: it needs five free effect slots."));
+    {
+        auto done = [show = saving.showMaster] (int answer) {
+            if (answer == 1 && show)
+                show();
+        };
+        if (noRoomAnswerForCheck != nullptr)
+            done (noRoomAnswerForCheck());
+        else if (saving.showMaster)
+            juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                              .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                              .withTitle (tr ("Mastering"))
+                                              .withMessage (tr ("The Master has no room for the look: it needs five free effect slots.") + "\n"
+                                                            + tr ("Remove effects from the Master's slots in the Mixer, then choose the look again."))
+                                              .withButton (tr ("Show the Master"))
+                                              .withButton (tr ("Cancel"))
+                                              .withAssociatedComponent (this),
+                                          done);
+        else
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Mastering"),
+                                                    tr ("The Master has no room for the look: it needs five free effect slots.") + "\n"
+                                                        + tr ("Remove effects from the Master's slots in the Mixer, then choose the look again."));
+    }
     refresh();
 }
 
@@ -664,6 +776,14 @@ void FinishDock::paint (juce::Graphics& g)
     g.drawVerticalLine (0, 0.0f, (float) getHeight());
 }
 
+void FinishDock::paintOverChildren (juce::Graphics& g)
+{
+    if (! dropping) // (round 190zc-W: an audio file over the dock: it becomes the reference track)
+        return;
+    g.setColour (theme::colour::accent);
+    g.drawRect (getLocalBounds(), 2);
+}
+
 void FinishDock::resized()
 {
     constexpr int fadeRowHeight = 10 + 28 + 18;
@@ -675,7 +795,7 @@ void FinishDock::resized()
     status.setBounds (r.removeFromTop (34));
     r.removeFromTop (4);
     // (a short window: the look tiles give way so that the Save rows stay in view)
-    const auto saveH = (saveRows[0] != nullptr ? 22 + saveRowCount() * 36 + (otherApps.isVisible() ? 34 : 0) + 10 : 0) + (matchButton.isVisible() ? 34 : 0)
+    const auto saveH = (saveRows[0] != nullptr ? 22 + saveRowCount() * 36 + (otherApps.isVisible() || moreOptions.isVisible() ? 34 : 0) + 10 : 0) + (matchButton.isVisible() ? 34 : 0)
                        + fadeRowHeight; // (round 190ke: the fade-out row)
     const auto gap = 6;
     const auto tileH = juce::jlimit (46, 76, (r.getHeight() - 306 - saveH) / 4 - gap); // (round 190jc, SG-16: up to 76 px)
@@ -738,8 +858,19 @@ void FinishDock::resized()
             saveRows[i]->setBounds (r.removeFromTop (32));
             r.removeFromTop (4);
         }
-        if (otherApps.isVisible())
-            otherApps.setBounds (r.removeFromTop (30));
+        // (round 190xt: "More options..." and "For other apps..." share one row, each half of it)
+        if (otherApps.isVisible() || moreOptions.isVisible())
+        {
+            auto row = r.removeFromTop (30);
+            if (otherApps.isVisible() && moreOptions.isVisible())
+            {
+                moreOptions.setBounds (row.removeFromLeft ((row.getWidth() - 6) / 2));
+                row.removeFromLeft (6);
+                otherApps.setBounds (row);
+            }
+            else
+                (otherApps.isVisible() ? otherApps : moreOptions).setBounds (row);
+        }
     }
 }
 } // namespace lynx

@@ -1,5 +1,7 @@
 #include "engine/DllAsioDevice.h"
+#include "engine/SafeParse.h"
 #include "engine/DeviceGuard.h" // round 190rp
+#include "core/DeviceGuardRules.h" // round 190yw: which device types
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #if JUCE_WINDOWS
@@ -310,7 +312,10 @@ private:
             {
                 auto* cb = d->callback;
                 const auto ins = d->activeIns, outs = d->activeOuts;
-                const auto rate = d->currentRate;
+                // a rate the driver changed itself (its own panel, a clock source; round 190xr, audit F-asio): reopen
+                // at that rate instead of setting the old one back
+                const auto changed = d->driverRate.exchange (0.0);
+                const auto rate = changed > 0.0 ? changed : d->currentRate;
                 const auto size = d->currentSize;
                 d->callback = nullptr;
                 d->stop();
@@ -331,7 +336,16 @@ private:
         bufferSwitch (index, ASIOTrue);
         return nullptr;
     }
-    static void sampleRateChanged (ASIOSampleRate) {}
+    static void sampleRateChanged (ASIOSampleRate rate)
+    {
+        // round 190xr (audit F-asio, was ignored): as JUCE's own ASIO type does, a reset; the device is opened again at the
+        // driver's new rate on the message thread, and the engine prepares for it (audioDeviceAboutToStart)
+        if (auto* d = activeDevice.load(); d != nullptr && rate > 0.0 && std::abs (rate - d->currentRate) > 0.5)
+        {
+            d->driverRate.store ((double) rate);
+            d->requestReset();
+        }
+    }
     static long asioMessage (long selector, long value, void*, double*)
     {
         switch (selector)
@@ -371,6 +385,7 @@ private:
     int preferredSize = 512, currentSize = 512;
     std::atomic<int> inputLatency { 0 }, outputLatency { 0 };
     double currentRate = 48000.0;
+    std::atomic<double> driverRate { 0.0 }; // round 190xr: the rate the driver reported changing to (0 = none pending)
     juce::BigInteger activeIns, activeOuts;
     std::vector<ASIOBufferInfo> infos;
     std::vector<ASIOSampleType> types;
@@ -533,7 +548,7 @@ void prewarmAsioDevice (const juce::File& savedSetup)
 {
     if (juce::SystemStats::getEnvironmentVariable ("LYNX_ASIO_THREAD", {}) == "0") // (no ASIO thread: nothing ahead)
         return;
-    const auto xml = juce::XmlDocument::parse (savedSetup);
+    const auto xml = safeparse::parseXml (savedSetup); // (round 190xd: depth limit)
     if (xml == nullptr || xml->getStringAttribute ("deviceType") != "ASIO")
         return;
     auto name = xml->getStringAttribute ("audioOutputDeviceName");
@@ -660,9 +675,11 @@ namespace lynx
 void LynxDeviceManager::createAudioDeviceTypes (juce::OwnedArray<juce::AudioIODeviceType>& types)
 {
     addPlatformTypes (types);
-    // round 190rp (crash group G1): an ASIO driver that never returns from its open hung LYNX at every start
+    // round 190rp (crash group G1): an ASIO driver that never returns from its open hung LYNX at every start. Round 190yw
+    // (ledger F-deviceSetup): every type's devices are made and opened with the time limit, Windows Audio (WASAPI) and
+    // DirectSound too, but JACK, PipeWire and CoreAudio (core/DeviceGuardRules.h)
     for (int i = 0; i < types.size(); ++i)
-        if (types[i]->getTypeName() == "ASIO")
+        if (deviceguard::rules::covers (types[i]->getTypeName().toStdString()))
         {
             std::unique_ptr<juce::AudioIODeviceType> inner (types.removeAndReturn (i));
             types.insert (i, deviceguard::wrap (std::move (inner)).release());

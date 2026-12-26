@@ -1,5 +1,6 @@
 ---
-source: cac8c5d026
+source: a41bc0cfe2
+review: machine-translated parts (.agr and .scr rows, round 190zx), native review due in 0.1.36
 ---
 LYNX SHARE salva i progetti come file `.lynx`. Apre anche i progetti di altri programmi, carica i comuni file audio ed esporta audio, MIDI e progetti per altri programmi. La tabella elenca ogni formato della 0.1.33 alpha.
 
@@ -16,7 +17,7 @@ Un progetto aperto dal formato di un altro programma è un'importazione. `File �
 
 | Formato | Apri | Salva / Esporta | Note |
 |---|---|---|---|
-| `.lynx` | `File › Apri...` | `File › Salva`, con salvataggio automatico | Il formato di progetto di LYNX SHARE (JSON). `File › Salva una copia per un LYNX precedente...` scrive una copia che 0.1.27, 0.1.28, 0.1.30, 0.1.31 o 0.1.32 apre, ed elenca ciò che quella versione non può conservare |
+| `.lynx` | `File › Apri...` | `File › Salva`, con salvataggio automatico | Il formato di progetto di LYNX SHARE (JSON). `File › Salva una copia per un LYNX precedente...` scrive una copia che 0.1.27, 0.1.28, 0.1.29, 0.1.30, 0.1.31 o 0.1.32 apre, ed elenca ciò che quella versione non può conservare |
 | `.zip` | `File › Apri...` lo estrae in una cartella e apre il progetto al suo interno | `File › Esporta › Pacchetto di loop zippato...` | Apre anche il pacchetto di loop zippato di FL Studio |
 | `.lynxpack` | Si apre dopo un riepilogo. Una parte viene unita al progetto dell'host | `File › Sessione online › Invia progetto...` | Un progetto o una parte inviati in una [sessione online](/wiki/online-sessions/). Le parti con plugin di terze parti viaggiano come render audio più le impostazioni del plugin |
 | `.flp` | `File › Apri...` | `File › Esporta › Progetto FL Studio...`, un progetto FL Studio 2026 o un pacchetto di loop zippato | I plugin nativi suonano su motori ricreati con diversi gradi di esattezza. I pacchetti FLEX non vengono mai aperti. In esportazione, gli strumenti e gli effetti solo LYNX vengono renderizzati in audio o sostituiti con il plugin FL più vicino, e i modulatori vengono tralasciati. Vedi [Se vieni da FL Studio](/wiki/coming-from-fl-studio/) |
@@ -28,13 +29,14 @@ Un progetto aperto dal formato di un altro programma è un'importazione. `File �
 | `.mmp`, `.mmpz` | `File › Apri...`, un trascinamento sulla finestra o un doppio clic nel Browser | No | Progetto LMMS 1.2 e 1.3: tracce del Song Editor con i loro pattern, l'editor Beat/Bassline (Pattern) come pattern, tracce di campioni, automazione di volume, pan, pitch, livelli del mixer e tempo, e il mixer FX con i suoi send. TripleOscillator suona su 3x Osc, AudioFileProcessor sul Sampler, Kicker su LYNX Kick e Sf2 Player su LYNX Soundfont. Parziale: gli altri strumenti diventano canali Sampler vuoti, e gli effetti LADSPA, la maggior parte degli effetti LMMS, i campioni DrumSynth e i controller sono elencati nel report di importazione |
 | `.mid`, `.midi` | `File › Apri...` crea un nuovo progetto. `File › Importa › File MIDI...` e il Piano Roll importano in quello corrente | `File › Esporta › File MIDI...` (`Ctrl+Shift+M`) | |
 | `.mod`, `.xm`, `.s3m`, `.it` | `File › Apri...` | No | Moduli tracker (ProTracker, FastTracker 2, Scream Tracker 3, Impulse Tracker). Gli strumenti diventano canali Sampler con i loro campioni, il brano diventa clip di pattern con i suoi cambi di tempo, e `Vista › Tracker` modifica le note. Parziale: effetti come slide, vibrato e arpeggi, inviluppi e cambi di volume su una nota che suona sono elencati nel rapporto di importazione |
-| `.wav` | Come sample o come clip audio. I suoi cue point e le sue regioni appaiono come bandierine sulla clip, e `Copia i marcatori del file nella Playlist` nel menu della clip li trasforma in marcatori del brano | `File › Esporta › File Wave...`, 16 bit, 24 bit o 32 bit float | Dither, informazioni di tempo, marcatori di loop e marcatori della Playlist opzionali |
+| `.wav` | Come sample o come clip audio. I suoi cue point e le sue regioni appaiono come bandierine sulla clip, e `Copia i marker del file nella Playlist` nel menu della clip li trasforma in marcatori del brano | `File › Esporta › File Wave...`, 16 bit, 24 bit o 32 bit float | Dither, informazioni di tempo, marcatori di loop e marcatori della Playlist opzionali |
 | `.mp3` | Come sample o come clip audio | `File › Esporta › File MP3...` | Bitrate costante |
 | `.ogg` | Come sample o come clip audio | `File › Esporta › File OGG...` | |
 | `.flac` | Come sample o come clip audio | `File › Esporta › File FLAC...`, compressione da 0 a 8 | Senza perdita a ogni livello |
 | `.aif`, `.aiff` | Come sample o come clip audio | `File › Esporta › File AIFF...`, 16 bit o 24 bit | |
 | `.m4a`, `.aac` | Come sample o come clip audio | `File › Esporta › File M4A...` (`.m4a`) | AAC (e Apple Lossless in `.m4a`). Aperto con il decoder del sistema su Windows e macOS; su Linux con ffmpeg, se è installato (altrimenti LYNX SHARE spiega come installarlo). Elencato nel Browser come gli altri sample. Esportazione: AAC con l'encoder del sistema su Windows e macOS; non offerto su Linux |
 | `.wv` | Come sample | No | Sample WavPack, come distribuiti nei pacchetti di FL Studio |
+| `.opus`, `.webm`, `.weba`, `.mka` | Come sample o clip audio | No | Opus (Ogg Opus, anche dentro `.ogg`) e audio WebM / Matroska con Opus o Vorbis, letti da LYNX SHARE stesso su ogni sistema (senza ffmpeg). Un `.webm` o `.mkv` con una traccia video si apre invece come video |
 | `.sf2`, `.sf3` | Suonati da LYNX Soundfont. Un preset si apre anche come programma DirectWave: `Apri in DirectWave` o `Invia al DirectWave selezionato` nel Browser, o `Apri programma / bank...` di DirectWave | No | SoundFont. Come programma DirectWave, zone, loop, accordatura, inviluppo del volume, filtro, inviluppo di modulazione e vibrato vengono riportati sui controlli di DirectWave |
 | `.dwp`, `.dwb` | Doppio clic nel Browser, un trascinamento sul Channel Rack, o `Apri programma / bank...` di DirectWave | Salvataggio di programmi e banchi di DirectWave | Programmi e banchi di DirectWave. I sample vengono cercati dove li cerca DirectWave |
 | `.gig` | Come canale DirectWave | No | Strumenti GigaStudio: livelli di velocity, round robin, sample di release, keyswitch, loop, accordatura, inviluppo dell'ampli e sample compressi. Filtri, LFO e crossfade sono elencati nel report di importazione |
@@ -42,6 +44,8 @@ Un progetto aperto dal formato di un altro programma è un'importazione. `File �
 | `.ncw` | Come sample o come clip audio | No | Sample compressi di Kontakt |
 | `.fst` | Dal Browser | No | Preset di un plugin nativo di FL Studio. Solo per i plugin per cui LYNX SHARE ha un motore |
 | `.fsc` | Piano Roll ed editor degli eventi | Piano Roll ed editor degli eventi | File di partitura e automazione di FL Studio |
+| `.agr` | `Importa un file groove...` del Groove Pool | No | File di groove di Ableton Live: tempi e accenti delle note del modello, Base, Quantize, Timing, Random e Velocity. Il Groove Pool di un set di Live arriva con il `.als` |
+| `.scr` | Elencato sotto `Layout` nel menu della tastiera del PC, dalla cartella `Typing to piano` di FL Studio e da quella di LYNX SHARE | No | Layout della tastiera del PC di FL Studio. Parziale: vengono lette le note dei tasti e i tasti bloccati |
 | `.lynxpreset`, `.fxp`, `.fxb`, `.vstpreset` | `Carica file di preset...` nel menu dei preset di un plugin ospitato | `Salva preset...` e `Esporta file di preset...` | Preset dei plugin di terze parti. `.fxp` e `.fxb` sono per i plugin VST2 e `.vstpreset` per i plugin VST3, e solo mentre il plugin gira dentro LYNX SHARE |
 | File video | `File › Importa › File video...` mette un video nella Playlist | `Scrivi anche un video con questo mix` nella finestra di esportazione | L'importazione usa i decoder di sistema su Windows e macOS, e richiede FFmpeg su Linux. L'esportazione richiede FFmpeg |
 
@@ -76,7 +80,7 @@ LYNX.exe --export-flp project.lynx out.flp  write an FL Studio project
 
 - I file audio più lunghi di 30 secondi vengono letti in streaming da una cache su disco.
 - Un `.flp`, `.als`, `.flm`, `.dawproject`, `.band`, `.blx` o `.mmp` / `.mmpz` non viene mai scritto quando salvi. I comandi di esportazione scrivono file nuovi.
-- I file `.wv` sono di sola lettura.
+- I file `.wv`, `.opus`, `.webm`, `.weba` e `.mka` sono di sola lettura.
 - Uno `.zip` viene prima estratto in una cartella, poi si apre il progetto al suo interno.
 - I file `.bwproject` di Bitwig Studio non si aprono. Esporta un DAWproject da Bitwig e apri quello, e per tornare indietro usa `File › Esporta › DAWproject (.dawproject)...`.
 

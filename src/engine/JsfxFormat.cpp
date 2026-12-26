@@ -1,4 +1,6 @@
 #include "engine/JsfxFormat.h"
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "core/Utf8Path.h"
 #include "engine/SafeWrite.h"
 
@@ -33,7 +35,7 @@ constexpr bool caseInsensitivePaths = false;
 #endif
 
 std::string utf8 (const juce::String& s) { return s.toStdString(); }
-juce::String fromUtf8 (const char* s) { return s != nullptr ? juce::String::fromUTF8 (s) : juce::String(); }
+juce::String fromUtf8 (const char* s) { return s != nullptr ? lynx::utf8text::toJuce (s) : juce::String(); }
 
 // --- logs -------------------------------------------------------------------------------------------------------------
 // ysfx reports through its config's reporter; LYNX keeps the errors of a compile (they become the failure message)
@@ -364,6 +366,7 @@ public:
           relativeId (std::move (relative))
     {
         gfx = ysfx_has_section (fx.get(), ysfx_section_gfx);
+        midiOnly = ysfx_get_num_outputs (fx.get()) == 0; // (round 190zp: out_pin:none, a MIDI tool such as Droplets / MIDI Harmony)
         ysfx_set_midi_capacity (fx.get(), 4096, false); // (fixed: no allocation on the audio thread)
         makeParameters();
         if (const auto* bankPath = ysfx_get_bank_path (fx.get()); bankPath != nullptr && *bankPath != 0)
@@ -431,6 +434,9 @@ public:
     double getTailLengthSeconds() const override { return 0.0; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return true; }
+    // round 190zp (audit H-jsfx e0dd4f): a script with no audio outputs (out_pin:none) makes notes, not sound: a MIDI effect,
+    // whatever slot it sits in (its stereo bus stays for the host's routing; nothing in the app asks this but the hosting audit)
+    bool isMidiEffect() const override { return midiOnly; }
 
     juce::AudioProcessorEditor* createEditor() override { return makeJsfxPanel (*this); }
     bool hasEditor() const override { return true; }
@@ -513,6 +519,7 @@ public:
     const std::uint64_t sourceHash;
     const juce::String relativeId;
     bool gfx = false;
+    bool midiOnly = false;
     std::atomic<bool> changed { false };
     std::atomic<int> latencyNow { 0 };
     std::vector<Slider> sliderList;            // the sliders the script has, in order (fixed after compiling)
@@ -1279,7 +1286,7 @@ juce::String selfTest (const juce::File& reportFolder)
             {
                 const auto copy = olderlynx::forRelease (song, release);
                 require (copy.ok, "the copy for " + juce::String (release));
-                const auto json = juce::JSON::parse (copy.json);
+                const auto json = lynx::safejson::parse (copy.json);
                 require (json["mixer"][1]["effects"][0]["kind"].toString() == "utility" && ! (bool) json["mixer"][1]["effects"][0]["on"],
                          "the JSFX insert of the copy for " + juce::String (release));
                 require (json["channels"][0]["instrument"].toString() == "sampler", "the JSFX channel of the copy for " + juce::String (release));
@@ -1291,7 +1298,7 @@ juce::String selfTest (const juce::File& reportFolder)
     catch (const std::exception& e)
     {
         temp.deleteRecursively();
-        return "ERROR " + juce::String::fromUTF8 (e.what());
+        return "ERROR " + lynx::utf8text::toJuce (e.what());
     }
     if (reportFolder != juce::File())
         safewrite::replaceWithText (reportFolder.getChildFile ("jsfx-selftest.txt"), notes.joinIntoString ("\n") + "\n");

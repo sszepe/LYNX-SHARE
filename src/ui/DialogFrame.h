@@ -9,6 +9,7 @@
 
 #include "core/DialogRules.h"
 #include "ui/Theme.h"
+#include "ui/WindowHints.h"
 
 // One dialog system for LYNX's own dialogs (round 190jp, design190ia slice 20 X-DIALOG = SG-20/21/22 + FW-17).
 //
@@ -79,7 +80,7 @@ inline void paintFrame (juce::Graphics& g, juce::Rectangle<float> card, Kind kin
     g.fillPath (shape);
     if (kind == Kind::coach)
     {
-        g.setColour (accent.withAlpha (0.7f));
+        g.setColour (accent.withAlpha (theme::alpha::bold));
         g.drawRoundedRectangle (card.reduced (0.5f), corner, 1.2f);
         return;
     }
@@ -177,7 +178,7 @@ inline void paintSentence (juce::Graphics& g, juce::Rectangle<int> area, const j
         g.setColour (tint.withAlpha (0.16f));
         g.fillEllipse (box);
         g.setColour (tint);
-        g.setFont (theme::font (18.0f, true));
+        g.setFont (theme::font (theme::px (18.0f), true));
         g.drawText (icon == juce::MessageBoxIconType::QuestionIcon ? "?" : icon == juce::MessageBoxIconType::InfoIcon ? "i" : "!", box,
                     juce::Justification::centred);
         // a one-line sentence sits on the sign's middle
@@ -186,6 +187,66 @@ inline void paintSentence (juce::Graphics& g, juce::Rectangle<int> area, const j
     }
     layout.draw (g, text);
 }
+
+// Issue #471 (round 190wm, audio2000): the keyboard way through a dialog's buttons. Tab / Shift+Tab and Right / Left move a
+// focus ring along the button row (wrapping), Enter or Space presses the button with the ring. The ring shows only once
+// the keyboard moved it: until then Enter presses the highlighted button as before. A text field or list with the
+// keyboard focus keeps its own keys (Tab then leaves the field as JUCE does).
+namespace keyring
+{
+// +1 / -1 for the keys that move the ring, 0 for any other
+inline int step (const juce::KeyPress& key) noexcept
+{
+    const auto m = key.getModifiers();
+    if (m.isCtrlDown() || m.isAltDown() || m.isCommandDown())
+        return 0;
+    if (key.getKeyCode() == juce::KeyPress::tabKey)
+        return m.isShiftDown() ? -1 : 1;
+    if (m.isShiftDown())
+        return 0;
+    if (key.getKeyCode() == juce::KeyPress::rightKey)
+        return 1;
+    if (key.getKeyCode() == juce::KeyPress::leftKey)
+        return -1;
+    return 0;
+}
+inline bool presses (const juce::KeyPress& key) noexcept
+{
+    return ! key.getModifiers().isAnyModifierKeyDown()
+           && (key.getKeyCode() == juce::KeyPress::returnKey || key.getKeyCode() == juce::KeyPress::spaceKey);
+}
+// a part of `window` other than its buttons has the keyboard focus (a text field, a list): its keys stay its own
+inline bool partHasFocus (const juce::Component& window, const std::function<bool (const juce::Component*)>& isButton)
+{
+    const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+    return focused != nullptr && focused != &window && window.isParentOf (focused) && ! isButton (focused);
+}
+// the next enabled button from `from` (-1: from `start`) by `delta`, wrapping; -1 when none is enabled
+inline int next (const std::vector<juce::Button*>& row, int from, int start, int delta)
+{
+    const auto n = (int) row.size();
+    if (n == 0)
+        return -1;
+    auto at = from >= 0 ? from : start;
+    if (from < 0 && at >= 0 && at < n && row[(std::size_t) at]->isEnabled())
+        return at; // (the first press shows the ring on the highlighted button)
+    for (int k = 0; k < n; ++k)
+    {
+        at = ((at < 0 ? (delta > 0 ? -1 : 0) : at) + delta + n) % n;
+        if (row[(std::size_t) at]->isEnabled())
+            return at;
+    }
+    return -1;
+}
+// the ring: 2 px in the accent, 2 px outside the button
+inline void paint (juce::Graphics& g, const juce::Button* b)
+{
+    if (b == nullptr || ! b->isVisible())
+        return;
+    g.setColour (theme::colour::accentHover);
+    g.drawRoundedRectangle (b->getBounds().toFloat().expanded (3.0f), theme::radius::md + 3.0f, 2.0f);
+}
+} // namespace keyring
 
 // A dialog button with FL's underlined access letter (the key that presses it).
 class Button final : public juce::TextButton
@@ -210,7 +271,7 @@ public:
         lf.drawButtonBackground (g, *this, findColour (getToggleState() ? buttonOnColourId : buttonColourId), over, down);
         const auto font = theme::font (theme::type::body, primary);
         const auto text = getButtonText();
-        const auto fg = findColour (textColourOffId).withMultipliedAlpha (isEnabled() ? 1.0f : 0.45f);
+        const auto fg = findColour (textColourOffId).withMultipliedAlpha (isEnabled() ? 1.0f : theme::colour::disabledAlpha);
         g.setColour (fg);
         g.setFont (font);
         const auto area = getLocalBounds().reduced (8, 0);
@@ -395,7 +456,13 @@ public:
     // Sizes the window from its parts (it keeps its centre once shown).
     void layout()
     {
-        const auto textWidth = (float) (dialogWidth - 2 * padding - (hasIcon() ? 46 : 0));
+        // 0.1.35 (the Support window's five buttons): a button row wider than the asked width widens the window, so no
+        // button is cut off at the left edge (a translation or a larger Text size can do the same)
+        auto rowWidth = -buttonGap;
+        for (auto* b : buttons)
+            rowWidth += buttonWidthFor (*b) + buttonGap;
+        const auto width = juce::jmax (dialogWidth, buttons.isEmpty() ? 0 : rowWidth + 2 * padding);
+        const auto textWidth = (float) (width - 2 * padding - (hasIcon() ? 46 : 0));
         textLayout.createLayout (message, textWidth);
         auto h = titleRowHeight + 1 + 20;
         if (message.getNumAttributes() > 0)
@@ -409,9 +476,9 @@ public:
         if (getParentComponent() == nullptr && getParentHeight() > 200)
             h = juce::jmin (h, getParentHeight() - 50);
         if (isVisible())
-            setBounds (getBounds().withSizeKeepingCentre (dialogWidth, h));
+            setBounds (getBounds().withSizeKeepingCentre (width, h));
         else
-            centreAroundComponent (nullptr, dialogWidth, h);
+            centreAroundComponent (nullptr, width, h);
         resized();
     }
 
@@ -470,6 +537,23 @@ public:
             b->triggerClick();
             return true;
         };
+        // issue #471 (round 190wm): Tab / arrows move the focus ring, Enter / Space press the button that has it
+        if (! keyring::partHasFocus (*this, [this] (const juce::Component* c) { return buttons.contains (dynamic_cast<Button*> (const_cast<juce::Component*> (c))); }))
+        {
+            std::vector<juce::Button*> row (buttons.begin(), buttons.end());
+            if (const auto delta = keyring::step (key); delta != 0 && ! row.empty())
+            {
+                int start = 0;
+                for (int i = 0; i < buttons.size(); ++i)
+                    if (buttons[i]->primary)
+                        start = i;
+                ringAt = keyring::next (row, ringAt, start, delta);
+                repaint();
+                return true;
+            }
+            if (ringAt >= 0 && ringAt < buttons.size() && keyring::presses (key))
+                return press (buttons[ringAt]);
+        }
         if (key == juce::KeyPress::returnKey)
             for (auto* b : buttons)
                 if (b->primary)
@@ -490,6 +574,15 @@ public:
         return juce::AlertWindow::keyPressed (key);
     }
 
+    // Round 190xm (issue #499, Linux): a dialog window on the desktop gets its window hints (transient for the main
+    // window, the dialog type, its size) before it is shown, so a tiling window manager floats it (ui/WindowHints.h)
+    void setVisible (bool shouldBeVisible) override
+    {
+        if (shouldBeVisible && ! isVisible() && isOnDesktop())
+            windowhints::prepare (*this);
+        juce::AlertWindow::setVisible (shouldBeVisible);
+    }
+
     void lookAndFeelChanged() override
     {
         juce::AlertWindow::lookAndFeelChanged(); // (JUCE's own layout sizes the window: ours follows)
@@ -497,8 +590,16 @@ public:
             layout();
     }
 
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (ringAt >= 0 && ringAt < buttons.size()) // (issue #471: the keyboard's focus ring)
+            keyring::paint (g, buttons[ringAt]);
+    }
+    int focusRingIndex() const noexcept { return ringAt; } // (issue #471, checks: -1 = no ring)
+
 private:
     bool hasIcon() const { return icon != juce::MessageBoxIconType::NoIcon; }
+    int ringAt = -1; // (issue #471, round 190wm: the button with the keyboard's focus ring, -1 = none yet)
 
     int buttonWidthFor (Button& b) const
     {
@@ -595,6 +696,22 @@ public:
         juce::AlertWindow::addCustomComponent (component);
         relayout();
     }
+    // Round 190zg-c (audit K-errors 992535): a "Help" link at the left of the button row that opens `url` (a wiki page
+    // about this message) and leaves the box open; `open` opens the link (ui/OpenLink.h's openWebLink, given by the caller
+    // so this header needs no network code)
+    void addHelpLink (const juce::String& caption, const juce::String& tooltip, std::function<void()> open)
+    {
+        helpLink = std::make_unique<juce::TextButton> (caption);
+        helpLink->setComponentID ("dialog.help");
+        helpLink->setTooltip (tooltip);
+        helpLink->setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+        helpLink->setColour (juce::TextButton::textColourOffId, theme::colour::info);
+        helpLink->onClick = std::move (open);
+        helpLink->setWantsKeyboardFocus (true);
+        addAndMakeVisible (*helpLink);
+        relayout();
+    }
+    juce::Button* helpLinkForChecks() const noexcept { return helpLink.get(); }
 
     // Sizes and places everything (it keeps its centre once shown). The add* calls do it; call it after resizing a part.
     void relayout()
@@ -606,7 +723,7 @@ public:
         juce::Component* accessLabel = nullptr;
         for (auto* c : getChildren())
         {
-            if (isAlertButton (c) || scroll.owns (c))
+            if (isAlertButton (c) || scroll.owns (c) || c == helpLink.get())
                 continue;
             if (dynamic_cast<juce::Label*> (c) != nullptr && ! isCustom (c))
                 accessLabel = c; // (AlertWindow's invisible message label, for screen readers)
@@ -644,7 +761,15 @@ public:
             b->setSize (juce::jmax (minButtonWidth, (int) std::ceil (text) + 32), buttonHeight);
             rowWidth += b->getWidth() + buttonGap;
         }
+        if (helpLink != nullptr) // (round 190zg-c: the Help link at the row's left)
+        {
+            helpLink->setSize ((int) std::ceil (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::body), helpLink->getButtonText())) + 16, buttonHeight);
+            rowWidth += helpLink->getWidth() + buttonGap;
+        }
         width = juce::jmax (width, rowWidth + 2 * padding);
+        // round 190zp-a (190zg's note, ru "Не удалось экспортировать: причина указана ниже..."): the title row's text whole,
+        // the window up to 720 px wide for it (paintTitle keeps 48 px clear on each side)
+        width = juce::jmax (width, juce::jmin (720, (int) std::ceil (juce::GlyphArrangement::getStringWidth (titleFont(), getName())) + 2 * 48 + 4));
         for (auto* c : parts)
             if (! isField (c))
                 width = juce::jmax (width, c->getWidth() + 2 * padding);
@@ -739,13 +864,58 @@ public:
                 g.drawFittedText (c->getName(), partsOffset.x + c->getX(), partsOffset.y + c->getY() - 17, c->getWidth(), 15, juce::Justification::centredLeft, 1);
     }
 
+    // Round 190xm (issue #499, Linux): a dialog window on the desktop gets its window hints (transient for the main
+    // window, the dialog type, its size) before it is shown, so a tiling window manager floats it (ui/WindowHints.h)
+    void setVisible (bool shouldBeVisible) override
+    {
+        if (shouldBeVisible && ! isVisible() && isOnDesktop())
+            windowhints::prepare (*this);
+        juce::AlertWindow::setVisible (shouldBeVisible);
+    }
+
     void lookAndFeelChanged() override
     {
         juce::AlertWindow::lookAndFeelChanged(); // (JUCE's own layout sizes the window: ours follows)
         relayout();
     }
 
+    // issue #471 (round 190wm): Tab / arrows move a focus ring along the button row (in its order on screen), Enter / Space
+    // press the button that has it; until the keyboard moves it Enter does what it did
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (! keyring::partHasFocus (*this, [this] (const juce::Component* c) { return isAlertButton (c); }))
+        {
+            if (const auto delta = keyring::step (key); delta != 0 && ! buttonRow.empty())
+            {
+                int start = 0;
+                for (int i = 0; i < (int) buttonRow.size(); ++i)
+                    if (buttonRow[(std::size_t) i]->isRegisteredForShortcut (juce::KeyPress (juce::KeyPress::returnKey))
+                        || buttonRow[(std::size_t) i]->hasKeyboardFocus (false))
+                        start = i;
+                ringAt = keyring::next (buttonRow, ringAt, start, delta);
+                if (ringAt >= 0 && buttonRow[(std::size_t) ringAt]->getWantsKeyboardFocus())
+                    buttonRow[(std::size_t) ringAt]->grabKeyboardFocus();
+                repaint();
+                return true;
+            }
+            if (ringAt >= 0 && ringAt < (int) buttonRow.size() && keyring::presses (key) && buttonRow[(std::size_t) ringAt]->isEnabled())
+            {
+                buttonRow[(std::size_t) ringAt]->triggerClick();
+                return true;
+            }
+        }
+        return juce::AlertWindow::keyPressed (key);
+    }
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (ringAt >= 0 && ringAt < (int) buttonRow.size())
+            keyring::paint (g, buttonRow[(std::size_t) ringAt]);
+    }
+    int focusRingIndex() const noexcept { return ringAt; } // (issue #471, checks: -1 = no ring; an index of the row on screen)
+    const std::vector<juce::Button*>& buttonsOnScreen() const noexcept { return buttonRow; }
+
 private:
+    int ringAt = -1; // (issue #471, round 190wm)
     struct Field
     {
         juce::Component* part;
@@ -762,7 +932,9 @@ private:
             (*it)->setTopLeftPosition (x, height - 20 - buttonHeight);
             x -= buttonGap;
         }
-        const auto limit = buttonRow.empty() ? height - 20 : height - 20 - buttonHeight - 8;
+        if (helpLink != nullptr)
+            helpLink->setTopLeftPosition (padding - 8, height - 20 - buttonHeight);
+        const auto limit = buttonRow.empty() && helpLink == nullptr ? height - 20 : height - 20 - buttonHeight - 8;
         scroll.fit (*this, scrollParts, titleRowHeight + 1, contentBottom, limit, [this] (juce::Graphics& g) {
             paintContent (g, { 1, titleRowHeight + 1 }); // (the parts are in the scrolling area's content: x 1, y under the title row)
         });
@@ -811,6 +983,7 @@ private:
     std::vector<juce::Component*> scrollParts; // (the parts relayout placed)
     int contentBottom = 0;
     bool laidOut = false;
+    std::unique_ptr<juce::TextButton> helpLink; // (round 190zg-c)
     ContentScroll scroll; // (declared last: destroyed first, its parts go back to the window)
 };
 } // namespace lynx::ui::dialog

@@ -51,6 +51,14 @@ struct Context
 {
     xmp_context c = xmp_create_context();
     bool loaded = false, playing = false;
+    // (round 191f: libxmp's random generator starts from the time; a constant seed makes every import of a module the same)
+    Context()
+    {
+        if (c != nullptr)
+            lynx_xmp_seed_random (c, 0x4c594e58u);
+    }
+    Context (const Context&) = delete;
+    Context& operator= (const Context&) = delete;
     ~Context()
     {
         if (playing)
@@ -250,7 +258,13 @@ struct Flow
     std::vector<PlayedRow> rows;
     int loopPos = -1, loopRow = -1;
     double seconds = 0.0;
+    bool cutByBudget = false; // (round 191d) stopped by maxChannelFrames
 };
+
+// round 191d (B18, robust035_190wx's optional clamps): what the walk keeps is ~12 bytes per channel per frame; a song cut
+// at maxSeconds could still keep 64 channels × ~100 frames/s × 3600 s (~280 MB, then the notes, curves and automation
+// built from it). Past this many channel-frames (~24 M: 64 channels × 100 fps × ~65 min) the song is cut there.
+constexpr std::int64_t maxChannelFrames = 24ll << 20;
 
 Flow walk (Context& ctx, const xmp_module& mod, double maxSeconds)
 {
@@ -265,8 +279,14 @@ Flow walk (Context& ctx, const xmp_module& mod, double maxSeconds)
     xmp_frame_info fi {};
     PlayedRow* current = nullptr;
     const auto chn = std::clamp (mod.chn, 0, XMP_MAX_CHANNELS);
+    std::int64_t channelFrames = 0;
     while (xmp_play_frame (ctx.c) == 0)
     {
+        if ((channelFrames += std::max (1, chn)) > maxChannelFrames)
+        {
+            flow.cutByBudget = true;
+            break;
+        }
         xmp_get_frame_info (ctx.c, &fi);
         if (fi.loop_count > 0)
         {
@@ -1003,7 +1023,7 @@ PitchCurveResult pitchCurves (const Song& song, const Flow& flow, int chn, std::
         const auto hi = std::max_element (list.begin(), list.end(), [] (const auto& a, const auto& b) { return a.second < b.second; })->second;
         if (hi - lo < 0.05f)
         {
-            // a constant: nothing, or the note's fine pitch (FL's −120…120 cents), else a one-point curve
+            // a constant: nothing, or the note's fine pitch (within ±120 cents, as before round 191z), else a one-point curve
             const auto cents = 0.5f * (lo + hi);
             if (std::abs (cents) < 0.05f)
                 continue;
@@ -1070,8 +1090,136 @@ bool isModuleFileName (const std::string& name)
     return ext == "mod" || ext == "xm" || ext == "s3m" || ext == "it";
 }
 
+const char* openMptMixLevelName (int mode) noexcept
+{
+    static const char* const names[] = { "Original (MPT 1.16)", "OpenMPT 1.17RC1", "OpenMPT 1.17RC2", "OpenMPT 1.17RC3", "Compatible", "Compatible (FT2)" };
+    return mode >= 0 && mode < 6 ? names[mode] : "";
+}
+
+OpenMptMixLevel openMptMixLevel (const std::uint8_t* data, std::size_t size, int channels)
+{
+    OpenMptMixLevel r;
+    if (data == nullptr || size < 0xC0 || std::memcmp (data, "IMPM", 4) != 0)
+        return r;
+    const auto u16 = [data] (std::size_t at) { return (int) (data[at] | (data[at + 1] << 8)); };
+    const auto cwtv = u16 (0x28), cmwt = u16 (0x2A);
+    const int gv = data[0x30], mv = data[0x31];
+    const bool openMptTag = std::memcmp (data + 0x3C, "OMPT", 4) == 0;
+    if ((cwtv & 0xF000) != 0x5000 && cwtv != 0x0888 && cmwt != 0x0888)
+        return r;
+    r.openMpt = true;
+    // a file "made with ModPlug" (OpenMPT's "OMPT" tag, or the 1.17 / 1.18 marker 0x0888) starts at Original, an
+    // OpenMPT compatibility export at Compatible; the song extensions say the rest
+    r.mode = (openMptTag || cwtv == 0x0888 || cmwt == 0x0888) ? 0 : 4;
+    r.preAmp = std::min (mv, 128);
+    r.globalVolume = std::min (gv * 2, 256);
+    int channelChunk = 0;
+    // the song extensions: "STPM", then chunks of a 4-byte id (ASCII), a 16-bit size and the value (little-endian);
+    // they are the file's last bytes, so the last "STPM" that starts a valid chunk run is theirs
+    for (auto at = size; at >= 4;)
+    {
+        const auto* found = static_cast<const std::uint8_t*> (nullptr);
+        for (auto i = at - 4; ; --i)
+        {
+            if (std::memcmp (data + i, "STPM", 4) == 0)
+            {
+                found = data + i;
+                break;
+            }
+            if (i == 0)
+                break;
+        }
+        if (found == nullptr)
+            break;
+        at = (std::size_t) (found - data);
+        int mode = -1, preAmp = -1, globalVolume = -1, chunkChannels = 0, known = 0;
+        for (auto q = at + 4; q + 6 <= size;)
+        {
+            const auto code = (std::uint32_t) data[q] | ((std::uint32_t) data[q + 1] << 8) | ((std::uint32_t) data[q + 2] << 16) | ((std::uint32_t) data[q + 3] << 24);
+            const auto length = (std::size_t) u16 (q + 4);
+            if (std::memcmp (data + q, "228\x04", 4) == 0 || (code & 0x80808080u) != 0 || (code & 0x60606060u) == 0 || q + 6 + length > size)
+                break;
+            std::uint32_t value = 0;
+            for (std::size_t k = 0; k < std::min<std::size_t> (length, 4); ++k)
+                value |= (std::uint32_t) data[q + 6 + k] << (8 * k);
+            // (ids are written reversed: "PMM." is stored ".MMP")
+            if (std::memcmp (data + q, ".MMP", 4) == 0)
+                mode = (int) value, ++known;
+            else if (std::memcmp (data + q, ".APS", 4) == 0)
+                preAmp = (int) value, ++known;
+            else if (std::memcmp (data + q, ".VGD", 4) == 0)
+                globalVolume = (int) value, ++known;
+            else if (std::memcmp (data + q, "...C", 4) == 0)
+                chunkChannels = (int) value, ++known;
+            else if (std::memcmp (data + q, ".VWC", 4) == 0 || std::memcmp (data + q, "VWSL", 4) == 0 || std::memcmp (data + q, "..TD", 4) == 0)
+                ++known;
+            q += 6 + length;
+        }
+        if (known > 0)
+        {
+            if (mode >= 0)
+                r.mode = mode < 6 ? mode : 0; // (OpenMPT reads an unknown mode as Original)
+            if (preAmp >= 0)
+                r.preAmp = std::min (preAmp, 2000);
+            if (globalVolume >= 0)
+                r.globalVolume = std::min (globalVolume, 256);
+            channelChunk = chunkChannels;
+            break;
+        }
+        if (at == 0)
+            break;
+    }
+    r.channels = std::clamp (std::max (channels, channelChunk), 1, 31);
+    static constexpr int attenuation[16] = { 96, 96, 96, 112, 128, 136, 144, 152, 160, 164, 168, 172, 176, 180, 184, 188 };
+    double centre = 0.0;
+    if (r.mode == 4 || r.mode == 5)
+        centre = r.preAmp / 256.0;
+    else if (r.mode == 3)
+        centre = r.preAmp / 128.0;
+    else
+        centre = r.preAmp / (4.0 * attenuation[r.channels / 2]);
+    const auto openMptLevel = centre * r.globalVolume / 256.0;
+    const auto importLevel = 0.25 * (gv > 0 ? gv : 128) / 128.0; // (libxmp's global volume is in the velocities)
+    if (openMptLevel > 0.0)
+        r.gainDb = 20.0 * std::log10 (openMptLevel / importLevel);
+    return r;
+}
+
 const char* moduleWildcards() noexcept { return "*.mod;*.xm;*.s3m;*.it"; }
 const char* moduleExtensions() noexcept { return "mod;xm;s3m;it"; }
+
+std::uint64_t itSampleBytesBound (const std::uint8_t* data, std::size_t size)
+{
+    // the IT header (ITTECH.TXT): "IMPM", OrdNum / InsNum / SmpNum at 0x20 / 0x22 / 0x24, the order list at 0xC0, then
+    // the instrument and the sample header pointers; a sample header ("IMPS"): Flg at 0x12, Length (in samples) at 0x30,
+    // the data pointer at 0x48
+    const auto u16 = [data] (std::size_t at) { return (std::uint32_t) (data[at] | (data[at + 1] << 8)); };
+    const auto u32 = [data] (std::size_t at) { return (std::uint32_t) data[at] | ((std::uint32_t) data[at + 1] << 8) | ((std::uint32_t) data[at + 2] << 16) | ((std::uint32_t) data[at + 3] << 24); };
+    if (size < 0xC0 || std::memcmp (data, "IMPM", 4) != 0)
+        return 0;
+    const auto orders = u16 (0x20), instruments = u16 (0x22), samples = std::min<std::uint32_t> (u16 (0x24), 255);
+    const auto table = (std::size_t) 0xC0 + orders + (std::size_t) instruments * 4;
+    std::uint64_t total = 0;
+    for (std::uint32_t i = 0; i < samples; ++i)
+    {
+        if (table + (std::size_t) i * 4 + 4 > size)
+            break;
+        const auto header = (std::size_t) u32 (table + (std::size_t) i * 4);
+        if (header + 0x50 > size || std::memcmp (data + header, "IMPS", 4) != 0)
+            continue;
+        const auto flags = data[header + 0x12];
+        const auto length = (std::uint64_t) std::min<std::uint32_t> (u32 (header + 0x30), 0x10000000u); // (libxmp's MAX_SAMPLE_SIZE)
+        const auto at = (std::uint64_t) u32 (header + 0x48);
+        if ((flags & 0x01) == 0 || length <= 1 || at >= size)
+            continue;
+        const auto left = (std::uint64_t) size - at;
+        const auto frameBytes = (std::uint64_t) ((flags & 0x02) != 0 ? 2 : 1) * ((flags & 0x04) != 0 ? 2 : 1);
+        // libxmp reads an uncompressed sample only as far as the file goes, and gives a compressed one (IT 2.14) at
+        // most 8 samples per byte left; samples whose pointers share one place in the file each count in full
+        total += (flags & 0x08) != 0 ? std::min (length, left * 8) * frameBytes : std::min (length * frameBytes, left);
+    }
+    return total;
+}
 
 std::optional<Song> importModule (const std::vector<std::uint8_t>& bytes, const ModuleImportOptions& options, std::string* error)
 {
@@ -1082,14 +1230,18 @@ std::optional<Song> importModule (const std::vector<std::uint8_t>& bytes, const 
     };
     if (bytes.size() < 64)
         return fail ("not a module LYNX can read (.mod, .xm, .s3m, .it)");
+    // round 191d (B18): an IT file whose sample headers point many samples at the same data (or claim compressed lengths
+    // far past it) makes libxmp decode each one in full: gigabytes from a small file
+    if (itSampleBytesBound (bytes.data(), bytes.size()) > maxModuleSampleBytes)
+        return fail ("this module is damaged: its samples would need more than 1 GB of memory; try opening it in OpenMPT and saving it again");
     Context ctx;
     if (xmp_load_module_from_memory (ctx.c, bytes.data(), (long) bytes.size()) != 0)
-        return fail ("not a module LYNX can read (.mod, .xm, .s3m, .it), or a damaged one");
+        return fail ("this module is damaged or not a module LYNX can read (.mod, .xm, .s3m, .it); try opening it in OpenMPT and saving it again");
     ctx.loaded = true;
     xmp_module_info info {};
     xmp_get_module_info (ctx.c, &info);
     if (info.mod == nullptr || info.mod->chn <= 0)
-        return fail ("the module has no channels");
+        return fail ("this module is damaged: it has no channels; try opening it in OpenMPT and saving it again");
     const auto& mod = *info.mod;
     auto* report = options.report;
     ModuleImportSummary summary;
@@ -1114,13 +1266,40 @@ std::optional<Song> importModule (const std::vector<std::uint8_t>& bytes, const 
     song.muteRunsEffects = true;
 
     // ---- the song as libxmp plays it
+    // Round 190zz-b (audit G-modules 903e64: alonely.it, an IT file saved by OpenMPT 1.19, ended 47 s early, and nothing
+    // said so): libxmp plays every IT file by Impulse Tracker 2.10's pattern-loop rule (a finished SBx loop leaves its
+    // target on the next row, for every later pattern too), so a song that ends each pattern with SB1 loops only the first
+    // time. OpenMPT, which made the file, resets the loop target / count at each new pattern (libopenmpt 0.8.4: 150.8 s,
+    // LYNX before: 103.7 s): an IT whose header names OpenMPT (Cwt/v 0x5xxx) plays by that rule here as well.
+    if (bytes.size() >= 0x2C && std::memcmp (bytes.data(), "IMPM", 4) == 0 && (((int) bytes[0x29] << 8 | (int) bytes[0x28]) >> 12) == 0x5)
+        lynx_xmp_add_flow_mode (ctx.c, lynx_xmp_flow_loop_pattern_reset());
     auto flow = walk (ctx, mod, options.maxSeconds);
+    // (a module that never ends — or one longer than the limit — is cut at maxSeconds: said in the report, round 190zz-b;
+    // one cut by the reader's budget says that instead, round 191d B18)
+    if (flow.cutByBudget)
+        count (report, &FlpImportReport::notReproduced, "Module song past what the import keeps (cut there)");
+    else if (flow.seconds > options.maxSeconds && flow.loopPos < 0)
+        count (report, &FlpImportReport::notReproduced, "The module plays on past " + std::to_string ((int) (options.maxSeconds / 60.0)) + " minutes: the song is cut there");
     summary.seconds = flow.seconds;
     summary.playedRows = (std::int64_t) flow.rows.size();
     const auto rpb = chooseRowsPerBeat (flow.rows);
     summary.rowsPerBeat = rpb;
     song.tracker.rowsPerBeat = rpb;
     const std::int64_t rt = ppq / rpb;
+
+    // ---- round 191h-B (audit G-modules 903e64): an IT file OpenMPT saved plays at OpenMPT's level (its mix-levels mode,
+    // sample pre-amp and global volume; libxmp, and so this import before, ignored the mode and the pre-amp: alonely.it
+    // −8.5 dB, ants_journey.it −11.2 dB, 82730-dawn.it +4.1 dB against libopenmpt 0.8.4)
+    const auto mixLevel = openMptMixLevel (bytes.data(), bytes.size(), mod.chn);
+    if (mixLevel.openMpt && std::abs (mixLevel.gainDb) >= 0.005)
+    {
+        char buffer[160];
+        std::snprintf (buffer, sizeof buffer, "Module level as OpenMPT mixes it (mix levels %s, pre-amp %d): %+.1f dB",
+                       openMptMixLevelName (mixLevel.mode), mixLevel.preAmp, mixLevel.gainDb);
+        // (1.17RC3 pans softly: a voice off the centre is not louder on its side there; the import keeps libxmp's pans)
+        count (report, mixLevel.mode == 3 ? &FlpImportReport::approximated : &FlpImportReport::converted, buffer);
+    }
+    const auto mixLevelDb = mixLevel.openMpt ? (float) mixLevel.gainDb : 0.0f;
 
     // ---- instruments → Sampler channels
     std::vector<int> channelOfInstrument ((std::size_t) std::max (0, mod.ins), -1);
@@ -1146,6 +1325,8 @@ std::optional<Song> importModule (const std::vector<std::uint8_t>& bytes, const 
         // notes' velocities. (LYNX's pan law is constant power, libxmp's linear: round 190ob adapts the pans and this gain below.)
         channel.volume = ChannelDef {}.volume;
         channel.sampler.gainDb = (float) (20.0 * std::log10 (0.25 / (double) channelGain (channel.volume)));
+        if (mixLevelDb != 0.0f)
+            channel.sampler.gainDb = std::clamp (channel.sampler.gainDb + mixLevelDb, -24.0f, 24.0f); // (the Gain knob's range)
         channel.sampler.release = 0.003f; // a note ends where its channel's next note, off or cut is (not one-shot)
         // zones: each run of keys playing the same sample with the same transpose
         int key = 0;

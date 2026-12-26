@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include "core/SafeNumbers.h"
 
 namespace lynx::clipprops
 {
@@ -175,7 +176,10 @@ std::int64_t parseBbt (const std::string& text, Meter meter, int base)
         for (auto c : token)
             if (c < '0' || c > '9')
                 return false;
-        parts[count++] = std::stoll (token);
+        const auto value = safenum::readLongLong (token); // (round 190xd: a number too long fails, never throws)
+        if (! value.has_value())
+            return false;
+        parts[count++] = *value;
         token.clear();
         return true;
     };
@@ -1237,6 +1241,9 @@ int trackFor (const Song& song, const AutomationTarget& target)
             break;
         case AutomationTargetKind::mixerVolume:
         case AutomationTargetKind::mixerPan:
+        case AutomationTargetKind::mixerStereo: // (round 190zc)
+        case AutomationTargetKind::effectEnabled: // (round 190zh)
+        case AutomationTargetKind::mixerEq:
         case AutomationTargetKind::effectParam:
         case AutomationTargetKind::effectMix:
         case AutomationTargetKind::mixerSend:
@@ -1245,6 +1252,8 @@ int trackFor (const Song& song, const AutomationTarget& target)
         case AutomationTargetKind::none:
         case AutomationTargetKind::tempo:
         case AutomationTargetKind::crossfader: // (round 190kc)
+        case AutomationTargetKind::masterPitch: // (round 190zh)
+        case AutomationTargetKind::swing:
             break;
     }
     if (channel >= 0)

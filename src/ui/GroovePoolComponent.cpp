@@ -1,4 +1,5 @@
 #include "ui/GroovePoolComponent.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,8 @@
 #include "core/Groove.h"
 #include "core/Gzip.h"
 #include "engine/AudioEngine.h"
+#include "engine/SafeWrite.h"
+#include "ui/BrowserComponent.h" // round 190zb_c: groove files dragged from the Browser
 #include "ui/FileChoosers.h"
 #include "ui/I18n.h"
 #include "ui/Theme.h"
@@ -22,44 +25,66 @@ namespace
 constexpr int titleHeight = 24, headHeight = 18, rowHeight = 20;
 constexpr int baseWidth = 52, valueWidth = 64, amountWidth = 56;
 
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 juce::String percent (float v) { return juce::String (juce::roundToInt (v * 100.0f)) + " %"; }
 
 // the folders of LYNX's own grooves, as shown
 const char* const folderNames[] = { TR_NOOP ("Swing"), TR_NOOP ("Classic swing"), TR_NOOP ("Feel"), TR_NOOP ("Accent"), TR_NOOP ("Utility") };
 
-// A groove file of the user's (.agr; as saved it may be gzip-packed) into the pool. Returns the new id, 0: not read.
-std::uint32_t importGrooveFile (AudioEngine& engine, const juce::File& file)
+} // namespace
+
+// A groove file of the user's (.agr; as saved it may be gzip-packed, round 190zb_c: or the older binary form) into the
+// pool. Returns the new id, 0: not read.
+bool readGrooveFile (const juce::File& file, Groove& g)
 {
     juce::MemoryBlock data;
     if (! file.loadFileAsData (data) || data.getSize() == 0)
-        return 0;
+        return false;
     std::string text;
     const auto* bytes = static_cast<const std::uint8_t*> (data.getData());
     if (gzip::isGzip (bytes, data.getSize()))
     {
         const auto plain = gzip::decompress (bytes, data.getSize(), 16u << 20);
         if (! plain)
-            return 0;
+            return false;
         text.assign (plain->begin(), plain->end());
     }
     else
         text.assign (static_cast<const char*> (data.getData()), data.getSize());
-    Groove g;
     std::string error;
     if (! groove::parseAgr (std::move (text), g, &error))
-    {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not read the groove file"), file.getFileName());
-        return 0;
-    }
+        return false;
     if (g.name.empty())
         g.name = file.getFileNameWithoutExtension().toStdString();
+    return true;
+}
+
+std::uint32_t importGrooveFile (AudioEngine& engine, const juce::File& file)
+{
+    Groove g;
+    if (! readGrooveFile (file, g))
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not read the groove file: try another one"), file.getFileName());
+        return 0;
+    }
     std::uint32_t id = 0;
     engine.editSong ([&] (Song& s) { id = groove::add (s.grooves, g); });
     return id;
 }
 
+// Round 190zb_c (G-grooveFiles 28cea1): a groove of the pool as a groove file (.agr, the XML form)
+bool exportGrooveFile (const Groove& groove, const juce::File& file)
+{
+    const auto text = groove::toAgrText (groove);
+    return safewrite::replaceWithData (file, text.data(), text.size());
+}
+
+namespace
+{
+
 class GroovePoolComponent final : public juce::Component,
+                                  public juce::DragAndDropTarget,     // (round 190zb_c: .agr from the Browser)
+                                  public juce::FileDragAndDropTarget, // (round 190zb_c: .agr from the system)
                                   private juce::ChangeListener
 {
 public:
@@ -240,8 +265,88 @@ public:
         return false;
     }
 
+    // Round 190zb_c (G-grooveFiles 28cea1): groove files dropped on the pool are added to it (the Browser's drag and the
+    // system's), the last one selected
+    static bool isGrooveFile (const juce::File& f) { return f.hasFileExtension ("agr"); }
+    bool isInterestedInDragSource (const SourceDetails& details) override
+    {
+        return BrowserComponent::isBrowserDrag (details) && isGrooveFile (BrowserComponent::draggedFile (details));
+    }
+    void itemDragEnter (const SourceDetails&) override { setDropHover (true); }
+    void itemDragExit (const SourceDetails&) override { setDropHover (false); }
+    void itemDropped (const SourceDetails& details) override
+    {
+        setDropHover (false);
+        addFiles ({ BrowserComponent::draggedFile (details) });
+    }
+    bool isInterestedInFileDrag (const juce::StringArray& files) override
+    {
+        for (const auto& f : files)
+            if (isGrooveFile (juce::File (f)))
+                return true;
+        return false;
+    }
+    void fileDragEnter (const juce::StringArray&, int, int) override { setDropHover (true); }
+    void fileDragExit (const juce::StringArray&) override { setDropHover (false); }
+    void filesDropped (const juce::StringArray& files, int, int) override
+    {
+        setDropHover (false);
+        juce::Array<juce::File> list;
+        for (const auto& f : files)
+            if (isGrooveFile (juce::File (f)))
+                list.add (juce::File (f));
+        addFiles (list);
+    }
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (dropHover)
+        {
+            g.setColour (theme::colour::accent);
+            g.drawRect (getLocalBounds(), 2);
+        }
+    }
+
 private:
     enum class Column { none, name, base, quantize, timing, random, velocity, amount };
+
+    bool dropHover = false;
+    void setDropHover (bool on)
+    {
+        if (dropHover != on)
+        {
+            dropHover = on;
+            repaint();
+        }
+    }
+    void addFiles (const juce::Array<juce::File>& files)
+    {
+        for (const auto& f : files)
+            if (f.existsAsFile())
+                if (const auto id = importGrooveFile (engine, f); id != 0)
+                    selected = id;
+        repaint();
+    }
+    void exportGroove (std::uint32_t id)
+    {
+        const auto* g = groove::find (engine.getSong().grooves, id);
+        if (g == nullptr)
+            return;
+        const auto copy = *g;
+        auto name = juce::File::createLegalFileName (utf8 (copy.name)).trim();
+        auto chooser = lynx::ui::makeSharedFileChooser (tr ("Export groove file"), juce::File (name.isEmpty() ? juce::String ("Groove") : name).withFileExtension ("agr"), "*.agr");
+        lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                              | juce::FileBrowserComponent::warnAboutOverwriting,
+                                 [copy, chooser] (const juce::FileChooser& c) {
+                                     auto file = c.getResult();
+                                     if (file == juce::File())
+                                         return;
+                                     if (! file.hasFileExtension ("agr"))
+                                         file = file.withFileExtension ("agr");
+                                     if (! exportGrooveFile (copy, file))
+                                         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Export groove file"),
+                                                                                 tr ("Could not write {0}", { file.getFullPathName() }));
+                                 });
+    }
 
     AudioEngine& engine;
     juce::TextButton addButton;
@@ -362,6 +467,7 @@ private:
     {
         juce::PopupMenu menu;
         menu.addItem (tr ("Rename..."), [this, id] { rename (id); });
+        menu.addItem (tr ("Export groove file..."), [this, id] { exportGroove (id); }); // (round 190zb_c)
         const auto users = groove::users (engine.getSong(), id);
         menu.addItem (users > 0 ? tr ("Remove (used by {0} clips)", { juce::String (users) }) : tr ("Remove"), [this, id] { removeGroove (id); });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());

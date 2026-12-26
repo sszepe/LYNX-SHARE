@@ -1,6 +1,7 @@
 #pragma once
 
-// MP3 encoding for Export (constant bitrate, LAME 3.100's libmp3lame, third_party/lame, LGPL). No JUCE.
+// MP3 encoding for Export (constant bitrate, or (round 190yw) LAME's variable bitrate; LAME 3.100's libmp3lame,
+// third_party/lame, LGPL). No JUCE.
 
 #include <cstdint>
 #include <string>
@@ -17,13 +18,17 @@ public:
     Mp3Encoder& operator= (const Mp3Encoder&) = delete;
 
     // `inputRate`: the rendered audio's rate; `outputRate`: 32000/44100/48000 (LAME resamples when they differ).
-    // `title`/`artist` go into an ID3 tag when they are plain ASCII. False (with `error`) when LAME refuses them.
+    // `title`/`artist` go into an ID3 tag. False (with `error`) when LAME refuses them.
+    // `vbrQuality` (round 190yw, G-audioExport:3.0): −1 = constant bitrate `kbps` (as before); 0..9 = variable bitrate
+    // (lame_set_VBR vbr_default, lame_set_VBR_quality q: LAME's -V0 best .. -V9 smallest; `kbps` is not used). The Xing /
+    // LAME tag finish() writes then holds the frame count and seek table players need for a VBR file.
     bool open (int inputRate, int outputRate, int channels, int kbps, std::string& error,
-               const std::string& title = {}, const std::string& artist = {});
+               const std::string& title = {}, const std::string& artist = {}, int vbrQuality = -1);
 
     // Encodes `n` frames (float, ±1 full scale; `right` ignored for mono) and appends the MP3 bytes to `out`.
     bool encode (const float* left, const float* right, int n, std::vector<std::uint8_t>& out);
-    // Flushes the last frames.
+    // Flushes the last frames, and writes the LAME tag (delay, padding, length) over the first frame: `out` must hold the
+    // whole stream from its first byte (round 190wx).
     bool finish (std::vector<std::uint8_t>& out);
 
 private:

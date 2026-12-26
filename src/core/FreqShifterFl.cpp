@@ -6,7 +6,9 @@
 #include <cstring>
 
 #include "core/Denormals.h"
+#include "core/FxSleep.h"
 #include "core/IldspMath.h"
+#include "core/Simd.h" // round 191a-C
 #include "core/Song.h"
 
 // Clean-room rebuild of FL's Frequency Shifter engine (docs/analise/REA_rodada154.md §4). Float32 like the engine,
@@ -211,19 +213,20 @@ void Engine::Hilbert::run (const float* in, float* a, float* b) noexcept
     {
         float v[4];
         std::memcpy (v, in, sizeof v);
+        // round 191a-C (CPU, the same bits): the four lanes of each section in one SSE vector (the engine's own layout),
+        // each lane's t = ((v + y2) · c) − x2 as before; the state kept field by field over the lanes
+        auto x = _mm_loadu_ps (v);
         for (int k = chain * 4; k < chain * 4 + 4; ++k)
-            for (int l = 0; l < 4; ++l)
-            {
-                auto& s = st[k][l]; // x1, x2, y1, y2
-                float t = v[l] + s[3];
-                t = t * coef[k][l];
-                t = t - s[1];
-                s[3] = s[2];
-                s[1] = s[0];
-                s[0] = v[l];
-                s[2] = t;
-                v[l] = t;
-            }
+        {
+            auto& s = st[k]; // x1, x2, y1, y2
+            const auto t = _mm_sub_ps (_mm_mul_ps (_mm_add_ps (x, _mm_load_ps (s[3])), _mm_load_ps (coef[k])), _mm_load_ps (s[1]));
+            _mm_store_ps (s[3], _mm_load_ps (s[2]));
+            _mm_store_ps (s[1], _mm_load_ps (s[0]));
+            _mm_store_ps (s[0], x);
+            _mm_store_ps (s[2], t);
+            x = t;
+        }
+        _mm_storeu_ps (v, x);
         if (chain == 0)
             std::memcpy (delayed, v, sizeof v);
         else
@@ -357,7 +360,9 @@ float Engine::frequencyHz (float x) const noexcept
     return ildsp::powf_ (2.0f, k * t) * -0.1f;
 }
 
-void Engine::process (float& left, float& right, double tempo, double hostPos, double hostNext) noexcept
+// round 190zk: the control part of process() (position, glides, the shift and the oscillator's increment), out of it so
+// that rest() runs the same code; returns the shift f (Hz, or the tempo period's frequency)
+float Engine::control (double tempo, double hostPos, double hostNext) noexcept
 {
     const bool on = hostPos >= 0.0;
     if (! playing && on)
@@ -387,10 +392,6 @@ void Engine::process (float& left, float& right, double tempo, double hostPos, d
         const float d = freqTarget - freq;
         freq = std::fabs (d) > 1.0e-4f ? d * kFreq + freq : freqTarget;
     }
-    const float inL = left, inR = right;
-    const float pL = lpL.run (hpL.run (tanhf_ (fb * lastL) + inL));
-    const float pR = lpR.run (hpR.run (tanhf_ (fb * lastR) + inR));
-
     float f = 0.0f; // the shift in Hz (or the tempo period's frequency) — what the HQ crossover is designed around
     if (tempoRange)
     {
@@ -438,6 +439,31 @@ void Engine::process (float& left, float& right, double tempo, double hostPos, d
             f = frequencyHz (freq);
         inc = (double) (f * invRate);
     }
+    return f;
+}
+
+// round 190zk: the HQ crossover around a shift f (process() every 32 samples)
+void Engine::designBanks (float f) noexcept
+{
+    const float af = std::fabs (f);
+    float lo = 22050.0f - af;
+    lo = lo < 20.0f ? 20.0f : std::min (lo, 20000.0f);
+    const float hi = af >= 20.0f ? std::min (af, 20000.0f) : 20.0f;
+    banks[0].design (lo, hi);
+    banks[1].design (hi, hi);
+    banks[2].design (lo, lo);
+    banks[3].design (lo, lo);
+    banks[4].design (hi, hi);
+}
+
+void Engine::process (float& left, float& right, double tempo, double hostPos, double hostNext) noexcept
+{
+    // (round 190zk: the control part moved into control(); the filters below read none of its variables, so running
+    // it before them gives the same values)
+    const float f = control (tempo, hostPos, hostNext);
+    const float inL = left, inR = right;
+    const float pL = lpL.run (hpL.run (tanhf_ (fb * lastL) + inL));
+    const float pR = lpR.run (hpR.run (tanhf_ (fb * lastR) + inR));
 
     float wetL, wetR, dryL = inL, dryR = inR;
     if (shifter == 0)
@@ -459,15 +485,7 @@ void Engine::process (float& left, float& right, double tempo, double hostPos, d
             if (counter == 0)
             {
                 fadeStep = f >= 0.0f ? fadeRate : -fadeRate;
-                const float af = std::fabs (f);
-                float lo = 22050.0f - af;
-                lo = lo < 20.0f ? 20.0f : std::min (lo, 20000.0f);
-                const float hi = af >= 20.0f ? std::min (af, 20000.0f) : 20.0f;
-                banks[0].design (lo, hi);
-                banks[1].design (hi, hi);
-                banks[2].design (lo, lo);
-                banks[3].design (lo, lo);
-                banks[4].design (hi, hi);
+                designBanks (f);
             }
             counter = counter + 1 == 32 ? 0 : counter + 1;
             float s[4] { pL, pR, pL, pR };
@@ -523,9 +541,63 @@ void Engine::process (float& left, float& right, double tempo, double hostPos, d
     right = (1.0f - stereo) * mixR + mixL * stereo;
 }
 
+// Round 190zk (H1): why the sleep is exact. A fresh engine that has heard only +0.0f holds +0 in its high / low passes,
+// crossover banks, Hilbert pair and feedback (tanh (fb · 0) + 0 = +0), so every wet and dry signal and the output are
+// +0 whatever the oscillator does. What moves with time alone is the control part (the song position or the tempo-run
+// position, the frequency glide, the restart, the oscillator's increment and phase) and, in HQ mode, the 32-sample
+// design counter, the fade between the two halves and the banks' coefficients designed from the shift. restSample()
+// runs exactly that: control(), then the same phase, counter and fade steps as process(); the banks are designed once,
+// at the end of the run, for the shift of the last design point it passed (a design only sets coefficients, from the
+// shift alone). The controls' glides must have stopped (restReady()), else the block runs.
+bool Engine::restReady() const noexcept
+{
+    static constexpr int order[] { 0, 4, 5, 6, 7, 3, 9 };
+    for (int i : order)
+        if (cur[i] != target[i])
+            return false;
+    return true;
+}
+
+void Engine::restSample (double tempo, double hostPos, double hostNext) noexcept
+{
+    const float f = control (tempo, hostPos, hostNext);
+    if (shifter == 0)
+    {
+        const double u = inc + phase;
+        phase = u - (double) (int) u;
+        return;
+    }
+    if (hq)
+    {
+        if (counter == 0)
+        {
+            fadeStep = f >= 0.0f ? fadeRate : -fadeRate;
+            restDesign = true;
+            restShift = f;
+        }
+        counter = counter + 1 == 32 ? 0 : counter + 1;
+        const float nm = fade + fadeStep;
+        fade = nm;
+        if (! (nm >= 0.0f))
+            fade = 0.0f;
+        else if (nm > 1.0f)
+            fade = 1.0f;
+    }
+    double u = inc + 1000.0;
+    u = u + phase;
+    phase = u - (double) (int) u;
+}
+
+void Engine::restEnd() noexcept
+{
+    if (restDesign)
+        designBanks (restShift);
+    restDesign = false;
+}
+
 // --- effect ------------------------------------------------------------------------------------------------------------
 
-std::string paramText (int param, float v01)
+std::string paramText (int param, float v01, const float* context)
 {
     char b[48];
     const float v = std::clamp (v01, 0.0f, 1.0f);
@@ -535,9 +607,26 @@ std::string paramText (int param, float v01)
         case 1: return v < 1.0f / 3.0f ? "Frequency shifter HQ" : (v < 2.0f / 3.0f ? "Frequency shifter" : "Ring modulator");
         case 2:
         {
-            const float s = 2.0f * v - 1.0f;
-            const double hz = s == 0.0f ? 0.0 : (s < 0 ? -0.1 : 0.1) * std::pow (2.0, 17.60964 * std::fabs (s));
-            std::snprintf (b, sizeof b, "%.1f Hz (20 kHz range)", hz);
+            // round 190yz: the text follows the slot's Range and Type as Engine::process does (before: always the 20 kHz
+            // range's bipolar law, so FL's default read "20000.0 Hz" while it shifts by +200 Hz). Without the slot's
+            // other controls: the 20 kHz range's shifter, as before
+            const float range = context != nullptr ? std::clamp (context[8], 0.0f, 1.0f) : 0.0f;
+            const bool ring = context != nullptr && context[1] >= 0.6666f;
+            if (range >= 0.6666f) // Tempo: the shift's period in beats (Engine::process's tempo branch)
+            {
+                double d;
+                if (ring)
+                    d = std::pow (2.0, (double) ((1.0f - v) * 7.0f)) * 48.0;
+                else
+                    d = std::pow (2.0, (double) (7.0f - std::fabs (v - 0.5f) * 14.0f)) * (v >= 0.5f ? 48.0 : -48.0);
+                std::snprintf (b, sizeof b, "%+.3g beat (tempo range)", (double) (int) d / 192.0);
+                return b;
+            }
+            const bool small = range >= 0.3333f;
+            const double k = small ? 10.965784 : 17.60964;
+            const float s = ring ? v : 2.0f * v - 1.0f;
+            const double hz = s == 0.0f ? 0.0 : (s < 0 ? -0.1 : 0.1) * std::pow (2.0, k * std::fabs (s));
+            std::snprintf (b, sizeof b, small ? "%.1f Hz (200 Hz range)" : "%.1f Hz (20 kHz range)", hz);
             return b;
         }
         case 3: std::snprintf (b, sizeof b, "%.0f°", v * 90.0); return b;
@@ -557,12 +646,31 @@ public:
     {
         fs = sampleRate;
         ready = false;
+        restGuard.prepare (sampleRate); // round 190zk
     }
-    void reset() noexcept override {}
+    void reset() noexcept override { restGuard.reset(); } // (round 190zk: the Guard's count; the engine keeps its state)
     void setSongPosition (double ticks) noexcept override { songBeats = ticks / (double) lynx::ppq; }
-    void setPlaying (bool on) noexcept override { transport = on; }
+    void setPlaying (bool on) noexcept override { transport = on; restGuard.playing (on); /* round 190zk */ }
     void process (float* left, float* right, int n, const EffectParams& params, double bpm) noexcept override
     {
+        // Round 190zk (H1): asleep in silence, bit for bit (core/FxSleep.h): after the Guard's hold of zeros with these
+        // settings and tempo, only the engine's control part runs (Engine::restSample(), per sample as process() calls
+        // it); the buffer already holds the zeros process() would write
+        {
+            fxsleep::Pass restPass (restGuard, left, right, n, params, bpm);
+            if (restPass.skip() && ready && engine->restReady())
+            {
+                ScopedFlushDenormals ftz;
+                const double step = bpm / 60.0 / fs;
+                for (int i = 0; i < n; ++i)
+                {
+                    const double p = transport ? songBeats + i * step : -1.0;
+                    engine->restSample (bpm, p, transport ? p + step : -1.0);
+                }
+                engine->restEnd();
+                return;
+            }
+        }
         std::array<int, numParams> raw {};
         for (int k = 0; k < numParams; ++k)
             raw[(std::size_t) k] = rawMin[(std::size_t) k]
@@ -604,6 +712,7 @@ public:
 
 private:
     std::unique_ptr<Engine> engine;
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190zk: core/FxSleep.h (clean only when new)
     std::array<int, numParams> current {};
     double fs = 44100.0, songBeats = 0.0;
     bool ready = false, transport = false;

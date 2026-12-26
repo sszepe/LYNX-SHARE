@@ -1,4 +1,5 @@
 #include "core/SampleFiles.h"
+#include "engine/SafeText.h"
 #include "ui/RackEditor.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "engine/SafeWrite.h"
@@ -11,6 +12,7 @@
 #include "core/AlsImport.h"
 #include "core/Effects.h"
 #include "core/FlEffects.h"
+#include "core/LayoutStyle.h"
 #include "core/NativeEngines.h"
 #include "core/NoteNames.h"
 #include "core/Patcher.h"
@@ -59,7 +61,7 @@ constexpr int padOverviewWidth = 26, padCellMax = 50, padsWidth = 6 + padOvervie
 constexpr int drumNameWidth = 92, receiveWidth = 40, playWidth = 36, chokeWidth = 40, sendWidth = 44, audioToWidth = 128;
 constexpr int volWidth = 52, panWidth = 30, ledWidth = 18, soloWidth = 18;
 
-juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String str (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // Round 190nc (DL-95): Live 12.4's rack in the Device View with the selected chain's devices inline, and its Macro Map
 // overlay, measured in 190my raw/l8.png (Map on, Glue Compressor's Attack picked) and 190mv raw/mm6.png (Map on). Only
@@ -172,7 +174,8 @@ struct RackView::Impl
     juce::Rectangle<int> header, column, variations, macros, chains, zones, devices, mapList;
     int deviceScroll = 0; // the devices pane scrolls sideways when the card is narrower than its devices (Device View)
     // a drag in progress
-    enum class Drag { none, volume, pan, selector, zoneMove, zoneLo, zoneHi, zoneFadeLo, zoneFadeHi, morph, mapMin, mapMax, padScroll, pad, send, inlineKnob };
+    enum class Drag { none, volume, pan, selector, zoneMove, zoneLo, zoneHi, zoneFadeLo, zoneFadeHi, morph, mapMin, mapMax, padScroll, pad, send, inlineKnob,
+                      chainOut }; // (chainOut, round 190yz: a chain row held, dragged out of the rack it extracts)
     Drag drag = Drag::none;
     int dragChain = -1, dragMacro = -1, dragMapping = -1;
     // a Drum Rack (round 190ec): its pad view, an empty pad picked (view-local), the pad dragged / previewed, the chain
@@ -874,7 +877,151 @@ struct RackView::Impl
     int listedSlots (const RackDoc& r) const { return (int) r.chains.size() + (r.drum && r.showReturns ? (int) r.returns.size() : 0); }
     juce::Rectangle<int> slotRow (const RackDoc& r, int slot) const { return chainRow (slot < (int) r.chains.size() ? slot : slot + 1); }
     bool rowVisible (const juce::Rectangle<int>& row) const { return row.getY() >= chains.getY() + headerStrip; } // (not scrolled off the top)
-    juce::Rectangle<int> variationRow (int v) const { return { variations.getX() + 4, variations.getY() + 28 + v * rowHeight, variations.getWidth() - 8, rowHeight }; }
+    juce::Rectangle<int> variationRow (int v) const { return { variations.getX() + 4, variations.getY() + variationTop() + v * rowHeight, variations.getWidth() - 8, rowHeight }; }
+
+    // --- round 190yz: the mappable variation commands (Live 12's MIDI / Key Map Mode strip, raw/l15z.png) -------------
+    static constexpr int stripHeight = 22;
+    bool stripForSnapshot = false;
+    remotemap::Mode stripMode = remotemap::Mode::off; // (the map mode the strip was last laid out for)
+    std::optional<RemoteAction> learning;             // a MIDI learn of a command waiting for a controller
+    std::uint64_t learnSerial = 0;
+    // a channel's or a mixer slot's rack (a nested rack has no address a mapping can keep)
+    bool commandable() const
+    {
+        return automation.has_value() && (automation->kind == AutomationTargetKind::channelParam || automation->kind == AutomationTargetKind::effectParam);
+    }
+    bool mapStrip() const { return commandable() && (stripForSnapshot || engine.getMapMode() != remotemap::Mode::off); }
+    int variationTop() const { return 28 + (mapStrip() ? stripHeight : 0); }
+    juce::Rectangle<int> newButton() const { return { variations.getX() + 40, variations.getY() + 5, variations.getWidth() - 80, 18 }; }
+    // the strip's cells, Live's order: 0 launch ▶, 1 down ↓, 2 up ↑, 3 the Select value, 4 "Latest" (the rest of the row: its
+    // translations are short words; the value cell is as wide as "127")
+    juce::Rectangle<int> stripCell (int k) const
+    {
+        auto row = juce::Rectangle<int> (variations.getX() + 6, variations.getY() + 27, variations.getWidth() - 12, 18);
+        constexpr int widths[] { 20, 20, 20, 26 };
+        for (int i = 0; i < k && i < 4; ++i)
+            row.removeFromLeft (widths[i] + 3);
+        return k < 4 ? row.withWidth (widths[k]) : row;
+    }
+    remotemap::Target commandTarget (RemoteAction a) const { return remotemap::Target::rackCommand (a, automation.value_or (AutomationTarget {})); }
+    static juce::String commandName (RemoteAction a)
+    {
+        switch (a)
+        {
+            case RemoteAction::rackVariationLaunch: return tr ("Variation Launch");
+            case RemoteAction::rackVariationUp: return tr ("Variation Up");
+            case RemoteAction::rackVariationDown: return tr ("Variation Down");
+            case RemoteAction::rackVariationSelect: return tr ("Variation Select");
+            case RemoteAction::rackVariationLatest: return tr ("Latest Variation Launch");
+            case RemoteAction::rackVariationNew: return tr ("New");
+            default: return {};
+        }
+    }
+    static constexpr RemoteAction commands[] { RemoteAction::rackVariationLaunch, RemoteAction::rackVariationUp, RemoteAction::rackVariationDown,
+                                               RemoteAction::rackVariationSelect, RemoteAction::rackVariationLatest, RemoteAction::rackVariationNew };
+    void mapSpots (std::vector<mapmode::Spot>& out) const
+    {
+        if (! commandable() || variations.isEmpty() || rack() == nullptr)
+            return;
+        out.push_back ({ newButton(), commandTarget (RemoteAction::rackVariationNew) });
+        if (! mapStrip())
+            return;
+        const RemoteAction cells[] { RemoteAction::rackVariationLaunch, RemoteAction::rackVariationDown, RemoteAction::rackVariationUp,
+                                     RemoteAction::rackVariationSelect, RemoteAction::rackVariationLatest };
+        for (int k = 0; k < 5; ++k)
+            if (cells[k] != RemoteAction::rackVariationSelect || engine.getMapMode() != remotemap::Mode::key) // (a key has no value to select with)
+                out.push_back ({ stripCell (k), commandTarget (cells[k]) });
+    }
+    void paintStrip (juce::Graphics& g, const RackDoc& r) const
+    {
+        const auto live = theme::livelook::active();
+        for (int k = 0; k < 5; ++k)
+        {
+            const auto cell = stripCell (k).toFloat();
+            g.setColour (live ? theme::livelook::raised : col::bg4);
+            g.fillRoundedRectangle (cell, k == 4 ? cell.getHeight() * 0.5f : theme::radius::sm);
+            g.setColour (live ? theme::livelook::text : col::textPrimary);
+            if (k < 3)
+            {
+                // ▶ (launch), ↓ (down), ↑ (up) as LYNX vectors
+                const auto c = cell.getCentre();
+                juce::Path p;
+                if (k == 0)
+                    p.addTriangle (c.x - 3.5f, c.y - 4.5f, c.x - 3.5f, c.y + 4.5f, c.x + 4.5f, c.y);
+                else
+                {
+                    const auto dir = k == 1 ? 1.0f : -1.0f;
+                    p.addTriangle (c.x - 4.0f, c.y + dir * 0.5f, c.x + 4.0f, c.y + dir * 0.5f, c.x, c.y + dir * 4.5f);
+                    p.addRectangle (c.x - 1.0f, dir > 0 ? c.y - 4.5f : c.y - 0.5f, 2.0f, 5.0f);
+                }
+                g.fillPath (p);
+            }
+            else if (k == 3) // (the highlighted variation's number, which Select sets)
+                g.drawFittedText (r.selectedVariation >= 0 ? juce::String (r.selectedVariation + 1) : juce::String ("-"), cell.toNearestInt(),
+                                  juce::Justification::centred, 1, 1.0f);
+            else
+                ui::drawFittingText (g, tr ("Latest"), cell.reduced (2.0f, 0.0f), juce::Justification::centred, g.getCurrentFont(), 7.0f);
+        }
+    }
+    // a command's MIDI learn outside the map modes (the Pattern / Simple layouts): the next controller moved or key
+    // pressed (the engine's Auto-detect message) is mapped to it
+    void startLearn (RemoteAction a)
+    {
+        learning = a;
+        learnSerial = engine.lastControllerSeen().serial;
+        ui::postHint ({ commandName (a) + ": " + tr ("Move a knob/fader on the MIDI controller to link it to the parameter..."), {}, false, false }, 6000);
+        owner.repaint();
+    }
+    void watchLearn()
+    {
+        if (! learning || ! commandable())
+            return;
+        const auto seen = engine.lastControllerSeen();
+        if (seen.serial == learnSerial || seen.cc < 0)
+            return;
+        const auto a = *learning;
+        learning.reset();
+        const remotemap::MidiControl control { seen.channel, seen.cc, seen.port };
+        engine.editSong ([t = commandTarget (a), control] (Song& song) { remotemap::assignMidi (song, t, control); });
+        const auto assigned = remotemap::midiOf (engine.getSong(), commandTarget (a));
+        ui::postHint ({ commandName (a), mapmode::assignedText (assigned, remotemap::Mode::midi), false, false }, 3000);
+        owner.repaint();
+    }
+    // the variations menu's mapping items: Live's map mode in the Clip-launch layout (the element selected in it), LYNX's
+    // learn elsewhere (FL's "Link to controller" words), each command with its controller; Remove link drops them all
+    void addCommandItems (juce::PopupMenu& menu)
+    {
+        if (! commandable())
+            return;
+        const auto mapMode = layoutstyle::current() == layoutstyle::Style::clipLaunch && mapmode::onEditMap != nullptr;
+        juce::PopupMenu sub;
+        auto any = false;
+        for (const auto a : commands)
+        {
+            const auto assigned = remotemap::midiOf (engine.getSong(), commandTarget (a));
+            any = any || assigned.found;
+            auto text = commandName (a);
+            if (assigned.found)
+                text << "  (" << mapmode::assignedText (assigned, remotemap::Mode::midi) << ")";
+            sub.addItem (text, true, learning == a, [this, a, mapMode] {
+                if (mapMode)
+                    mapmode::onEditMap (false, commandTarget (a));
+                else
+                    startLearn (a);
+            });
+        }
+        sub.addSeparator();
+        sub.addItem (tr ("Remove link"), any, false, [this] {
+            engine.editSong ([this] (Song& song) {
+                for (const auto a : commands)
+                    remotemap::unmap (song, commandTarget (a), remotemap::Mode::midi);
+            });
+        });
+        if (learning)
+            sub.addItem (tr ("Cancel"), [this] { learning.reset(); });
+        menu.addSeparator();
+        menu.addSubMenu (mapMode ? tr ("Edit MIDI Map") : tr ("Link to controller"), sub);
+    }
     juce::Rectangle<int> deviceCard (int i) const
     {
         return { devices.getX() + 4 + i * (deviceWidth + 4) - deviceScroll, devices.getY() + 4, deviceWidth, devices.getHeight() - 8 };
@@ -923,6 +1070,49 @@ struct RackView::Impl
     float zoneValueAt (const juce::Rectangle<int>& row, int x) const
     {
         return std::clamp ((float) zoneMin() + (float) (x - row.getX()) * (128.0f - (float) zoneMin()) / (float) row.getWidth(), (float) zoneMin(), 127.0f);
+    }
+
+    // A zone's right-click menu (round 190yo, ledger A-InstrumentRack:6.0:150810; Live 12 checked, raw/l24 … l27): Live's
+    // Delete (the chain) and Distribute Ranges Equally, in Live's order. Live's third part (Small / Medium / Large, the
+    // zone editor's height) is not built: LYNX's zone rows have one height. Live has no "Select All With Same Range".
+    void showZoneMenu (int c)
+    {
+        edit ([c] (PatcherDoc& d) { rack::rackOf (d)->selectedChain = c; }, false);
+        zoneMenu (c).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
+    }
+    juce::PopupMenu zoneMenu (int c)
+    {
+        juce::PopupMenu menu;
+        const auto* r = rack();
+        if (r == nullptr)
+            return menu;
+        addMenuItem (menu, tr ("Delete"), shortcut (juce::KeyPress::deleteKey, false), r->chains.size() > 1 || r->drum,
+                     [this, c] { edit ([c] (PatcherDoc& d) { rack::removeChain (d, c); }); });
+        menu.addSeparator();
+        menu.addItem (tr ("Distribute Ranges Equally"), r->chains.size() > 1, false, [this] { distributeZones(); });
+        return menu;
+    }
+
+    // Distribute Ranges Equally: the shown zones (Key, Vel or Chain) of every chain side by side over the whole range, in
+    // the chains' order, without fades (Live's "stairstep": one equal part each, the last one up to 127). LYNX selects one
+    // chain at a time, so every chain takes part (Live: the selected chains).
+    void distributeZones()
+    {
+        const auto lowest = zoneMin();
+        edit ([this, lowest] (PatcherDoc& d) {
+            const auto* r = rack::rackOf (d);
+            if (r == nullptr || r->chains.empty())
+                return;
+            const auto n = (int) r->chains.size();
+            const auto span = 128 - lowest;
+            for (int c = 0; c < n; ++c)
+            {
+                RackZone z;
+                z.lo = z.fadeLo = lowest + c * span / n;
+                z.hi = z.fadeHi = c + 1 == n ? 127 : lowest + (c + 1) * span / n - 1;
+                setZone (d, c, z);
+            }
+        });
     }
 
     void setZone (PatcherDoc& d, int c, const RackZone& z)
@@ -982,7 +1172,7 @@ struct RackView::Impl
         {
             const auto b = columnButton (k).toFloat();
             g.setColour (theme::livelook::drawWell (g, b, columnLit (*r, items[(std::size_t) k])));
-            g.setFont (theme::font (9.0f, true));
+            g.setFont (theme::font (theme::px (9.0f), true));
             g.drawText (columnLabel (items[(std::size_t) k]), b, juce::Justification::centred, false);
         }
         for (int k = 0; ! live && k < (int) items.size(); ++k)
@@ -1044,11 +1234,13 @@ struct RackView::Impl
     {
         g.setColour (col::bg1);
         g.fillRect (variations.reduced (1));
-        auto newButton = juce::Rectangle<int> (variations.getX() + 40, variations.getY() + 5, variations.getWidth() - 80, 18).toFloat();
+        const auto newBox = newButton().toFloat();
         g.setColour (col::bg4);
-        g.fillRoundedRectangle (newButton, theme::radius::sm);
+        g.fillRoundedRectangle (newBox, theme::radius::sm);
         g.setColour (col::textPrimary);
-        g.drawText (tr ("New"), newButton, juce::Justification::centred);
+        g.drawText (tr ("New"), newBox, juce::Justification::centred);
+        if (mapStrip()) // (round 190yz: Live's map-mode strip under New)
+            paintStrip (g, r);
         for (int v = 0; v < (int) r.variations.size(); ++v)
         {
             const auto row = variationRow (v);
@@ -1073,7 +1265,7 @@ struct RackView::Impl
         if (r.variations.empty())
         {
             g.setColour (col::textDisabled);
-            g.drawText (tr ("Macro Variations"), variations.withTrimmedTop (30), juce::Justification::centred);
+            g.drawText (tr ("Macro Variations"), variations.withTrimmedTop (variationTop() + 2), juce::Justification::centred);
         }
         if (r.morphOn) // LYNX's own morph (decision D6): A → B
         {
@@ -1409,7 +1601,7 @@ struct RackView::Impl
                         g.fillRect (b);
                         // (round 190lr: a sounding pad's ▶ glyph turns Live's orange, its cell stays)
                         g.setColour (lit[k] ? col::bg0 : k == 1 && padLit (key) ? padLitColour() : k == 1 ? ll::raised.brighter (0.3f) : ll::text);
-                        g.drawText (juce::String::fromUTF8 (labels[k]), b, juce::Justification::centred);
+                        g.drawText (lynx::utf8text::toJuce (labels[k]), b, juce::Justification::centred);
                     }
                 }
                 else
@@ -1432,7 +1624,7 @@ struct RackView::Impl
                         g.setColour (lit[k] ? on[k] : col::bg4);
                         g.fillRoundedRectangle (b, 2.0f);
                         g.setColour (lit[k] ? col::bg0 : k == 1 && padLit (key) ? padLitColour() : col::textSecondary); // (round 190lr)
-                        g.drawText (juce::String::fromUTF8 (labels[k]), b, juce::Justification::centred);
+                        g.drawText (lynx::utf8text::toJuce (labels[k]), b, juce::Justification::centred);
                     }
                 }
                 if (key == selected && ! (chainIndex >= 0 && theme::livelook::active())) // (Live: the selected pad's fill)
@@ -1442,7 +1634,7 @@ struct RackView::Impl
                 }
                 if (drag == Drag::pad && dragKey >= 0 && key != dragKey && pad.contains (owner.getMouseXYRelative()))
                 {
-                    g.setColour (col::accent.withAlpha (0.35f));
+                    g.setColour (col::accent.withAlpha (theme::alpha::fill));
                     g.fillRoundedRectangle (pad.toFloat(), theme::radius::sm);
                 }
             }
@@ -1472,7 +1664,7 @@ struct RackView::Impl
                 continue;
             if (c == r.selectedChain)
             {
-                g.setColour (col::accentMuted.withAlpha (0.45f));
+                g.setColour (col::accentMuted.withAlpha (theme::alpha::half));
                 g.fillRect (row);
             }
             const auto z = zoneOf (r.chains[(std::size_t) c]);
@@ -1605,7 +1797,7 @@ struct RackView::Impl
             }
             else
             {
-                g.setFont (theme::font (22.0f));
+                g.setFont (theme::font (theme::px (22.0f)));
                 g.drawText ("+", inlineAdd, juce::Justification::centred, false);
             }
         }
@@ -1970,6 +2162,66 @@ struct RackView::Impl
             showAddMenu (r.selectedChain);
         }
     }
+    // --- round 190yz: Live's extract (ledger A-InstrumentRack:4.5:c9d4e6, B-AudioEffectRack:4.5:c30590,
+    // B-LiveAudioEffectRack:3.0:42455c, A-DrumRack:4.5:a19567) -------------------------------------------------------
+    // A chain row or a pad dragged out of the rack carries the chain (a pad: all its chains) in a new rack of the same
+    // kind, as a Browser device drag does (BrowserComponent::startPluginDrag): the drop targets that take a dragged
+    // instrument or effect take it — the Clip-launch grid's drop area (a new MIDI / audio track, Live's), a track,
+    // the Channel Rack (a new channel), a mixer track. The source rack keeps the chain (a copy); the drop is one undo step.
+    bool extractPayload (int chain, int padKey, std::optional<ChannelDef>& channel, std::optional<EffectSlot>& slot) const
+    {
+        const auto* r = rack::rackOf (shown);
+        if (r == nullptr)
+            return false;
+        auto doc = padKey >= 0 ? rack::extractPad (shown, padKey) : rack::extractChain (shown, chain);
+        if (! doc)
+            return false;
+        const auto name = padKey >= 0 ? rack::padName (*r, padKey) : rack::extractName (shown, chain);
+        if (r->kind == RackDoc::Kind::audioEffect)
+            slot = rack::extractedSlot (std::move (*doc));
+        else
+            channel = rack::extractedChannel (std::move (*doc), name);
+        return true;
+    }
+    // the main window's drag container when the rack is in a floating window of its own
+    juce::Component* dragContainerOwner() const
+    {
+        if (juce::DragAndDropContainer::findParentDragContainerFor (&owner) != nullptr)
+            return nullptr;
+        auto& desktop = juce::Desktop::getInstance();
+        for (int i = 0; i < desktop.getNumComponents(); ++i)
+            if (auto* w = dynamic_cast<juce::ResizableWindow*> (desktop.getComponent (i)))
+                if (auto* content = w->getContentComponent(); dynamic_cast<juce::DragAndDropContainer*> (content) != nullptr)
+                    return content;
+        return nullptr;
+    }
+    void startExtract (int chain, int padKey)
+    {
+        engine.capturePluginStates(); // (a plugin in the chain goes with its state now)
+        refresh();
+        std::optional<ChannelDef> channel;
+        std::optional<EffectSlot> slot;
+        if (! extractPayload (chain, padKey, channel, slot))
+            return;
+        const auto label = channel ? str (channel->name) : str (rack::rackOf (slot->patcher)->name);
+        juce::Image image (juce::Image::ARGB, 150, 22, true);
+        {
+            juce::Graphics g (image);
+            g.setColour (col::bg4.withAlpha (0.9f));
+            g.fillRoundedRectangle (image.getBounds().toFloat().reduced (1.0f), theme::radius::sm);
+            g.setColour (col::textPrimary);
+            g.setFont (theme::font (theme::px (12.0f)));
+            g.drawFittedText (label, image.getBounds().reduced (6, 0), juce::Justification::centredLeft, 1, 1.0f);
+        }
+        std::function<std::optional<ChannelDef>()> generator;
+        std::function<std::optional<EffectSlot>()> effect;
+        if (channel)
+            generator = [c = std::move (*channel)] { return std::optional<ChannelDef> (c); };
+        else
+            effect = [x = std::move (*slot)] { return std::optional<EffectSlot> (x); };
+        BrowserComponent::startPluginDrag (owner, std::move (generator), std::move (effect), label, image, dragContainerOwner());
+    }
+
     void toggleFold (int n)
     {
         if (foldedNodes.erase (n) == 0)
@@ -1981,7 +2233,7 @@ struct RackView::Impl
     void variationsDown (const juce::MouseEvent& e, const RackDoc& r)
     {
         const auto p = e.getPosition();
-        if (juce::Rectangle<int> (variations.getX() + 40, variations.getY() + 5, variations.getWidth() - 80, 18).contains (p))
+        if (newButton().contains (p))
             return edit ([] (PatcherDoc& d) { rack::storeVariation (d); });
         if (r.morphOn && morphSlider().contains (p))
         {
@@ -2065,6 +2317,11 @@ struct RackView::Impl
             }
             if (r.drum && drumCellDown (e, r, c, cells, isReturn))
                 return;
+            if (! isReturn && ! e.mods.isPopupMenu()) // (round 190yz: held, it can be dragged out onto the tracks)
+            {
+                drag = Drag::chainOut;
+                dragChain = c;
+            }
             if (owner.isShowing() && r.showDevices == false)
                 edit ([] (PatcherDoc& d) { rack::rackOf (d)->showDevices = true; }, false);
             return;
@@ -2230,6 +2487,8 @@ struct RackView::Impl
             const auto row = zoneRow (c);
             if (! row.expanded (0, 1).contains (p))
                 continue;
+            if (e.mods.isPopupMenu())
+                return showZoneMenu (c);
             const auto z = zoneOf (r.chains[(std::size_t) c]);
             const auto x0 = zoneX (row, (float) z.lo), x1 = zoneX (row, (float) z.hi + 1.0f);
             const auto f0 = zoneX (row, (float) z.fadeLo), f1 = zoneX (row, (float) z.fadeHi + 1.0f);
@@ -2402,7 +2661,25 @@ struct RackView::Impl
                     setPadScroll (row);
                 break;
             }
-            case Drag::pad: owner.repaint(); break;
+            case Drag::pad:
+                // round 190yz (Live, ledger A-DrumRack:4.5:a19567): a pad with a chain dragged out of the rack goes onto
+                // the tracks as a new track holding it
+                if (! owner.getLocalBounds().contains (e.getPosition()) && dragKey >= 0 && rack::padChain (*r, dragKey) >= 0)
+                {
+                    const auto key = std::exchange (dragKey, -1);
+                    drag = Drag::none;
+                    startExtract (-1, key);
+                    return;
+                }
+                owner.repaint();
+                break;
+            case Drag::chainOut: // (round 190yz: out of the rack, the chain is carried onto the tracks)
+                if (! owner.getLocalBounds().contains (e.getPosition()) && dragChain >= 0)
+                {
+                    drag = Drag::none;
+                    startExtract (dragChain, -1);
+                }
+                return;
             case Drag::send:
             {
                 const auto v = std::clamp (dragStartValue + dy / 150.0f, 0.0f, rack::unityVolume); // (−inf … 0 dB)
@@ -2440,7 +2717,20 @@ struct RackView::Impl
             const auto to = r != nullptr ? padAt (*r, e.getPosition()) : -1;
             const auto from = dragKey;
             dragKey = -1;
-            if (r != nullptr && to >= 0 && to != from && e.getDistanceFromDragStart() > 4)
+#if JUCE_MAC
+            const auto copying = e.mods.isAltDown(); // (Live's copy-drag: Option on a Mac)
+#else
+            const auto copying = e.mods.isCtrlDown();
+#endif
+            if (r != nullptr && to >= 0 && to != from && e.getDistanceFromDragStart() > 4 && copying && rack::padChain (*r, from) >= 0)
+            {
+                // round 190yo (ledger A-DrumRack:9.0:7f8642; Live 12 checked, raw/l05 + l06): Ctrl-drag of a pad onto
+                // another copies it there: the target's chains go, the source's are copied onto the target's note (an
+                // empty target too); the source stays. Live's Edit menu has no Copy / Paste / Duplicate for a pad (raw/l03).
+                edit ([from, to] (PatcherDoc& d) { rack::copyPadOnto (d, from, to); });
+                emptyPadKey = -1;
+            }
+            else if (r != nullptr && to >= 0 && to != from && e.getDistanceFromDragStart() > 4)
             {
                 // Live's drag of a pad onto another: the two trade places (an empty one too)
                 const auto had = rack::padChain (*r, from) >= 0;
@@ -2452,7 +2742,7 @@ struct RackView::Impl
             owner.repaint();
             return;
         }
-        if (drag == Drag::padScroll)
+        if (drag == Drag::padScroll || drag == Drag::chainOut) // (chainOut: let go inside the rack, nothing changed)
         {
             drag = Drag::none;
             return;
@@ -2536,7 +2826,9 @@ struct RackView::Impl
         });
     }
 
-    void showChainMenu (int c)
+    void showChainMenu (int c) { chainMenu (c).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition()); }
+
+    juce::PopupMenu chainMenu (int c)
     {
         juce::PopupMenu menu;
         if (drum()) // (round 190ec) a Drum Rack: a new chain on the first free pad; return chains
@@ -2551,14 +2843,24 @@ struct RackView::Impl
             {
                 menu.addItem (tr ("Rename"), [this, c] { renameChain (c); });
                 menu.addItem (tr ("Delete return chain"), [this, k = c - (int) r->chains.size()] { edit ([k] (PatcherDoc& d) { rack::removeReturn (d, k); }); });
-                menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
-                return;
+                return menu;
             }
         }
         else
             menu.addItem (tr ("Add chain"), [this] { edit ([] (PatcherDoc& d) { rack::addChain (d); }); });
+        // round 190yo (ledger A-InstrumentRack:4.5:c9d4e6, B-AudioEffectRack:4.5:c30590; Live 12 checked, raw/l07 + l08):
+        // Live's chain menu starts with Cut Ctrl+X and Copy Ctrl+C; Live pastes with Edit › Paste, which LYNX's rack has
+        // no route to, so Paste is the next item here (into a rack of the same kind: after the chain right-clicked)
+        menu.addSeparator();
         if (c >= 0)
         {
+            addMenuItem (menu, tr ("Cut"), shortcut ('X', true), true, [this, c] { copyChain (c, true); });
+            addMenuItem (menu, tr ("Copy"), shortcut ('C', true), true, [this, c] { copyChain (c, false); });
+        }
+        addMenuItem (menu, tr ("Paste"), shortcut ('V', true), canPasteChain(), [this, c] { pasteChain (c); });
+        if (c >= 0)
+        {
+            menu.addSeparator();
             menu.addItem (tr ("Rename"), [this, c] { renameChain (c); });
             menu.addItem (tr ("Duplicate"), [this, c] { edit ([c] (PatcherDoc& d) { rack::duplicateChain (d, c); }); });
             menu.addItem (tr ("Delete"), rack()->chains.size() > 1 || drum(), false, [this, c] { edit ([c] (PatcherDoc& d) { rack::removeChain (d, c); }); });
@@ -2588,10 +2890,10 @@ struct RackView::Impl
                 rack::compile (d);
             });
         });
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
+        return menu;
     }
 
-    void showVariationMenu (int v)
+    juce::PopupMenu variationMenu (int v)
     {
         const auto* r = rack();
         juce::PopupMenu menu;
@@ -2626,7 +2928,13 @@ struct RackView::Impl
             menu.addItem (tr ("Morph from this variation (A)"), [this, v] { edit ([v] (PatcherDoc& d) { rack::rackOf (d)->morphA = v; rack::compile (d); }); });
             menu.addItem (tr ("Morph to this variation (B)"), [this, v] { edit ([v] (PatcherDoc& d) { rack::rackOf (d)->morphB = v; rack::compile (d); }); });
         }
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
+        addCommandItems (menu); // (round 190yz)
+        return menu;
+    }
+
+    void showVariationMenu (int v)
+    {
+        variationMenu (v).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&owner).withMousePosition());
     }
 
     // a variation's launch: Live's instant jump, or LYNX's glide when one is set
@@ -2840,13 +3148,13 @@ struct RackView::Impl
         PatchNode n;
         if (file.hasFileExtension ("adv;adg"))
         {
-            if (auto fx = importLiveDevicePreset (v))
+            if (auto fx = importLiveDevicePreset (v, livePresetImportOptions (file)))
             {
                 n.effect = std::move (fx->slot);
                 n.label = fx->name;
                 return n;
             }
-            if (auto inst = importLiveInstrumentPreset (v))
+            if (auto inst = importLiveInstrumentPreset (v, livePresetImportOptions (file)))
             {
                 n.generator = true;
                 n.channel = std::move (inst->channel);
@@ -2866,7 +3174,7 @@ struct RackView::Impl
     {
         if (auto n = nodeFromFile (file))
             return dropNode (std::move (*n), p);
-        ui::postHint ({ tr ("LYNX SHARE can't build a device from this preset."), {} }, 3000);
+        ui::postHint ({ tr ("LYNX SHARE can't build a device from this preset. Try another preset."), {} }, 3000);
         return false;
     }
     int dropMarkerX = -1; // a drop over the devices pane: where it lands (paintDevices draws the marker)
@@ -3062,10 +3370,59 @@ struct RackView::Impl
         });
     }
 
+    // The chain clipboard (round 190yo): the rack's document as it was when a chain was cut or copied, and that chain.
+    // One for the whole app, so a chain goes from one rack to another of the same kind.
+    struct ChainClipboard
+    {
+        std::optional<PatcherDoc> doc;
+        int chain = -1;
+    };
+    static ChainClipboard& chainClipboard()
+    {
+        static ChainClipboard clip;
+        return clip;
+    }
+    void copyChain (int c, bool cut)
+    {
+        const auto* r = rack();
+        if (r == nullptr || c < 0 || c >= (int) r->chains.size())
+            return;
+        chainClipboard() = { shown, c };
+        if (cut && (r->chains.size() > 1 || r->drum))
+            edit ([c] (PatcherDoc& d) { rack::removeChain (d, c); });
+    }
+    bool canPasteChain() const
+    {
+        const auto& clip = chainClipboard();
+        const auto* src = clip.doc ? rack::rackOf (*clip.doc) : nullptr;
+        const auto* r = rack();
+        return src != nullptr && r != nullptr && src->kind == r->kind && src->drum == r->drum;
+    }
+    void pasteChain (int after)
+    {
+        if (! canPasteChain())
+            return;
+        const auto clip = chainClipboard();
+        emptyPadKey = -1;
+        edit ([clip, after] (PatcherDoc& d) { rack::pasteChain (*clip.doc, clip.chain, d, after); });
+    }
+
     // the pad's own keys while it has the keyboard focus (Live's shortcuts in its pad menu)
     bool padKey (const juce::KeyPress& k)
     {
         const auto* r = rack();
+        // round 190yo: the chain menu's Cut / Copy / Paste keys while the chain list is shown (Live's Ctrl+X / C / V on a
+        // selected chain; a Drum Rack's pad itself has none in Live, raw/l03)
+        if (r != nullptr && r->showChains && k.getModifiers().isCommandDown() && ! k.getModifiers().isShiftDown() && ! k.getModifiers().isAltDown())
+        {
+            const auto code = juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) k.getKeyCode());
+            const auto c = r->selectedChain;
+            const auto valid = c >= 0 && c < (int) r->chains.size() && (! r->drum || emptyPadKey < 0);
+            if ((code == 'C' || code == 'X') && valid)
+                return copyChain (c, code == 'X'), true;
+            if (code == 'V' && canPasteChain())
+                return pasteChain (valid ? c : -1), true;
+        }
         if (r == nullptr || ! r->drum || emptyPadKey >= 0)
             return false;
         const auto key = selectedPadKey (*r);
@@ -3215,7 +3572,7 @@ struct RackView::Impl
             for (const auto n : r->chains[(std::size_t) c].nodes)
                 if (auto& x = d.nodes[(std::size_t) n]; x.generator && x.channel.instrument == InstrumentKind::sampler)
                 {
-                    const auto old = juce::File (juce::String::fromUTF8 (x.channel.samplePath.c_str())).getFileNameWithoutExtension().toStdString();
+                    const auto old = juce::File (lynx::utf8text::toJuce (x.channel.samplePath)).getFileNameWithoutExtension().toStdString();
                     if (r->chains[(std::size_t) c].name == old || r->chains[(std::size_t) c].name == x.channel.name)
                         r->chains[(std::size_t) c].name = stem;
                     if (x.channel.name == old || x.channel.name.empty())
@@ -3397,6 +3754,30 @@ RackView::RackView (AudioEngine& engine, RackLocator locate, std::optional<Autom
 
 RackView::~RackView() = default;
 
+void RackView::mapSpots (std::vector<mapmode::Spot>& out) { impl->mapSpots (out); }
+
+juce::PopupMenu RackView::variationMenuForCheck (int variation) { return impl->variationMenu (variation); }
+
+void RackView::setMapStripForSnapshot (bool shown)
+{
+    impl->stripForSnapshot = shown;
+    repaint();
+}
+
+void RackView::learnVariationCommandForCheck (RemoteAction command) { impl->startLearn (command); }
+
+bool RackView::isLearningForCheck() const
+{
+    impl->watchLearn();
+    return impl->learning.has_value();
+}
+
+bool RackView::extractForCheck (int chain, int padKey, std::optional<ChannelDef>& channel, std::optional<EffectSlot>& slot)
+{
+    impl->refresh();
+    return impl->extractPayload (chain, padKey, channel, slot);
+}
+
 bool RackView::keyPressed (const juce::KeyPress& key) { return impl->padKey (key); }
 
 int RackView::autoSelectForSnapshot (const std::array<std::uint64_t, 2>& keys)
@@ -3474,7 +3855,7 @@ std::unique_ptr<juce::Component> RackView::makeTitleAccessory()
             if (! live())
                 return;
             namespace ll = theme::livelook;
-            g.setFont (theme::font (9.0f, true));
+            g.setFont (theme::font (theme::px (9.0f), true));
             g.setColour (ll::drawWell (g, wellOf (0), false));
             g.drawText ("R", wellOf (0), juce::Justification::centred, false);
             const auto m = wellOf (1);
@@ -3711,6 +4092,17 @@ ui::Hint RackView::hintAt (juce::Point<int> p)
     return {};
 }
 int RackView::inlineDeviceCountForCheck() const { return (int) impl->inlineCards.size(); }
+juce::PopupMenu RackView::chainMenuForCheck (int chain)
+{
+    impl->refresh();
+    return impl->chainMenu (chain);
+}
+juce::PopupMenu RackView::zoneMenuForCheck (int chain)
+{
+    impl->refresh();
+    return impl->zoneMenu (chain);
+}
+void RackView::padCopyForCheck (int fromKey, int toKey) { impl->edit ([fromKey, toKey] (PatcherDoc& d) { rack::copyPadOnto (d, fromKey, toKey); }); }
 juce::Rectangle<int> RackView::inlineDeviceBoundsForCheck (int device) const
 {
     return device >= 0 && device < (int) impl->inlineCards.size() ? impl->inlineCards[(std::size_t) device].box : juce::Rectangle<int>();
@@ -3772,10 +4164,13 @@ void RackView::filesDropped (const juce::StringArray& files, int x, int y)
 
 bool RackView::isInterestedInDragSource (const SourceDetails& details)
 {
-    if (impl->rack() == nullptr)
+    if (impl->rack() == nullptr || details.sourceComponent == this) // (round 190yz: its own chain dragged out and back)
         return false;
+    // (issue #526, round 190zx: a sample from the Browser onto a Drum Rack, as a sample from the file manager: the pad
+    // under the mouse, else the selected / first free one; it said "Drop an instrument or sample here" but took only files)
+    const auto file = BrowserComponent::isBrowserDrag (details) ? BrowserComponent::draggedFile (details) : juce::File();
     return BrowserComponent::isEffectDrag (details) || BrowserComponent::isGeneratorDrag (details)
-           || (BrowserComponent::isBrowserDrag (details) && BrowserComponent::draggedFile (details).hasFileExtension ("fst;adv;adg"));
+           || (file.hasFileExtension ("fst;adv;adg")) || (impl->drum() && SampleLibrary::isSampleFile (file));
 }
 
 void RackView::itemDragMove (const SourceDetails& details)
@@ -3827,12 +4222,25 @@ void RackView::itemDropped (const SourceDetails& details)
         }
         return;
     }
-    impl->dropFile (BrowserComponent::draggedFile (details), p);
+    const auto file = BrowserComponent::draggedFile (details);
+    if (impl->drum() && SampleLibrary::isSampleFile (file)) // (issue #526)
+    {
+        impl->dropSamples ({ file.getFullPathName() }, p);
+        return;
+    }
+    impl->dropFile (file, p);
 }
 
 bool RackView::dropNodeForCheck (PatchNode node, juce::Point<int> at) { return impl->dropNode (std::move (node), at); }
 void RackView::timerCallback()
 {
+    // round 190yz: a map mode switched on / off shows / hides the variation strip; a command's MIDI learn waits
+    if (impl->commandable() && impl->engine.getMapMode() != impl->stripMode)
+    {
+        impl->stripMode = impl->engine.getMapMode();
+        repaint();
+    }
+    impl->watchLearn();
     impl->stepGlide();
     impl->refresh();
     impl->watchSounding(); // round 190lr (DL-94)
@@ -3879,7 +4287,7 @@ void open (std::unique_ptr<RackView> view, const juce::String& title, const juce
     const auto w = std::max (420, view->preferredWidth (210));
     view->setSize (w, 232);
     auto* raw = view.get();
-    if (auto* window = openToolWindow (std::move (view), title, key))
+    if (auto* window = openToolWindow (std::move (view), title, key, false, ! racksDock()))
     {
         window->setResizable (true, false);
         juce::Component::SafePointer<juce::DocumentWindow> safe (window);
@@ -3892,7 +4300,7 @@ void open (std::unique_ptr<RackView> view, const juce::String& title, const juce
         // other editors do (round 190ev), instead of a window of its own above the main window. FL's "Detach all new
         // plugins", LYNX_DOCKED_PLUGINS=0 or a floating panel it was opened from keep it a floating window.
         if (racksDock())
-            dockOrKeepAbove (*window);
+            dockOrKeepAbove (*window, true);
     }
 }
 } // namespace
@@ -3967,6 +4375,103 @@ void closeChannel (int channel)
 
 bool isLivePreset (const juce::File& file) { return file.hasFileExtension ("adv;adg"); }
 
+// --- round 190yz: a mapped variation command ------------------------------------------------------------------------------
+namespace
+{
+// A launch with the rack's LYNX glide (decision D6) driven from a mapping: the macros move over glideMs, stepped by the
+// message loop at ~30 Hz as the rack's view steps its own (one undo step at the end). A newer launch on the same rack
+// ends the older glide.
+std::map<std::tuple<int, int, int>, std::uint64_t>& glideRuns()
+{
+    static std::map<std::tuple<int, int, int>, std::uint64_t> runs;
+    return runs;
+}
+std::tuple<int, int, int> glideKey (const AutomationTarget& t) { return { (int) t.kind, t.index, t.slot }; }
+
+struct RemoteGlide
+{
+    AutomationTarget rack;
+    std::array<float, rackMacroCount> from {}, to {};
+    std::array<bool, rackMacroCount> moves {};
+    double start = 0.0, length = 0.0;
+    int variation = -1;
+    std::uint64_t run = 0;
+};
+
+void stepRemoteGlide (AudioEngine* engine, RemoteGlide g)
+{
+    if (glideRuns()[glideKey (g.rack)] != g.run)
+        return; // (a newer launch took over)
+    const auto t = std::clamp ((juce::Time::getMillisecondCounterHiRes() - g.start) / std::max (1.0, g.length), 0.0, 1.0);
+    engine->editSong ([g, t] (Song& song) {
+        auto* d = rack::rackAt (song, g.rack);
+        if (d == nullptr || rack::rackOf (*d) == nullptr)
+            return;
+        for (int m = 0; m < rackMacroCount; ++m)
+            if (g.moves[(std::size_t) m])
+                rack::setMacro (*d, m, g.from[(std::size_t) m] + (g.to[(std::size_t) m] - g.from[(std::size_t) m]) * (float) t);
+        if (t >= 1.0 && g.variation < (int) rack::rackOf (*d)->variations.size())
+        {
+            rack::rackOf (*d)->selectedVariation = g.variation;
+            rack::rackOf (*d)->latestVariation.value = g.variation;
+        }
+    }, t >= 1.0);
+    if (t < 1.0)
+        juce::Timer::callAfterDelay (33, [engine, g] { stepRemoteGlide (engine, g); });
+}
+
+void launchMapped (AudioEngine& engine, const AutomationTarget& target, int v)
+{
+    const auto* doc = rack::rackAt (engine.getSong(), target);
+    const auto* r = doc != nullptr ? rack::rackOf (*doc) : nullptr;
+    if (r == nullptr || v < 0 || v >= (int) r->variations.size())
+        return;
+    auto& run = glideRuns()[glideKey (target)];
+    ++run; // (an instant launch ends a glide too)
+    if (r->glideMs <= 0.0f) // (Live: the macros jump; one undo step, as a click on ▶)
+    {
+        engine.editSong ([target, v] (Song& song) {
+            if (auto* d = rack::rackAt (song, target))
+                rack::launchVariation (*d, v);
+        });
+        return;
+    }
+    RemoteGlide g;
+    g.rack = target;
+    const auto& x = r->variations[(std::size_t) v];
+    for (int m = 0; m < rackMacroCount; ++m)
+    {
+        g.from[(std::size_t) m] = r->macros[(std::size_t) m].value;
+        g.to[(std::size_t) m] = x.values[(std::size_t) m];
+        g.moves[(std::size_t) m] = x.has[(std::size_t) m] && ! r->macros[(std::size_t) m].excludeFromVariations;
+    }
+    g.start = juce::Time::getMillisecondCounterHiRes();
+    g.length = r->glideMs;
+    g.variation = v;
+    g.run = run;
+    stepRemoteGlide (&engine, g);
+}
+} // namespace
+
+void runVariationCommand (AudioEngine& engine, const AutomationTarget& target, rack::VariationCommand command, int value)
+{
+    const auto* doc = rack::rackAt (engine.getSong(), target);
+    if (doc == nullptr || rack::rackOf (*doc) == nullptr)
+        return;
+    using C = rack::VariationCommand;
+    if (command == C::launch || command == C::latest)
+    {
+        auto copy = *doc; // (which one: read only)
+        launchMapped (engine, target, rack::variationCommand (copy, command, value));
+        return;
+    }
+    // Up / Down / Select move the highlight only (no undo step, as a click on a row); New stores one (an undo step)
+    engine.editSong ([target, command, value] (Song& song) {
+        if (auto* d = rack::rackAt (song, target))
+            rack::variationCommand (*d, command, value);
+    }, command == C::store);
+}
+
 std::optional<ChannelDef> instrumentFromLivePreset (const juce::File& file, juce::String& error)
 {
     juce::MemoryBlock data;
@@ -3977,13 +4482,13 @@ std::optional<ChannelDef> instrumentFromLivePreset (const juce::File& file, juce
     }
     const auto* bytes = static_cast<const std::uint8_t*> (data.getData());
     std::string why;
-    if (auto p = importLiveInstrumentPreset (std::vector<std::uint8_t> (bytes, bytes + data.getSize()), {}, &why))
+    if (auto p = importLiveInstrumentPreset (std::vector<std::uint8_t> (bytes, bytes + data.getSize()), livePresetImportOptions (file), &why))
     {
         if (p->channel.name.empty())
             p->channel.name = file.getFileNameWithoutExtension().toStdString();
         return std::move (p->channel);
     }
-    error = tr ("LYNX SHARE can't build an instrument from this preset.");
+    error = tr ("LYNX SHARE can't build an instrument from this preset. Try another preset.");
     return std::nullopt;
 }
 
@@ -4021,7 +4526,7 @@ void saveLivePreset (AudioEngine& engine, RackLocator locate, const juce::String
         {
             juce::StringArray lines;
             for (std::size_t i = 0; i < std::min<std::size_t> (result.notes.size(), 8); ++i)
-                lines.add (juce::String::fromUTF8 (result.notes[i].c_str()));
+                lines.add (lynx::utf8text::toJuce (result.notes[i]));
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Save as Live rack preset (.adg)..."),
                                                     tr ("Saved. Left out (Live has no such device):") + "\n" + lines.joinIntoString ("\n"));
         }

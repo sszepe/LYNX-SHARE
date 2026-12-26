@@ -1,6 +1,8 @@
 #include "ui/TextCache.h"
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "ui/HowTo.h" // round 190qx
+#include "ui/WindowClipboard.h" // round 190zc (the Device View copy between windows)
 #include "ui/ShotShowing.h"
 #include "ui/DetailView.h"
 #include "core/StandIns.h"
@@ -18,6 +20,7 @@
 #include "core/ClipLoopOps.h"
 #include "core/ClipSample.h"
 #include "core/DetailChain.h"
+#include "engine/PluginHost.h" // (round 190zp-B: PluginInstrument / PluginEffect parameters for the envelope choosers)
 #include "core/TrackOnly.h" // round 190uq: notesChannelOf
 #include "core/RackOps.h"
 #include "core/Groove.h"
@@ -36,6 +39,9 @@
 #include "engine/AudioEngine.h"
 #include "engine/FlStudio.h"
 #include "ui/BrowserComponent.h"
+#include "ui/PluginDropUi.h" // round 190wt
+#include "core/PluginDrop.h"
+#include "core/SessionKeys.h" // round 190zp-B (menu key captions in the platform's key names)
 #include "ui/ClipAudioPanel.h"
 #include "ui/ColourPicker.h"
 #include "ui/EditorTools.h"
@@ -64,7 +70,7 @@ using namespace theme;
 
 namespace
 {
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // A size in LYNX's look and in Live's (round 190jn, design190ia CL-21: the Clip-launch layout's Live look); reads as an int.
 struct LookMetric
@@ -215,6 +221,10 @@ class DetailView::DeviceChain final : public juce::Component,
                                       private juce::ScrollBar::Listener
 {
 public:
+    // round 190zc (C-detailView e8f28f): the chain's sideways scroll, kept per user and project (ui/ProjectViewState.h)
+    int scrollForViewState() const noexcept { return scroll; }
+    void setScrollForViewState (int s) { setScroll (s); }
+
     DeviceChain (AudioEngine& e, Hooks& h) : engine (e), hooks (h), slotActions (e)
     {
         setWantsKeyboardFocus (true);
@@ -227,16 +237,16 @@ public:
             // Duplicate are its Edit menu's commands on the selected device. Round gap190og (deviceview-0012): "Pasted
             // devices are inserted in front of the selected device" [DOC Live 12 manual, Working with Instruments and
             // Effects] (before: after it)
-            menu.addItem (tr ("Cut") + "\tCtrl+X", [this, slot] { copyDevice (slot, true); });
-            menu.addItem (tr ("Copy") + "\tCtrl+C", [this, slot] { copyDevice (slot, false); });
-            menu.addItem (tr ("Paste") + "\tCtrl+V", deviceClipboard().has_value() && effectCount() < maxEffectSlots, false, [this, slot] { pasteDevice (slot); });
-            menu.addItem (tr ("Duplicate") + "\tCtrl+D", effectCount() < maxEffectSlots, false, [this, slot] { duplicateDevice (slot, -1); });
+            menu.addItem (tr ("Cut") + sessionkeys::caption ({ 'X', keys::ctrl }), [this, slot] { copyDevice (slot, true); });
+            menu.addItem (tr ("Copy") + sessionkeys::caption ({ 'C', keys::ctrl }), [this, slot] { copyDevice (slot, false); });
+            menu.addItem (tr ("Paste") + sessionkeys::caption ({ 'V', keys::ctrl }), canPasteDevice() && effectCount() < maxEffectSlots, false, [this, slot] { pasteDevice (slot); });
+            menu.addItem (tr ("Duplicate") + sessionkeys::caption ({ 'D', keys::ctrl }), effectCount() < maxEffectSlots, false, [this, slot] { duplicateDevice (slot, -1); });
             // round 190vt (QW-L1): Live's Rename (Ctrl+R) [shot livebrowser190ce live-d04-title-menu.png: after Cut / Copy]: the
             // device's name typed in its title bar, kept as the slot's own name (EffectSlot::title, Live's UserName in .als)
-            menu.addItem (tr ("Rename") + "\tCtrl+R", [this, slot] { renameDevice (slot); });
+            menu.addItem (tr ("Rename") + sessionkeys::caption ({ 'R', keys::ctrl }), [this, slot] { renameDevice (slot); });
             menu.addSeparator();
             menu.addItem (folded.count (key) > 0 ? tr ("Unfold") : tr ("Fold"), [this, key] { toggleFold (key); });
-            menu.addItem (tr ("Hot-swap in the Browser") + "\tQ", hooks.toggleHotSwap != nullptr, linkedTo (hotswap::Kind::effect, key), [this, slot] { toggleSwap (hotswap::targetOfEffect (engine.getSong(), insert, slot)); });
+            menu.addItem (tr ("Hot-swap in the Browser") + sessionkeys::caption ({ 'Q', keys::none }), hooks.toggleHotSwap != nullptr, linkedTo (hotswap::Kind::effect, key), [this, slot] { toggleSwap (hotswap::targetOfEffect (engine.getSong(), insert, slot)); });
             if (canSavePreset (slot))
                 menu.addItem (tr ("Save preset..."), [this, slot] { savePreset (slot); });
             menu.addSeparator();
@@ -388,7 +398,7 @@ public:
             case EditCommand::cut:
             case EditCommand::copy:
             case EditCommand::remove: return effect;
-            case EditCommand::paste: return insert >= 0 && deviceClipboard().has_value() && effectCount() < maxEffectSlots;
+            case EditCommand::paste: return insert >= 0 && canPasteDevice() && effectCount() < maxEffectSlots;
             case EditCommand::duplicate: return effect && effectCount() < maxEffectSlots;
         }
         return false;
@@ -447,9 +457,16 @@ public:
             {
                 g.setColour (colour::textSecondary); // (round 190oj CS-15: the hints read 3.0-3.2:1)
                 g.setFont (font (type::small));
+                // round 190wt (audit W3 K-errors: the wrong cause): a track without devices takes a drop now, and says so
+                // in Live's words
                 g.drawText (track < 0 ? tr ("Select a track in the clip grid to see its devices")
-                                      : tr ("This track has no clips yet: put a clip on it to see its devices"),
+                                      : tr ("Drop an Instrument or Sample Here"),
                             area, juce::Justification::centred, true);
+                if (emptyDropHot && track >= 0)
+                {
+                    g.setColour (colour::accent);
+                    g.drawRoundedRectangle (area.reduced (4).toFloat(), 4.0f, 2.0f);
+                }
             }
             else if (insert >= 0) // the free room after the last card shows the drop hint, as the reference does [SHOT d01]
             {
@@ -729,7 +746,7 @@ public:
             return true;
         }
         if (key.getModifiers().isCommandDown() && ! key.getModifiers().isAltDown() && ! key.getModifiers().isShiftDown()
-            && juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) key.getKeyCode()) == 'V' && insert >= 0 && deviceClipboard().has_value())
+            && juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) key.getKeyCode()) == 'V' && insert >= 0 && canPasteDevice())
         {
             pasteDevice (effectCount()); // (nothing selected, or the instrument: at the end of the chain)
             return true;
@@ -801,6 +818,10 @@ public:
     bool isInterestedInDragSource (const SourceDetails& details) override
     {
         int from = -1, slot = -1;
+        // round 190wt (audit W3 C-detailView A11 / B01 / C01): a track with no devices yet takes an instrument or an audio
+        // effect too, as Live's empty Device View does ("Drop an Instrument or Sample Here"); before, it refused every drop
+        if (insert < 0 && channel < 0)
+            return track >= 0 && (BrowserComponent::isEffectDrag (details) || BrowserComponent::isGeneratorDrag (details) || droppedSample (details).has_value());
         return insert >= 0
                && ((BrowserComponent::isBrowserDrag (details) && BrowserComponent::draggedFile (details).hasFileExtension ("fst;adv;adg"))
                    || BrowserComponent::isEffectDrag (details) || BrowserComponent::isGeneratorDrag (details)
@@ -808,6 +829,12 @@ public:
     }
     void itemDragMove (const SourceDetails& details) override
     {
+        if (insert < 0 && channel < 0) // (round 190wt: the empty view outlines itself as the drop target)
+        {
+            if (! emptyDropHot)
+                emptyDropHot = true, repaint();
+            return;
+        }
         const auto at = BrowserComponent::isGeneratorDrag (details) ? -1 : positionAt (details.localPosition.x);
         if (at != dropBefore)
         {
@@ -817,11 +844,17 @@ public:
     }
     void itemDragExit (const SourceDetails&) override
     {
+        emptyDropHot = false;
         dropBefore = -1;
         repaint();
     }
     void itemDropped (const SourceDetails& details) override
     {
+        if (insert < 0 && channel < 0)
+        {
+            dropOnEmptyTrack (details);
+            return;
+        }
         const auto position = effectPositionFor (positionAt (details.localPosition.x));
         dropBefore = -1;
         repaint();
@@ -879,7 +912,7 @@ public:
             if (file.loadFileAsData (data))
             {
                 const auto* bytes = static_cast<const std::uint8_t*> (data.getData());
-                if (auto live = importLiveDevicePreset (std::vector<std::uint8_t> (bytes, bytes + data.getSize())))
+                if (auto live = importLiveDevicePreset (std::vector<std::uint8_t> (bytes, bytes + data.getSize()), livePresetImportOptions (file)))
                     fx = std::move (live->slot);
             }
             if (! fx)
@@ -910,13 +943,55 @@ public:
             }
             if (! fx)
             {
-                ui::postHint ({ tr ("LYNX SHARE can't build an effect from this preset."), {} }, 3000);
+                ui::postHint ({ tr ("LYNX SHARE can't build an effect from this preset. Load the plugin itself, then open the preset from its window's preset menu."), {} }, 3000);
                 return;
             }
         }
         if (! fx)
             return;
         dropEffect (std::move (*fx), position);
+    }
+
+    // a sample file from the Browser as a Sampler instrument (Live: a sample dropped there makes a Simpler)
+    static std::optional<ChannelDef> droppedSample (const SourceDetails& details)
+    {
+        if (! BrowserComponent::isBrowserDrag (details))
+            return std::nullopt;
+        const auto file = BrowserComponent::draggedFile (details);
+        if (! file.existsAsFile() || ! SampleLibrary::isSampleFile (file))
+            return std::nullopt;
+        ChannelDef c;
+        c.name = file.getFileNameWithoutExtension().toStdString();
+        c.instrument = InstrumentKind::sampler;
+        c.samplePath = file.getFullPathName().toStdString();
+        return c;
+    }
+
+    // Round 190wt: an instrument or an audio effect dropped on the Device View of a track without devices: the same as the
+    // drop on that track's column of the clip grid (plugindrop::instrumentOnSessionTrack / effectOnSessionTrack: an empty
+    // track becomes a MIDI track of a new channel, or an audio track on a free mixer track). A refused drop says why and
+    // leaves no undo step.
+    void dropOnEmptyTrack (const SourceDetails& details)
+    {
+        emptyDropHot = false;
+        dropBefore = -1;
+        repaint();
+        const auto t = track;
+        auto generator = BrowserComponent::isGeneratorDrag (details) ? BrowserComponent::draggedGenerator (details) : droppedSample (details);
+        auto fx = generator ? std::optional<EffectSlot>() : BrowserComponent::draggedEffect (details);
+        if (t < 0 || (! generator && ! fx))
+            return;
+        auto apply = [&] (Song& song) {
+            return generator ? plugindrop::instrumentOnSessionTrack (song, *generator, t) : plugindrop::effectOnSessionTrack (song, *fx, t);
+        };
+        auto trial = engine.getSong();
+        if (const auto check = apply (trial); ! check.ok())
+        {
+            ui::postHint ({ plugindropui::message (check.error), {} }, 4000);
+            return;
+        }
+        engine.editSong ([&] (Song& song) { apply (song); });
+        refresh();
     }
 
 private:
@@ -1317,14 +1392,14 @@ private:
         juce::PopupMenu menu;
         const auto key = keyOf (c);
         menu.addItem (folded.count (key) > 0 ? tr ("Unfold") : tr ("Fold"), [this, key] { toggleFold (key); });
-        menu.addItem (tr ("Hot-swap in the Browser") + "\tQ", hooks.toggleHotSwap != nullptr, linkedTo (targetOf (c)), [this, c] { toggleSwap (targetOf (c)); });
+        menu.addItem (tr ("Hot-swap in the Browser") + sessionkeys::caption ({ 'Q', keys::none }), hooks.toggleHotSwap != nullptr, linkedTo (targetOf (c)), [this, c] { toggleSwap (targetOf (c)); });
         menu.addItem (tr ("Show or hide the window"), [this, c] { toggleWindow (c); });
         if (c.kind == Card::instrument) // round 190hr: Live's Group / Ungroup on the instrument, and a rack's Save Preset
         {
             const auto& song = engine.getSong();
             menu.addSeparator();
-            menu.addItem (tr ("Group") + "\tCtrl+G", rack::canGroupChannel (song, c.index), false, [this, ch = c.index] { groupInstrument (ch); });
-            menu.addItem (tr ("Ungroup") + "\tCtrl+Shift+G", rack::canUngroupChannel (song, c.index), false, [this, ch = c.index] { ungroupInstrument (ch); });
+            menu.addItem (tr ("Group") + sessionkeys::caption ({ 'G', keys::ctrl }), rack::canGroupChannel (song, c.index), false, [this, ch = c.index] { groupInstrument (ch); });
+            menu.addItem (tr ("Ungroup") + sessionkeys::caption ({ 'G', (std::uint8_t) (keys::ctrl | keys::shift) }), rack::canUngroupChannel (song, c.index), false, [this, ch = c.index] { ungroupInstrument (ch); });
             if (c.index >= 0 && c.index < (int) song.channels.size() && rack::isRack (song.channels[(std::size_t) c.index]))
                 menu.addItem (tr ("Save as Live rack preset (.adg)..."), [this, ch = c.index] { saveRackPreset (ch, -1); });
         }
@@ -1370,6 +1445,7 @@ private:
         presetBar = std::make_unique<pluginheader::PresetBar> (engine, insert, slot);
         presetBar->savePreset (*this);
     }
+    static bool canPasteDevice() { return deviceClipboard().has_value() || windowclip::hasIncoming (crossclipboard::Kind::devices); }
     static std::optional<EffectSlot>& deviceClipboard()
     {
         static std::optional<EffectSlot> clip; // (one for every Device View of the session)
@@ -1382,6 +1458,13 @@ private:
         if (fx == nullptr)
             return;
         deviceClipboard() = *fx;
+        // round 190zc (C-detailView e8f28f): the copy also goes to the system clipboard as LYNX's text, so a Device View in
+        // another LYNX SHARE window (or after a restart) pastes it, as the Mixer's track states and the notes do (issue #232)
+        crossclipboard::Payload copy;
+        copy.kind = crossclipboard::Kind::devices;
+        copy.devices.push_back (*fx);
+        copy.flTrialSaved = engine.getSong().flTrialSaved;
+        windowclip::publish (std::move (copy));
         if (cut)
         {
             slotActions.deleteSlot (slot);
@@ -1390,6 +1473,10 @@ private:
     }
     void pasteDevice (int position)
     {
+        // (round 190zc: a newer copy from another LYNX SHARE window wins over this window's own)
+        auto incoming = windowclip::incoming (crossclipboard::Kind::devices);
+        if (incoming && ! incoming->devices.empty())
+            deviceClipboard() = incoming->devices.front();
         if (! deviceClipboard().has_value() || insert < 0)
             return;
         if (effectCount() >= maxEffectSlots)
@@ -1398,7 +1485,13 @@ private:
             return;
         }
         int added = -1;
-        engine.editSong ([t = insert, position, &added, fx = *deviceClipboard()] (Song& song) mutable { added = detailchain::pasteEffect (song, t, std::move (fx), position); });
+        engine.editSong ([t = insert, position, &added, fx = *deviceClipboard(), trial = incoming && incoming->flTrialSaved] (Song& song) mutable {
+            if (trial) // (round 190qt: content from an FL trial save keeps the mark, never the reverse)
+                song.flTrialSaved = true;
+            added = detailchain::pasteEffect (song, t, std::move (fx), position);
+        });
+        if (incoming && added >= 0)
+            ui::postHint ({ windowclip::pastedFrom (*incoming) }, 2500);
         if (added >= 0)
         {
             selectedTag = tagOf (added);
@@ -1447,7 +1540,7 @@ private:
         auto trial = song;
         if (! rack::groupChannel (trial, channel, value))
         {
-            ui::postNotice ({ tr ("This instrument can't go into a rack (more than 16 automated parameters, or their values are unknown)"), {} }, 3000);
+            ui::postNotice ({ tr ("This instrument can't go into a rack (more than 16 automated parameters, or their values are unknown). Remove the automation of some of its parameters, or keep it on its own channel."), {} }, 3000);
             return;
         }
         engine.editSong ([channel, value] (Song& s) { rack::groupChannel (s, channel, value); });
@@ -1869,7 +1962,7 @@ private:
             g.setColour (colour::border);
             g.drawRect (c.bounds.reduced (0, 1));
             g.setColour (hot ? colour::textPrimary : colour::textSecondary);
-            g.setFont (font (22.0f));
+            g.setFont (font (theme::px (22.0f)));
             g.drawText ("+", c.bounds, juce::Justification::centred, false);
             return;
         }
@@ -1934,7 +2027,7 @@ private:
             g.setColour (hot ? ll::raised : ll::surface);
             g.fillRoundedRectangle (c.bounds.reduced (0, 1).toFloat(), 3.0f);
             g.setColour (hot ? colour::textPrimary : ll::text);
-            g.setFont (font (22.0f));
+            g.setFont (font (theme::px (22.0f)));
             g.drawText ("+", c.bounds, juce::Justification::centred, false);
             return;
         }
@@ -2302,6 +2395,7 @@ private:
     std::array<meters::PeakHold, 2> levels {};
 
     int track = -1, insert = -1, channel = -1, chosenInsert = -1, actionsInsert = -1;
+    bool emptyDropHot = false; // round 190wt: a drag over the Device View of a track without devices
     std::vector<int> inserts;
     std::vector<Card> cards;
     std::unique_ptr<juce::TextEditor> renameBox; // round 190vt (QW-L1): Rename's box over a title bar
@@ -2339,7 +2433,7 @@ public:
         namespace lv = theme::livelook;
         const auto r = getLocalBounds().toFloat().withSizeKeepingCentre (13.0f, 13.0f);
         const auto ink = lv::drawWell (g, r, down, true);
-        g.setColour (isEnabled() ? ink : ink.withAlpha (0.35f));
+        g.setColour (isEnabled() ? ink : ink.withMultipliedAlpha (theme::colour::disabledAlpha)); // (round 190yl: the token, was 0.35)
         const auto cx = std::round (r.getCentreX()), cy = std::round (r.getCentreY());
         g.fillRect (cx - 3.0f, cy, 6.0f, 1.0f); // (→: the shaft and the head)
         g.fillRect (cx + 1.0f, cy - 2.0f, 1.0f, 5.0f);
@@ -2424,7 +2518,7 @@ public:
 
         // round 190s (GAPMAP-0126 D15, D6, D4): the clip's colour / activator square, the notes' pitch range (drag it
         // to transpose) and Add interval with its size
-        chip.setTooltip (tr ("The clip's colour. Click: deactivate or activate the clip. Right-click: change its colour"));
+        chip.setTooltip (tr ("The clip's color. Click: deactivate or activate the clip. Right-click: change its color"));
         chip.onToggle = [this] { editClip ([] (Clip& c, ClipGridSlot&) { c.muted = ! c.muted; }); };
         chip.onColourMenu = [this] {
             const auto* c = clip();
@@ -2503,7 +2597,7 @@ public:
                                                                  { &endLabel, TR_NOOP ("End") }, { &lengthLabel, TR_NOOP ("Length") },
                                                                  { &positionLabel, TR_NOOP ("Position") }, { &grooveLabel, TR_NOOP ("Groove") },
                                                                  { &signatureLabel, TR_NOOP ("Signature") }, { &modeLabel, TR_NOOP ("Launch mode") },
-                                                                 { &quantLabel, TR_NOOP ("Launch quantisation") }, { &scaleLabel, TR_NOOP ("Scale") } };
+                                                                 { &quantLabel, TR_NOOP ("Launch quantization") }, { &scaleLabel, TR_NOOP ("Scale") } };
         for (const auto& [l, text] : labels)
         {
             l->setText (tr (text), juce::dontSendNotification);
@@ -2871,7 +2965,10 @@ public:
             auto row = take (c2, 20);
             scaleMode.setBounds (row.removeFromLeft (22));
             row.removeFromLeft (3);
-            const auto w = (row.getWidth() - 4) * 2 / 5;
+            // round 190zc (C-detailView eb7033): the root box as wide as "A#" and its arrow, the rest for the scale's name
+            // ("Major (Ionia..." was cut at 100 % while the root box kept two fifths for one or two letters)
+            const auto rootWants = (int) std::ceil (juce::GlyphArrangement::getStringWidth (getLookAndFeel().getComboBoxFont (scaleRoot), "A#")) + 30;
+            const auto w = juce::jmin ((row.getWidth() - 4) * 2 / 5, rootWants);
             scaleRoot.setBounds (row.removeFromLeft (w));
             row.removeFromLeft (4);
             scaleName.setBounds (row);
@@ -3229,7 +3326,7 @@ private:
         if (c->kind == ClipKind::pattern)
             engine.editSong ([t = track, sc = scene] (Song& s) { groove::commit (s, t, sc); });
         else if (c->kind == ClipKind::audio && c->channel >= 0 && c->channel < (int) song.channels.size())
-            if (const auto sample = engine.getSampleLibrary().load (juce::String::fromUTF8 (song.channels[(std::size_t) c->channel].samplePath.c_str())))
+            if (const auto sample = engine.getSampleLibrary().load (lynx::utf8text::toJuce (song.channels[(std::size_t) c->channel].samplePath)))
                 engine.editSong ([t = track, sc = scene, sample] (Song& s) { grooveaudio::commit (s, t, sc, *sample); });
     }
 
@@ -3726,6 +3823,7 @@ public:
         notesTab.onClick = [this] { showTab (false); };
         envelopesTab.onClick = [this] { showTab (true); };
         mpeTab.onClick = [this] { showTab (false, true); };
+        setUpEnvelopeChoosers(); // (round 190zp-B, d75dfc)
         addChildComponent (open);
         open.onClick = [this] {
             if (dockable())
@@ -3894,11 +3992,17 @@ public:
             // the shown one #464646 (live-01-clipview-notes.png 691..873, live-clipview-audio.png 962..1082)
             tabBar = area.removeFromTop (liveclip::headerHeight);
             area.removeFromTop (1);
-            const auto total = 60 + 1 + 60 + 1 + 40;
+            // (round 190zp-B: a tab grows past Live's 60 / 40 px when its translation needs it: ru "Огибающие" was cut)
+            const auto fit = [this] (juce::TextButton& b, int least) {
+                const auto font = getLookAndFeel().getTextButtonFont (b, liveclip::headerHeight);
+                return juce::jmax (least, juce::GlyphArrangement::getStringWidthInt (font, b.getButtonText()) + 20); // (the look's 8 px each side)
+            };
+            const auto notesW = fit (notesTab, 60), envelopesW = fit (envelopesTab, 60), mpeW = fit (mpeTab, 40);
+            const auto total = notesW + 1 + envelopesW + 1 + mpeW;
             auto bar = tabBar.withSizeKeepingCentre (total, liveclip::headerHeight);
-            notesTab.setBounds (bar.removeFromLeft (60));
+            notesTab.setBounds (bar.removeFromLeft (notesW));
             bar.removeFromLeft (1);
-            envelopesTab.setBounds (bar.removeFromLeft (60));
+            envelopesTab.setBounds (bar.removeFromLeft (envelopesW));
             bar.removeFromLeft (1);
             mpeTab.setBounds (bar);
         }
@@ -3911,6 +4015,21 @@ public:
             envelopesTab.setBounds (bar.removeFromRight (96));
             bar.removeFromRight (2);
             notesTab.setBounds (bar.removeFromRight (96));
+        }
+        {
+            // round 190zp-B (d75dfc): Live's Device / Control choosers and Linked under the envelope (lv-envelopes-tab.png)
+            const auto choosers = events != nullptr && liveTabs && DetailView::envelopesTab;
+            for (auto* c : std::initializer_list<juce::Component*> { &envDevice, &envControl, &envLinked })
+                c->setVisible (choosers);
+            if (choosers)
+            {
+                auto bar = area.removeFromBottom (liveclip::headerHeight + 2).reduced (2, 1);
+                envDevice.setBounds (bar.removeFromLeft (juce::jmin (124, bar.getWidth() / 3)));
+                bar.removeFromLeft (4);
+                envControl.setBounds (bar.removeFromLeft (juce::jmin (124, bar.getWidth() / 2)));
+                bar.removeFromLeft (8);
+                envLinked.setBounds (bar.removeFromLeft (juce::jmin (70, bar.getWidth())));
+            }
         }
         if (events != nullptr)
             events->setBounds (area);
@@ -4018,8 +4137,162 @@ private:
         eventsTrack = shownTrack();
         eventsScene = shownScene();
         addAndMakeVisible (*events);
+        fillEnvelopeChoosers (clip, target); // round 190zp-B (d75dfc): Live's Device / Control choosers
         resized();
     }
+
+    // Round 190zp-B (audit C-detailView d75dfc; Live 12 captures 190zp raw/lv-envelopes-tab.png, lv-env-devicechooser.png,
+    // lv-env-controlchooser.png): Live's Envelopes tab shows, under the envelope, a Device chooser (the track's devices and
+    // its Mixer), a Control chooser (that device's parameters) and the "Linked" switch. LYNX's envelopes are the pattern's
+    // events (the docked Event editor): a pick shows that control's events. In Live's look only. The pattern's events always
+    // follow the clip, so "Linked" stays on (an unlinked envelope with its own loop needs the engine: OPEN in the HANDOFF).
+    struct EnvelopeDevice
+    {
+        juce::String name;
+        std::vector<std::pair<AutomationTarget, juce::String>> controls;
+    };
+    std::vector<EnvelopeDevice> envelopeDevices;
+    juce::ComboBox envDevice, envControl;
+    juce::TextButton envLinked;
+
+    std::vector<EnvelopeDevice> envelopeDevicesFor (const Clip& clip) const
+    {
+        std::vector<EnvelopeDevice> out;
+        const auto& song = engine.getSong();
+        const auto chain = detailchain::forTrack (song, arrangement >= 0 ? clip.track : track);
+        auto channel = chain.channel;
+        if (channel < 0 && clip.pattern >= 0 && clip.pattern < (int) song.patterns.size() && ! song.patterns[(std::size_t) clip.pattern].notes.empty())
+            channel = song.patterns[(std::size_t) clip.pattern].notes.front().channel;
+        if (channel >= 0 && channel < (int) song.channels.size())
+        {
+            EnvelopeDevice d;
+            d.name = lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name);
+            d.controls.push_back ({ { AutomationTargetKind::channelVolume, channel }, tr ("Volume") });
+            d.controls.push_back ({ { AutomationTargetKind::channelPan, channel }, tr ("Pan") });
+            if (song.channels[(std::size_t) channel].instrument == InstrumentKind::plugin)
+                if (auto* p = dynamic_cast<PluginInstrument*> (engine.getChannelInstrument (channel).get()))
+                    for (int i = 0; i < p->getInstance().getParameters().size(); ++i)
+                        d.controls.push_back ({ { AutomationTargetKind::channelParam, channel, 0, i }, p->getInstance().getParameters()[i]->getName (60) });
+            out.push_back (std::move (d));
+        }
+        const auto insert = chain.insert >= 0 ? chain.insert : detailchain::insertOfChannel (song, channel);
+        if (insert > 0 && insert < (int) song.mixer.size())
+        {
+            const auto& m = song.mixer[(std::size_t) insert];
+            for (int slot = 0; slot < (int) m.effects.size(); ++slot)
+            {
+                const auto& fx = m.effects[(std::size_t) slot];
+                EnvelopeDevice d;
+                d.name = fx.kind == EffectKind::plugin ? lynx::utf8text::toJuce (fx.plugin.name) : tr (effectInfo (fx.kind).name);
+                if (fx.kind == EffectKind::plugin)
+                {
+                    if (auto* p = dynamic_cast<PluginEffect*> (engine.getEffect (insert, slot).get()))
+                        for (int i = 0; i < p->getInstance().getParameters().size(); ++i)
+                            d.controls.push_back ({ { AutomationTargetKind::effectParam, insert, slot, i }, p->getInstance().getParameters()[i]->getName (60) });
+                }
+                else
+                    for (int i = 0; i < (int) effectInfo (fx.kind).params.size(); ++i)
+                        d.controls.push_back ({ { AutomationTargetKind::effectParam, insert, slot, i }, tr (effectInfo (fx.kind).params[(std::size_t) i].name) });
+                if (! d.controls.empty())
+                    out.push_back (std::move (d));
+            }
+            EnvelopeDevice mixer; // (Live's last device: the track's Mixer)
+            mixer.name = tr ("Mixer");
+            mixer.controls.push_back ({ { AutomationTargetKind::mixerVolume, insert }, tr ("Track Volume") });
+            mixer.controls.push_back ({ { AutomationTargetKind::mixerPan, insert }, tr ("Track Panning") });
+            out.push_back (std::move (mixer));
+        }
+        return out;
+    }
+
+    void fillEnvelopeChoosers (const Clip& clip, const AutomationTarget& shown)
+    {
+        envelopeDevices = envelopeDevicesFor (clip);
+        envDevice.clear (juce::dontSendNotification);
+        int pick = -1;
+        for (int d = 0; d < (int) envelopeDevices.size(); ++d)
+        {
+            envDevice.addItem (envelopeDevices[(std::size_t) d].name, d + 1);
+            for (const auto& c : envelopeDevices[(std::size_t) d].controls)
+                if (c.first == shown && pick < 0)
+                    pick = d;
+        }
+        envDevice.setSelectedId (pick >= 0 ? pick + 1 : 0, juce::dontSendNotification);
+        fillEnvelopeControls (pick, shown);
+    }
+
+    void fillEnvelopeControls (int device, const AutomationTarget& shown)
+    {
+        envControl.clear (juce::dontSendNotification);
+        if (device < 0 || device >= (int) envelopeDevices.size())
+            return;
+        const auto& controls = envelopeDevices[(std::size_t) device].controls;
+        for (int c = 0; c < (int) controls.size(); ++c)
+        {
+            envControl.addItem (controls[(std::size_t) c].second, c + 1);
+            if (controls[(std::size_t) c].first == shown)
+                envControl.setSelectedId (c + 1, juce::dontSendNotification);
+        }
+    }
+
+    void showEnvelopeTarget (const AutomationTarget& target)
+    {
+        if (events != nullptr)
+            removeChildComponent (events.get());
+        events = makeEventEditor (engine, target);
+        addAndMakeVisible (*events);
+        resized();
+    }
+
+    void setUpEnvelopeChoosers()
+    {
+        for (auto* box : { &envDevice, &envControl })
+        {
+            addChildComponent (*box);
+            box->setColour (juce::ComboBox::backgroundColourId, theme::livelook::well);
+            box->setColour (juce::ComboBox::textColourId, theme::livelook::text);
+            box->setColour (juce::ComboBox::outlineColourId, theme::livelook::knobRing);
+        }
+        envDevice.setTitle (tr ("Device chooser"));
+        envControl.setTitle (tr ("Control chooser"));
+        envDevice.onChange = [this] {
+            const auto d = envDevice.getSelectedId() - 1;
+            if (d < 0 || d >= (int) envelopeDevices.size() || envelopeDevices[(std::size_t) d].controls.empty())
+                return;
+            const auto first = envelopeDevices[(std::size_t) d].controls.front().first;
+            fillEnvelopeControls (d, first);
+            showEnvelopeTarget (first);
+        };
+        envControl.onChange = [this] {
+            const auto d = envDevice.getSelectedId() - 1, c = envControl.getSelectedId() - 1;
+            if (d >= 0 && d < (int) envelopeDevices.size() && c >= 0 && c < (int) envelopeDevices[(std::size_t) d].controls.size())
+                showEnvelopeTarget (envelopeDevices[(std::size_t) d].controls[(std::size_t) c].first);
+        };
+        envLinked.setButtonText (tr ("Linked"));
+        envLinked.setTooltip (tr ("Linked: the envelope follows the clip's loop and length"));
+        envLinked.setToggleState (true, juce::dontSendNotification);
+        envLinked.setEnabled (false);
+        envLinked.setColour (juce::TextButton::buttonOnColourId, theme::livelook::on);
+        envLinked.setColour (juce::TextButton::textColourOnId, theme::livelook::ink);
+        addChildComponent (envLinked);
+    }
+public:
+    juce::StringArray envelopeChooserItemsForCheck (bool devices) const
+    {
+        juce::StringArray out;
+        auto& box = devices ? envDevice : envControl;
+        for (int i = 0; i < box.getNumItems(); ++i)
+            out.add (box.getItemText (i));
+        return out;
+    }
+    bool envelopeChoosersShownForCheck() const { return envDevice.isVisible() && envControl.isVisible(); }
+    bool pickEnvelopeControlForCheck (int device, int control)
+    {
+        envDevice.setSelectedId (device + 1, juce::sendNotificationSync);
+        envControl.setSelectedId (control + 1, juce::sendNotificationSync);
+        return events != nullptr;
+    }
+private:
     void dropEvents()
     {
         if (events != nullptr)
@@ -4246,11 +4519,47 @@ void DetailView::setPage (Page page)
 
 void DetailView::togglePage() { setPage (devicesPage ? Page::clip : Page::devices); }
 
+juce::var DetailView::chainScrollState() const
+{
+    // round 190zc (C-detailView e8f28f): the page (Clip / Device) and the Device View's scroll of a project, kept per user
+    // (MainComponent::rememberProjectView; ui-options keeps the page for new projects, as before)
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("page", devicesPage ? "devices" : "clip");
+    o->setProperty ("chainScroll", chain != nullptr ? chain->scrollForViewState() : 0);
+    return juce::var (o);
+}
+
+void DetailView::restoreChainScrollState (const juce::var& state)
+{
+    if (state.getDynamicObject() == nullptr)
+        return;
+    if (const auto page = state["page"].toString(); page == "devices" || page == "clip")
+        if ((page == "devices") != devicesPage)
+        {
+            devicesPage = page == "devices";
+            showPage();
+            if (hooks.layoutChanged != nullptr)
+                hooks.layoutChanged();
+        }
+    // the chain lays its cards out for the opened song first; the scroll is set after that
+    juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<DetailView> (this), s = (int) state["chainScroll"]] {
+        if (safe != nullptr && safe->chain != nullptr)
+            safe->chain->setScrollForViewState (s);
+    });
+}
+
 void DetailView::editorTakenBack() { clipPage->editorTakenBack(); }
 void DetailView::releaseEditor() { clipPage->release(); }
 void DetailView::setClipTab (bool envelopes) { clipPage->showTab (envelopes); }
 void DetailView::setMpeTab() { clipPage->showTab (false, true); }
 bool DetailView::duplicateLoopForCheck() { return clipPage != nullptr && clipPage->duplicateLoopForCheck(); } // (round gap190og)
+// round 190zp-B (d75dfc): Live's Device / Control choosers of the Envelopes tab
+juce::StringArray DetailView::envelopeChooserItemsForCheck (bool devices) const
+{
+    return clipPage != nullptr ? clipPage->envelopeChooserItemsForCheck (devices) : juce::StringArray();
+}
+bool DetailView::envelopeChoosersShownForCheck() const { return clipPage != nullptr && clipPage->envelopeChoosersShownForCheck(); }
+bool DetailView::pickEnvelopeControlForCheck (int device, int control) { return clipPage != nullptr && clipPage->pickEnvelopeControlForCheck (device, control); }
 
 void DetailView::showPage()
 {
@@ -4542,6 +4851,14 @@ bool DetailView::pressWindowButtonForCheck (int card) { return chain->pressWindo
 int DetailView::chainInsertForCheck() const { return chain->insertShown(); }
 double DetailView::knobValueForCheck (int card, int knob) const { return chain->knobValueForCheck (card, knob); }
 int DetailView::chainChannelForCheck() const { return chain->channelShown(); }
+bool DetailView::dropOnChainForCheck (const juce::DragAndDropTarget::SourceDetails& details)
+{
+    if (! chain->isInterestedInDragSource (details))
+        return false;
+    chain->itemDragMove (details);
+    chain->itemDropped (details);
+    return true;
+}
 bool DetailView::isFoldedForCheck (int card) const { return chain->isCardFolded (card); }
 void DetailView::toggleFoldForCheck (int card) { chain->toggleCardFold (card); }
 void DetailView::deviceLevelsForSnapshot (float left, float right) { chain->deviceLevelsForSnapshot (left, right); }

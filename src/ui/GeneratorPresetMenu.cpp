@@ -1,4 +1,5 @@
 #include "ui/GeneratorPresetMenu.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include "ui/I18n.h"
@@ -8,7 +9,7 @@ namespace lynx::genpresetui
 {
 namespace
 {
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // The first bytes of a file (enough to tell a generator preset by its first line)
 std::string startOf (const juce::File& file)
@@ -64,13 +65,13 @@ bool save (const ChannelDef& channel, const juce::String& name, juce::File& writ
     const auto folder = folderFor (channel.instrument);
     if (! folder.createDirectory())
     {
-        error = tr ("The file could not be written.");
+        error = tr ("The file could not be written. Check that the folder exists and is not read-only, then try again.");
         return false;
     }
     const auto file = folder.getChildFile (utf8 (genpresets::fileNameFor (name.toStdString())) + genpresets::extension);
     if (! safewrite::replaceWithText (file, utf8 (genpresets::toText (name.toStdString(), channel)), false, false, "\n"))
     {
-        error = tr ("The file could not be written.");
+        error = tr ("The file could not be written. Check that the folder exists and is not read-only, then try again.");
         return false;
     }
     written = file;

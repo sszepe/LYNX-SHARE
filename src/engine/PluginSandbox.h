@@ -39,6 +39,36 @@ bool pluginAlwaysSeparate (const juce::String& name);
 void setPluginAlwaysSeparate (const juce::String& name, bool on);
 // The whole list (round 190gg: the Plugin manager's "Separate process" column reads it once per refresh)
 juce::StringArray pluginsAlwaysSeparate();
+// Round 190wx (C11): crash-prone plugins (the crash service's top list, and any that crashed on this computer before) run
+// in a separate process when the LYNX extra is on (default on; Settings › LYNX extras). rememberPluginCrash adds one.
+bool crashProneSeparate();
+void setCrashProneSeparate (bool on);
+bool pluginIsCrashProne (const juce::String& name);
+bool pluginSeparateByDefault (const juce::String& name);
+void rememberPluginCrash (const juce::String& name);
+
+// Round 190zo (audit 190zl finding 2): the plugin's module is wrapped by PACE's licence wrapper (it exports
+// "pace_wrapping_fi": sonible, Eiosis, Soundtoys, SSL, Auto-Tune...). Such a plugin checks its licence while it is made
+// and activated, on the thread that makes it. Read from the module's export directory once per file and date (a few
+// hundred bytes), kept for the session; false for anything not a Windows module.
+bool isLicenceWrapped (const juce::PluginDescription& description);
+bool moduleIsLicenceWrapped (const juce::File& module); // (the module file itself; tests)
+
+// Round 190zo (audit 190zl finding 2): the app is told when a hosted plugin is made on the message thread outside a
+// project open (which has its own panel), so it can say so before the plugin's code holds that thread ("Loading
+// smartEQ4...") and keep the window painted while a separate process makes it. `begin` (name; `slow`: a licence-wrapped
+// plugin, or one that took a second or more before), `waiting` (name, seconds so far: about every 100 ms while a
+// separate process makes it), `end` (name, seconds). Set by the main window; nothing set = nothing shown.
+struct PluginCreationWatch
+{
+    std::function<void (const juce::String& name, bool slow)> begin;
+    std::function<void (const juce::String& name, double seconds)> waiting;
+    std::function<void (const juce::String& name, double seconds)> end;
+    // round 191p: about every 100 ms while the message thread waits for a separate-process plugin's state (a save...)
+    std::function<void (const juce::String& name, double seconds)> state;
+};
+void setPluginCreationWatch (std::shared_ptr<const PluginCreationWatch> watch);
+std::shared_ptr<const PluginCreationWatch> pluginCreationWatch();
 
 // 32-bit plugins (round 176a, Windows x64 only): LYNX is 64-bit and can't load a 32-bit module, so a 32-bit VST2 / VST3
 // always runs in the 32-bit bridge LYNX-bridge32.exe (next to LYNX.exe) — the same separate-process protocol as "Make
@@ -62,16 +92,38 @@ bool isBridged32 (const juce::AudioPluginInstance& plugin);
 // Any sandbox proxy (Options' separate process, "Make bridged" or the 32-bit bridge): its editor is a window of another
 // process, so it can't be docked inside the main window (issue #116).
 bool isSandboxedPlugin (const juce::AudioPluginInstance& plugin);
+// Round 190zx (audit H-bridge32 18abbc): what a sandboxed plugin's blocks cost since it was made: `blocks` answered,
+// `totalMs` of the audio thread's round trips and `pluginMs` of that inside the plugin's processBlock (the child's own
+// clock); totalMs - pluginMs is the cost of the separate process / 32-bit bridge. Zero for any other plugin.
+struct SandboxBlockCost
+{
+    std::uint64_t blocks = 0;
+    double totalMs = 0.0, pluginMs = 0.0;
+};
+SandboxBlockCost sandboxBlockCost (const juce::AudioPluginInstance& plugin);
+// Round 190ye (--selftest, shots): the stand-in a separate-process plugin's window shows (FL's TBridgedEditorForm), with
+// the given show / hide calls in place of the child's window; nullptr where plugins can't run in another process.
+std::unique_ptr<juce::AudioProcessorEditor> makeBridgedStandInForCheck (juce::AudioProcessor& processor, std::function<void (juce::int64)> show,
+                                                                       std::function<void()> hide);
+
+// Why createSandboxedPlugin gave nullptr (round 190zo): `notStarted` = the child never got to the plugin (no process, no
+// shared memory), `failed` = the child answered that the plugin did not open (a clean error), `died` = the child
+// crashed or stopped answering while it made the plugin. A caller that would load the plugin in LYNX's own process
+// instead may do so after notStarted / failed, never after died: that would repeat the crash (or hang) in LYNX.
+enum class SandboxFailure { none, notStarted, failed, died };
 
 // Opens the plugin in a child process, already prepared (rate, block, base64 state). nullptr + `error` on
 // failure (child didn't start, plugin didn't load, timeout). `group` (round 190jg, sandboxGroupFor): the plugin joins
 // the running process of that group, else starts it; empty = a process of its own.
 std::unique_ptr<juce::AudioPluginInstance> createSandboxedPlugin (const juce::PluginDescription& description, double sampleRate,
                                                                   int blockSize, const std::string& stateBase64, juce::String& error,
-                                                                  const juce::String& group = {});
+                                                                  const juce::String& group = {}, SandboxFailure* failure = nullptr);
 // FL's wrapper Settings › GUI for a proxy (round 190oh, P3): the child makes the editor's window DPI-unaware (Windows) and
 // takes the editor's reported size in logical pixels, as ui/PluginWindow.cpp does in LYNX's own process
 void setSandboxedEditorScaling (juce::AudioPluginInstance& plugin, bool dpiAware, bool scaleEditorDimensions);
+// Round 190zs (issue #521): the title of the proxy's editor window in the child (LYNX's "<plugin> - <insert> (slot N)"); the
+// child's window takes it at once when it is open, else when it opens (empty: the plugin's name, as before)
+void setSandboxedEditorTitle (juce::AudioPluginInstance& plugin, const juce::String& title);
 // Running group processes (tests), and a proxy's group ("" for a process of its own; for the 32-bit bridge "32|"...)
 int sandboxProcessCount();
 juce::String sandboxGroupOf (const juce::AudioPluginInstance& plugin);
@@ -91,6 +143,37 @@ std::vector<SandboxDeath> pluginSandboxDeaths();
 
 // True if the plugin is a sandbox proxy and its process died (hung, exited or stopped responding).
 bool isSandboxedPluginDead (const juce::AudioPluginInstance& plugin);
+
+// Round 191p (a user's report: samplers with large libraries): a separate-process plugin reads and loads its state on the
+// child's message thread, which it may hold for longer than LYNX waits (10 s; a plugin known to be slow gets twice the time
+// it took, up to a minute). It is then neither given up on nor silently replaced by the state it had before: it keeps
+// playing, its answer is kept when it comes, and the last state known is what the reader gets, marked so:
+//   pluginStateNotRead     what getStateInformation gave last for this plugin was not its current state
+//   lastKnownPluginState   that state, base64 (nullopt: not a sandbox proxy)
+//   pluginStatesNotRead    the names to tell the user about; `forSave`: a save does (a plugin whose process ended is then
+//                          named once: no later save can do better)
+//   pluginStateNotices     grows when the app should say so (once per plugin for backups; MainComponent's notice)
+// `background` (ScopedStatePatience, this thread): a read the user did not ask for (a timed backup, a plugin gesture's
+// undo step) does not wait for a plugin known to be slow.
+enum class StatePatience { full, background };
+class ScopedStatePatience
+{
+public:
+    explicit ScopedStatePatience (StatePatience p) noexcept;
+    ~ScopedStatePatience();
+    ScopedStatePatience (const ScopedStatePatience&) = delete;
+    ScopedStatePatience& operator= (const ScopedStatePatience&) = delete;
+
+private:
+    StatePatience before;
+};
+bool pluginStateNotRead (const juce::AudioPluginInstance& plugin);
+std::optional<std::string> lastKnownPluginState (const juce::AudioPluginInstance& plugin);
+// Round 192a: a saved state (base64) that holds nothing of the plugin's own: empty, JUCE's VST3 wrapper around no component
+// state, a VST2 chunk plugin's without a chunk. What a save that failed gives; it never replaces a state that is known.
+bool pluginStateIsNothing (const std::string& base64);
+juce::StringArray pluginStatesNotRead (bool forSave);
+int pluginStateNotices() noexcept;
 
 // A proxy ends its child process on a thread of its own (issue #159: JUCE's pipe waits up to 10 s for a dead child,
 // which froze the window whenever the rack freed such a plugin). At exit: waits up to `timeoutMs` for the ones still

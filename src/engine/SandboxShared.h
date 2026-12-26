@@ -12,6 +12,7 @@
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_audio_basics/juce_audio_basics.h>
+#include "engine/SandboxBuses.h"
 #include <cstddef>
 
 #if JUCE_WINDOWS
@@ -60,8 +61,8 @@ inline void trace (const juce::String& what)
 struct SharedBlock
 {
     static constexpr std::uint32_t magicValue = 0x4C594E58; // "LYNX"
-    // (32 channels: a bridged multi-output instrument keeps 16 stereo outputs for the wrapper's Connections, issue #114)
-    static constexpr int maxChannels = 32, maxFrames = 4096 /* PluginHost::maxBlockSize */, maxMidi = 1024, maxParams = 512, maxTimed = 512;
+    // (blockChannels, SandboxBuses.h: 128 since issue #478; 2 MB of audio)
+    static constexpr int maxChannels = blockChannels, maxFrames = 4096 /* PluginHost::maxBlockSize */, maxMidi = 1024, maxParams = 512, maxTimed = 512;
 
     struct Midi
     {
@@ -103,7 +104,20 @@ struct SharedBlock
     // still held what went in.
     std::int32_t midiOutCount;
     Midi midiOut[maxMidi];
+    // round 190yb (Discord: "the VST's key changes on export"): the rate the parent prepared the plugin at. The child
+    // prepares it again when this differs from its own; before, it kept the rate it opened at, so an export at another
+    // rate than the device's (with the playing instance, round 190jb) played it out of tune
+    alignas (8) double sampleRate;
+    // round 190zx (audit H-bridge32 18abbc): how long the plugin's processBlock took in the child (ms; the child writes
+    // it). The parent's whole round trip minus this is what running it in a separate process / the 32-bit bridge costs
+    // per block (shown in the Plugin performance monitor)
+    alignas (8) double childMs;
+    // round 191p: what the child has done while it makes the plugin and loads its state (scanpolicy::ChildActivity, twice a
+    // second from a thread of its own; its message thread is busy with the plugin). `activityBeat` moves with each report;
+    // atomics (32-bit on both sides), as nothing else orders these against the parent's reads
+    std::atomic<std::uint32_t> activityBeat, activityCpuMs, activityReadKb, activityFaults, activityWindows;
 };
+static_assert (std::atomic<std::uint32_t>::is_always_lock_free && sizeof (std::atomic<std::uint32_t>) == 4, "SharedBlock layout");
 // one layout for the 64-bit LYNX and the 32-bit bridge (x86 MinGW aligns doubles to 8 as x64 does; alignas pins it)
 static_assert (offsetof (SharedBlock, transport) == 40 && sizeof (SharedBlock::Transport) == 64, "SharedBlock layout");
 static_assert (offsetof (SharedBlock, midi) == 104 && sizeof (SharedBlock::Midi) == 8 && sizeof (SharedBlock::Param) == 8, "SharedBlock layout");
@@ -168,7 +182,7 @@ public:
         response = CreateEventW (nullptr, FALSE, FALSE, wide (objectName ("-resp")).c_str());
         if (shared == nullptr || request == nullptr || response == nullptr)
             return false;
-        std::memset (shared, 0, sizeof (SharedBlock));
+        std::memset ((void*) shared, 0, sizeof (SharedBlock));
        #else
         const auto path = shmPath();
         ::shm_unlink (path.toRawUTF8()); // a leftover of a crashed LYNX with the same pid
@@ -182,7 +196,7 @@ public:
         if (p == MAP_FAILED)
             return false;
         posix = static_cast<Posix*> (p);
-        std::memset (&posix->block, 0, sizeof (SharedBlock));
+        std::memset ((void*) &posix->block, 0, sizeof (SharedBlock));
        #if JUCE_MAC
         for (const auto* suffix : { "-req", "-resp" })
         {

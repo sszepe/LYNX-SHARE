@@ -1,7 +1,8 @@
 ---
-source: 845f812ba3
+source: fc90e6154e
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
-LYNX SHARE 是一款免费开源的 DAW，支持 Windows、macOS 和 Linux，一个程序里有三种工作流程。默认是 FL Studio 工作流程：你在通道机架和钢琴卷帘中编写样式，在播放列表中编排，在混音台中混音。片段启动工作流程以 Ableton Live 的风格从网格启动片段和场景，简易工作流程则把 BandLab 易上手的单窗口风格和 FL Studio Mobile 的工作方式结合在一起。`视图 › 布局样式` 可随时在它们之间切换。它能打开 FL Studio 工程（`.flp`）、Ableton Live 套装（`.als`）、FL Studio Mobile 工程（`.flm`）、DAWproject 文件、GarageBand 和 BandLab 工程以及跟踪器模块，导出 `.flp`、`.als`、`.dawproject` 和 `.flm`，并以自己的 `.lynx` 格式保存。
+LYNX SHARE 是一款免费开源的 DAW，支持 Windows、macOS 和 Linux，一个程序里有三种工作流程。默认是 FL Studio 工作流程：你在通道机架和钢琴卷帘中编写样式，在播放列表中编排，在混音器中混音。片段启动工作流程以 Ableton Live 的风格从网格启动片段和场景，简易工作流程则把 BandLab 易上手的单窗口风格和 FL Studio Mobile 的工作方式结合在一起。`视图 › 布局` 可随时在它们之间切换。它能打开 FL Studio 工程（`.flp`）、Ableton Live 套装（`.als`）、FL Studio Mobile 工程（`.flm`）、DAWproject 文件、GarageBand 和 BandLab 工程以及跟踪器模块，导出 `.flp`、`.als`、`.dawproject` 和 `.flm`，并以自己的 `.lynx` 格式保存。
 
 它目前是 beta 版。可能会有错误，请经常保存。
 
@@ -29,7 +30,7 @@ LYNX SHARE 是一款免费开源的 DAW，支持 Windows、macOS 和 Linux，一
 
 `Ctrl+S` 保存，`Ctrl+Shift+S` 另存为新名称，`Ctrl+Alt+S` 保存新版本（Song_2、Song_3，依此类推）；在模式布局中 `Ctrl+N` 也可以，和 FL Studio 一样。还有自动保存，可通过 `文件 › 打开自动保存文件夹` 和 `文件 › 恢复到上一个备份...` 访问。
 
-`文件 › 从模板新建` 提供四个起点：空、Basic beat、Trap with 808 和 House。
+`文件 › 从模板新建` 提供四个起点：Empty、Basic beat、Trap with 808 和 House。
 
 ## 演示工程
 
@@ -46,7 +47,7 @@ LYNX.exe --showcase out.lynx
 | 你想要 | 阅读 |
 |---|---|
 | 选择工作流程 | [布局](/wiki/layouts/)、[简易布局](/wiki/simple-layout/) |
-| 了解每个窗口 | [通道机架](/wiki/channel-rack/)、[钢琴卷帘](/wiki/piano-roll/)、[播放列表](/wiki/playlist/)、[混音台](/wiki/mixer/)、[浏览器](/wiki/browser/) |
+| 了解每个窗口 | [通道机架](/wiki/channel-rack/)、[钢琴卷帘](/wiki/piano-roll/)、[播放列表](/wiki/playlist/)、[混音器](/wiki/mixer/)、[浏览器](/wiki/browser/) |
 | 打开来自其他程序的工程 | [从 FL Studio 转来](/wiki/coming-from-fl-studio/)、[从 Ableton Live 转来](/wiki/coming-from-ableton/) |
 | 使用你的 VST、CLAP、LV2 或 AU 插件 | [插件](/wiki/plugins/) |
 | 查某个按键 | [快捷键](/wiki/shortcuts/) |
@@ -66,3 +67,5 @@ LYNX.exe --showcase out.lynx
 - [窗口导览](/wiki/tour/)
 - [你的第一首歌](/wiki/first-song/)
 - [下载](/download/)
+- [演示歌曲和内置内容](/wiki/demo-content/)
+- [性能提示](/wiki/performance-tips/)

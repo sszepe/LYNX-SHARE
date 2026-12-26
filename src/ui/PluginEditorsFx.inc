@@ -27,7 +27,11 @@
             {
                 b.params.push_back (plain + (bank * equofx::numBands + band) * equofx::numTargets + target);
                 const auto hz = 20.0 * std::pow (2.0, band / 3.0);
-                b.labels.push_back (band % 3 != 0 ? juce::String() : hz >= 1000.0 ? juce::String (hz / 1000.0, 2) + "k" : juce::String (juce::roundToInt (hz)));
+                // (round 190zx, text-fit gate: "10.24k" / "20.48k" did not fit their 21 px column: from 10 kHz the whole kHz)
+                b.labels.push_back (band % 3 != 0 ? juce::String()
+                                    : hz >= 10000.0 ? juce::String (juce::roundToInt (hz / 1000.0)) + "k"
+                                    : hz >= 1000.0  ? juce::String (hz / 1000.0, 2) + "k"
+                                                    : juce::String (juce::roundToInt (hz)));
             }
             b.bipolar = target == 1;
         }
@@ -139,7 +143,7 @@
             bytes = table.with (bytes, plugui::stateIndex (kind, p), plugui::stateRaw (kind, p, v));
         }
         if (bytes != fx->state)
-            engine.editSong ([t = track, sl = slot, bytes] (Song& song) { song.mixer[(std::size_t) t].effects[(std::size_t) sl].state = bytes; });
+            editSlot ([bytes] (EffectSlot& target) { target.state = bytes; }); // (round 191ad: a Patcher node's too)
         ui::showValueTip (*this, rectOf (item).toNearestInt(), valueText (b.params[(std::size_t) to], v));
     }
 

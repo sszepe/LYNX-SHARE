@@ -7,7 +7,10 @@
 // (rne), int() is truncation.
 
 #include "core/SytrusEngine.h"
+#include "core/CpuFeatures.h"
+#include "core/FlGeneratorRanges.h"
 #include "core/HostSlide.h"
+#include "core/FxSleep.h" // round 190yp (D3): the rack skips an idle Sytrus, its running time replayed
 
 #include <algorithm>
 #include <array>
@@ -15,12 +18,14 @@
 #include <cctype>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <complex>
 #include <cstring>
 #include <future>
 #include <map>
 
 #include "core/Inflate.h"
+#include "core/SafeNumbers.h"
 
 #if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64) // x86 SSE2, or ARM64 through core/Simd.h (sse2neon)
  #include "core/Simd.h"
@@ -327,7 +332,7 @@ std::vector<std::uint16_t> rtfPlainText (const std::vector<std::uint8_t>& raw)
                 const auto hex = t.substr (i + 1, 2);
                 i += 3;
                 if (! skipping() && hex.size() == 2 && std::isxdigit ((unsigned char) hex[0]) && std::isxdigit ((unsigned char) hex[1]))
-                    out.push_back (ansi ((unsigned) std::stoi (hex, nullptr, 16)));
+                    out.push_back (ansi ((unsigned) safenum::toInt (hex, 0, 16)));
                 continue;
             }
             if (c == '*')
@@ -403,43 +408,31 @@ void normaliseLength (EnvRaw& e)
 // FL 2026's factory presets of versions 5–16 whose sound LYNX's engine does not match yet (round 190su's per-preset gate:
 // C5 against the installation's DLL, residual above −60 dB, or the DLL itself faults on the state). Their states are
 // read exactly — the result equals FL's own re-save — but the engine differs on these patches, so they stay unreadable
-// ("This preset could not be read") until the engine follow-up; FNV-1a 64 of the whole state.
+// ("This preset could not be read") until the engine follow-up; FNV-1a 64 of the whole state. Round 190wp removed 16 of
+// the 34 (Brass/Greasy, Smooth, Smooth 3, Smooth 4, Majesty; Pad/Gandalf the white, Icaria, Lemuria, CRT display;
+// Short synth/Basic subtracting 5, Hyper resonant, Popcorn; Sequence/Grinder, Power; Synth string/Bee drone;
+// Orchestral/Pizzicato): their difference was FLAT on Chocolate filters with a moving cutoff (filterSeg), now
+// −75…−129 dB from the DLL (C5; live and render settings).
 bool knownEngineMismatch (const std::vector<std::uint8_t>& blob) noexcept
 {
     static constexpr std::uint64_t hashes[] {
-        0xc57c01e292612364ull, // v5 Brass/Greasy (engine -38.5 dB)
-        0x7d80b3a26d198866ull, // v5 Brass/Smooth 3 (engine -25.8 dB)
-        0x06b3d7c8b994d841ull, // v5 Brass/Smooth (engine -31.8 dB)
         0xdb1b729a22559b22ull, // v5 Guitar/Electric 2 (engine -52.6 dB)
         0xc2f02b76eeebaa10ull, // v5 Guitar/Electric (engine -45.5 dB)
         0xda3ac398cc0675eaull, // v5 Orchestral/Orchestral 2 (engine -19.2 dB)
         0xe8f835fe78857035ull, // v5 Pad/Atlan (engine -27.3 dB)
-        0x279ca8b341ce30faull, // v5 Pad/Gandalf the white (engine 1.4 dB)
-        0x80e63583cb555513ull, // v5 Pad/Icaria (engine 0.0 dB)
-        0xb52b196b2c11c333ull, // v5 Pad/Lemuria (engine -14.5 dB)
         0x4a54286aae4da89bull, // v5 Sequence/2-steppa (engine -52.2 dB)
-        0x4f8dd68663cff5a0ull, // v5 Short synth/Basic subtracting 5 (engine -12.6 dB)
         0xe8d76e20077cb699ull, // v5 Short synth/Trance pluck 2 (engine -21.8 dB)
         0xeb4520361ddf221cull, // v5 Synth string/Classic sweeper (FL's DLL faults on it)
         0xfb1279046e9bcb47ull, // v5 Synth string/Sweeper (engine 1.8 dB)
-        0x850d3e0854244fc7ull, // v6 Brass/Majesty (engine -4.4 dB)
-        0x41c9ff0983fd4449ull, // v6 Brass/Smooth 4 (engine -29.7 dB)
-        0x25444a30a4d935faull, // v6 Sequence/Grinder (engine -27.6 dB)
-        0xb803ece639951fedull, // v6 Sequence/Power (engine -2.5 dB)
         0x68b51f66eb74f7d7ull, // v6 Sequence/Pulstar 2 (engine -24.4 dB)
         0xb9fc0641c8290b62ull, // v7 Pad/Synth 3 (engine -3.3 dB)
         0x0746df3739b4f7e9ull, // v7 Sequence/Big layer (engine -8.3 dB)
-        0xb0623792673c45e5ull, // v7 Short synth/Hyper resonant (engine -13.3 dB)
-        0x8a986fde18ca9cfdull, // v7 Short synth/Popcorn (engine -1.7 dB)
-        0x7ebf368662c62895ull, // v7 Synth string/Bee drone (engine -14.8 dB)
         0x724be018a207145full, // v7 Synth string/Saw to square (engine -46.1 dB)
         0x827ab8c62dd3879eull, // v13 Arp/Countdown 2 (engine -47.9 dB)
         0xb1ee057f0e7c2f5eull, // v13 Arp/Echoes (engine -56.1 dB)
         0x68147b627090351full, // v13 Arp/Trance pluck (engine -20.0 dB)
         0xa7bf3e677081c59eull, // v13 Sequence/Hydronium (engine -9.8 dB)
         0x508230e7530392c2ull, // v14 Arp/Echoes 2 (engine -29.0 dB)
-        0x1fa07b325b733c9aull, // v14 Orchestral/Pizzicato (engine 6.9 dB)
-        0xa97230875802ceedull, // v14 Pad/CRT display (engine -38.7 dB)
         0x1f6d5cb62caa0761ull, // v15 Arp/Stairs (engine -2.0 dB)
     };
     std::uint64_t h = 0xcbf29ce484222325ull;
@@ -1088,6 +1081,41 @@ void fft (std::vector<cd>& a, bool inverse)
             std::swap (a[i], a[j]);
     }
     const auto& w = twiddles (n, inverse);
+#if defined(__SSE2__)
+    // Round 191g-B (A-Sytrus:4.5:ed805e, the note-on spikes: each new note's band-limited tables are one inverse FFT of
+    // 4 096 points per operator, built on the audio thread): one butterfly per SSE2 vector. The same operations in the
+    // same order as the scalar loop below (the compiler's complex product: re = br·c − bi·d, im = br·d + bi·c, each
+    // product rounded on its own, no contraction; −x is a sign flip), so the same bits. LYNX_CPU=baseline / tests: the
+    // scalar loop.
+    if (cpu::level() >= cpu::sse2)
+    {
+        auto* d = reinterpret_cast<double*> (a.data());
+        const auto* wd = reinterpret_cast<const double*> (w.data());
+        const __m128d flipRe = _mm_set_pd (0.0, -0.0); // lane 0 (re) negated, lane 1 (im) kept
+        for (std::size_t len = 2; len <= n; len <<= 1)
+        {
+            const auto step = n / len;
+            const auto half = len / 2;
+            for (std::size_t i = 0; i < n; i += len)
+            {
+                double* lo = d + 2 * i;
+                double* hi = d + 2 * (i + half);
+                for (std::size_t k = 0; k < half; ++k)
+                {
+                    const __m128d W = _mm_loadu_pd (wd + 2 * k * step); // (c, d)
+                    const __m128d B = _mm_loadu_pd (hi + 2 * k);        // (br, bi)
+                    const __m128d U = _mm_loadu_pd (lo + 2 * k);
+                    const __m128d t1 = _mm_mul_pd (_mm_unpacklo_pd (B, B), W);                       // (br·c, br·d)
+                    const __m128d t2 = _mm_mul_pd (_mm_unpackhi_pd (B, B), _mm_shuffle_pd (W, W, 1)); // (bi·d, bi·c)
+                    const __m128d V = _mm_add_pd (t1, _mm_xor_pd (t2, flipRe));                      // (br·c − bi·d, br·d + bi·c)
+                    _mm_storeu_pd (lo + 2 * k, _mm_add_pd (U, V));
+                    _mm_storeu_pd (hi + 2 * k, _mm_sub_pd (U, V));
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (std::size_t len = 2; len <= n; len <<= 1)
     {
         const auto step = n / len;
@@ -1129,6 +1157,115 @@ void irfftInto (const std::vector<cd>& X, std::size_t n, std::vector<cd>& a, std
         y[i] = a[i].real() / (double) n;
 }
 
+// Round 191g-B (A-Sytrus:4.5:ed805e, the note-on spikes): irfftInto for a spectrum that is 0 above bin `top`, as
+// bandLimited's are (the band limit leaves most of the 4 096 / 16 384 bins at 0). The same butterflies on the same
+// values as fft(), minus work whose result is known exactly:
+//  (a) after the bit reversal, the block of `len` points that stage `len` combines at i holds the bins j0 + t·n/len
+//      (j0 = i's bit reversal in log2(n/len) bits, t < len): when top < j0 < n/len − top they are all in the zero band
+//      and the block stays 0, so it is skipped;
+//  (b) the twiddle of k = 0 is exactly (1, 0) (cos 0, sin 0): b·(1, 0) = b;
+//  (c) the last stage's imaginary parts, which irfft drops, are not computed.
+// Only the sign of a zero can differ from the full FFT's, and a signed zero only ever reaches results that are 0
+// themselves (x ± 0 = x, x·0 = ±0); bandLimited turns every 0 into +0 (|v| < kTiny), so its tables keep their bits.
+void irfftBand (const std::vector<cd>& X, std::size_t n, std::size_t top, std::vector<cd>& a, std::vector<double>& y)
+{
+    if (top + 1 >= n / 2)
+    {
+        irfftInto (X, n, a, y);
+        return;
+    }
+    std::size_t L = 0;
+    while (((std::size_t) 1 << L) < n)
+        ++L;
+    auto rev = [] (std::size_t x, std::size_t bits) noexcept {
+        std::size_t r = 0;
+        for (std::size_t b = 0; b < bits; ++b, x >>= 1)
+            r = (r << 1) | (x & 1);
+        return r;
+    };
+    // the Hermitian input of irfftInto, placed where fft()'s bit reversal moves it (bins above `top` stay 0)
+    a.assign (n, cd());
+    a[0] = cd (X[0].real(), 0.0);
+    for (std::size_t k = 1; k <= top; ++k)
+    {
+        a[rev (k, L)] = X[k];
+        a[rev (n - k, L)] = std::conj (X[k]);
+    }
+    const auto& w = twiddles (n, true);
+    auto* d = reinterpret_cast<double*> (a.data());
+    const auto* wd = reinterpret_cast<const double*> (w.data());
+#if defined(__SSE2__)
+    const bool vec = cpu::level() >= cpu::sse2;
+#endif
+    auto block = [&] (std::size_t i, std::size_t half, std::size_t step) noexcept {
+        double* lo = d + 2 * i;
+        double* hi = d + 2 * (i + half);
+#if defined(__SSE2__)
+        if (vec) // (one butterfly per SSE2 vector, as fft()'s)
+        {
+            const __m128d flipRe = _mm_set_pd (0.0, -0.0);
+            {
+                const __m128d B = _mm_loadu_pd (hi), U = _mm_loadu_pd (lo);
+                _mm_storeu_pd (lo, _mm_add_pd (U, B));
+                _mm_storeu_pd (hi, _mm_sub_pd (U, B));
+            }
+            for (std::size_t k = 1; k < half; ++k)
+            {
+                const __m128d W = _mm_loadu_pd (wd + 2 * k * step);
+                const __m128d B = _mm_loadu_pd (hi + 2 * k);
+                const __m128d U = _mm_loadu_pd (lo + 2 * k);
+                const __m128d t1 = _mm_mul_pd (_mm_unpacklo_pd (B, B), W);
+                const __m128d t2 = _mm_mul_pd (_mm_unpackhi_pd (B, B), _mm_shuffle_pd (W, W, 1));
+                const __m128d V = _mm_add_pd (t1, _mm_xor_pd (t2, flipRe));
+                _mm_storeu_pd (lo + 2 * k, _mm_add_pd (U, V));
+                _mm_storeu_pd (hi + 2 * k, _mm_sub_pd (U, V));
+            }
+            return;
+        }
+#endif
+        for (std::size_t k = 0; k < half; ++k)
+        {
+            const double br = hi[2 * k], bi = hi[2 * k + 1];
+            double vr = br, vi = bi;
+            if (k != 0)
+            {
+                const double c = wd[2 * k * step], s = wd[2 * k * step + 1];
+                vr = br * c - bi * s, vi = br * s + bi * c;
+            }
+            const double ur = lo[2 * k], ui = lo[2 * k + 1];
+            lo[2 * k] = ur + vr, lo[2 * k + 1] = ui + vi;
+            hi[2 * k] = ur - vr, hi[2 * k + 1] = ui - vi;
+        }
+    };
+    std::size_t lb = 1;
+    for (std::size_t len = 2; len < n; len <<= 1, ++lb)
+    {
+        const auto blocks = n / len, half = len / 2;
+        if (blocks > 2 * top + 1)
+        {
+            for (std::size_t j0 = 0; j0 <= top; ++j0)
+                block (rev (j0, L - lb) * len, half, blocks);
+            for (std::size_t j0 = blocks - top; j0 < blocks; ++j0)
+                block (rev (j0, L - lb) * len, half, blocks);
+        }
+        else
+            for (std::size_t i = 0; i < n; i += len)
+                block (i, half, blocks);
+    }
+    // the last stage (len = n, step 1): the real parts only
+    y.resize (n);
+    const auto half = n / 2;
+    for (std::size_t k = 0; k < half; ++k)
+    {
+        const double br = d[2 * (k + half)], ur = d[2 * k];
+        double vr = br;
+        if (k != 0)
+            vr = br * wd[2 * k] - d[2 * (k + half) + 1] * wd[2 * k + 1];
+        y[k] = (ur + vr) / (double) n;
+        y[k + half] = (ur - vr) / (double) n;
+    }
+}
+
 std::vector<double> irfft (const std::vector<cd>& X, std::size_t n)
 {
     std::vector<cd> a;
@@ -1136,6 +1273,21 @@ std::vector<double> irfft (const std::vector<cd>& X, std::size_t n)
     irfftInto (X, n, a, y);
     return y;
 }
+} // namespace
+
+// (round 191g-B: tests compare the FFT's vector butterflies with its scalar loop)
+void testing::fft (std::vector<std::complex<double>>& a, bool inverse) { lynx::sytrus::fft (a, inverse); }
+void testing::irfft (const std::vector<std::complex<double>>& X, std::size_t n, std::size_t top, std::vector<double>& y)
+{
+    std::vector<cd> a;
+    if (top >= n)
+        irfftInto (X, n, a, y);
+    else
+        irfftBand (X, n, top, a, y);
+}
+
+namespace
+{
 
 // ------------------------------------------------------------------------------------------------------------------
 // operator wavetable (§2.3; round 23 §2): 16 384 points + guard
@@ -1689,6 +1841,7 @@ struct FiltDef
 {
     int type = 3, mode = 0, n = -1, nph = 0;
     bool hq = false, flat = false, os2 = false, alt = false;
+    bool flatRamp = true; // FLAT also in the ramped kernel (ChannelDef::engineRev 15 on: round 190wp's 7, moved at rollup 190yj; Engine::setFlatRamp)
     double k184 = 1.0, qexp = 1.0, fmode = 0.0, gL = 0, gB = 0, gH = 0;
     int p[10] {};
     std::vector<double> tab;
@@ -2385,6 +2538,15 @@ void filterSeg (const FiltDef& D, FiltState& S, FiltScratch& W, const float* x, 
             const auto df = (float) steps[i];
             auto q = i == 0 ? (float) start[nt - 1] : 1.0f;
             const auto dq = i == 0 ? (float) steps[nt - 1] : 0.0f;
+            // FLAT rescales the stage's damping here too (round 190wp, FUN_00870820): stage 0's ramp start q·k / F, the
+            // other stages k / F, F = the larger of the stage's coefficient at the start and at the end of this sub-block's
+            // ramp; the damping step itself is not rescaled. (Before, the ramped kernel ignored FLAT: FL's Fargas and
+            // Lemuria, FLAT Chocolate filters under a cutoff envelope, were −2 / −14 dB from FL's DLL.)
+            if (D.flat && D.flatRamp)
+            {
+                const auto rate = (float) D.k184, fm = std::max ((float) S.prev[i], f);
+                q = i == 0 ? (q * rate) / fm : rate / fm;
+            }
             auto lo = S.svf[i][0], bd = S.svf[i][1];
             for (int k = 0; k < nn; ++k)
             {
@@ -3422,6 +3584,23 @@ struct Engine::Impl
         const auto k = ovSlot (i);
         return k >= 0 && ov[k] != INT_MIN ? ov[k] : P->S.mget (i);
     }
+    // round 190zf (ChannelDef::engineRev 20, Engine::setFlParam): FL's live values of the operators' volumes (unit p[1]) and
+    // the filters' cutoff / resonance / low / band / high (p[2…6]); INT_MIN = the patch's own
+    int opVolOv[6] { INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN };
+    int volTurn = 0; // operators whose new volume the held voices turn to at the next render (bit u)
+    int fltOv[3][7] { { INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN },
+                      { INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN },
+                      { INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN } };
+    void applyFilterValue (int k, int c) noexcept
+    {
+        auto& D = fdef[(std::size_t) k];
+        D.p[c] = fltOv[k][c] != INT_MIN ? fltOv[k][c] : P->S.units[(std::size_t) (6 + k)].p[c];
+        if (c >= 4 && c <= 6)
+        {
+            auto& g = c == 4 ? D.gL : c == 5 ? D.gB : D.gH;
+            g = (double) F (FiltDef::g11 ((double) F (D.p[c] * 0.0078125)));
+        }
+    }
     std::shared_ptr<const Patch> keep;
     const Patch* P = nullptr;
     double fs = 44100.0;
@@ -3429,6 +3608,7 @@ struct Engine::Impl
     int maxBlock = 512, order = 0, K = 1, tick = 96, maxSub = 96;
     double fsv = 44100.0, bpm = 120.0;
     std::array<FiltDef, 3> fdef;
+    bool flatRamp = true;
     double ttEnv[kNumArts] {}, ttLfo[kNumArts] {};
     long long lfoInc[kNumArts] {};
     bool glfoOn[kNumArts] {};
@@ -3449,6 +3629,7 @@ struct Engine::Impl
     std::vector<float> Ml, Mr, Fl, Fr;
     std::vector<double> Mdl, Mdr, Fdl, Fdr;
     std::vector<BandTable> bands;
+    static constexpr std::size_t bandSlots = 128; // (made with their room in configure: see there)
     std::uint64_t bandStamp = 0;
     std::vector<cd> bandX, bandA; // (round 190pz) bandLimited's scratch, sized in configure
     std::vector<double> bandG, bandY;
@@ -3496,7 +3677,13 @@ struct Engine::Impl
         tick = std::max (4, 4 * (int) rnd (T0 * fsv / 44100.0 / 4.0));
         maxSub = tick;
         for (int k = 0; k < 3; ++k)
+        {
             fdef[(std::size_t) k].build (S.units[(std::size_t) (6 + k)], fsv);
+            fdef[(std::size_t) k].flatRamp = flatRamp;
+            for (int c = 2; c <= 6; ++c) // (round 190zf: FL's live values outlive a rebuild)
+                if (fltOv[k][c] != INT_MIN)
+                    applyFilterValue (k, c);
+        }
         computeTimes();
         for (int i = 0; i < kNumArts; ++i)
         {
@@ -3544,9 +3731,12 @@ struct Engine::Impl
         // thread: an empty slot never matches and has the oldest stamp (0), so it is taken first. The slots are a cache
         // of pure functions of (operator, band, size): which one is kept or rebuilt never changes a sample. 64: a chord
         // and a line with their release tails held up to ~45 at once (24 used to be filled before reusing; past them
-        // every table in use got a new slot, allocated); more than 64 at once still adds slots as before
-        bands.reserve (64);
-        bands.resize (64);
+        // every table in use got a new slot, allocated); more than 64 at once still adds slots as before.
+        // Round 190yn (0.1.35 fix round): 128. nativebench's Sytrus line (FL's default patch, unison voices, the chord and
+        // the line with their tails) held 77 tables at once and made the 13 slots past 64 on the audio thread (13 x 16 KB
+        // allocations a run); 128 slots cost 1 MB more per instance live (4 MB in an offline render), never a sample
+        bands.reserve (bandSlots);
+        bands.resize (bandSlots);
         for (auto& b : bands)
             b.t.reserve ((std::size_t) (renderMode ? 16384 : 4096) + 1);
         counter = 0;
@@ -3643,7 +3833,8 @@ struct Engine::Impl
                 g[(std::size_t) k] *= ((double) hi * 0.3183098861837907) * std::sin ((double) k * (kPi / (double) hi)) / (double) k;
         for (int k = 0; k <= Nb / 2; ++k)
             X[(std::size_t) k] *= g[(std::size_t) k];
-        irfftInto (X, (std::size_t) Nb, bandA, bandY);
+        // (round 191g-B: bins above max(lo − 1, hi) are 0 here: g is 0 there)
+        irfftBand (X, (std::size_t) Nb, (std::size_t) std::min<long long> (std::max (lo - 1, hi), Nb / 2), bandA, bandY);
         const auto& y = bandY;
         b.t.resize ((std::size_t) Nb + 1);
         for (int i = 0; i < Nb; ++i)
@@ -4028,7 +4219,7 @@ struct Engine::Impl
         {
             auto& o = v.ops[(std::size_t) k];
             const auto& U = S.units[(std::size_t) k];
-            o.vol = (float) U.p[1] * F (1.0 / 256);
+            o.vol = (float) (opVolOv[k] != INT_MIN ? opVolOv[k] : U.p[1]) * F (1.0 / 256); // (round 190zf: FL's live value)
             o.prange = F ((double) (U.p[2] * 2) * kLn2_1200);
             const auto noiseV = opInt (U, 8);
             const auto* fl = U.op.data() + 0x820;
@@ -4139,6 +4330,33 @@ struct Engine::Impl
     }
 
     // ---------------------------------------------------------------- per tick (Voice._tick)
+    // round 190zf (ChannelDef::engineRev 20): an operator volume from FL's lane: the started voices still held turn towards
+    // it at once, at their ramp's slope (FL's renders: the slew starts at the event's sample; a voice released at the
+    // same sample and a voice not started yet take it at their next control tick, as before)
+    void turnVolumes() noexcept
+    {
+        const auto turn = [this] (Voice& v) {
+            if (v.tcnt < 0 || v.state >= 5)
+                return;
+            for (int u = 0; u < 6; ++u)
+                if ((volTurn >> u) & 1)
+                {
+                    auto& o = v.ops[(std::size_t) u];
+                    auto vt = o.art[1] * o.vol;
+                    if (std::abs (vt) < kTiny)
+                        vt = 0.0f;
+                    o.volInc = rampInc (v, vt, o.curVol, v.tick);
+                }
+        };
+        for (auto* v : act)
+        {
+            turn (*v);
+            for (int s = 0; s < v->nslaves; ++s)
+                turn (*v->slaves[s]);
+        }
+        volTurn = 0;
+    }
+
     float rampInc (const Voice& v, float tgt, float cur, int n) const noexcept
     {
         auto d = tgt - cur;
@@ -5014,6 +5232,19 @@ struct Engine::Impl
             releaseVoice (*v.slaves[s]);
     }
 
+    // renderBlock with nothing sounding and the effects silent for 2 s (nv = the block's samples × K): only the running
+    // time advances. Round 190yp: also Engine::advanceIdle's step (a block the rack skipped)
+    void idleBlock (int nv) noexcept
+    {
+        counter += nv;
+        for (int i = 0; i < kNumArts; ++i)
+            if (glfoOn[i])
+                glfoPhase[i] = (u32) (glfoPhase[i] + (u32) (std::uint64_t) rnd ((double) nv / tick * (double) lfoInc[i]));
+        fxTail = 0;
+        if (post.hasChorus)
+            post.chorus.advance (nv >> (order - post.fo));
+    }
+
     // ---------------------------------------------------------------- one host block (Gen_Render)
     void renderBlock (float* left, float* right, int hb, float finalVol, float finalPan)
     {
@@ -5022,13 +5253,7 @@ struct Engine::Impl
         // LFO phases, chorus LFOs) — the post chain's states are (numerically) zero
         if (act.empty() && silentOut > (long long) (2.0 * fs))
         {
-            counter += nv;
-            for (int i = 0; i < kNumArts; ++i)
-                if (glfoOn[i])
-                    glfoPhase[i] = (u32) (glfoPhase[i] + (u32) (std::uint64_t) rnd ((double) nv / tick * (double) lfoInc[i]));
-            fxTail = 0;
-            if (post.hasChorus)
-                post.chorus.advance (nv >> (order - post.fo));
+            idleBlock (nv);
             return;
         }
         std::fill (Ml.begin(), Ml.begin() + nv, 0.0f);
@@ -5303,6 +5528,187 @@ bool setSetting (std::vector<std::uint8_t>& state, int setting, int value)
     return true;
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// FL's own parameter numbers (round 190zf, issue #510's song-start values): FL's Sytrus parameter k (its ProcessParam
+// number, 0…596) is an int of the state. [EXEC] round 190zb's state scan (FL 2026's Sytrus_x64.dll through hm.exe:
+// ProcessParam at both ends of each parameter, then SaveRestoreState; /mnt/e/lynx-work/formats3035_190zb/rea/hm/gen,
+// sytrus-scan.json), read here against this file's own state walk: the main page 0…19 and the effects 547…555 are main
+// ints; operator i's 51 parameters (20 + 51·i …) are its unit ints p[0…2] (starting phase, volume, pitch envelope / LFO
+// amount) and then 8 ints of each of its 6 articulators (the 4 envelope knobs, then LFO speed / tension / skew / pulse
+// width); filter j (326, 400, 474) has p[0…9] (filter 3: p[0…8]) and 8 articulators the same way; the three delays
+// 556…570 are 5 ints of each delay record (feedback level, time, stereo offset, volume, feedback mode); the effects'
+// panning / volume articulators 571…586; the EQ 587…595 (levels, then frequencies, then widths of bands 1…3); 596 is the
+// PORTA flag. FL's 597…599 read back nothing. The offsets move with the preset's info text, so they come from a walk of
+// the state, never from fixed numbers. FL's ProcessParam also refreshes float copies the plugin keeps beside some ints
+// (a filter's cutoff as 0…1, the cutoff articulator's depths); LYNX's engine derives those from the ints, so only the
+// ints are written.
+namespace
+{
+struct FlField
+{
+    enum Kind { none, mainInt, unitP, artKnob, artLfo, delay, eq, porta } kind = none;
+    int a = 0, b = 0, c = 0; // main index | unit, (art), index | delay, index | band, index
+};
+
+FlField flField (int k) noexcept
+{
+    static constexpr int mainPage[20] { 0, 1, 2, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 190, 191 };
+    const auto art = [] (int unit, int r) {
+        const auto j = r % 8;
+        return FlField { j < 4 ? FlField::artKnob : FlField::artLfo, unit, r / 8, j % 4 };
+    };
+    if (k < 0)
+        return {};
+    if (k <= 19)
+        return { FlField::mainInt, mainPage[k] };
+    if (k <= 325)
+    {
+        const auto u = (k - 20) / 51, r = (k - 20) % 51;
+        return r < 3 ? FlField { FlField::unitP, u, 0, r } : art (u, r - 3);
+    }
+    if (k <= 546)
+    {
+        const auto u = k < 400 ? 6 : k < 474 ? 7 : 8;
+        const auto r = k - (u == 6 ? 326 : u == 7 ? 400 : 474), np = u < 8 ? 10 : 9;
+        return r < np ? FlField { FlField::unitP, u, 0, r } : art (u, r - np);
+    }
+    if (k <= 555)
+        return { FlField::mainInt, 180 + k - 547 };
+    if (k <= 570)
+        return { FlField::delay, (k - 556) / 5, (k - 556) % 5 };
+    if (k <= 586)
+        return art (9, k - 571);
+    if (k <= 595)
+        return { FlField::eq, (k - 587) % 3, (k - 587) / 3 };
+    if (k == 596)
+        return { FlField::porta };
+    return {};
+}
+
+// the byte offset of FL parameter k's int in a state body of today's layout (version 17 on), or −1
+long flParamOffset (const std::vector<std::uint8_t>& body, int version, int k)
+{
+    const auto f = flField (k);
+    if (f.kind == FlField::none)
+        return -1;
+    if (f.kind == FlField::mainInt)
+        return 4L * f.a;
+    const long b4f7 = 962 + 4 + 3;
+    if (f.kind == FlField::porta)
+        return b4f7 + 1;
+    Reader r { body.data(), body.size() };
+    r.i = (std::size_t) b4f7 + (std::size_t) (1 + (version > 14 ? 4 : 0) + (version > 17 ? 3 : 0) + (version > 18 ? 1 : 0));
+    const auto delays = (long) r.i;
+    if (f.kind == FlField::delay)
+        return delays + 23L * f.a + 4L * f.b;
+    r.i += 3 * 23 + 0x25 + (version > 10 ? 1 : 0) + 4;
+    if (f.kind == FlField::eq)
+        return (long) r.i + 16L * f.a + 4L * f.b;
+    r.i += 3 * 16;
+    if (version < 0x17)
+        r.i += (std::size_t) std::max (0, r.i32());
+    else
+    {
+        std::size_t nn = r.u8();
+        if (nn == 255)
+            nn = (std::size_t) std::max (0, r.i32());
+        r.i += 2 * nn;
+    }
+    for (int u = 0; u < 10 && r.ok; ++u)
+    {
+        if (f.kind == FlField::unitP && f.a == u)
+            return (long) r.i + 4L * f.c;
+        r.i += 40;
+        if (u < 6)
+            r.i += 0x828;
+        else if (u < 9)
+        {
+            r.i += 0x30;
+            EnvRaw e;
+            if (! readEnv (r, e))
+                return -1;
+            r.i += 1;
+        }
+        for (int a = 0; a < kArts[u]; ++a)
+        {
+            if (f.a == u && f.b == a && (f.kind == FlField::artKnob || f.kind == FlField::artLfo))
+            {
+                // v, flags, the two depth floats, the envelope, then the 4 knobs; the LFO, then its 4 ints
+                r.i += 16;
+                EnvRaw e;
+                if (! readEnv (r, e))
+                    return -1;
+                if (f.kind == FlField::artKnob)
+                    return (long) r.i + 4L * f.c;
+                r.i += 16;
+                if (! readEnv (r, e))
+                    return -1;
+                return (long) r.i + 4L * f.c;
+            }
+            ArtRaw skip;
+            if (! readArt (r, skip))
+                return -1;
+        }
+    }
+    return -1;
+}
+} // namespace
+
+std::optional<int> flParamValue (const std::vector<std::uint8_t>& state, int k)
+{
+    StateRaw S;
+    if (! parseState (state, S))
+        return std::nullopt;
+    const auto body = S.fileVersion < 0x11 ? std::optional<std::vector<std::uint8_t>>() : inflateZlib (state.data() + 4, state.size() - 4);
+    std::vector<std::uint8_t> current;
+    if (! body)
+    {
+        const auto today = writeState (S);
+        const auto b = inflateZlib (today.data() + 4, today.size() - 4);
+        if (! b)
+            return std::nullopt;
+        current = *b;
+    }
+    const auto& data = body ? *body : current;
+    const auto version = body ? S.fileVersion : 0x19;
+    const auto at = flParamOffset (data, version, k);
+    if (at < 0 || (std::size_t) at + (k == 596 ? 1 : 4) > data.size())
+        return std::nullopt;
+    if (k == 596)
+        return data[(std::size_t) at] != 0 ? 1 : 0;
+    std::int32_t v = 0;
+    std::memcpy (&v, data.data() + at, 4);
+    return (int) v;
+}
+
+bool setFlParam (std::vector<std::uint8_t>& state, int k, int value)
+{
+    if (flField (k).kind == FlField::none)
+        return false;
+    if (auto current = upgradeState (state)) // (an edited old state is stored in today's layout, as setSetting)
+        state = std::move (*current);
+    StateRaw S;
+    if (! parseState (state, S))
+        return false;
+    auto body = inflateZlib (state.data() + 4, state.size() - 4);
+    if (! body)
+        return false;
+    const auto at = flParamOffset (*body, S.fileVersion, k);
+    if (at < 0 || (std::size_t) at + (k == 596 ? 1 : 4) > body->size())
+        return false;
+    if (k == 596)
+        (*body)[(std::size_t) at] = (std::uint8_t) (value != 0 ? 1 : 0);
+    else
+    {
+        const std::int32_t x = value;
+        std::memcpy (body->data() + at, &x, 4);
+    }
+    const auto z = zlibStored (*body);
+    state.resize (4); // the version word stays
+    state.insert (state.end(), z.begin(), z.end());
+    return true;
+}
+
 Engine::Engine() : impl (std::make_unique<Impl>()) {}
 Engine::~Engine() = default;
 
@@ -5325,6 +5731,13 @@ void Engine::setPatch (std::shared_ptr<const Patch> patch)
     for (auto& o : impl->overrideSpectrum)
         o.clear();
     impl->configure();
+}
+
+void Engine::setFlatRamp (bool on) noexcept
+{
+    impl->flatRamp = on;
+    for (auto& d : impl->fdef)
+        d.flatRamp = on;
 }
 
 void Engine::setTempo (double bpm) noexcept
@@ -5416,6 +5829,40 @@ void Engine::setMainValue (int mainIndex, int value) noexcept
     }
 }
 
+// FL's live values of Sytrus' other parameters (round 190zf, ChannelDef::engineRev 20; isLiveFlParam): FL hands a pattern
+// event / clip value to the plugin's ProcessParam and the sounding voices follow it [EXEC: FL 2026 renders of FL's Sytrus
+// render test with pattern events on operator 1's volume and on filter 1's cutoff (round 190zf, syt/flp): the level of a
+// held note moves at the event, by v / 256 in amplitude for the volume]. An operator's volume reaches the voices' volume
+// target (the per-tick ramp of the operator's level takes it); a filter's cutoff / resonance / gains reach the filter
+// unit at its next segment. The next notes start from it.
+void Engine::setFlParam (int k, int value) noexcept
+{
+    if (impl->P == nullptr || ! isLiveFlParam (k))
+        return;
+    if (k >= 20 && k <= 325) // an operator's volume (p[1])
+    {
+        const auto u = (k - 20) / 51;
+        if (impl->opVolOv[u] == value)
+            return;
+        impl->opVolOv[u] = value;
+        const auto vol = (float) value * F (1.0 / 256);
+        for (auto* v : impl->act)
+        {
+            v->ops[(std::size_t) u].vol = vol;
+            for (int s = 0; s < v->nslaves; ++s)
+                v->slaves[s]->ops[(std::size_t) u].vol = vol;
+        }
+        impl->volTurn |= 1 << u;
+        return;
+    }
+    const auto f = k < 400 ? 0 : k < 474 ? 1 : 2;
+    const auto c = k - (f == 0 ? 326 : f == 1 ? 400 : 474);
+    if (impl->fltOv[f][c] == value)
+        return;
+    impl->fltOv[f][c] = value;
+    impl->applyFilterValue (f, c);
+}
+
 void Engine::followPitch (float now) noexcept
 {
     for (auto* v : impl->act)
@@ -5445,6 +5892,8 @@ void Engine::render (float* left, float* right, int n, float finalVol, float fin
 {
     if (impl->P == nullptr)
         return;
+    if (impl->volTurn != 0)
+        impl->turnVolumes();
     while (n > 0)
     {
         const auto hb = std::min (n, impl->maxBlock);
@@ -5462,6 +5911,20 @@ void Engine::render (float* left, float* right, int n, float finalVol, float fin
 }
 
 bool Engine::idle() const noexcept { return impl->P == nullptr || (impl->act.empty() && impl->silentOut > (long long) (2.0 * impl->fs)); }
+
+// round 190yp: what render (n) does while idle() (no voice to slide, every block through renderBlock's idle path),
+// without the buffers
+void Engine::advanceIdle (int n) noexcept
+{
+    if (impl->P == nullptr)
+        return;
+    while (n > 0 && impl->act.empty() && impl->silentOut > (long long) (2.0 * impl->fs))
+    {
+        const auto hb = std::min (n, impl->maxBlock);
+        impl->idleBlock (hb * impl->K);
+        n -= hb;
+    }
+}
 
 int Engine::activeVoices() const noexcept { return (int) impl->act.size(); }
 
@@ -5497,6 +5960,10 @@ void Engine::setRandSeed (std::uint32_t seed) noexcept { impl->randseed = seed; 
 
 namespace lynx
 {
+namespace tempofollow
+{
+bool enabled() noexcept; // (core/RackRenderer.h: whether the rack calls setTempoRatio at each block's start)
+}
 namespace
 {
 class SytrusInstrument final : public Instrument
@@ -5513,6 +5980,7 @@ public:
     void prepare (double sr) noexcept override
     {
         take();
+        armed = false, skipped = false; // (round 190yp: prepare starts the running time again)
         rate.store (sr);
         mode.store (offlineRendering());
         if (engine != nullptr)
@@ -5540,6 +6008,9 @@ public:
         loadedMode = render;
         auto e = std::make_unique<sytrus::Engine>();
         e->setTempo (tempo.load());
+        // round 190wp's FLAT on a moving cutoff, gated at revision 7 in its branch; the rollup (190yj) moved it to 15, so
+        // projects saved at revisions 7 … 14 (0.1.34 and the 0.1.35 lines without it) keep their sound
+        e->setFlatRamp (engineRev.load() >= 15); // (channels saved before keep the old ramped FLAT)
         e->prepare (loadedRate, render, block);
         if (patch != nullptr)
             e->setPatch (patch);
@@ -5563,6 +6034,9 @@ public:
 
     void noteOn (int key, float velocity) noexcept override
     {
+        // (round 190yp: a live note at the start of the block after a skipped chunk: that chunk's running time first)
+        if (armed && skipped && newBlock)
+            catchUp();
         take();
         if (engine == nullptr)
             return;
@@ -5599,6 +6073,8 @@ public:
     void slideTo (int key, float cents, float samples) noexcept override
     {
         take();
+        // (round 190yp: the rack splits the renders on the slide's ticks until it ends, so none is skipped until then)
+        slideLeft = std::max (slideLeft, (long long) std::max (0.0f, std::min (samples, 1.0e9f)) + 8192);
         if (engine != nullptr)
             engine->slideTo (100.0 * std::clamp (key, 0, 127) - 6000.0 + (double) channelCents.load() + (double) cents, samples);
     }
@@ -5610,6 +6086,26 @@ public:
     {
         if (! std::isfinite (value))
             return;
+        // round 190zf (ChannelDef::engineRev 20): the operators' volumes and the filters' cutoff / resonance / gains from
+        // FL's numbers too, on FL's measured raw ranges (core/FlGeneratorRanges.h, as the import scales them)
+        if (engineRev.load() >= 20 && sytrus::isLiveFlParam (index))
+        {
+            const auto range = flgen::rawRange ("Sytrus", index);
+            if (! range)
+                return;
+            const auto v = (double) std::clamp (value, 0.0f, 1.0f);
+            const auto raw = range->first + (int) std::lround (v * (double) (range->second - range->first));
+            for (auto& l : liveFl)
+                if (l.first == index || l.first == INT_MIN)
+                {
+                    l = { index, raw };
+                    break;
+                }
+            take();
+            if (engine != nullptr)
+                engine->setFlParam (index, raw);
+            return;
+        }
         const auto slot = ! sytrus::automatable (index) ? -1 : index <= 2 ? index : index - 15;
         if (slot < 0)
             return;
@@ -5654,13 +6150,18 @@ public:
     // gr = √2·V·sin(…), from which V and p are recovered exactly; the output is then added at unit gain.
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        armed = false, skipped = false; // (round 190yp: rendered, not skipped)
         take();
         if (engine == nullptr)
             return;
         engine->setTempo (tempo.load());
-        const auto vol = std::sqrt ((gl * gl + gr * gr) * 0.5f);
-        const auto pan = vol > 0.0f ? std::atan2 (gr, gl) * 1.2732395f - 1.0f : 0.0f;
-        engine->render (left, right, n, vol, pan);
+        if (! (gl == gainL && gr == gainR)) // (round 190zf, every revision, bit-exact: only when the gains change)
+        {
+            gainL = gl, gainR = gr;
+            gainVol = std::sqrt ((gl * gl + gr * gr) * 0.5f);
+            gainPan = gainVol > 0.0f ? std::atan2 (gr, gl) * 1.2732395f - 1.0f : 0.0f;
+        }
+        engine->render (left, right, n, gainVol, gainPan);
         if (engine->activeVoices() > 0)
             quiet = 0;
         else
@@ -5673,21 +6174,59 @@ public:
         }
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     // idle once no voice sounds and the effect tails have been silent for 2 s — unless the patch follows the plugin's
     // running time (GLOBAL LFO / operator phase), which advances with every block in FL
     bool idle() const noexcept override
     {
-        return engine == nullptr
-               || (engine->activeVoices() == 0 && quiet >= (long long) (2.0 * rate.load()) && ! engine->followsRunningTime());
+        if (engine == nullptr
+            || (engine->activeVoices() == 0 && quiet >= (long long) (2.0 * rate.load()) && ! engine->followsRunningTime()))
+            return true;
+        // Round 190yp (owner decision D3): a patch that follows the running time, with no voice and its effects silent
+        // for 2 s, renders nothing but the running time moving on (Engine::render's idle path, +0 out): the rack may skip
+        // it when the rack asks (beginChunk came first: a Patcher's node keeps rendering it), and the next beginChunk
+        // replays the skipped render's running time (Engine::advanceIdle, the same blocks at the tempo it had). A live note
+        // comes before the next beginChunk, at the start of the next block: the rack's setTempoRatio, called first at
+        // every block's start (while tempofollow is on, asked here), tells it from a note of this chunk's own (those come
+        // after idle(), before this chunk's render), so the note replays it first
+        if (armed && fxsleep::enabled() && tempofollow::enabled() && slideLeft <= 0 && incoming.load (std::memory_order_relaxed) == nullptr
+            && engine->activeVoices() == 0 && engine->followsRunningTime() && engine->idle())
+        {
+            skipped = true;
+            skippedTempo = tempo.load();
+            return true;
+        }
+        return false;
     }
+    void beginChunk (int n) noexcept override
+    {
+        if (armed && skipped) // the last chunk was skipped: its render, without the buffers
+            catchUp();
+        slideLeft = std::max (0LL, slideLeft - (long long) std::max (n, 0));
+        armed = true, skipped = false, newBlock = false, armedN = n;
+    }
+    void setTempoRatio (double, bool) noexcept override { newBlock = true; } // (round 190yp: a block starts)
 
 private:
     static constexpr int block = 512;
+
+    // round 190yp: the skipped chunk's render (armedN samples at skippedTempo), as Engine::render's idle path does it
+    void catchUp() noexcept
+    {
+        if (engine != nullptr)
+        {
+            engine->setTempo (skippedTempo);
+            engine->advanceIdle (armedN);
+            quiet += armedN; // (render's count of trailing silence: the whole call)
+        }
+        armed = false, skipped = false;
+    }
 
     void take() noexcept
     {
         if (auto* e = incoming.exchange (nullptr))
         {
+            armed = false, skipped = false; // (round 190yp: a skipped render's running time was the old engine's)
             delete retired.exchange (engine.release());
             engine.reset (e);
             quiet = 1 << 30;
@@ -5695,6 +6234,9 @@ private:
             for (int k = 0; k < 5; ++k) // (automated values outlive a rebuilt engine)
                 if (automated[(std::size_t) k] != INT_MIN)
                     engine->setMainValue (mainIndex[k], automated[(std::size_t) k]);
+            for (const auto& l : liveFl) // (round 190zf: FL's live values of the other parameters too)
+                if (l.first != INT_MIN)
+                    engine->setFlParam (l.first, l.second);
         }
     }
 
@@ -5715,7 +6257,22 @@ private:
     std::atomic<int> engineRev { 2 };       // ChannelDef::engineRev (3: the notes' Mod X / Y reach the voices)
     std::int64_t serial = 0;
     long long quiet = 1 << 30;
+    // round 190yp: beginChunk came and no render since (armedN: its samples); skipped: idle() let the rack skip it, at
+    // skippedTempo; slideLeft: samples until a slide's ticks may still split the renders
+    bool armed = false, newBlock = false; // (newBlock: setTempoRatio came since the last beginChunk)
+    mutable bool skipped = false;
+    mutable double skippedTempo = 120.0;
+    int armedN = 0;
+    long long slideLeft = 0;
     std::array<int, 5> automated { INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN }; // (round 190pi, audio thread)
+    // round 190zf: FL's live values of the other parameters (FL's k, raw value), audio thread: 6 operator volumes + 3 × 5
+    // filter values at most
+    float gainL = std::numeric_limits<float>::quiet_NaN(), gainR = 0.0f, gainVol = 0.0f, gainPan = 0.0f; // (round 190zf, see render)
+    std::array<std::pair<int, int>, 21> liveFl = [] {
+        std::array<std::pair<int, int>, 21> a {};
+        a.fill ({ INT_MIN, 0 });
+        return a;
+    }();
 };
 } // namespace
 

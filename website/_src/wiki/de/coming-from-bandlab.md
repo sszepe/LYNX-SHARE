@@ -1,5 +1,5 @@
 ---
-source: 5e5d2e8e05
+source: b39c097382
 ---
 ![Das Einfache Layout: Spuren auf einer Zeitleiste, ein Starter-Beat und die Drum Machine](/assets/img/learn/simple-beat-2.webp)
 
@@ -7,7 +7,7 @@ Wähle das **Einfache Layout**. Es ist ein Fenster mit deinen Spuren auf einer Z
 
 ## Deine ersten drei Schritte
 
-1. **Wähle das Layout.** Beim ersten Start von LYNX SHARE fragt eine Willkommenskarte, woher du kommst. Klicke auf `BandLab, FL Studio Mobile oder GarageBand`: Das Fenster wechselt zum Einfachen Layout, mit einem Starter-Beat auf einer Drums-Spur. Später wechselt `Ansicht › Layout-Stil › Einfacher Arbeitsablauf` jederzeit dorthin.
+1. **Wähle das Layout.** Beim ersten Start von LYNX SHARE fragt eine Willkommenskarte, woher du kommst. Klicke auf `BandLab, FL Studio Mobile oder GarageBand`: Das Fenster wechselt zum Einfachen Layout, mit einem Starter-Beat auf einer Drums-Spur. Später wechselt `Ansicht › Layout › Einfach (BandLab)` jederzeit dorthin.
 2. **Mach einen Beat.** Klicke die Quadrate der Drum Machine unter der Zeitleiste an. Siehe [Einen Beat im Einfachen Layout machen](/learn/simple-beat/).
 3. **Füge einen Loop und deine Stimme hinzu.** `Loops` öffnet das Loop-Panel: Ziehe einen Loop auf die Zeitleiste. Dann [nimm deine Stimme auf](/learn/record-voice/), auf einer Stimmenspur.
 
@@ -34,7 +34,7 @@ Wähle das **Einfache Layout**. Es ist ein Fenster mit deinen Spuren auf einer Z
 | Eine Drum Machine oder ein Step-Sequencer | Der Tab `Drum Machine` einer Drums-Spur: ein Step-Raster, Patterns A bis H, Länge und Swing |
 | Drum-Pads | Die 16 Pads einer Sampler-Spur, gespielt mit den Computertasten |
 | Eine Loop-Bibliothek | `Loops`: Ziehe einen Loop auf die Zeitleiste. Er folgt Tempo und Tonart des Projekts |
-| Piano Roll | Der Tab `Editor` im Dock, oder `Im Piano Roll öffnen` für jedes Werkzeug |
+| Piano Roll | Der Tab `Editor` im Dock, oder `In der Piano Roll öffnen` für jedes Werkzeug |
 | Bildschirmtastatur und Akkorde | Der Tab `Tastatur` im Dock: Klavier, `Skalentasten` oder das `Akkord-Pad` |
 | Spureffekte und Presets | Der Tab `Effekte` im Dock: Effekte mit einem Regler, fertige Ketten unter `Preset` und `Mischen` |
 | Tonhöhenkorrektur für Gesang | LYNX Tune, ein Tonhöhenkorrektor mit Tonart und Skala (`+` im Dock, dann `Weitere Effekte...`) |

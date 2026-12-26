@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
+#include "core/SafeNumbers.h"
 
 namespace lynx::prefs
 {
@@ -222,7 +223,7 @@ std::string pipewireChannelName (const std::string& position, int index)
         return "Channel " + std::to_string (index + 1);
     if (position.rfind ("AUX", 0) == 0 && position.size() > 3
         && std::all_of (position.begin() + 3, position.end(), [] (char c) { return std::isdigit ((unsigned char) c) != 0; }))
-        return "Aux " + std::to_string (std::stoi (position.substr (3)) + 1);
+        return "Aux " + std::to_string ((long long) safenum::toInt (position.substr (3), 0) + 1); // (round 190xd: no throw on a long number)
     static const std::pair<const char*, const char*> names[] = {
         { "MONO", "Mono" }, { "FL", "Left" }, { "FR", "Right" }, { "FC", "Center" }, { "LFE", "LFE" },
         { "SL", "Side left" }, { "SR", "Side right" }, { "RL", "Rear left" }, { "RR", "Rear right" },
@@ -339,7 +340,8 @@ MidiInputPlan planMidiInputs (const MidiPrefs& prefs, const std::vector<MidiPort
     MidiInputPlan plan;
     for (const auto& port : available)
     {
-        const auto wanted = prefs.input (port.name).enabled;
+        // (round 190zx: FL's Options › "Enable MIDI remote control" off releases every input)
+        const auto wanted = prefs.remoteControl && prefs.input (port.name).enabled;
         const auto isOpen = contains (openIds, port.id);
 
         if (wanted && ! isOpen)
@@ -482,11 +484,36 @@ std::string MidiPrefs::toText() const
         out += "performanceChannel=" + std::to_string (performanceChannel) + "\n";
     if (gamepad)
         out += "gamepad=1\n";
+    if (! remoteControl) // (round 190zp-a)
+        out += "remoteControl=0\n";
+    // round 190zb (LYNX extras; written only when on)
+    if (valueScaling)
+        out += "valueScaling=1\n";
+    if (learnDetect)
+        out += "learnDetect=1\n";
+    // velmap=<x>|<y>|<tension>;... (round 190zb: FL's note on velocity mapping curve; only when it is not the straight line)
+    if (! velocityMap.empty())
+    {
+        out += "velmap=";
+        for (std::size_t i = 0; i < velocityMap.size(); ++i)
+        {
+            char point[96];
+            std::snprintf (point, sizeof (point), "%s%.6g|%.6g|%.6g", i > 0 ? ";" : "", (double) velocityMap[i][0], (double) velocityMap[i][1],
+                           (double) velocityMap[i][2]);
+            out += point;
+        }
+        out += "\n";
+    }
     // (round 190gl: "abletonLink", not "link": the global controller links are already saved as link=...)
     if (link)
         out += "abletonLink=1\n";
     if (linkStartStopSync)
         out += "abletonLinkStartStopSync=1\n";
+    // rawinput=<hw:X,Y> (issue #474, round 190xm: a raw MIDI port added by hand); rawalways=1 lists the raw ports always
+    for (const auto& r : rawInputs)
+        out += "rawinput=" + r + "\n";
+    if (rawAlways)
+        out += "rawalways=1\n";
     // input=<enabled>|<midi channel>|<target>|<device name>
     for (const auto& i : inputs)
     {
@@ -534,6 +561,9 @@ std::string MidiPrefs::toText() const
         // older versions skip it)
         if (l.mode != 0)
             out += "linkmode=" + std::to_string (l.mode) + "\n";
+        // linkenc=<coding> (round 190zb: a 14-bit pair or an endless encoder, core/MidiLearnDetect.h; only when not 0)
+        if (l.encoding != 0)
+            out += "linkenc=" + std::to_string (l.encoding) + "\n";
         // linkrange=<min>|<max> (round 190hp: the Mapping Browser's range; only when not 0..1, its own line)
         if (l.min != 0.0f || l.max != 1.0f)
         {
@@ -575,16 +605,56 @@ MidiPrefs MidiPrefs::fromText (const std::string& text)
             p.pickup = trim (value) == "1";
         else if (key == "footPedal")
             p.footPedalNoteOff = trim (value) != "0";
+        else if (key == "remoteControl")
+            p.remoteControl = trim (value) != "0";
         else if (key == "songMarkerJump")
             p.songMarkerJumpChannel = std::clamp (std::atoi (trim (value).c_str()), 0, 16);
         else if (key == "performanceChannel")
             p.performanceChannel = std::clamp (std::atoi (trim (value).c_str()), 0, 16);
         else if (key == "gamepad")
             p.gamepad = trim (value) == "1";
+        else if (key == "valueScaling") // (round 190zb)
+            p.valueScaling = trim (value) == "1";
+        else if (key == "learnDetect")
+            p.learnDetect = trim (value) == "1";
+        else if (key == "velmap")
+        {
+            p.velocityMap.clear();
+            for (const auto& point : split (value, ';', 64))
+            {
+                const auto v = split (point, '|', 3);
+                if (v.size() != 3)
+                    continue;
+                std::array<float, 3> xyt {};
+                auto ok = true;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const auto t = trim (v[(std::size_t) k]);
+                    char* end = nullptr;
+                    const auto d = std::strtod (t.c_str(), &end);
+                    ok = ok && end != t.c_str() && std::isfinite (d);
+                    xyt[(std::size_t) k] = std::clamp ((float) d, k == 2 ? -1.0f : 0.0f, 1.0f);
+                }
+                if (ok)
+                    p.velocityMap.push_back (xyt);
+            }
+        }
+        else if (key == "linkenc") // (the coding of the link read just before; round 190zb)
+        {
+            if (lastLinkKept)
+                p.globalLinks.back().encoding = std::clamp (toInt (trim (value), 0), 0, 4);
+        }
         else if (key == "abletonLink")
             p.link = trim (value) == "1";
         else if (key == "abletonLinkStartStopSync")
             p.linkStartStopSync = trim (value) == "1";
+        else if (key == "rawinput")
+        {
+            if (const auto r = trim (value); ! r.empty() && std::find (p.rawInputs.begin(), p.rawInputs.end(), r) == p.rawInputs.end())
+                p.rawInputs.push_back (r);
+        }
+        else if (key == "rawalways")
+            p.rawAlways = trim (value) == "1";
         else if (key == "input")
         {
             const auto parts = split (value, '|', 4);
@@ -758,6 +828,33 @@ bool pickupUpdate (PickupState& state, float parameter, float incoming, float to
     return state.caught;
 }
 
+std::optional<float> valueScalingUpdate (PickupState& state, float parameter, float incoming, float tolerance) noexcept
+{
+    if (state.caught && std::abs (parameter - state.lastSet) > tolerance)
+        state.caught = false; // moved by the mouse, automation or an undo
+    const auto previous = state.lastController;
+    state.lastController = incoming;
+    if (! state.caught && std::abs (incoming - parameter) <= tolerance)
+        state.caught = true;
+    if (state.caught)
+    {
+        state.lastSet = incoming;
+        return incoming;
+    }
+    if (previous < 0.0f)
+        return std::nullopt; // (where the controller is: known from now on)
+    auto next = parameter;
+    if (incoming > previous) // up: the rest of the way to the top shrinks or stretches to the controller's
+        next = parameter + (incoming - previous) * (1.0f - parameter) / std::max (1.0e-6f, 1.0f - previous);
+    else if (incoming < previous)
+        next = parameter - (previous - incoming) * parameter / std::max (1.0e-6f, previous);
+    next = std::clamp (next, 0.0f, 1.0f);
+    if (std::abs (next - incoming) <= tolerance)
+        state.caught = true; // (they meet at an end of the range)
+    state.lastSet = state.caught ? incoming : next;
+    return state.caught ? incoming : next;
+}
+
 // --- plugin manager ---------------------------------------------------------------------------------------------
 
 std::vector<int> visiblePlugins (const std::vector<PluginRow>& rows, const std::string& query, PluginFilter filter, PluginSort sort, bool descending)
@@ -776,10 +873,10 @@ std::vector<int> visiblePlugins (const std::vector<PluginRow>& rows, const std::
         const auto& r = rows[(std::size_t) i];
         switch (filter)
         {
-            case PluginFilter::instruments: if (! r.instrument || r.status == PluginStatus::failed) continue; break;
-            case PluginFilter::effects: if (r.instrument || r.status == PluginStatus::failed) continue; break;
+            case PluginFilter::instruments: if (! r.instrument || r.status == PluginStatus::failed || r.status == PluginStatus::notVerified) continue; break;
+            case PluginFilter::effects: if (r.instrument || r.status == PluginStatus::failed || r.status == PluginStatus::notVerified) continue; break;
             case PluginFilter::favourites: if (! r.favourite) continue; break;
-            case PluginFilter::failed: if (r.status == PluginStatus::ok) continue; break;
+            case PluginFilter::failed: if (r.status == PluginStatus::ok || r.status == PluginStatus::notVerified) continue; break;
             case PluginFilter::hidden: if (! r.hidden) continue; break;
             case PluginFilter::all: break;
         }

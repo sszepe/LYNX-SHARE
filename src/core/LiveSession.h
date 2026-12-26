@@ -50,7 +50,10 @@ constexpr const char* diptychSince = "0.1.34";
 // release that changed the file; a step "0.1.33" turns the 0.1.34 file into 0.1.33's), and the app's --round190vztest and
 // the unit test guestnote190vz_gate_matches_downgrade_steps fail when a step has no matching entry here, so a new
 // release cannot forget it.
-inline constexpr const char* itemBoundaries[] = { insertItemsSince, diptychSince };
+// Round 191k-C: 0.1.35 (the Surround Panner, the N-channel Master, the Velocity slot, Facet's band dynamics and the other
+// keys of the "0.1.34" downgrade step): a 0.1.34 copy drops or ignores them.
+constexpr const char* items0135Since = "0.1.35";
+inline constexpr const char* itemBoundaries[] = { insertItemsSince, diptychSince, items0135Since };
 // (a copy of a release before `since` met by one of `since` or later; never between equal versions)
 bool missesSince (const std::string& otherVersion, const std::string& ownVersion, const std::string& since);
 // the other side is behind this one on any entry of itemBoundaries (the notice's gate)
@@ -63,6 +66,10 @@ bool missesDiptych (const std::string& otherVersion, const std::string& ownVersi
 std::string savedByOf (const std::string& projectJsonHead);
 // how many commits the host keeps to replay to someone who reconnects (§1.5; older: a fresh snapshot)
 constexpr std::size_t replayLimit = 4096;
+// Round 190xf (audit W6-I, RSS growth in a two-client soak): the kept commits are bounded in bytes too (about, as
+// core/SongBytes.h counts a carrier: ~20 KB for a small edit, so ~400 commits, minutes of busy editing); past it the
+// oldest go, and a peer that far behind gets a fresh snapshot (as one past replayLimit always did)
+constexpr std::size_t replayBytesLimit = 8u << 20;
 
 enum class Kind : std::uint8_t
 {
@@ -207,6 +214,9 @@ public:
     // The host changes the participants (join, leave, colours): a commit like any other.
     Commit setParticipants (const std::vector<SessionParticipant>& participants);
 
+    std::size_t replayBytes() const noexcept { return logBytes; } // what the kept commits hold (about; round 190xf)
+    std::size_t replayCount() const noexcept { return log.size(); }
+
 private:
     Song state;
     std::uint64_t rev = 0, startRevision = 0, epochId = 0;
@@ -214,6 +224,8 @@ private:
     std::map<std::uint32_t, Permissions> perms;
     std::map<Key, Change> lastChange;
     std::deque<Commit> log; // the last replayLimit commits that changed something
+    std::deque<std::size_t> logSizes; // (round 190xf) each kept commit's bytes, about
+    std::size_t logBytes = 0;
     Commit commitPatch (std::uint32_t origin, std::uint32_t seq, Patch patch);
 };
 

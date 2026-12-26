@@ -1,5 +1,8 @@
 #include "ui/TrackImportDialog.h"
 
+#include <algorithm>
+#include "engine/SafeText.h"
+
 #include "ui/DialogFrame.h"
 #include "ui/I18n.h"
 #include "ui/Theme.h"
@@ -31,7 +34,7 @@ juce::String summaryOf (const trackimport::SourceTrack& t)
     if (t.takeLane)
         parts.add (tr ("take lane"));
     if (! t.insert.empty())
-        parts.add (tr ("plays through {0}", { juce::String::fromUTF8 (t.insert.c_str()) }));
+        parts.add (tr ("plays through {0}", { lynx::utf8text::toJuce (t.insert) }));
     if (parts.isEmpty())
         parts.add (tr ("empty"));
     return parts.joinIntoString (juce::String::fromUTF8 (" \xc2\xb7 "));
@@ -89,7 +92,7 @@ public:
     {
         for (const auto& t : trackimport::listTracks (source))
         {
-            auto row = std::make_unique<Row> (juce::String (t.track + 1) + ". " + juce::String::fromUTF8 (t.name.c_str()), summaryOf (t), t.depth);
+            auto row = std::make_unique<Row> (juce::String (t.track + 1) + ". " + lynx::utf8text::toJuce (t.name), summaryOf (t), t.depth);
             row->box.setToggleState (std::find (picked.begin(), picked.end(), t.track) != picked.end(), juce::dontSendNotification);
             trackRows.push_back ({ t.track, row.get() });
             rows.push_back (std::move (row));
@@ -100,7 +103,7 @@ public:
             rows.push_back (std::make_unique<Row> (tr ("Channel Rack channels no clip plays:"), juce::String(), 0, true));
             for (const auto& c : loose)
             {
-                auto row = std::make_unique<Row> (juce::String::fromUTF8 (c.name.c_str()), tr ("channel"), 0);
+                auto row = std::make_unique<Row> (lynx::utf8text::toJuce (c.name), tr ("channel"), 0);
                 channelRows.push_back ({ c.channel, row.get() });
                 rows.push_back (std::move (row));
             }
@@ -246,7 +249,31 @@ void showTrackImportDialog (const juce::String& fileName, const Song& source, st
     keepAboveMainWindow (*window);
 }
 
-juce::String trackImportReport (const trackimport::Result& r, const juce::String& fileName, const juce::StringArray& missingPlugins)
+juce::StringArray importReportLines (const FlpImportReport& r)
+{
+    // (the open's report headings, MainComponent::showImportReport: the same translated lines)
+    juce::StringArray lines;
+    const auto section = [&lines] (const juce::String& heading, const std::map<std::string, int>& items) {
+        if (items.empty())
+            return;
+        std::vector<std::pair<int, std::string>> sorted;
+        for (const auto& [name, count] : items)
+            sorted.push_back ({ count, name });
+        std::sort (sorted.rbegin(), sorted.rend());
+        lines.add (heading);
+        for (const auto& [count, name] : sorted)
+            lines.add ("  " + lynx::utf8text::toJuce (name) + (count > 1 ? " (" + juce::String (count) + ")" : juce::String()));
+    };
+    section (tr ("Approximated by the built-in synth:"), r.approximated);
+    section (tr ("No equivalent (played with a synth preset):"), r.unsupported);
+    section (tr ("Not reproduced (left out or played differently):"), r.notReproduced);
+    section (tr ("Effects with no equivalent (left out):"), r.droppedEffects);
+    section (tr ("Effects kept but approximated or partly reproduced:"), r.partialEffects);
+    return lines;
+}
+
+juce::String trackImportReport (const trackimport::Result& r, const juce::String& fileName, const juce::StringArray& missingPlugins,
+                                const FlpImportReport* source)
 {
     juce::StringArray lines;
     lines.add (tr ("From {0}:", { fileName }));
@@ -254,9 +281,18 @@ juce::String trackImportReport (const trackimport::Result& r, const juce::String
                    { juce::String ((int) r.tracks.size()), juce::String ((int) r.channels.size()), juce::String ((int) r.inserts.size()),
                      juce::String (r.patterns), juce::String (r.automations), juce::String (r.clips + r.gridClips) }));
     for (const auto& n : r.notes)
-        lines.add (juce::String::fromUTF8 ("\xe2\x80\xa2 ") + juce::String::fromUTF8 (n.c_str()));
+        lines.add (juce::String::fromUTF8 ("\xe2\x80\xa2 ") + lynx::utf8text::toJuce (n));
     for (const auto& p : missingPlugins)
         lines.add (juce::String::fromUTF8 ("\xe2\x80\xa2 ") + tr ("Plugin not found here: {0}", { p }));
+    // (round 190yw, audit G-trackImport 2af2b7) what the other project's importer approximated or left out was not shown:
+    // its open's report (of the whole project: the importer does not keep which track each line came from)
+    if (source != nullptr)
+        if (const auto more = importReportLines (*source); ! more.isEmpty())
+        {
+            lines.add ({});
+            lines.add (tr ("Project import") + ":");
+            lines.addArray (more);
+        }
     return lines.joinIntoString ("\n");
 }
 } // namespace lynx

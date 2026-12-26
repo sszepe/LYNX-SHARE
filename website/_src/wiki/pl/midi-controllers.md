@@ -1,5 +1,6 @@
 ---
-source: cbd205f138
+source: a5e400b4e0
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![Strona MIDI w ustawieniach: urządzenia wejściowe, urządzenia wyjściowe z synchronizacją master i synchronizacja zewnętrzna](/assets/img/wiki/settings-midi.webp)
 
@@ -29,7 +30,7 @@ LYNX SHARE przyjmuje nuty i ruchy kontrolerów z dowolnego urządzenia wejściow
 ## Powiąż gałkę z elementem
 
 1. Kliknij gałkę lub suwak w LYNX SHARE prawym przyciskiem.
-2. Wybierz `Powiąż z kontrolerem MIDI (porusz gałką na kontrolerze)`.
+2. Wybierz `Szybkie powiązanie: porusz gałką na kontrolerze (LYNX)`.
 3. Poruszaj gałką lub suwakiem na sprzęcie. Powiązanie jest gotowe.
 
 Powiązanie zapisuje się z projektem. Żeby je usunąć, kliknij element prawym przyciskiem jeszcze raz i wybierz `Odłącz kontroler`. Pozycja menu pokazuje używany numer CC.
@@ -38,7 +39,7 @@ Powiązanie zapisuje się z projektem. Żeby je usunąć, kliknij element prawym
 |---|---|---|
 | `Powiąż z kontrolerem...` | brak | Otwiera okno `Ustawienia zdalnego sterowania` dla elementu, w którym widzisz i ustawiasz jego powiązanie ręcznie (poniżej) |
 | `Zastąp powiązanie globalne...` | brak | Tworzy powiązanie działające w każdym projekcie. Jest trzymane w ustawieniach, nie w projekcie |
-| `Nadpisz powiązanie globalne... (dla wszystkich projektów: porusz gałką na kontrolerze)` | brak | Tworzy powiązanie globalne w jednym kroku: następnie poruszasz element sprzętu. Pozycja bez nawiasów otwiera zamiast tego okno `Ustawienia powiązania globalnego` |
+| `Szybkie powiązanie globalne, dla wszystkich projektów: porusz gałką na kontrolerze (LYNX)` | brak | Tworzy powiązanie globalne w jednym kroku: następnie poruszasz element sprzętu. `Zastąp powiązanie globalne...` otwiera zamiast tego okno `Ustawienia powiązania globalnego` |
 | `Usuń powiązanie globalne` | brak | Usuwa je z powrotem |
 | `Multilink do kontrolerów` | `Ctrl+J` | Gdy jest włączone, poruszane elementy są powiązywane po kolei z elementami sprzętu, którymi ruszysz w następnej kolejności. Jest w menu `Opcje` |
 | `Pickup (tryb przejęcia)` | brak | Na stronie MIDI. Kontroler porusza parametr dopiero po dojściu do jego bieżącej wartości, więc nic nie skacze |
@@ -49,7 +50,7 @@ Do parametrów pluginu zewnętrznego dochodzi się przez `Automatyzuj parametr p
 
 ## Ustawienia zdalnego sterowania
 
-`Powiąż z kontrolerem...` otwiera to okno, jak w FL Studio. `Ustawienia powiązania globalnego` (z `Zastąp powiązanie globalne...`) ma te same pola, z wyjątkiem listy powiązań, `Omni`, kontrolera wewnętrznego i `Usuń konflikty`. Podwójne kliknięcie powiązania na liście na stronie MIDI też je otwiera.
+`Powiąż z kontrolerem...` otwiera to okno, jak w FL Studio. `Ustawienia powiązania globalnego` (z `Zastąp powiązanie globalne...`) ma te same pola, z wyjątkiem listy powiązań, `Omni`, kontrolera wewnętrznego i `Usuń konflikty`. Podwójne kliknięcie powiązania na liście na stronie MIDI też je otwiera. Mimo nazwy, wziętej z FL Studio, to okno nie ma nic wspólnego z sekcją `Zdalne sterowanie` w `Opcje › Ustawienia ogólne...`: tamta włącza [Remote API](/wiki/remote-api/).
 
 | Ustawienie | Co robi |
 |---|---|
@@ -74,7 +75,7 @@ Profil kontrolera ustawia przyciski transportu, suwaki, pokrętła, pady, lampki
 
 | Profil | Co mapuje |
 |---|---|
-| `Mackie Control Universal` | Suwaki na głośności insertów i Master. V-Pots na panoramę, parametry pluginu zaznaczonego kanału lub głośności w Channel Rack. Arm, solo, mute i select na pasek, banki suwaków, play, stop, record, przewijanie wstecz i w przód, tryb Pattern lub Song, metronom, cofnij i jog wheel. Wyświetlacz pokazuje nazwy i wartości |
+| `Mackie Control Universal` | Suwaki na głośności insertów i Master. V-Pots na panoramę, parametry pluginu zaznaczonego kanału lub głośności w Channel Racku. Arm, solo, mute i select na pasek, banki suwaków, play, stop, record, przewijanie wstecz i w przód, tryb Pattern lub Song, metronom, cofnij i jog wheel. Wyświetlacz pokazuje nazwy i wartości |
 | `Mackie Control Extender (XT)` | To samo dla 8 kolejnych pasków. Urządzenia dzielą jeden bank, w kolejności listy `Urządzenia wejściowe` |
 | `Novation Launchkey MK3 (DAW mode)` | Pokrętła na panoramę, głośność lub parametry pluginu, suwaki na głośność, przyciski suwaków wybierają insert. Przyciski banku, play, stop, record, loop, metronomu i cofnij. Pady Session to 16 kroków zaznaczonego kanału. Użyj go na drugim porcie klawiatury |
 | `Akai APC Key 25 mk2` | Gałki na głośność, panoramę lub parametry pluginu. Dwa górne rzędy padów to 16 kroków zaznaczonego kanału, a trzy poniżej grają nuty. Przyciski ścieżek wybierają insert. Stop, play i record. Użyj go na drugim porcie |
@@ -95,7 +96,7 @@ MPE jest na pierwszym etapie. Kontroler MPE gra każdą nutę z własnym pitch b
 
 - Nagrana nuta zachowuje po jednej wartości z każdego: bend jako fine pitch, barwę jako Mod X, a najsilniejszy nacisk jako Mod Y. To nie jest krzywa.
 - Spośród wbudowanych instrumentów te wartości śledzą Sampler i wbudowany syntezator.
-- Plugin innego producenta dostaje MPE, gdy włączone jest `MPE` w sekcji `MIDI` w `Ustawienia wrappera` okna pluginu. Każda nuta wychodzi wtedy na własnym kanale MIDI, od 2 do 16.
+- Plugin innego producenta dostaje MPE, gdy włączone jest `MPE` w sekcji `MIDI` w `Opcje pluginu` okna pluginu. Każda nuta wychodzi wtedy na własnym kanale MIDI, od 2 do 16.
 - Nie sprawdzono tego jeszcze z prawdziwym kontrolerem MPE.
 
 ## MIDI Map Mode i Key Map Mode
@@ -154,3 +155,7 @@ W [układzie Clip-launch](/wiki/layouts/) klipy, sceny i przyciski można mapowa
 - [Channel Rack](/wiki/channel-rack/)
 - [Ustawienia](/wiki/settings/)
 - [Skróty](/wiki/shortcuts/)
+- [MPE: ekspresja dla każdej nuty](/wiki/mpe/)
+- [Synchronizacja ze sprzętem](/wiki/sync-with-hardware/)
+- [Dotyk i gamepad](/wiki/touch-and-gamepad/)
+- [Graj na sprzętowym syntezatorze](/wiki/hardware-synth/)

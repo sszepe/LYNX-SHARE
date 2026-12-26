@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include "ui/Theme.h" // (issue #454, round 190wm: theme::LiveColour)
 
 // LYNX's own vector icons, drawn with juce::Path on a 24x24 grid. Original designs, one family:
 // - live area 3..21 (a 3-unit margin), coordinates on half units so 24 px and 16 px stay crisp;
@@ -32,7 +33,7 @@ enum class Icon
     graph,      // Channel Rack: the step graph editor (velocity, pan... bars)
     follow,     // Playlist / Piano Roll: the view follows the playhead (auto scrolling)
     envelope,   // channel window: the Envelope / instrument tab, an ADSR line (round 190in, design190ia FW-1)
-    wrench,     // channel / plugin window: the Misc and wrapper settings tabs, FL's wrench (round 190in, FW-1)
+    wrench,     // channel / plugin window: the Misc ("Miscellaneous functions") tab, FL's wrench (round 190in, FW-1; round 191y)
     loop,       // Channel Rack: channel looping (round 165f-rack)
     dice,       // Channel Rack: Loop Starter (round 168b)
     stretch,    // Playlist: stretch audio when resizing audio clips (round 168f)
@@ -80,9 +81,12 @@ enum class Icon
     overflow,          // round 190qg: the toolbar's overflow button, "»" (two chevrons pointing right; FL's is a ▸)
     pin,               // round 190ss (#352): a push pin (pinned palette actions)
     clock,             // round 190ss (#306): a clock face (the working time)
-    locate             // round 190tc: an arrow into a ring (an automation clip's target links: "Locate target link parameter")
+    locate,            // round 190tc: an arrow into a ring (an automation clip's target links: "Locate target link parameter")
+    razor,             // round 190y0 (issue #426): the Razor switch, an area over two tracks, their clips cut at its edges
+    porta,             // round 190zs-B (issue #523): Piano Roll: new notes are porta notes (a low note gliding up into a high one)
+    pluginOptions      // round 191y: a hosted plugin's window, FL's "Plugin options" tab (FL: the plugin's mark with a gear): a plug and a gear
 };
-constexpr int iconCount = (int) Icon::locate + 1; // (round 190ss: + pin, clock; round 190tc: + locate)
+constexpr int iconCount = (int) Icon::pluginOptions + 1; // (round 190ss: + pin, clock; round 190tc: + locate; round 190y0: + razor; 190zs-B: + porta; 191y: + pluginOptions)
 
 namespace icons
 {
@@ -219,7 +223,8 @@ private:
     juce::String text;
     bool primary = false, flat = false, roundLeft = true, roundRight = true;
     float iconFraction = 0.66f, iconMax = 20.0f;
-    juce::Colour onColour, iconOnColour, iconColour;
+    // issue #454 (round 190wm): kept as colour roles when they are the accent family's, resolved at paint (a live accent change)
+    theme::LiveColour onLive, iconOnLive, iconLive;
     int toggleLook = -1; // -1 automatic, 0 acts once, 1 a switch
     bool onColoursSet = false;
     bool actsAsSwitch() const;

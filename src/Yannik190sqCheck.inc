@@ -67,7 +67,7 @@
                    safety::filesInCommandLine ("%F") .empty() && safety::filesInCommandLine ("%u /x/a.lynx") == std::vector<std::string> { "/x/a.lynx" });
             const auto percent = root.getChildFile ("100% beat.lynx");
             percent.replaceWithText ("{}");
-            const auto exists = [] (const std::string& p) { return juce::File (juce::String::fromUTF8 (p.c_str())).exists(); };
+            const auto exists = [] (const std::string& p) { return juce::File (lynx::utf8text::toJuce (p)).exists(); };
             check ("346 an escaped %% names the file with one %",
                    safety::fileArgumentPath (root.getChildFile ("100%% beat.lynx").getFullPathName().toStdString(), exists) == percent.getFullPathName().toStdString());
 
@@ -108,7 +108,7 @@
             const auto referenced = [] (const Song& s) {
                 juce::StringArray paths;
                 for (const auto& p : safety::referencedSamples (s))
-                    paths.add (juce::String::fromUTF8 (p.c_str()));
+                    paths.add (lynx::utf8text::toJuce (p));
                 return paths;
             };
             const auto allInside = [] (const juce::StringArray& paths, const juce::File& folder) {
@@ -362,7 +362,7 @@
                 {
                     const auto y = y0 + (y1 - y0) * i / steps;
                     const auto g = playlist.localPointToGlobal (juce::Point<int> (x, y));
-                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical (g);
+                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical ((g.toFloat() * juce::Desktop::getInstance().getGlobalScaleFactor()).roundToInt()); // (round 190yv: under a global scale too)
                     path.push_back ({ p.x, p.y, i == steps / 2 ? 300 : i == steps ? 600 : 12 });
                 }
                 std::atomic<int> stepsDone { 0 };
@@ -423,7 +423,7 @@
                 for (int i = 0; i <= 12; ++i)
                 {
                     const auto g = playlist.localPointToGlobal (juce::Point<int> (x, y0 + (playlist.trackRowForSnapshot (5).getCentreY() - y0) * i / 12));
-                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical (g);
+                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical ((g.toFloat() * juce::Desktop::getInstance().getGlobalScaleFactor()).roundToInt()); // (round 190yv: under a global scale too)
                     path.push_back ({ p.x, p.y, 12 });
                 }
                 std::atomic<bool> done { false };
@@ -494,7 +494,7 @@
                 for (int i = 0; i <= steps; ++i)
                 {
                     const auto g = rack.localPointToGlobal (juce::Point<int> (10, rowY (0) + (rowY (4) - rowY (0)) * i / steps));
-                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical (g);
+                    const auto p = juce::Desktop::getInstance().getDisplays().logicalToPhysical ((g.toFloat() * juce::Desktop::getInstance().getGlobalScaleFactor()).roundToInt()); // (round 190yv: under a global scale too)
                     path.push_back ({ p.x, p.y, i == steps ? 600 : 12 });
                 }
                 std::atomic<int> stepsDone { 0 };

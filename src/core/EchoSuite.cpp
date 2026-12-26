@@ -15,6 +15,7 @@
 
 #include "core/Biquad.h"
 #include "core/BlockConvolver.h"
+#include "core/FxSleep.h" // round 190zk: Spiral Echo / Orbit / Lattice Mod asleep in silence
 
 namespace lynx::ppkernels
 {
@@ -94,6 +95,17 @@ struct DelayLine
         buf[(std::size_t) w] = x;
         w = (w + 1) & mask;
     }
+    // round 190zk (exact sleep): n pushes of +0.0f into a line that holds only +0.0f (nothing heard since it was cleared):
+    // only the write position moves
+    void skip (int n) noexcept { w = (w + n) & mask; }
+    // round 190zk: every sample the ring holds is +0.0f (every bit; the pages past a lazy ring's capacity were never written)
+    bool allZero() const noexcept
+    {
+        if (buf == nullptr)
+            return true;
+        const auto half = (mask + 1) / 2;
+        return fxsleep::zeros (buf, buf + half, half);
+    }
     // x[n − d], d ≥ 1 (d ≤ 0 or past the logical size: as the full ring, which wraps)
     float tap (int d) const noexcept
     {
@@ -127,8 +139,14 @@ struct DelayLine
         const auto c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
         return ((c3 * t + c2) * t + c1) * t + x0;
     }
+    // at() out of line, for reads that only happen while a time glides (round 190xs: the extra call sites otherwise made
+    // the compiler stop inlining at() in the hot echo path, +3.5 % instructions at rest)
+    [[gnu::noinline]] float atGliding (double d) const noexcept { return at (d); }
     // the samples the ring holds in RAM now (tests, the memory figures)
     std::size_t capacity() const noexcept { return buf == nullptr ? 0 : (std::size_t) mask + 1; }
+    // round 190zq (exact sleep): whether a read at() of `d` could grow the ring (a lazy ring not whole yet, d past what
+    // its capacity reads; NaN counts as yes). A skipped block whose reads all stay within leaves the ring as running it would.
+    bool readGrows (double d) const noexcept { return buf != nullptr && mask != logicalMask && ! (d <= readHi); }
 
 private:
     static constexpr int growMargin = 8; // (grows a little before a read reaches the ring's oldest sample)
@@ -314,6 +332,17 @@ struct Shaper
 };
 
 // xorshift noise, uniform in [−1, 1)
+// Round 191g-A (CPU, the same bits): x − floor (x) for a phase just stepped. In (0, 2) floor (x) is 0 or 1 and in
+// (−1, 0) it is −1, so the difference is x, x − 1 or x + 1 exactly; anywhere else (±0, ≤ −1, ≥ 2, inf / NaN) floor itself
+inline double wrapPhase (double x) noexcept
+{
+    if (x > 0.0 && x < 2.0)
+        return x >= 1.0 ? x - 1.0 : x;
+    if (x > -1.0 && x < 0.0) // (floor −1: x − (−1))
+        return x + 1.0;
+    return x - std::floor (x);
+}
+
 struct Noise
 {
     std::uint32_t s = 0x9e3779b9u;
@@ -344,12 +373,23 @@ struct RandomLfo
         phase += rate / sr;
         if (phase >= 1.0)
         {
-            phase -= std::floor (phase);
+            phase = wrapPhase (phase); // (round 191g-A: − floor, exact)
             from = to;
             to = noise.next();
         }
         const auto u = (float) (0.5 - 0.5 * std::cos (pi * phase));
         return 2.1f * (from + (to - from) * u);
+    }
+    // round 190zk (exact sleep): next()'s state step without its value (the same operations on phase, from, to and noise)
+    void advance (double rate, double sr) noexcept
+    {
+        phase += rate / sr;
+        if (phase >= 1.0)
+        {
+            phase = wrapPhase (phase); // (round 191g-A: − floor, exact)
+            from = to;
+            to = noise.next();
+        }
     }
 };
 
@@ -403,7 +443,7 @@ struct Shifter
         h.analytic (x, re, im);
         const auto c = (float) std::cos (twoPi * phase), s = (float) std::sin (twoPi * phase);
         phase += hz / sr;
-        phase -= std::floor (phase);
+        phase = wrapPhase (phase); // (round 191g-A: − floor, exact)
         up = re * c + im * s;
         down = re * c - im * s;
     }
@@ -430,16 +470,22 @@ struct PitchShifter
         line.clear();
         phase = 0.0;
     }
+    // round 190zq (exact sleep): process (+0.0f, ratio)'s state step on a line of zeros (its value is +0.0f): the phase
+    void restPhase (double ratio) noexcept
+    {
+        phase += (1.0 - ratio) / window;
+        phase = wrapPhase (phase); // (round 191g-A: − floor, exact)
+    }
     float process (float x, double ratio) noexcept
     {
         line.push (x);
         phase += (1.0 - ratio) / window;
-        phase -= std::floor (phase);
+        phase = wrapPhase (phase); // (round 191g-A: − floor, exact)
         float y = 0.0f;
         for (int k = 0; k < 2; ++k)
         {
             auto p = phase + 0.5 * k;
-            p -= std::floor (p);
+            p = wrapPhase (p); // (round 191g-A: − floor, exact)
             const auto g = (float) std::sin (pi * p);
             y += g * g * line.at (3.0 + p * window);
         }
@@ -480,6 +526,8 @@ struct Glide
     {
         if (value < 0.0)
             value = target;
+        if (value == target) // (round 190xo: at rest the step is 0: the same value, without the work)
+            return value;
         // (round 190ok: the coefficient kept while the time and the rate stay: it was an exp per sample; the same value)
         if (seconds != lastSeconds || sr != lastSr)
         {
@@ -488,6 +536,32 @@ struct Glide
             lastA = 1.0 - std::exp (-1.0 / std::max (1.0, seconds * sr));
         }
         value += (target - value) * lastA;
+        return value;
+    }
+    // the same glide with its change limited to ±maxStep per call (round 190xo: a delay time read per sample then moves
+    // the read head at 1 ± maxStep times the tape speed at most, as a tape's capstan would)
+    double nextBounded (double target, double seconds, double sr, double maxStep) noexcept
+    {
+        if (value < 0.0)
+            value = target;
+        if (value == target)
+            return value;
+        if (seconds != lastSeconds || sr != lastSr)
+        {
+            lastSeconds = seconds;
+            lastSr = sr;
+            lastA = 1.0 - std::exp (-1.0 / std::max (1.0, seconds * sr));
+        }
+        value += std::clamp ((target - value) * lastA, -maxStep, maxStep);
+        return value;
+    }
+    // round 190xs: nextBounded that lands on the target once within 1/1000 sample (a one-pole never reaches it exactly), so
+    // a delay read at rest goes back to the whole-sample tap and plays exactly as an unmoved time
+    double nextLanding (double target, double seconds, double sr, double maxStep) noexcept
+    {
+        nextBounded (target, seconds, sr, maxStep);
+        if (std::abs (value - target) < 1.0e-3)
+            value = target;
         return value;
     }
     double lastSeconds = -1.0, lastSr = -1.0, lastA = 0.0;
@@ -1227,6 +1301,7 @@ public:
         // samples after n · T (+ the L/R offset) at 44.1 / 48 / 96 kHz, against the dry; revision 1 plays them that late
         wetLag = sr < 64000.0 ? 8 : (int) std::lround (5.0 * sr / 96000.0);
         hyb.lfoPhase = hyb.lfoSmooth = 0.0; // round 190lf: the hybrid law's LFO starts with the instance
+        restGuard.prepare (sr); // round 190zq
         reset();
     }
 
@@ -1268,6 +1343,8 @@ public:
         }
         steep.reset();
         lofiLp.reset();
+        liveHp.reset();
+        liveLp.reset();
         recChain.reset(); // round 190dl
         fbChain.reset();
         tapeEnv = tapeEnvAt = 0.0;
@@ -1308,6 +1385,8 @@ public:
         duckGr = 0.0;
         hyb.dirty = true;
         tape.dirty = true;
+        restGuard.reset(); // round 190zq
+        quietRun = 0;
     }
 
     // round 135w: 2 = input peak, 3 = output peak of the last block (linear, the editor's output meter and clip lamp)
@@ -1316,10 +1395,62 @@ public:
         return output == 2 ? meterIn.load (std::memory_order_relaxed) : output == 3 ? meterOut.load (std::memory_order_relaxed) : 0.0f;
     }
 
+    // Round 190zq (exact sleep, core/FxSleep.h): the echo path (no tape voicing, no hybrid) from a reset, or after a tail
+    // that atRest() found back at zero, with zeros in leaves every line, all-pass, filter and follower where it is and
+    // writes +0.0f, so once the guard has seen zeros in and out for its hold with the same settings and tempo a block of
+    // zeros is skipped. What moves with time alone is carried on with the loop's own operations (echoProcess<…, true>):
+    // the LFO / wobble / phaser phases and the random LFOs (wow, flutter, drift: their state steps), the time glides, the
+    // shifter / pitch / reverse / crush phases, the noise draws of the bucket / analog characters, the write positions of
+    // every line, the tape stage's level memory and gain count, the saturation followers, the ducking's follower and the
+    // hiss's fade and position. Not asleep: the tape voicings and the hybrid echo (their own engines), and the bucket /
+    // analog characters with Age above 0 (their noise goes into the line: the output can stay +0.0f while the state is not).
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
         if (ch[0].line.empty())
             prepare (sr);
+        const bool restable = restableSettings (p);
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm);
+        if (restPass.skip() && restable)
+        {
+            meterIn.store (0.0f, std::memory_order_relaxed);
+            tape.dirty = true;
+            hyb.dirty = true;
+            if (p[liveFilter] >= 0.5f)
+                echoProcess<true, true> (l, r, n, p, bpm);
+            else
+                echoProcess<false, true> (l, r, n, p, bpm);
+            if (! restFitted) // (a read of the block could grow a lazy line: the loop runs it, zeros in and out)
+            {
+                if (p[liveFilter] >= 0.5f)
+                    echoProcess<true> (l, r, n, p, bpm);
+                else
+                    echoProcess<false> (l, r, n, p, bpm);
+            }
+            meterOut.store (0.0f, std::memory_order_relaxed);
+            return;
+        }
+        const auto inPeak = runBlock (l, r, n, p, bpm);
+        if (! restable)
+        {
+            restGuard.dirty();
+            quietRun = 0;
+        }
+        else if (inPeak != 0.0f)
+            quietRun = 0;
+        else if ((quietRun += n) >= (std::int64_t) (0.25 * sr) && ! restGuard.isClean()) // (a tail: checked 4 times a second)
+        {
+            quietRun = 0;
+            if (atRest())
+                restGuard.rested();
+        }
+    }
+
+private:
+    std::atomic<float> meterIn { 0.0f }, meterOut { 0.0f };
+
+    // the block as before round 190zq (returns the input's peak)
+    float runBlock (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept
+    {
         float inPeak = 0.0f;
         for (int i = 0; i < n; ++i)
             inPeak = std::max (inPeak, std::max (std::abs (l[i]), std::abs (r[i])));
@@ -1327,7 +1458,7 @@ public:
         if (tapeVoicingOf (p[tapeVoicing]) != 0)
         {
             tapeProcess (l, r, n, p, bpm);
-            return;
+            return inPeak;
         }
         tape.dirty = true;
         if (hybridOf (p[hybrid]) != 0)
@@ -1335,17 +1466,153 @@ public:
         else
         {
             hyb.dirty = true;
-            echoProcess (l, r, n, p, bpm);
+            // round 190xx: Live's Delay filter (hidden liveFilter) in its own copy of the loop: the usual one is the
+            // code it was (a test per sample cost +0.3 % instructions)
+            if (p[liveFilter] >= 0.5f)
+                echoProcess<true> (l, r, n, p, bpm);
+            else
+                echoProcess<false> (l, r, n, p, bpm);
         }
         float outPeak = 0.0f;
         for (int i = 0; i < n; ++i)
             outPeak = std::max (outPeak, std::max (std::abs (l[i]), std::abs (r[i])));
         meterOut.store (outPeak, std::memory_order_relaxed);
+        return inPeak;
     }
 
-private:
-    std::atomic<float> meterIn { 0.0f }, meterOut { 0.0f };
+    // round 190zq: the settings whose silence the guard may sleep through (see process())
+    static bool restableSettings (const EffectParams& p) noexcept
+    {
+        if (tapeVoicingOf (p[tapeVoicing]) != 0 || hybridOf (p[hybrid]) != 0)
+            return false;
+        if (voicingOf (p[voicing]) == 0)
+            if (const auto m = modeOf (p[mode]); (m == Mode::bucket || m == Mode::analog) && clamp01 (p[age]) > 0.0f)
+                return false;
+        return true;
+    }
 
+    // round 190zq: after a tail, checked 4 times a second of zeros in: every filter, follower-free state, history and
+    // line of the echo path holds zeros (the moving parts are the ones the skipped block carries on)
+    bool atRest() const noexcept
+    {
+        const auto biquad = [] (const Biquad& q) { return q.z1[0] == 0.0 && q.z1[1] == 0.0 && q.z2[0] == 0.0 && q.z2[1] == 0.0; };
+        const auto butter = [&] (const Butter8& f) {
+            for (const auto& q : f.s)
+                if (! biquad (q))
+                    return false;
+            return true;
+        };
+        const auto sections = [] (const auto& f) {
+            for (const auto& z : f.z1)
+                if (z[0] != 0.0 || z[1] != 0.0)
+                    return false;
+            for (const auto& z : f.z2)
+                if (z[0] != 0.0 || z[1] != 0.0)
+                    return false;
+            return true;
+        };
+        const auto floats = [] (const auto& a) {
+            for (const auto v : a)
+                if (v != 0.0f)
+                    return false;
+            return true;
+        };
+        for (const auto& c : ch)
+        {
+            for (const auto* f : { &c.shelf, &c.tapeLp1, &c.tapeLp2, &c.hifiLp, &c.hifiHp, &c.lowCut, &c.highCut })
+                if (f->z != 0.0f)
+                    return false;
+            for (const auto& a : c.phaser)
+                if (a.z != 0.0f)
+                    return false;
+            const auto& h = c.shifter.h;
+            if (c.held != 0.0f || h.delayed != 0.0f || ! floats (h.ax1) || ! floats (h.ax2) || ! floats (h.ay1) || ! floats (h.ay2)
+                || ! floats (h.bx1) || ! floats (h.bx2) || ! floats (h.by1) || ! floats (h.by2))
+                return false;
+        }
+        for (const auto& b : bpath)
+            if (b.lowCut.z != 0.0f || b.highCut.z != 0.0f)
+                return false;
+        for (const auto* f : { &steep, &lofiLp, &lofiLpB, &multLp1, &multLp2, &multLpB1, &multLpB2 })
+            if (! butter (*f))
+                return false;
+        for (const auto* q : { &liveHp, &liveLp, &eqBass, &eqMid, &eqTreble, &eqBassB, &eqMidB, &eqTrebleB })
+            if (! biquad (*q))
+                return false;
+        for (const auto& q : outQ)
+            if (! biquad (q))
+                return false;
+        for (const auto& q : loopQ)
+            if (! biquad (q))
+                return false;
+        for (const auto& q : loopQB)
+            if (! biquad (q))
+                return false;
+        for (const auto& q : pairQ)
+            if (! biquad (q))
+                return false;
+        if (! sections (recChain) || ! sections (fbChain))
+            return false;
+        for (const auto& w : wetBuf)
+            if (! floats (w))
+                return false;
+        for (const auto& h : lawHist)
+            if (! floats (h))
+                return false;
+        for (const auto& c : ch)
+        {
+            if (! c.line.allZero() || ! c.pitch.line.allZero())
+                return false;
+            for (const auto& a : c.diff)
+                if (! a.line.allZero())
+                    return false;
+            for (const auto& a : c.diffOut)
+                if (! a.line.allZero())
+                    return false;
+        }
+        for (const auto& b : bpath)
+        {
+            if (! b.line.allZero())
+                return false;
+            for (const auto& a : b.diff)
+                if (! a.line.allZero())
+                    return false;
+        }
+        return true;
+    }
+
+    // round 190zq (a skipped block): saturate (+0.0f, e)'s follower step (a compressing curve's)
+    void restSat (double& e) const noexcept
+    {
+        const auto a = 0.0; // (std::abs (+0.0f))
+        e += (a - e) * (a > e ? compAttack : compRelease);
+    }
+    // recordTape ({ +0.0f, +0.0f }, …)'s state steps: the level memory, the gain's count, the saturation followers
+    void restRecord (bool satEnv) noexcept
+    {
+        if (tapeLaw.compRatio > 1.0)
+        {
+            const auto e = 0.0; // (+0.0f squared)
+            tapeEnv += (e > tapeEnv ? tapeAtt : tapeRel) * (e - tapeEnv);
+            if (tapeEnv > tapeEnvAt * 1.1220184543 || --tapeCount <= 0)
+            {
+                tapeCount = 16;
+                tapeEnvAt = tapeEnv;
+                const auto over = 3.0102999566 * fastLog2 (tapeEnv + 1e-20) - tapeLaw.compThresholdDb, k = tapeLaw.compKneeDb;
+                const auto x = over <= -0.5 * k ? 0.0 : over >= 0.5 * k ? over : (over + 0.5 * k) * (over + 0.5 * k) / (2.0 * k);
+                tapeGainNow = x > 0.0 ? (float) fastExp2 (-x * (1.0 - 1.0 / tapeLaw.compRatio) / 6.0205999133) : 1.0f;
+            }
+        }
+        if (satEnv)
+            for (int c = 0; c < 2; ++c)
+                restSat (compEnv[c]);
+    }
+
+    fxsleep::Guard restGuard; // round 190zq: core/FxSleep.h
+    std::int64_t quietRun = 0; // round 190zq: samples of zeros in since the last sound (or the last rest check)
+    bool restFitted = false;   // round 190zq: the last skipped block's copy ran (no read of it could grow a lazy line)
+
+    template <bool liveCut, bool Rest = false>
     void echoProcess (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept
     {
         // round 147: a measured echo voicing replaces the mode's character (its read path is the clean one), and the
@@ -1457,6 +1724,11 @@ private:
         // round 190dl: the measured tape stage (Law = Measured, the Tape character without a voicing)
         measuredTape = md == Mode::tape && p[engineLaw] >= 0.5f;
         configure (md, tL, ageV, eraOf (p[era]));
+        if constexpr (liveCut) // round 190xx: Live's Delay filter
+        {
+            liveHp.filter (sr, 1, lowCutHz (p[lowCut]), 0.70710678118654752);
+            liveLp.filter (sr, 0, highCutHz (p[highCut]), 0.70710678118654752);
+        }
         for (auto& c : ch)
         {
             c.lowCut.set (lowCutHz (p[lowCut]), sr);
@@ -1544,375 +1816,574 @@ private:
         wobbleMs = vd == nullptr || vd->wobbleCents <= 0.0f ? 0.0
                    : vd->wobbleRandom == 2 ? 1000.0 * vd->wobbleCents / (1731.234 * 4.0 * std::max (0.05f, vd->wobbleHz))
                                            : 1000.0 * (vd->wobbleRandom != 0 ? 1.0 : std::sqrt (2.0)) * vd->wobbleCents / (1731.234 * twoPi * std::max (0.05f, vd->wobbleHz));
-        for (int i = 0; i < n; ++i)
+        if constexpr (Rest)
         {
-            const float in[2] = { l[i], r[i] };
-            wetPos = (wetPos + 1) & 31;
-
-            // modulation (ms): wow / flutter in the tape characters, an LFO in the others
-            lfoPhase += rate / sr;
-            lfoPhase -= std::floor (lfoPhase);
-            double modMs[2] = { 0.0, 0.0 };
-            if (vd != nullptr && vd->wobbleCents > 0.0f) // round 147: the voicing's measured wobble
-            {
-                voicePhase += vd->wobbleHz / sr;
-                voicePhase -= std::floor (voicePhase);
-                for (int c = 0; c < 2; ++c)
-                {
-                    if (vd->wobbleRandom == 1) // both sides on one random swing when the reference's are in step
-                        modMs[c] = c == 1 && vd->wobblePhase == 0.0f ? modMs[0]
-                                                                     : wobbleMs * (double) ch[(std::size_t) c].drift.next (2.0 * vd->wobbleHz, sr); // ≈ unit rms
-                    else
-                    {
-                        auto ph = voicePhase + (c == 1 ? (double) vd->wobblePhase : 0.0);
-                        ph -= std::floor (ph);
-                        // round 150: a triangle where the reference's delay track is one (wobbleRandom 2), in the sine's phase
-                        const auto u = ph + 0.25 - std::floor (ph + 0.25);
-                        modMs[c] = vd->wobbleRandom == 2 ? wobbleMs * (1.0 - 4.0 * std::abs (u - 0.5)) : wobbleMs * lfoSin (ph);
-                    }
-                }
-                if (ppV) // round 150: the ping-pong's second side repeats the first one's echo as it is
-                    modMs[second] = 0.0;
-            }
-            for (int c = 0; c < 2 && vd == nullptr; ++c)
-            {
-                auto& s = ch[(std::size_t) c];
-                switch (modulation)
-                {
-                    case ModSource::tape:
-                        // measured: wow 100 % ≈ 14 c rms around 1.5–2.5 Hz, flutter 100 % ≈ 14 c rms at 7–15 Hz
-                        modMs[c] = wowAmountMs * wowV * s.wow.next (4.0, sr)
-                                   + flutterAmountMs * flutterV * 0.7 * (s.flutter1.next (18.0, sr) + s.flutter2.next (26.0, sr));
-                        break;
-                    case ModSource::sine:
-                    {
-                        auto ph = lfoPhase + (c == 1 && ! clockMod ? 0.25 : 0.0); // round 190dl: Clock = both sides in step
-                        ph -= std::floor (ph);
-                        double w = 0.0;
-                        switch (lfoShape) // round 144: the LFO's wave (0 = the sine as before)
-                        {
-                            case 1: w = 1.0 - 4.0 * std::abs (ph - 0.5); break;                            // triangle
-                            case 2: w = std::tanh (6.0 * lfoSin (ph)) / std::tanh (6.0); break; // square (soft edges)
-                            case 3: w = 2.0 * ph - 1.0; break;                                             // saw
-                            case 4: w = 0.5 * s.drift.next (rate * 2.0, sr); break;                        // random
-                            default: w = lfoSin (ph); break;
-                        }
-                        // round 190dl: Clock — the swing is a fraction of the echo time (½ · depth), as a clocked line's
-                        modMs[c] = clockMod ? 0.5 * depth * (c == 0 ? tL : tR) * w : modAmountMs * depth * depth * w;
-                        break;
-                    }
-                    case ModSource::random:
-                        modMs[c] = 0.5 * modAmountMs * depth * depth * 0.5 * s.drift.next (rate * 2.0, sr);
-                        break;
-                    case ModSource::none: break;
-                }
-            }
-            // round 183b: one tape transport in the Single style. The ValhallaDelay role's tail is mono there (L/R
-            // correlation 0.998 with its default wow and flutter, as without them); two independent swings
-            // decorrelated the sides (0.18) and, summed, combed the repeats (spectral fluctuation 3.4 x the reference's)
-            if (vd == nullptr && modulation == ModSource::tape && st == Style::single)
-                modMs[1] = modMs[0];
-
-            // targets in samples (tape glide when the time changes)
+            // Round 190zq: a skipped block (see process()): the loop below on zeros in, from a state of zeros, writes +0.0f
+            // and leaves every line, all-pass, filter and history as it is; what it moves with time alone is carried on
+            // here with the loop's own operations, in its order. Only when no read of the block could grow a lazy line
+            // (a ring's capacity is state too): else the loop runs the block, as without the sleep.
             double target[2] = { tL * 0.001 * sr, tR * 0.001 * sr };
-            if (measuredTape) // round 190dl: 0.102 ms more per pass (measured, minimum-phase tones + this delay)
+            if (measuredTape)
                 for (auto& t : target)
                     t += tapeLaw.extraMs * 0.001 * sr;
             if (primesOn)
                 for (auto& t : target)
                     t = (double) nearestPrime ((int) std::lround (t));
-            if (lineLawOn) // round 190kw: the reference reads whole samples (its echoes land on them at 44.1 / 48 / 96 kHz)
+            if (lineLawOn)
                 for (auto& t : target)
                     t = std::round (t);
-            double d[2];
-            for (int c = 0; c < 2; ++c)
+            // the largest swing of the modulation (ms), with room: the random LFOs stay within ±2.1, the waves within ±1
+            double swingMs = 0.0;
+            if (vd != nullptr)
+                swingMs = vd->wobbleCents > 0.0f ? 2.2 * std::abs (wobbleMs) : 0.0;
+            else if (modulation == ModSource::tape)
+                swingMs = 2.2 * wowAmountMs * wowV + 4.4 * 0.7 * flutterAmountMs * flutterV;
+            else if (modulation == ModSource::sine)
+                swingMs = 1.1 * (clockMod ? 0.5 * depth * std::max (tL, tR) : modAmountMs * depth * depth);
+            else if (modulation == ModSource::random)
+                swingMs = 1.1 * 0.5 * modAmountMs * depth * depth;
+            // (the reverse read needs the read position: it has no swing, as configure() leaves it)
+            bool fits = ! (md == Mode::reverse && vd == nullptr && modulation != ModSource::none);
+            double tapMax = 0.0;
+            for (int k = 0; k < rCount; ++k)
+                tapMax = std::max (tapMax, rTaps[(std::size_t) k].ms * 0.001 * sr);
+            for (int c = 0; c < 2 && fits; ++c)
             {
-                auto& s = ch[(std::size_t) c];
-                d[c] = std::max (2.0, s.time.next (target[c], 0.12, sr) + modMs[c] * 0.001 * sr);
-                // round 190is (revision 1): a Schroeder allpass of small gain passes its input mostly delayed by its
-                // length, so the voicing's loop diffusion made every pass 33 ms (× size) longer than the echo time —
-                // the reference's diffused styles keep the time (refcap030 EchoBoy, irlv): read that much earlier
-                if (rev1 && diffAmount > 0.0f && ! postDiff)
-                    d[c] = std::max (2.0, d[c] - diffDelay * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0));
-                else if (vdOn && diffAmount > 0.0f && ! postDiff) // round 190ly: the ValhallaDelay role likewise (its share)
-                    d[c] = std::max (2.0, d[c] - vdComp * (c == 1 ? 1.07 : 1.0));
-                if (clockMod) // round 190dl: a swing of up to 1.5 x the time stays inside the line
-                    d[c] = std::min (d[c], maxRead);
-            }
-
-            // read the echoes (read path: shifter / pitch / reverse / phaser / detune)
-            float echo[2], fbSig[2], oddEcho[2] { 0.0f, 0.0f };
-            for (int c = 0; c < 2; ++c)
-            {
-                auto& s = ch[(std::size_t) c];
-                float y = 0.0f;
+                const auto& s = ch[(std::size_t) c];
+                const auto now = s.time.value < 0.0 ? target[c] : s.time.value; // (a glide stays between where it is and its target)
+                const auto dMax = std::max (2.0, std::max (now, target[c]) + swingMs * 0.001 * sr) + 4.0;
+                auto reach = dMax, reachB = 0.0;
                 if (rhythmOn)
-                {
-                    // slot 0 comes back through the loop (the input of the last pass), the taps scale with the glide
-                    const auto scale = target[c] > 1.0 ? d[c] / target[c] : 1.0;
-                    fbSig[c] = s.line.at (std::min (maxRead, d[c]));
-                    y = (float) (rSlot0 * loopG) * fbSig[c];
-                    for (int k = 0; k < rCount; ++k)
-                        y += (float) rTaps[(std::size_t) k].level * s.line.at (std::clamp (rTaps[(std::size_t) k].ms * 0.001 * sr * scale, 2.0, maxRead));
-                }
+                    reach = std::max (dMax, tapMax * std::max (1.0, target[c] > 1.0 ? dMax / target[c] : 1.0) + 4.0);
                 else if (st == Style::quad)
-                {
-                    const auto e = c == 0 ? quadEl : quadEr;
-                    float last = 0.0f, heard = 0.0f;
-                    int count = 0;
-                    for (int k = 1; k <= 4; ++k)
-                    {
-                        const auto v = s.line.at (std::max (2.0, d[c] * std::pow ((double) k / 4.0, e)));
-                        if (tapOn[k - 1])
-                        {
-                            y += 0.5f * v;
-                            heard += v;
-                            ++count;
-                        }
-                        last = v;
-                    }
-                    // Repeat: the last tap feeds back (heard or not); Swell: the mean of the taps heard
-                    fbSig[c] = swellOn ? (count > 0 ? heard / (float) count : 0.0f) : last;
-                }
+                    reach = dMax;
                 else if (md == Mode::reverse)
-                {
-                    y = reverseRead (s, d[c], std::pow (2.0, semis / 12.0));
-                    fbSig[c] = y;
-                }
+                    reach = 4.0 + (1.0 + std::pow (2.0, semis / 12.0)) * dMax;
                 else if (lrOn)
                 {
-                    // round 150: the L/R offset — the odd repeats from the first loop (T + odd offset, which feeds the
-                    // second loop), the even ones from the second (T + even − odd offset), which feeds the first again
-                    auto& b = bpath[(std::size_t) c];
-                    oddEcho[c] = s.line.at (std::clamp (d[c] + offA[c], 2.0, maxRead));
-                    y = oddEcho[c] + b.line.at (std::clamp (d[c] + offB[c] - offA[c], 2.0, maxRead));
-                    fbSig[c] = b.line.at (std::clamp (d[c] - offA[c], 2.0, maxRead));
+                    reach = dMax + std::abs (offA[c]) + 4.0;
+                    reachB = dMax + std::abs (offB[c]) + std::abs (offA[c]) + 4.0;
                 }
                 else if (twoTap)
-                {
-                    // a loop of two echo times: odd repeats at T (1 + feel + groove), even ones at T (2 + feel)
-                    fbSig[c] = s.line.at (std::min (maxRead, 2.0 * d[c]));
-                    y = (1.0f + accentV) * s.line.at (std::clamp (d[c] * (1.0 + feelV + grooveV), 2.0, maxRead))
-                        + (1.0f - accentV) * (float) g * s.line.at (std::clamp (d[c] * (2.0 + feelV), 2.0, maxRead));
-                }
+                    reach = dMax * (2.0 + std::abs (feelV) + std::abs (grooveV)) + 4.0;
                 else if (feelTap)
+                    reach = dMax * (1.0 + std::abs (feelV)) + 4.0;
+                fits = ! s.line.readGrows (reach) && ! (lrOn && bpath[(std::size_t) c].line.readGrows (reachB));
+            }
+            if (fits)
+            {
+                const bool wobbles = vd != nullptr && vd->wobbleCents > 0.0f;
+                double pitchRatio[2] = { 1.0, 1.0 };
+                if (md == Mode::pitch)
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const auto sign = c == 0 ? 1.0 : -1.0;
+                        pitchRatio[c] = std::pow (2.0, (semis + sign * cents / 100.0) / 12.0);
+                    }
+                // which branch of the read path each sample takes (the loop's order)
+                const bool revRead = ! rhythmOn && st != Style::quad && md == Mode::reverse;
+                const bool lawReads = lineLawOn && ! rhythmOn && st != Style::quad && md != Mode::reverse && ! lrOn && ! twoTap && ! feelTap;
+                const bool stereoRecord = measuredTape && ! freezeOn;
+                const bool preDiff = diffAmount > 0.0f && ! postDiff;
+                const bool shapes = ! stereoRecord && vd == nullptr && ! (lineLawOn && md == Mode::clean && ageV <= 0.0f && driveGain <= 1.0f);
+                const bool satEnv = satCurve != nullptr && satCurve->comp != 0;
+                for (int i = 0; i < n; ++i)
                 {
-                    fbSig[c] = s.line.at (d[c]);
-                    y = s.line.at (std::clamp (d[c] * (1.0 + feelV), 2.0, maxRead));
+                    lfoPhase += rate / sr;
+                    lfoPhase -= std::floor (lfoPhase);
+                    if (wobbles)
+                    {
+                        voicePhase += vd->wobbleHz / sr;
+                        voicePhase -= std::floor (voicePhase);
+                        if (vd->wobbleRandom == 1)
+                            for (int c = 0; c < 2; ++c)
+                                if (! (c == 1 && vd->wobblePhase == 0.0f))
+                                    ch[(std::size_t) c].drift.advance (2.0 * vd->wobbleHz, sr);
+                    }
+                    for (int c = 0; c < 2 && vd == nullptr; ++c)
+                    {
+                        auto& s = ch[(std::size_t) c];
+                        if (modulation == ModSource::tape)
+                        {
+                            s.wow.advance (4.0, sr);
+                            s.flutter1.advance (18.0, sr);
+                            s.flutter2.advance (26.0, sr);
+                        }
+                        else if ((modulation == ModSource::sine && lfoShape == 4) || modulation == ModSource::random)
+                            s.drift.advance (rate * 2.0, sr);
+                    }
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        auto& s = ch[(std::size_t) c];
+                        const auto glided = engineRev >= 8 ? s.time.nextBounded (target[c], 0.12, sr, 0.9) : s.time.next (target[c], 0.12, sr);
+                        if (revRead) // (no swing here: d = max (2, glided + 0))
+                        {
+                            auto d = std::max (2.0, glided);
+                            if (vdOn && diffAmount > 0.0f && ! postDiff)
+                                d = std::max (2.0, d - vdComp * (c == 1 ? 1.07 : 1.0));
+                            if (clockMod)
+                                d = std::min (d, maxRead);
+                            s.revPhase += 1.0 / std::max (64.0, d);
+                            s.revPhase -= std::floor (s.revPhase);
+                        }
+                        const auto sign = c == 0 ? 1.0 : -1.0;
+                        if (md == Mode::shifter)
+                        {
+                            s.shifter.phase += (fShift + sign * fDetune) / sr;
+                            s.shifter.phase -= std::floor (s.shifter.phase);
+                        }
+                        else if (md == Mode::pitch)
+                            s.pitch.restPhase (pitchRatio[c]);
+                        else if (md == Mode::detune)
+                        {
+                            const auto wobble = 0.2 * s.drift.next (1.0, sr);
+                            s.pitch.restPhase (std::pow (2.0, (sign * cents * (1.0 + wobble)) / 1200.0));
+                        }
+                    }
+                    if (stereoRecord)
+                        restRecord (satEnv);
+                    for (int c = 0; c < 2 && ! stereoRecord; ++c)
+                    {
+                        if (freezeOn || (ppV && c == second))
+                            continue;
+                        if (vd != nullptr)
+                        {
+                            if (satEnv)
+                                restSat (compEnv[c]);
+                        }
+                        else if (shapes)
+                            restCharacter (ch[(std::size_t) c], c, md, ageV, satEnv);
+                    }
+                    if (lrOn && satEnv)
+                        for (int c = 0; c < 2; ++c)
+                            restSat (compEnvB[c]);
+                    if (duck > 0.0f)
+                    {
+                        const auto e = 0.0f; // (+0.0f squared)
+                        envelope += (e - envelope) * envAttack;
+                        // (the key's level: at the floor, a constant, while the follower is at zero)
+                        const auto keyDb = envelope == 0.0f ? -120.0 : 10.0 * std::log10 (std::max (1e-12, (double) envelope));
+                        const auto x = keyDb - duckThresholdDb;
+                        const auto tgt = x <= -3.0 ? 0.0 : x >= 3.0 ? x : (x + 3.0) * (x + 3.0) / 12.0;
+                        duckGr = tgt > duckGr ? duckGr + (tgt - duckGr) * (double) envAttack : std::max (tgt, duckGr - duckReleaseStep);
+                    }
+                    else
+                        duckGr = 0.0;
+                    if (measuredTape)
+                    {
+                        hissOn = hissHold > 0 ? 1.0f : hissOn * hissFade;
+                        hissHold = std::max (0L, hissHold - 1);
+                    }
+                }
+                // the write positions (the loop's pushes of +0.0f, its history indices)
+                wetPos = (wetPos + n) & 31;
+                if (lawReads)
+                    for (auto& pos : lawPos)
+                        pos = (pos + n) & 63;
+                if (measuredTape)
+                    hissPos += (std::uint32_t) n;
+                for (int c = 0; c < 2; ++c)
+                {
+                    auto& s = ch[(std::size_t) c];
+                    auto& b = bpath[(std::size_t) c];
+                    s.line.skip (n);
+                    b.line.skip (n);
+                    if (md == Mode::pitch || md == Mode::detune)
+                        s.pitch.line.skip (n);
+                    if (preDiff && (stereoRecord || ! (freezeOn || (ppV && c == second))))
+                        for (auto& a : s.diff)
+                            a.line.skip (n);
+                    if (preDiff && lrOn)
+                        for (auto& a : b.diff)
+                            a.line.skip (n);
+                    if (postDiff && diffAmount > 0.0f)
+                        for (auto& a : s.diffOut)
+                            a.line.skip (n);
+                }
+                restFitted = true;
+                return;
+            }
+            restFitted = false; // (process() runs the block, its set-up again: the same coefficients, no state touched)
+        }
+        else // (round 190zq: the loop is not compiled into the skipped block's copy)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const float in[2] = { l[i], r[i] };
+                wetPos = (wetPos + 1) & 31;
+
+                // modulation (ms): wow / flutter in the tape characters, an LFO in the others
+                lfoPhase += rate / sr;
+                lfoPhase -= std::floor (lfoPhase);
+                double modMs[2] = { 0.0, 0.0 };
+                if (vd != nullptr && vd->wobbleCents > 0.0f) // round 147: the voicing's measured wobble
+                {
+                    voicePhase += vd->wobbleHz / sr;
+                    voicePhase -= std::floor (voicePhase);
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        if (vd->wobbleRandom == 1) // both sides on one random swing when the reference's are in step
+                            modMs[c] = c == 1 && vd->wobblePhase == 0.0f ? modMs[0]
+                                                                         : wobbleMs * (double) ch[(std::size_t) c].drift.next (2.0 * vd->wobbleHz, sr); // ≈ unit rms
+                        else
+                        {
+                            auto ph = voicePhase + (c == 1 ? (double) vd->wobblePhase : 0.0);
+                            ph -= std::floor (ph);
+                            // round 150: a triangle where the reference's delay track is one (wobbleRandom 2), in the sine's phase
+                            const auto u = ph + 0.25 - std::floor (ph + 0.25);
+                            modMs[c] = vd->wobbleRandom == 2 ? wobbleMs * (1.0 - 4.0 * std::abs (u - 0.5)) : wobbleMs * lfoSin (ph);
+                        }
+                    }
+                    if (ppV) // round 150: the ping-pong's second side repeats the first one's echo as it is
+                        modMs[second] = 0.0;
+                }
+                for (int c = 0; c < 2 && vd == nullptr; ++c)
+                {
+                    auto& s = ch[(std::size_t) c];
+                    switch (modulation)
+                    {
+                        case ModSource::tape:
+                            // measured: wow 100 % ≈ 14 c rms around 1.5–2.5 Hz, flutter 100 % ≈ 14 c rms at 7–15 Hz
+                            modMs[c] = wowAmountMs * wowV * s.wow.next (4.0, sr)
+                                       + flutterAmountMs * flutterV * 0.7 * (s.flutter1.next (18.0, sr) + s.flutter2.next (26.0, sr));
+                            break;
+                        case ModSource::sine:
+                        {
+                            auto ph = lfoPhase + (c == 1 && ! clockMod ? 0.25 : 0.0); // round 190dl: Clock = both sides in step
+                            ph -= std::floor (ph);
+                            double w = 0.0;
+                            switch (lfoShape) // round 144: the LFO's wave (0 = the sine as before)
+                            {
+                                case 1: w = 1.0 - 4.0 * std::abs (ph - 0.5); break;                            // triangle
+                                case 2: w = std::tanh (6.0 * lfoSin (ph)) / std::tanh (6.0); break; // square (soft edges)
+                                case 3: w = 2.0 * ph - 1.0; break;                                             // saw
+                                case 4: w = 0.5 * s.drift.next (rate * 2.0, sr); break;                        // random
+                                default: w = lfoSin (ph); break;
+                            }
+                            // round 190dl: Clock — the swing is a fraction of the echo time (½ · depth), as a clocked line's
+                            modMs[c] = clockMod ? 0.5 * depth * (c == 0 ? tL : tR) * w : modAmountMs * depth * depth * w;
+                            break;
+                        }
+                        case ModSource::random:
+                            modMs[c] = 0.5 * modAmountMs * depth * depth * 0.5 * s.drift.next (rate * 2.0, sr);
+                            break;
+                        case ModSource::none: break;
+                    }
+                }
+                // round 183b: one tape transport in the Single style. The ValhallaDelay role's tail is mono there (L/R
+                // correlation 0.998 with its default wow and flutter, as without them); two independent swings
+                // decorrelated the sides (0.18) and, summed, combed the repeats (spectral fluctuation 3.4 x the reference's)
+                if (vd == nullptr && modulation == ModSource::tape && st == Style::single)
+                    modMs[1] = modMs[0];
+
+                // targets in samples (tape glide when the time changes)
+                double target[2] = { tL * 0.001 * sr, tR * 0.001 * sr };
+                if (measuredTape) // round 190dl: 0.102 ms more per pass (measured, minimum-phase tones + this delay)
+                    for (auto& t : target)
+                        t += tapeLaw.extraMs * 0.001 * sr;
+                if (primesOn)
+                    for (auto& t : target)
+                        t = (double) nearestPrime ((int) std::lround (t));
+                if (lineLawOn) // round 190kw: the reference reads whole samples (its echoes land on them at 44.1 / 48 / 96 kHz)
+                    for (auto& t : target)
+                        t = std::round (t);
+                double d[2];
+                for (int c = 0; c < 2; ++c)
+                {
+                    auto& s = ch[(std::size_t) c];
+                    // (EffectSlot::engineRev 8 on, round 190xo: the glide moves at most 0.9 sample per sample, so the read
+                    // head runs between 0.1x and 1.9x the tape speed; before, a 1/4 -> 8/1 jump swept 1.4 s of the line
+                    // backwards in 12 ms: fxaudit's click on Note L / Note R, 10.8 / 10.1 dB)
+                    const auto glided = engineRev >= 8 ? s.time.nextBounded (target[c], 0.12, sr, 0.9) : s.time.next (target[c], 0.12, sr);
+                    d[c] = std::max (2.0, glided + modMs[c] * 0.001 * sr);
+                    // round 190is (revision 1): a Schroeder allpass of small gain passes its input mostly delayed by its
+                    // length, so the voicing's loop diffusion made every pass 33 ms (× size) longer than the echo time —
+                    // the reference's diffused styles keep the time (refcap030 EchoBoy, irlv): read that much earlier
+                    if (rev1 && diffAmount > 0.0f && ! postDiff)
+                        d[c] = std::max (2.0, d[c] - diffDelay * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0));
+                    else if (vdOn && diffAmount > 0.0f && ! postDiff) // round 190ly: the ValhallaDelay role likewise (its share)
+                        d[c] = std::max (2.0, d[c] - vdComp * (c == 1 ? 1.07 : 1.0));
+                    if (clockMod) // round 190dl: a swing of up to 1.5 x the time stays inside the line
+                        d[c] = std::min (d[c], maxRead);
+                }
+
+                // read the echoes (read path: shifter / pitch / reverse / phaser / detune)
+                float echo[2], fbSig[2], oddEcho[2] { 0.0f, 0.0f };
+                for (int c = 0; c < 2; ++c)
+                {
+                    auto& s = ch[(std::size_t) c];
+                    float y = 0.0f;
+                    if (rhythmOn)
+                    {
+                        // slot 0 comes back through the loop (the input of the last pass), the taps scale with the glide
+                        const auto scale = target[c] > 1.0 ? d[c] / target[c] : 1.0;
+                        fbSig[c] = s.line.at (std::min (maxRead, d[c]));
+                        y = (float) (rSlot0 * loopG) * fbSig[c];
+                        for (int k = 0; k < rCount; ++k)
+                            y += (float) rTaps[(std::size_t) k].level * s.line.at (std::clamp (rTaps[(std::size_t) k].ms * 0.001 * sr * scale, 2.0, maxRead));
+                    }
+                    else if (st == Style::quad)
+                    {
+                        const auto e = c == 0 ? quadEl : quadEr;
+                        float last = 0.0f, heard = 0.0f;
+                        int count = 0;
+                        for (int k = 1; k <= 4; ++k)
+                        {
+                            const auto v = s.line.at (std::max (2.0, d[c] * std::pow ((double) k / 4.0, e)));
+                            if (tapOn[k - 1])
+                            {
+                                y += 0.5f * v;
+                                heard += v;
+                                ++count;
+                            }
+                            last = v;
+                        }
+                        // Repeat: the last tap feeds back (heard or not); Swell: the mean of the taps heard
+                        fbSig[c] = swellOn ? (count > 0 ? heard / (float) count : 0.0f) : last;
+                    }
+                    else if (md == Mode::reverse)
+                    {
+                        y = reverseRead (s, d[c], std::pow (2.0, semis / 12.0));
+                        fbSig[c] = y;
+                    }
+                    else if (lrOn)
+                    {
+                        // round 150: the L/R offset — the odd repeats from the first loop (T + odd offset, which feeds the
+                        // second loop), the even ones from the second (T + even − odd offset), which feeds the first again
+                        auto& b = bpath[(std::size_t) c];
+                        oddEcho[c] = s.line.at (std::clamp (d[c] + offA[c], 2.0, maxRead));
+                        y = oddEcho[c] + b.line.at (std::clamp (d[c] + offB[c] - offA[c], 2.0, maxRead));
+                        fbSig[c] = b.line.at (std::clamp (d[c] - offA[c], 2.0, maxRead));
+                    }
+                    else if (twoTap)
+                    {
+                        // a loop of two echo times: odd repeats at T (1 + feel + groove), even ones at T (2 + feel)
+                        fbSig[c] = s.line.at (std::min (maxRead, 2.0 * d[c]));
+                        y = (1.0f + accentV) * s.line.at (std::clamp (d[c] * (1.0 + feelV + grooveV), 2.0, maxRead))
+                            + (1.0f - accentV) * (float) g * s.line.at (std::clamp (d[c] * (2.0 + feelV), 2.0, maxRead));
+                    }
+                    else if (feelTap)
+                    {
+                        fbSig[c] = s.line.at (d[c]);
+                        y = s.line.at (std::clamp (d[c] * (1.0 + feelV), 2.0, maxRead));
+                    }
+                    else
+                    {
+                        // the pitch shifter's window delays the echo by half a window: read that much earlier
+                        const auto early = (md == Mode::pitch || md == Mode::detune) ? s.pitch.window * 0.5 : 0.0;
+                        if (lineLawOn) // round 190kw: read the filter's half length early, through the linear-phase low-pass
+                            y = lawRead (c, s.line.at (std::max (2.0, d[c] - early - (double) lawHalf)));
+                        else
+                            y = s.line.at (std::max (2.0, d[c] - early));
+                        fbSig[c] = y;
+                    }
+                    const auto sign = c == 0 ? 1.0 : -1.0;
+                    switch (md)
+                    {
+                        case Mode::shifter:
+                            y = s.shifter.process (y, fShift + sign * fDetune, sr);
+                            break;
+                        case Mode::pitch:
+                            y = s.pitch.process (y, std::pow (2.0, (semis + sign * cents / 100.0) / 12.0));
+                            break;
+                        case Mode::detune:
+                        {
+                            const auto wobble = 0.2 * s.drift.next (1.0, sr);
+                            y = s.pitch.process (y, std::pow (2.0, (sign * cents * (1.0 + wobble)) / 1200.0));
+                            break;
+                        }
+                        case Mode::phaser:
+                        {
+                            const auto lfo = lfoSin (lfoPhase + (c == 1 ? 0.25 : 0.0));
+                            const auto fc = std::clamp (200.0 * std::pow (8.0, (double) ageV) * std::pow (2.0, 2.0 * depth * lfo), 40.0, 0.4 * sr);
+                            const auto t = std::tan (pi * fc / sr);
+                            const auto a = (float) ((t - 1.0) / (t + 1.0));
+                            auto u = y;
+                            for (auto& ap : s.phaser)
+                                u = ap.process (u, a);
+                            y = 0.5f * (y + u);
+                            break;
+                        }
+                        default: break;
+                    }
+                    if (st != Style::quad && ! twoTap && ! feelTap && ! rhythmOn && ! lrOn) // the quad style feeds back its last tap as read
+                        fbSig[c] = y;
+                    if (vd != nullptr) // round 147: the voicing's output tone (once, on the way out)
+                    {
+                        y *= rev1 ? outLin * satSmall : outLin; // round 190is: the saturation's make-up, once
+                        for (int k = 0; k < outN; ++k)
+                            y = outQ[(std::size_t) k].process (y, c);
+                    }
+                    if (rev1) // round 190is: the echoes a few samples behind (wetLag)
+                    {
+                        wetBuf[(std::size_t) c][(std::size_t) wetPos] = y;
+                        y = wetBuf[(std::size_t) c][(std::size_t) ((wetPos - wetLag) & 31)];
+                    }
+                    echo[c] = y;
+                }
+
+                // round 190dl: the measured tape stage's feedback tone (the repeats only; the first echo is not touched)
+                if (measuredTape)
+                {
+                    fbChain.process (fbSig[0], fbSig[1]);
+                    fbSig[0] *= fbGain;
+                    fbSig[1] *= fbGain;
+                }
+
+                // loop inputs per style
+                const auto mono = 0.5f * (in[0] + in[1]);
+                const auto feed = freezeOn ? 0.0f : inG; // frozen: the input stays out of the loop; round 144: Input level
+                float loopIn[2];
+                if (ppV)
+                {
+                    // round 150 [EXEC] EchoBoy's Ping-Pong: (L + R) / √2 into the first side; the second side's echo is the
+                    // first one's at full level (same tone), the pair comes back through the pair tone and the loop gain
+                    auto back = fbSig[second] * pairLin;
+                    for (int k = 0; k < pairN; ++k)
+                        back = pairQ[(std::size_t) k].process (back, 0);
+                    loopIn[first] = feed * (in[0] + in[1]) * 0.70710678f + (float) loopG * back;
+                    loopIn[second] = fbSig[first];
+                }
+                else if (st == Style::pingPong && pairsOn)
+                {
+                    // in pairs: the start side → the other one at full level, the loop gain once per pair
+                    loopIn[first] = feed * mono + (float) loopG * fbSig[second];
+                    loopIn[second] = fbSig[first];
+                }
+                else if (st == Style::pingPong)
+                {
+                    // round 190kw: the line law feeds the start side its own input only (the reference's ping pong, measured on
+                    // refcap030's programme: the left echo is the left input's, the right input is not heard)
+                    const auto half = (float) std::sqrt (loopG);
+                    loopIn[first] = feed * (lineLawOn ? in[first] : mono) + half * fbSig[second];
+                    loopIn[second] = half * fbSig[first];
                 }
                 else
                 {
-                    // the pitch shifter's window delays the echo by half a window: read that much earlier
-                    const auto early = (md == Mode::pitch || md == Mode::detune) ? s.pitch.window * 0.5 : 0.0;
-                    if (lineLawOn) // round 190kw: read the filter's half length early, through the linear-phase low-pass
-                        y = lawRead (c, s.line.at (std::max (2.0, d[c] - early - (double) lawHalf)));
-                    else
-                        y = s.line.at (std::max (2.0, d[c] - early));
-                    fbSig[c] = y;
+                    const auto mine = 1.0f - crossV;
+                    loopIn[0] = feed * in[0] + fbL * (float) loopG * (mine * fbSig[0] + crossV * fbSig[1]);
+                    loopIn[1] = feed * in[1] + fbR * (float) loopG * (mine * fbSig[1] + crossV * fbSig[0]);
                 }
-                const auto sign = c == 0 ? 1.0 : -1.0;
-                switch (md)
-                {
-                    case Mode::shifter:
-                        y = s.shifter.process (y, fShift + sign * fDetune, sr);
-                        break;
-                    case Mode::pitch:
-                        y = s.pitch.process (y, std::pow (2.0, (semis + sign * cents / 100.0) / 12.0));
-                        break;
-                    case Mode::detune:
-                    {
-                        const auto wobble = 0.2 * s.drift.next (1.0, sr);
-                        y = s.pitch.process (y, std::pow (2.0, (sign * cents * (1.0 + wobble)) / 1200.0));
-                        break;
-                    }
-                    case Mode::phaser:
-                    {
-                        const auto lfo = lfoSin (lfoPhase + (c == 1 ? 0.25 : 0.0));
-                        const auto fc = std::clamp (200.0 * std::pow (8.0, (double) ageV) * std::pow (2.0, 2.0 * depth * lfo), 40.0, 0.4 * sr);
-                        const auto t = std::tan (pi * fc / sr);
-                        const auto a = (float) ((t - 1.0) / (t + 1.0));
-                        auto u = y;
-                        for (auto& ap : s.phaser)
-                            u = ap.process (u, a);
-                        y = 0.5f * (y + u);
-                        break;
-                    }
-                    default: break;
-                }
-                if (st != Style::quad && ! twoTap && ! feelTap && ! rhythmOn && ! lrOn) // the quad style feeds back its last tap as read
-                    fbSig[c] = y;
-                if (vd != nullptr) // round 147: the voicing's output tone (once, on the way out)
-                {
-                    y *= rev1 ? outLin * satSmall : outLin; // round 190is: the saturation's make-up, once
-                    for (int k = 0; k < outN; ++k)
-                        y = outQ[(std::size_t) k].process (y, c);
-                }
-                if (rev1) // round 190is: the echoes a few samples behind (wetLag)
-                {
-                    wetBuf[(std::size_t) c][(std::size_t) wetPos] = y;
-                    y = wetBuf[(std::size_t) c][(std::size_t) ((wetPos - wetLag) & 31)];
-                }
-                echo[c] = y;
-            }
 
-            // round 190dl: the measured tape stage's feedback tone (the repeats only; the first echo is not touched)
-            if (measuredTape)
-            {
-                fbChain.process (fbSig[0], fbSig[1]);
-                fbSig[0] *= fbGain;
-                fbSig[1] *= fbGain;
-            }
+                // round 190dl: the measured tape stage records both sides at once (diffusion first, as below)
+                float rec[2] = { loopIn[0], loopIn[1] };
+                const bool stereoRecord = measuredTape && ! freezeOn;
+                if (stereoRecord)
+                {
+                    for (int c = 0; c < 2; ++c)
+                        if (diffAmount > 0.0f && ! postDiff)
+                            for (std::size_t k = 0; k < 4; ++k)
+                                rec[c] = ch[(std::size_t) c].diff[k].process (rec[c], diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
+                    recordTape (rec, driveGain);
+                }
 
-            // loop inputs per style
-            const auto mono = 0.5f * (in[0] + in[1]);
-            const auto feed = freezeOn ? 0.0f : inG; // frozen: the input stays out of the loop; round 144: Input level
-            float loopIn[2];
-            if (ppV)
-            {
-                // round 150 [EXEC] EchoBoy's Ping-Pong: (L + R) / √2 into the first side; the second side's echo is the
-                // first one's at full level (same tone), the pair comes back through the pair tone and the loop gain
-                auto back = fbSig[second] * pairLin;
-                for (int k = 0; k < pairN; ++k)
-                    back = pairQ[(std::size_t) k].process (back, 0);
-                loopIn[first] = feed * (in[0] + in[1]) * 0.70710678f + (float) loopG * back;
-                loopIn[second] = fbSig[first];
-            }
-            else if (st == Style::pingPong && pairsOn)
-            {
-                // in pairs: the start side → the other one at full level, the loop gain once per pair
-                loopIn[first] = feed * mono + (float) loopG * fbSig[second];
-                loopIn[second] = fbSig[first];
-            }
-            else if (st == Style::pingPong)
-            {
-                // round 190kw: the line law feeds the start side its own input only (the reference's ping pong, measured on
-                // refcap030's programme: the left echo is the left input's, the right input is not heard)
-                const auto half = (float) std::sqrt (loopG);
-                loopIn[first] = feed * (lineLawOn ? in[first] : mono) + half * fbSig[second];
-                loopIn[second] = half * fbSig[first];
-            }
-            else
-            {
-                const auto mine = 1.0f - crossV;
-                loopIn[0] = feed * in[0] + fbL * (float) loopG * (mine * fbSig[0] + crossV * fbSig[1]);
-                loopIn[1] = feed * in[1] + fbR * (float) loopG * (mine * fbSig[1] + crossV * fbSig[0]);
-            }
-
-            // round 190dl: the measured tape stage records both sides at once (diffusion first, as below)
-            float rec[2] = { loopIn[0], loopIn[1] };
-            const bool stereoRecord = measuredTape && ! freezeOn;
-            if (stereoRecord)
-            {
+                // write path: diffusion, character, cuts, a soft limit (feedback above 100 % stays bounded)
                 for (int c = 0; c < 2; ++c)
+                {
+                    auto& s = ch[(std::size_t) c];
+                    auto u = loopIn[c];
+                    if (freezeOn || (ppV && c == second)) // the loop as it is (round 150: the ping-pong copy too)
+                    {
+                        s.line.push (u);
+                        continue;
+                    }
+                    if (stereoRecord)
+                        u = rec[c];
+                    else if (diffAmount > 0.0f && ! postDiff)
+                        for (std::size_t k = 0; k < 4; ++k)
+                            u = s.diff[k].process (u, diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
+                    if (stereoRecord)
+                        ; // recorded above
+                    else if (vd != nullptr) // round 147: the voicing's saturation and loop tone (every pass)
+                    {
+                        u = saturate (u, c);
+                        for (int k = 0; k < loopN; ++k)
+                            u = loopQ[(std::size_t) k].process (u, c);
+                    }
+                    else if (! (lineLawOn && md == Mode::clean && ageV <= 0.0f && driveGain <= 1.0f)) // round 190kw: a clean line
+                        u = character (s, c, u, md, ageV, driveGain);
+                    if constexpr (liveCut) // round 190xx: Live's Delay filter
+                        u = liveLp.process (liveHp.process (u, c), c);
+                    else
+                        u = s.highCut.lp (s.lowCut.hp (u));
+                    if (loopEq) // round 144: the loop EQ shapes every repeat again
+                        u = eqTreble.process (eqMid.process (eqBass.process (u, c), c), c);
+                    if (lofiOn)
+                        u = lofiLp.process (u, c);
+                    if (mult > 1) // round 147: Multiply's band
+                        u = multLp2.process (multLp1.process (u, c), c);
+                    s.line.push (lineLawOn ? (float) (lineLawLimit * std::tanh ((double) u / lineLawLimit)) : softLimit (u));
+                }
+                // round 150: the L/R offset's second loop gets the odd repeats (one more pass: gain, diffusion, colour, cuts)
+                for (int c = 0; c < 2; ++c)
+                {
+                    auto& b = bpath[(std::size_t) c];
+                    if (! lrOn)
+                    {
+                        b.line.push (0.0f);
+                        continue;
+                    }
+                    auto u = (c == 0 ? fbL : fbR) * (float) loopG * oddEcho[c];
                     if (diffAmount > 0.0f && ! postDiff)
                         for (std::size_t k = 0; k < 4; ++k)
-                            rec[c] = ch[(std::size_t) c].diff[k].process (rec[c], diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
-                recordTape (rec, driveGain);
-            }
-
-            // write path: diffusion, character, cuts, a soft limit (feedback above 100 % stays bounded)
-            for (int c = 0; c < 2; ++c)
-            {
-                auto& s = ch[(std::size_t) c];
-                auto u = loopIn[c];
-                if (freezeOn || (ppV && c == second)) // the loop as it is (round 150: the ping-pong copy too)
-                {
-                    s.line.push (u);
-                    continue;
-                }
-                if (stereoRecord)
-                    u = rec[c];
-                else if (diffAmount > 0.0f && ! postDiff)
-                    for (std::size_t k = 0; k < 4; ++k)
-                        u = s.diff[k].process (u, diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
-                if (stereoRecord)
-                    ; // recorded above
-                else if (vd != nullptr) // round 147: the voicing's saturation and loop tone (every pass)
-                {
-                    u = saturate (u, c);
+                            u = b.diff[k].process (u, diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
+                    u = saturate (u, compEnvB[c]);
                     for (int k = 0; k < loopN; ++k)
-                        u = loopQ[(std::size_t) k].process (u, c);
+                        u = loopQB[(std::size_t) k].process (u, c);
+                    u = b.highCut.lp (b.lowCut.hp (u));
+                    if (loopEq)
+                        u = eqTrebleB.process (eqMidB.process (eqBassB.process (u, c), c), c);
+                    if (lofiOn)
+                        u = lofiLpB.process (u, c);
+                    if (mult > 1)
+                        u = multLpB2.process (multLpB1.process (u, c), c);
+                    b.line.push (softLimit (u));
                 }
-                else if (! (lineLawOn && md == Mode::clean && ageV <= 0.0f && driveGain <= 1.0f)) // round 190kw: a clean line
-                    u = character (s, c, u, md, ageV, driveGain);
-                u = s.highCut.lp (s.lowCut.hp (u));
-                if (loopEq) // round 144: the loop EQ shapes every repeat again
-                    u = eqTreble.process (eqMid.process (eqBass.process (u, c), c), c);
-                if (lofiOn)
-                    u = lofiLp.process (u, c);
-                if (mult > 1) // round 147: Multiply's band
-                    u = multLp2.process (multLp1.process (u, c), c);
-                s.line.push (lineLawOn ? (float) (lineLawLimit * std::tanh ((double) u / lineLawLimit)) : softLimit (u));
-            }
-            // round 150: the L/R offset's second loop gets the odd repeats (one more pass: gain, diffusion, colour, cuts)
-            for (int c = 0; c < 2; ++c)
-            {
-                auto& b = bpath[(std::size_t) c];
-                if (! lrOn)
+
+                // ducking, round 137 [EXEC] measured on the ValhallaDelay demo (REA_rodada137 §5): a gain reduction on the
+                // echoes keyed by the input's level: GR = input rms − T, T = −51 dB × ducking^1.28 (a 6 dB soft knee),
+                // fast attack (10 ms), released at ≈ 85 dB / s
+                auto duckGain = 1.0f;
+                if (duck > 0.0f)
                 {
-                    b.line.push (0.0f);
-                    continue;
+                    const auto e = mono * mono;
+                    envelope += (e - envelope) * envAttack;
+                    const auto keyDb = 10.0 * std::log10 (std::max (1e-12, (double) envelope));
+                    const auto x = keyDb - duckThresholdDb;
+                    const auto target = x <= -3.0 ? 0.0 : x >= 3.0 ? x : (x + 3.0) * (x + 3.0) / 12.0;
+                    duckGr = target > duckGr ? duckGr + (target - duckGr) * (double) envAttack : std::max (target, duckGr - duckReleaseStep);
+                    duckGain = (float) std::pow (10.0, -duckGr / 20.0);
                 }
-                auto u = (c == 0 ? fbL : fbR) * (float) loopG * oddEcho[c];
-                if (diffAmount > 0.0f && ! postDiff)
-                    for (std::size_t k = 0; k < 4; ++k)
-                        u = b.diff[k].process (u, diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
-                u = saturate (u, compEnvB[c]);
-                for (int k = 0; k < loopN; ++k)
-                    u = loopQB[(std::size_t) k].process (u, c);
-                u = b.highCut.lp (b.lowCut.hp (u));
-                if (loopEq)
-                    u = eqTrebleB.process (eqMidB.process (eqBassB.process (u, c), c), c);
-                if (lofiOn)
-                    u = lofiLpB.process (u, c);
-                if (mult > 1)
-                    u = multLpB2.process (multLpB1.process (u, c), c);
-                b.line.push (softLimit (u));
-            }
+                else
+                    duckGr = 0.0;
 
-            // ducking, round 137 [EXEC] measured on the ValhallaDelay demo (REA_rodada137 §5): a gain reduction on the
-            // echoes keyed by the input's level: GR = input rms − T, T = −51 dB × ducking^1.28 (a 6 dB soft knee),
-            // fast attack (10 ms), released at ≈ 85 dB / s
-            auto duckGain = 1.0f;
-            if (duck > 0.0f)
-            {
-                const auto e = mono * mono;
-                envelope += (e - envelope) * envAttack;
-                const auto keyDb = 10.0 * std::log10 (std::max (1e-12, (double) envelope));
-                const auto x = keyDb - duckThresholdDb;
-                const auto target = x <= -3.0 ? 0.0 : x >= 3.0 ? x : (x + 3.0) * (x + 3.0) / 12.0;
-                duckGr = target > duckGr ? duckGr + (target - duckGr) * (double) envAttack : std::max (target, duckGr - duckReleaseStep);
-                duckGain = (float) std::pow (10.0, -duckGr / 20.0);
-            }
-            else
-                duckGr = 0.0;
-
-            // round 144: Diffusion post: the echoes diffused on their way out (the loop stays clean)
-            if (postDiff && diffAmount > 0.0f)
-                for (int c = 0; c < 2; ++c)
-                    for (std::size_t k = 0; k < 4; ++k)
-                        echo[c] = ch[(std::size_t) c].diffOut[k].process (echo[c], diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
-
-            if (measuredTape) // round 190dl: the tape's hiss on the echoes while the tape holds anything (an idle insert
-            {                 // stays silent: the hiss fades once the input and the echoes have been under −110 dBFS for one
-                              // echo time + 50 ms)
-                const auto level = std::max (std::max (std::abs (in[0]), std::abs (in[1])), std::max (std::abs (echo[0]), std::abs (echo[1])));
-                if (level > 3.2e-6f)
-                    hissHold = (long) ((std::max (tL, tR) * 0.001 + 0.05) * sr);
-                hissOn = hissHold > 0 ? 1.0f : hissOn * hissFade;
-                hissHold = std::max (0L, hissHold - 1);
-                if (hissOn > 1e-4f)
+                // round 144: Diffusion post: the echoes diffused on their way out (the loop stays clean)
+                if (postDiff && diffAmount > 0.0f)
                     for (int c = 0; c < 2; ++c)
-                        echo[c] += hissOn * hiss (c);
-                ++hissPos;
-            }
+                        for (std::size_t k = 0; k < 4; ++k)
+                            echo[c] = ch[(std::size_t) c].diffOut[k].process (echo[c], diffMs[k] * diffScale * 0.001 * sr * (c == 1 ? 1.07 : 1.0), diffG);
 
-            // balance of the echoes, width (M / S of the echoes) and the equal-power mix
-            echo[0] *= 1.0f - std::max (0.0f, balanceV);
-            echo[1] *= 1.0f + std::min (0.0f, balanceV);
-            const auto m = 0.5f * (echo[0] + echo[1]), sd = 0.5f * (echo[0] - echo[1]) * widthV;
-            l[i] = dryGain * in[0] + wetGain * duckGain * (m + sd) * polarityL;
-            r[i] = dryGain * in[1] + wetGain * duckGain * (m - sd) * polarityR;
+                if (measuredTape) // round 190dl: the tape's hiss on the echoes while the tape holds anything (an idle insert
+                {                 // stays silent: the hiss fades once the input and the echoes have been under −110 dBFS for one
+                                  // echo time + 50 ms)
+                    const auto level = std::max (std::max (std::abs (in[0]), std::abs (in[1])), std::max (std::abs (echo[0]), std::abs (echo[1])));
+                    if (level > 3.2e-6f)
+                        hissHold = (long) ((std::max (tL, tR) * 0.001 + 0.05) * sr);
+                    hissOn = hissHold > 0 ? 1.0f : hissOn * hissFade;
+                    hissHold = std::max (0L, hissHold - 1);
+                    if (hissOn > 1e-4f)
+                        for (int c = 0; c < 2; ++c)
+                            echo[c] += hissOn * hiss (c);
+                    ++hissPos;
+                }
+
+                // balance of the echoes, width (M / S of the echoes) and the equal-power mix
+                echo[0] *= 1.0f - std::max (0.0f, balanceV);
+                echo[1] *= 1.0f + std::min (0.0f, balanceV);
+                const auto m = 0.5f * (echo[0] + echo[1]), sd = 0.5f * (echo[0] - echo[1]) * widthV;
+                l[i] = dryGain * in[0] + wetGain * duckGain * (m + sd) * polarityL;
+                r[i] = dryGain * in[1] + wetGain * duckGain * (m - sd) * polarityR;
+            }
         }
     }
 
@@ -1934,6 +2405,40 @@ private:
         double holdPhase = 0.0, revPhase = 0.0;
     };
 
+    // round 190zq (a skipped block): crush (s, +0.0f, bits, hold)'s state step (its held value is +0.0f)
+    static void restCrush (Channel& s, double hold) noexcept
+    {
+        s.holdPhase += 1.0;
+        if (s.holdPhase >= hold)
+        {
+            s.holdPhase -= hold;
+            s.held = 0.0f;
+        }
+    }
+    // character (s, c, +0.0f, m, ageV, driveGain)'s state steps
+    void restCharacter (Channel& s, int c, Mode m, float ageV, bool satEnv) noexcept
+    {
+        if (satEnv) // (its drive: every character runs it once)
+            restSat (compEnv[c]);
+        switch (m)
+        {
+            case Mode::lofi:
+                restCrush (s, 1.0 + 5.0 * ageV);
+                break;
+            case Mode::bucket:
+            case Mode::analog:
+                s.noise.next();
+                break;
+            case Mode::digital:
+            case Mode::pitch:
+            case Mode::reverse:
+            case Mode::detune:
+                if (ageV > 0.0f)
+                    restCrush (s, 1.0 + 1.5 * ageV * ageV);
+                break;
+            default: break;
+        }
+    }
     // reversed grains: two readers sweeping backwards through the last (1 + r)·D samples, Hann crossfade
     float reverseRead (Channel& s, double d, double r) noexcept
     {
@@ -2191,6 +2696,7 @@ private:
         // the LFO runs from the instance's start, not from a reset (measured: H-Delay's modulation keeps its phase across
         // the host's reset); prepare() restarts it
         double lfoPhase = 0.0, lfoSmooth = 0.0;
+        Glide time; // round 190xs (EffectSlot::engineRev 9): the echo time in samples, glided (both laws)
     } hyb;
     // round 190lf: LoFi's low pass, LYNX's own design (a Kaiser-windowed sinc, linear phase) fitted to the measured
     // magnitude of H-Delay's LoFi echo (REA_rodada190lf_verb §3.2: 33 taps at 48 kHz, 6.34 kHz, β 4.8)
@@ -2264,12 +2770,16 @@ private:
             hyb.ga = hyb.gb = 1.0;
             hyb.aPrev = hyb.bPrev = 0.0;
             hyb.tilt.reset();
+            hyb.time = Glide();
             hyb.dirty = false;
         }
         const bool analog = hybridOf (p[hybrid]) == 2;
         const bool pp = styleOf (p[style]) == Style::pingPong;
         const bool startRight = p[startSide] >= 0.5f;
         const auto t = std::clamp ((int) std::lround (sideMs (p, false, bpm) * sr / 1000.0), 1, (int) hyb.a.maxDelay());
+        // (EffectSlot::engineRev 9 on, round 190xs: a new time glides as the Echo engine's does, 0.12 s and at most 0.9 sample
+        // per sample, read between samples while it moves; before, the read jumped to the new whole-sample time: a step)
+        const bool glides = engineRev >= 9;
         const auto fb = feedbackGain (p[feedback]); // H-Delay's feedback / 100 (0 … 2)
         const auto fbPair = fb * fb;
         float dryGain = 1.0f, wetGain = 0.0f;
@@ -2288,7 +2798,11 @@ private:
         for (int i = 0; i < n; ++i)
         {
             const double xl = l[i], xr = r[i];
-            const double aOut = hyb.a.tap (t), bOut = hyb.b.tap (t);
+            double aOut, bOut;
+            if (const auto tv = glides ? hyb.time.nextLanding ((double) t, 0.12, sr, 0.9) : (double) t; tv == (double) t)
+                aOut = hyb.a.tap (t), bOut = hyb.b.tap (t);
+            else
+                aOut = hyb.a.atGliding (tv), bOut = hyb.b.atGliding (tv);
             // the two lines share one gain (a loud left pass also turns the right one down)
             const auto va = pp ? inGain * (xl + xr) * invSqrt2 + fbPair * hyb.bPrev : inGain * xl + fb * hyb.aPrev;
             const auto vb = pp ? hyb.aPrev : inGain * xr + fb * hyb.bPrev;
@@ -2340,6 +2854,7 @@ private:
             for (auto& z : hyb.fir)
                 z.fill (0.0);
             hyb.firPos = 0;
+            hyb.time = Glide();
             hyb.dirty = false;
         }
         const bool analog = hybridOf (p[hybrid]) == 2;
@@ -2375,7 +2890,7 @@ private:
         const bool modOn = depth > 0.0;
         const auto lfoInc = std::max (0.0, (double) p[hybridRate] * 20.0) / sr;
         const auto lfoA = std::exp (-1.0 / (0.37 * sr));
-        const auto swing = 0.5 * depth * (double) t;
+        const bool glides = engineRev >= 9; // (round 190xs: the time glides, as in law 0)
         constexpr double invSqrt2 = 0.70710678118654752;
         const auto phl = p[phaseL] >= 0.5f ? -1.0f : 1.0f, phr = p[phaseR] >= 0.5f ? -1.0f : 1.0f;
         for (int i = 0; i < n; ++i)
@@ -2389,11 +2904,17 @@ private:
             if (hyb.lfoPhase >= 1.0)
                 hyb.lfoPhase -= 1.0;
             double aOut, bOut;
+            const auto tv = glides ? hyb.time.nextLanding ((double) t, 0.12, sr, 0.9) : (double) t;
             if (modOn)
             {
-                const auto d = (double) (t - firDelay) + swing * hyb.lfoSmooth;
+                const auto d = (tv - firDelay) + 0.5 * depth * tv * hyb.lfoSmooth;
                 aOut = hyb.a.at (d);
                 bOut = hyb.b.at (d);
+            }
+            else if (tv != (double) t)
+            {
+                aOut = hyb.a.atGliding (tv - firDelay);
+                bOut = hyb.b.atGliding (tv - firDelay);
             }
             else
             {
@@ -2484,6 +3005,7 @@ private:
         BlockConvolver first[2], loop[2];
         LongLine firstOut[2], loopOut[2];
         double kernelRate = 0.0;
+        Glide time; // round 190xs (EffectSlot::engineRev 9): the base time T in samples, glided
     } tape;
 
     // round 148: [EXEC] EchoBoy's ping-pong (her edited style) on the official trial: an impulse's first pass and each
@@ -2568,6 +3090,7 @@ private:
                 for (int j = 0; j < 3; ++j)
                     tape.loopX[c][j] = tape.loopY[c][j] = 0.0;
             }
+            tape.time = Glide();
             tape.dirty = false;
         }
         const double T = sideMs (p, false, bpm) * sr / 1000.0;
@@ -2585,6 +3108,12 @@ private:
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < 2; ++k)
                 d[c][k] = (int) std::clamp (std::lround (v.side[c].mult[k] * T) + v.side[c].off[k], 1L, (long) maxD);
+        // (EffectSlot::engineRev 9 on, round 190xs: a new time glides as the Echo engine's does, 0.12 s and at most 0.9
+        // sample per sample, every read between samples while it moves; before, the reads jumped to the new times: a step.
+        // At rest the whole-sample reads below, unchanged)
+        const bool glides = engineRev >= 9;
+        const auto glideT = [&]() noexcept { return glides ? tape.time.nextLanding (T, 0.12, sr, 0.9) : T; };
+        const auto frac = [&] (double x) noexcept { return std::clamp (x, 2.0, maxD); };
         if (v.ghosts) // the ping-pong: the measured kernels (when the delays leave room for their lead-in)
         {
             tapeKernels();
@@ -2603,10 +3132,15 @@ private:
                     // the input curve and a gentle one in the loop, refitted with the kernels on her state-0 takes
                     // (tmp/vox148/eb/ebsatfit.py: go / kwe / lu −25.8 / −33.3 / −28.7 → −27.2 / −33.4 / −29.4 dB)
                     const double sat = tapeSide (xl + xr, 2.4933, 1.6387);
+                    const double Tv = glideT();
                     double out[2];
                     for (int c = 0; c < 2; ++c)
                     {
-                        const double z = tape.firstOut[c].tap (df[c]) + G * tapeSide (tape.loopOut[c].tap (dl), 4.1677, 1.2692);
+                        const double first = Tv == T ? tape.firstOut[c].tap (df[c])
+                                                     : tape.firstOut[c].atGliding (frac (v.side[c].mult[0] * Tv + v.side[c].off[0]) - pre - bFirst);
+                        const double loopIn = Tv == T ? tape.loopOut[c].tap (dl)
+                                                      : tape.loopOut[c].atGliding (frac (v.periodMult * Tv) - loopPre - bLoop);
+                        const double z = first + G * tapeSide (loopIn, 4.1677, 1.2692);
                         tape.firstOut[c].push (tape.first[c].push ((float) sat));
                         tape.loopOut[c].push (tape.loop[c].push ((float) z));
                         out[c] = z;
@@ -2620,6 +3154,8 @@ private:
         for (int i = 0; i < n; ++i)
         {
             const double xl = l[i], xr = r[i];
+            const double Tv = glideT();
+            const bool still = Tv == T;
             double out[2];
             for (int c = 0; c < 2; ++c)
             {
@@ -2630,14 +3166,15 @@ private:
                 for (int k = 0; k < sd.taps; ++k)
                 {
                     const double g = k == 0 ? sd.gain[0] : sd.gain[0] * sd.gain[1] * r2;
-                    double x = tape.in[c].tap (d[c][k]);
+                    const double dk = still ? 0.0 : frac (sd.mult[k] * Tv + sd.off[k]);
+                    double x = still ? tape.in[c].tap (d[c][k]) : tape.in[c].atGliding (dk);
                     if (v.ghosts)
                         for (int j = 0; j < 8; ++j)
-                            x += ghostGain[j] * tape.in[c].tap (d[c][k] + ghostOff[c][j]);
+                            x += ghostGain[j] * (still ? tape.in[c].tap (d[c][k] + ghostOff[c][j]) : tape.in[c].atGliding (dk + ghostOff[c][j]));
                     acc += g * colour (v, x, tape.passX[c][k], tape.passY[c][k]);
                 }
                 // the loop: G·F(z)[n − P]
-                const double y = colour (v, tape.z[c].tap (P), tape.loopX[c], tape.loopY[c]);
+                const double y = colour (v, still ? tape.z[c].tap (P) : tape.z[c].atGliding (frac (v.periodMult * Tv)), tape.loopX[c], tape.loopY[c]);
                 // round 166f: a loop gain at or above 1 (feedback at the top with a short time) grew the loop without
                 // bound until it overflowed (inf − inf = NaN, the selftest's effect fuzz); bounded at ±5 like a loop
                 // that clips, unchanged below ±4 (+12 dBFS), so every normal level sounds exactly as before
@@ -2734,6 +3271,7 @@ private:
     std::array<SecondLoop, 2> bpath;
     std::array<Biquad, 4> loopQB {};
     Biquad eqBassB, eqMidB, eqTrebleB;
+    Biquad liveHp, liveLp; // round 190xx (liveFilter)
     Butter8 lofiLpB, multLpB1, multLpB2;
     double compEnvB[2] {};
     std::array<Biquad, 6> pairQ {};
@@ -2875,6 +3413,7 @@ public:
         turnC = std::cos (turnTheta), turnS = -std::sin (turnTheta);
         for (auto& c : ch)
             c.line.allocate (sr * 12.0);
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -2891,12 +3430,61 @@ public:
         }
         time = {};
         rotC = 1.0, rotS = 0.0;
+        restGuard.reset(); // round 190zk
+        quietRun = 0;
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): from a reset, zeros in leave every line, filter and all-pass at +0.0f and
+    // write +0.0f (each output and each loop input is +0 plus a ±0 product), so once the guard has seen zeros in and out
+    // for its hold with the same settings and tempo a block of zeros is skipped. What still moves with time alone is
+    // carried on with process()'s own operations (the Rest copies below): the delay time's glide, the shifter's phase
+    // (classic loop) or phasor with its per-block renormalisation (measured loop), and the lines' write positions.
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
         if (ch[0].line.empty())
             prepare (sr);
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm);
+        if (restPass.skip())
+        {
+            run<true> (l, r, n, p, bpm);
+            return;
+        }
+        const bool quietIn = fxsleep::zeros (l, r, n);
+        run<false> (l, r, n, p, bpm);
+        if (! quietIn)
+            quietRun = 0;
+        else if ((quietRun += n) >= (std::int64_t) ch[0].line.capacity())
+        {
+            quietRun = 0;
+            if (atRest())
+                restGuard.rested();
+        }
+    }
+
+private:
+    // round 190zk: after a tail, checked once per ring length of zeros in: the lines hold only +0.0f and every filter state
+    // is zero, so zeros in leave the state as it is again (only the glide and the oscillator move: the guard may sleep)
+    bool atRest() const noexcept
+    {
+        for (const auto& c : ch)
+        {
+            const auto& h = c.shifter.h;
+            for (std::size_t k = 0; k < 4; ++k)
+                if (h.ax1[k] != 0.0f || h.ax2[k] != 0.0f || h.ay1[k] != 0.0f || h.ay2[k] != 0.0f || h.bx1[k] != 0.0f || h.bx2[k] != 0.0f
+                    || h.by1[k] != 0.0f || h.by2[k] != 0.0f)
+                    return false;
+            if (h.delayed != 0.0f || c.lo.z != 0.0f || c.hi.z != 0.0f)
+                return false;
+            for (const auto* b : { &c.band, &c.ap })
+                if (b->z1[0] != 0.0 || b->z1[1] != 0.0 || b->z2[0] != 0.0 || b->z2[1] != 0.0)
+                    return false;
+        }
+        return ch[0].line.allZero() && ch[1].line.allZero();
+    }
+
+    template <bool Rest>
+    void run (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept
+    {
         const auto wet = clamp01 (p[mix]), dry = 1.0f - wet; // linear crossfade (REA_rodada101 §4)
         const auto beats = syncBeats (syncIndex (p[sync]));
         const auto ms = beats > 0.0 ? beats * 60000.0 / (bpm > 1.0 ? bpm : 120.0) : delayMs (p[delay]);
@@ -2906,13 +3494,28 @@ public:
         const auto stereoMode = on (p[stereo]);
         if (p[law] >= 0.5f)
         {
-            processMeasured (l, r, n, p, ms, g, hz, stereoMode, wet, dry);
+            processMeasured<Rest> (l, r, n, p, ms, g, hz, stereoMode, wet, dry);
             return;
         }
         for (auto& c : ch)
         {
             c.lo.set (lowCutHz (p[lowCut]), sr);
             c.hi.set (highCutHz (p[highCut]), sr);
+        }
+        if constexpr (Rest)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                time.next (target, 0.05, sr);
+                for (auto& s : ch) // (Shifter::both's phase step; its all-passes hold +0)
+                {
+                    s.shifter.phase += hz / sr;
+                    s.shifter.phase = wrapPhase (s.shifter.phase); // (round 191g-A: − floor, exact)
+                }
+            }
+            for (auto& s : ch)
+                s.line.skip (n);
+            return;
         }
         for (int i = 0; i < n; ++i)
         {
@@ -2933,13 +3536,13 @@ public:
         }
     }
 
-private:
     // round 190do: the measured loop [EXEC] (tp172d renders of the reference, black-box; /mnt/e/lynx-work/mod190do):
     // the low / high cuts as first-order bilinear sections (the reference's per-pass magnitude, echo by echo; its low
     // cut sits at 0.8 of the knob's frequency), a second-order all-pass at 2875 Hz (Q 0.34) for the extra low-mid
     // group delay of its loop (S1: +31 samples at 100 Hz, +9.5 at 400 Hz over the high band), a loop limiter of
     // 0.256 · tanh (x / 0.256) (on loud material the reference is 3 … 4 dB under the classic tanh (x)), and delay changes
     // gliding with a 0.175 s time constant (the reference's, refcap0124 delay sweeps; the classic loop: 0.05 s)
+    template <bool Rest>
     void processMeasured (float* l, float* r, int n, const EffectParams& p, double ms, float g, double hz, bool stereoMode,
                           float wet, float dry) noexcept
     {
@@ -2976,6 +3579,21 @@ private:
         // sample and channel), renormalised every block
         const auto step = twoPi * hz / sr;
         const auto wc = std::cos (step), ws = std::sin (step);
+        if constexpr (Rest) // round 190zk: a skipped block (the glide, the phasor and its renormalisation, the write positions)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                time.next (target, 0.175, sr);
+                const auto nc = rotC * wc - rotS * ws;
+                rotS = rotS * wc + rotC * ws;
+                rotC = nc;
+            }
+            const auto mag = std::sqrt (rotC * rotC + rotS * rotS);
+            rotC /= mag, rotS /= mag;
+            for (auto& s : ch)
+                s.line.skip (n);
+            return;
+        }
         for (int i = 0; i < n; ++i)
         {
             const auto d = time.next (target, 0.175, sr);
@@ -3021,6 +3639,8 @@ private:
     double designedHp = -1.0, designedLp = -1.0, designedSr = -1.0, designedAp = -1.0, designedApQ = -1.0;
     double rotC = 1.0, rotS = 0.0; // the measured loop's shifter phasor
     double turnTheta = 0.0, turnAdvance = 0.0, turnC = 1.0, turnS = 0.0; // round 190ly: rateTurn () at this rate
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+    std::int64_t quietRun = 0; // round 190zk: samples of zeros in since the last sound (or the last rest check)
 
     // round 190fy [EXEC] (black-box: the tp172d reference renders, checked on refcap0124's 36 one-parameter captures;
     // /mnt/e/lynx-work/parityfx190fy): revision 1 of the measured loop. Echo by echo, revision 0 was late against the
@@ -3105,6 +3725,7 @@ public:
         for (auto& c : ch)
             c.line.allocate (sr * 0.25);
         vPhase = 0.0; // round 190mj: the voice law's sweep runs on from here; reset() leaves it (the reference's does too)
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -3129,12 +3750,64 @@ public:
                 w.seed (vseed += 0x9e3779b9u);
             v.wander[0].from = v.wander[1].from = voiceFit().tzStart; // the through-zero pair starts together (17.5 ms at 10 ms)
         }
+        restGuard.reset(); // round 190zk
+        quietRun = 0;
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): from a reset, zeros in leave both lines, the feedback, the voice law's
+    // interpolators and filters at zero and write +0.0f, so once the guard has seen zeros in and out for its hold with the
+    // same settings a block of zeros is skipped. What moves with time alone is carried on with process()'s own operations
+    // (the Rest copies): the sweep phases (phase / fast, or the voice law's vPhase, which a reset leaves running), the
+    // random LFOs and wanders that the mode reads (their state steps; their values only placed reads of silence), the
+    // Doubler's turning triangle and the lines' write positions.
     void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
     {
         if (ch[0].line.empty())
             prepare (sr);
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // (Orbit does not follow the tempo)
+        if (restPass.skip())
+        {
+            run<true> (l, r, n, p);
+            return;
+        }
+        const bool quietIn = fxsleep::zeros (l, r, n);
+        run<false> (l, r, n, p);
+        if (! quietIn)
+            quietRun = 0;
+        else if ((quietRun += n) >= (std::int64_t) ch[0].line.capacity())
+        {
+            quietRun = 0;
+            if (atRest())
+                restGuard.rested();
+        }
+    }
+
+private:
+    // round 190zk: after a tail, checked once per ring length of zeros in: both lines hold only +0.0f and the feedback,
+    // the voice law's interpolators, filters and all-passes are zero (only the sweeps and random LFOs move: the guard may
+    // sleep)
+    bool atRest() const noexcept
+    {
+        for (const auto& c : ch)
+            if (c.fb != 0.0f)
+                return false;
+        for (const auto& v : vs)
+        {
+            for (const auto a : v.ap)
+                if (a != 0.0)
+                    return false;
+            for (const auto* b : { &v.post, &v.loop })
+                if (b->x1 != 0.0 || b->x2 != 0.0 || b->y1 != 0.0 || b->y2 != 0.0)
+                    return false;
+            if (v.fb != 0.0 || v.xa != 0.0 || v.ya != 0.0 || v.xb != 0.0 || v.yb != 0.0)
+                return false;
+        }
+        return ch[0].line.allZero() && ch[1].line.allZero();
+    }
+
+    template <bool Rest>
+    void run (float* l, float* r, int n, const EffectParams& p) noexcept
+    {
         float dryGain = 1.0f, wetGain = 0.0f;
         equalPowerMix (p[mix], dryGain, wetGain);
         // round 190mj: under the voice law the reference's own value law, floor (11 v) − 1 (Orbit's adds 0.001 so its own
@@ -3143,7 +3816,7 @@ public:
                                            : modeOf (p[mode]);
         if (p[voiceLaw] >= 0.5f && voiceLawMode (m)) // round 190mj: ValhallaSpaceModulator's own voices
         {
-            processVoices (l, r, n, p, m, dryGain, wetGain);
+            processVoices<Rest> (l, r, n, p, m, dryGain, wetGain);
             return;
         }
         if (p[smLaw] >= 0.5f) // round 190mb: the SpaceModulator role's wet level per mode, with the feedback's resonance
@@ -3159,6 +3832,30 @@ public:
         const auto g = (float) (measured ? 0.7 * signedPow (bipolar (p[feedback]), 0.891) : feedbackGain (p[feedback]));
         rateNow = hz;
 
+        if constexpr (Rest) // round 190zk: a skipped block (see process())
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                auto step = hz / sr;
+                if (m == Mode::driftRise || m == Mode::driftRiseFall)
+                    step *= 1.0 + 0.5 * speedRandom.next (std::max (0.05, std::abs (hz)), sr) / 2.1;
+                phase += step;
+                phase -= std::floor (phase);
+                fast += 7.3 * step;
+                fast -= std::floor (fast);
+                for (auto& s : ch) // (voices()' random LFOs, channel by channel as it reads them)
+                {
+                    if (m == Mode::doubler)
+                        s.random[0].advance (0.3 + std::abs (rateNow), sr);
+                    else if (m == Mode::symphonic)
+                        for (std::size_t k = 0; k < 2; ++k)
+                            s.random[k + 1].advance (0.7, sr);
+                }
+            }
+            for (auto& s : ch)
+                s.line.skip (n);
+            return;
+        }
         for (int i = 0; i < n; ++i)
         {
             auto step = hz / sr;
@@ -3313,6 +4010,17 @@ private:
             }
             return from + (to - from) * (0.5 - 0.5 * std::cos (pi * t));
         }
+        // round 190zk (exact sleep): next()'s state step without its value
+        void advance (double step) noexcept
+        {
+            t += step;
+            if (t >= 1.0)
+            {
+                t -= std::floor (t);
+                from = to;
+                to = noise.next();
+            }
+        }
     };
     struct Biquad // y = b0 x + b1 x1 + b2 x2 − a1 y1 − a2 y2; the measured 48 kHz sections, carried to the running rate by
     {             // matching each real pole / zero (r → r^(48000 / rate), the DC gain kept)
@@ -3425,6 +4133,7 @@ private:
 
     static bool voiceLawMode (Mode m) noexcept { return (((int) voiceFit().modes >> (int) m) & 1) != 0; }
 
+    template <bool Rest>
     void processVoices (float* l, float* r, int n, const EffectParams& p, Mode m, float dryGain, float wetGain) noexcept
     {
         const auto& F = voiceFit();
@@ -3454,6 +4163,19 @@ private:
             v.loop.x1 = x1; v.loop.x2 = x2; v.loop.y1 = y1; v.loop.y2 = y2;
         }
         const double step = hz / sr, aStep = std::abs (hz) / sr;
+        if constexpr (Rest) // round 190zk: a skipped block (see process())
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                for (int c = 0; c < 2; ++c)
+                    restVoice (vs[(std::size_t) c], m, aStep, F);
+                vPhase += step;
+                vPhase -= std::floor (vPhase);
+            }
+            for (auto& s : ch)
+                s.line.skip (n);
+            return;
+        }
         for (int i = 0; i < n; ++i)
         {
             const float in[2] = { l[i], r[i] };
@@ -3480,6 +4202,34 @@ private:
             r[i] = dryGain * in[1] + wetGain * (float) y[1];
             vPhase += step;
             vPhase -= std::floor (vPhase);
+        }
+    }
+
+    // round 190zk (exact sleep): what voice () moves in one sample besides its reads (which read silence): the wanders the
+    // mode reads, in its order, and the Doubler's triangle with its random turns
+    static void restVoice (VoiceState& v, Mode m, double aStep, const VoiceFit& F) noexcept
+    {
+        switch (m)
+        {
+            case Mode::throughZeroPlus:
+            case Mode::throughZeroMinus:
+            case Mode::ensemble:
+            case Mode::symphonic:
+                v.wander[0].advance (aStep);
+                v.wander[1].advance (aStep);
+                break;
+            case Mode::doubler:
+            {
+                auto& pos = v.tri[0];
+                auto& dir = v.tri[1];
+                if (dir == 0.0) dir = 1.0;
+                pos += dir * F.dbSpeed * aStep / std::max (F.dbAmp, 1e-3);
+                if (pos >= 1.0 || pos <= -1.0 || (double) v.wander[3].noise.next() > 1.0 - 2.0 * aStep)
+                    dir = pos >= 1.0 ? -1.0 : pos <= -1.0 ? 1.0 : -dir;
+                pos = std::clamp (pos, -1.0, 1.0);
+                break;
+            }
+            default: break;
         }
     }
 
@@ -3554,6 +4304,8 @@ private:
     RandomLfo speedRandom;
     double phase = 0.0, fast = 0.0, rateNow = 0.5;
     bool measured = false; // round 190do: the measured sweep (law 1)
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+    std::int64_t quietRun = 0; // round 190zk: samples of zeros in since the last sound (or the last rest check)
 };
 } // namespace
 } // namespace orbit
@@ -3651,6 +4403,7 @@ int latticeFeedMode() noexcept
 class LatticeMod final : public Effect
 {
 public:
+    void setEngineRev (int rev) noexcept override { engineRev = rev; } // (round 190yz: 19, the bounded tap glide)
     void prepare (double rate) noexcept override
     {
         sr = rate;
@@ -3660,6 +4413,7 @@ public:
             for (auto& a : c.diff)
                 a.line.allocate (sr * 1.1);
         }
+        restGuard.prepare (sr); // round 190zk
         reset();
     }
 
@@ -3686,12 +4440,75 @@ public:
         }
         vibPhase = 0.0;
         tapsLive = false;
+        restGuard.reset(); // round 190zk
+        quietRun = 0;
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): from a reset, zeros in leave every line, all-pass and filter at zero and
+    // write +0.0f, so once the guard has seen zeros in and out for its hold with the same settings and tempo a block of
+    // zeros is skipped. What moves with time alone is carried on with process()'s own operations (the Rest copy): the
+    // taps' glide, the vibrato phase, the detune and diffusion random LFOs (their state steps) and the write positions of
+    // the lines.
+    // Round 190zq: the drive's noise. 190zk assumed it kept the output off zero, so the guard would never sleep; but the
+    // pre-drive pushes it into the line, and the output stays +0.0f until the longest read reaches it (up to 2 s and more
+    // with a long or synced delay), or for ever while the wet is muted (Mix 0, or revision 1's tap counts past the table):
+    // the guard then slept on a state that held noise (sleepcheck --settings 24: 6 of 24 DIFF at 1.1 - 2.5 s, the noise
+    // arriving at the taps). A block with the drive on now makes the state dirty: no sleep until the tail is checked
+    // back at rest (atRest(), with the drive off) or a reset.
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
         if (ch[0].line.empty())
             prepare (sr);
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm);
+        if (restPass.skip())
+        {
+            run<true> (l, r, n, p, bpm);
+            return;
+        }
+        const bool quietIn = fxsleep::zeros (l, r, n);
+        run<false> (l, r, n, p, bpm);
+        if (on (p[driveOn]))
+        {
+            restGuard.dirty(); // round 190zq (see above)
+            quietRun = 0;
+        }
+        else if (! quietIn)
+            quietRun = 0;
+        else if ((quietRun += n) >= (std::int64_t) ch[0].line.capacity())
+        {
+            quietRun = 0;
+            if (atRest())
+                restGuard.rested();
+        }
+    }
+
+private:
+    // round 190zk: after a tail, checked once per ring length of zeros in: the lines and the diffusers hold only +0.0f and
+    // every filter and loop state is zero (only the glides, the vibrato and the random LFOs move: the guard may sleep)
+    bool atRest() const noexcept
+    {
+        for (const auto& c : ch)
+        {
+            for (const auto* f : { &c.lo, &c.hi, &c.dark, &c.xover, &c.fbLo, &c.fbHi, &c.fbDark })
+                if (f->z != 0.0f)
+                    return false;
+            if (c.fb != 0.0f || c.longest != 0.0f || c.fbSrc != 0.0f)
+                return false;
+        }
+        for (const auto& c : ch)
+        {
+            if (! c.line.allZero())
+                return false;
+            for (const auto& a : c.diff)
+                if (! a.line.allZero())
+                    return false;
+        }
+        return true;
+    }
+
+    template <bool Rest>
+    void run (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept
+    {
         float dryGain = 1.0f, wetGain = 0.0f;
         equalPowerMix (p[mix], dryGain, wetGain);
         const auto nTaps = tapCount (p[lattice::taps]);
@@ -3760,22 +4577,84 @@ public:
         // round 173d (issue #77): the taps glide to new times over the smoothing time (it glided a constant 1, so
         // Smoothing did nothing and a new delay time or sync value jumped the read heads: a click)
         const auto glideA = 1.0 - std::exp (-1.0 / std::max (1.0, smoothS * sr));
+        // round 190yz (EffectSlot::engineRev 19 on; fxaudit's click on Delay sync = 1/2, 1/1, 2/1, 9.7 … 13.2 dB): a tap's
+        // glide moves at most 0.9 sample per sample, so its read head runs between 0.1x and 1.9x the line's speed, as
+        // Echoform's (round 190xo); before, a 10 ms → 1 s jump swept the line backwards at ~10x in the first milliseconds
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < nTaps; ++k)
                 if (! tapsLive || k >= liveTaps)
                     tapNow[(std::size_t) c][(std::size_t) k] = tap[(std::size_t) c][(std::size_t) k];
         tapsLive = true;
         liveTaps = nTaps;
+        // (the targets hold for the block and each step only shrinks the distance: a block whose first steps are all
+        // within the bound never reaches it, and runs the unbounded glide, the same numbers without the clamp)
+        auto bounded = false;
+        if (engineRev >= 19)
+            for (int c = 0; c < 2; ++c)
+                for (int k = 0; k < nTaps; ++k)
+                    bounded = bounded || std::abs ((tap[(std::size_t) c][(std::size_t) k] - tapNow[(std::size_t) c][(std::size_t) k]) * glideA) > 0.9;
+        if constexpr (Rest) // round 190zk: a skipped block (see process())
+        {
+            // round 191g-A (CPU, the same bits): each moving state on its own over the block (none reads another), with
+            // the same statements per sample; a tap whose step left it as it was (every bit) is at its fixed point and
+            // stays there for the rest of the block
+            const bool diffRuns = useDiff && diffG > 0.0f;
+            for (int c = 0; c < 2; ++c)
+                for (int k = 0; k < nTaps; ++k)
+                {
+                    auto& t = tapNow[(std::size_t) c][(std::size_t) k];
+                    const auto to = tap[(std::size_t) c][(std::size_t) k];
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const auto before = t;
+                        if (bounded)
+                            t += std::clamp ((to - t) * glideA, -0.9, 0.9);
+                        else
+                            t += (to - t) * glideA;
+                        if (std::memcmp (&before, &t, sizeof (t)) == 0)
+                            break;
+                    }
+                }
+            const auto vibStep = vibHz / sr;
+            for (int i = 0; i < n; ++i)
+                vibPhase = wrapPhase (vibPhase + vibStep);
+            for (auto& s : ch)
+            {
+                if (detuneAmp > 0.0)
+                    for (int k = 0; k < nTaps; ++k)
+                    {
+                        auto& lfo = s.detune[(std::size_t) k];
+                        for (int i = 0; i < n; ++i)
+                            lfo.advance (detuneHz, sr);
+                    }
+                if (useDrive) // (post: on the wet; pre: on the loop's input; one draw a sample either way)
+                    for (int i = 0; i < n; ++i)
+                        s.noise.next();
+                if (diffRuns)
+                    for (int i = 0; i < n; ++i)
+                        s.diffLfo.advance (diffRate, sr);
+            }
+            for (auto& s : ch)
+            {
+                s.line.skip (n);
+                if (diffRuns)
+                    for (auto& a : s.diff)
+                        a.line.skip (n);
+            }
+            return;
+        }
         for (int i = 0; i < n; ++i)
         {
             for (int c = 0; c < 2; ++c)
                 for (int k = 0; k < nTaps; ++k)
                 {
                     auto& t = tapNow[(std::size_t) c][(std::size_t) k];
-                    t += (tap[(std::size_t) c][(std::size_t) k] - t) * glideA;
+                    if (bounded)
+                        t += std::clamp ((tap[(std::size_t) c][(std::size_t) k] - t) * glideA, -0.9, 0.9);
+                    else
+                        t += (tap[(std::size_t) c][(std::size_t) k] - t) * glideA;
                 }
-            vibPhase += vibHz / sr;
-            vibPhase -= std::floor (vibPhase);
+            vibPhase = wrapPhase (vibPhase + vibHz / sr); // (round 191g-A: vibPhase − floor (vibPhase), exact)
             float wet[2];
             const float in[2] = { l[i], r[i] };
             // round 137: Input pan (the reference's InputPan, measured [EXEC]): what enters the taps
@@ -3857,6 +4736,9 @@ private:
     std::array<std::array<double, 16>, 2> tapNow {}; // the taps' gliding read positions (samples)
     bool tapsLive = false;
     int liveTaps = 0;
+    int engineRev = 0;
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+    std::int64_t quietRun = 0; // round 190zk: samples of zeros in since the last sound (or the last rest check)
 };
 } // namespace
 } // namespace lattice

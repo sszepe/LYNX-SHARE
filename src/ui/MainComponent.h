@@ -7,9 +7,11 @@
 #include "core/Preferences.h"
 #include "core/ChordReadout.h"
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -31,6 +33,7 @@
 #include "ui/ChannelRackComponent.h"
 #include "ui/PianoRollComponent.h"
 #include "ui/MixerComponent.h"
+#include "ui/RackNameGrip.h" // (round 190zg-b)
 #include "ui/DetailView.h"
 #include "ui/PlaylistComponent.h"
 #include "ui/RoutingCablesView.h" // round 190sw (issue #292)
@@ -38,17 +41,20 @@
 #include "ui/SessionDialogs.h"
 #include "ui/SimpleWorkflow.h"
 #include "ui/SupportLynx.h"
+#include "ui/LatencyNotice.h"
 #include "ui/LiveSessionUi.h"
 #include "ui/HintBar.h"
 #include "ui/Splash.h"
 #include "ui/FrameTicker.h"
 #include "ui/Motion.h"
 #include "ui/Toolbar.h"
+#include "ui/SafeStartBar.h" // round 190zb_b
 #include "ui/Updater.h"
 #include "ui/WindowAudio.h" // issue #232 stage 2 (round 190nz)
 #include "ui/ValueControl.h"
 #include "ui/Workspace.h"
 #include "ui/ActionSearch.h" // round 190nq (#228)
+#include "ui/StaleDrag.h" // issue #515 (round 190zn-B)
 
 namespace lynx
 {
@@ -65,8 +71,80 @@ struct Changes;
 struct State;
 } // namespace gamepad
 
+// Round 191u (perf): an IconButton kept as a picture without transparency. `backdrop` draws what its parent paints under
+// it (in the parent's coordinates); that is drawn into the picture with the button, so a frame copies RGB pixels instead
+// of blending transparent ones. The button itself stays non-opaque (an opaque one would cut its area out of the parent's
+// clip, which made the parent's rounded fills cost more than the copy saves). The parent redraws the picture when what it
+// paints there changes (MainComponent::refreshButtonBackdrops); a repaint, a new size or a new scale draw it again.
+class BackdropIconButton final : public IconButton
+{
+public:
+    using IconButton::IconButton;
+    void setBackdrop (std::function<void (juce::Graphics&)> painter)
+    {
+        backdrop = std::move (painter);
+        if (backdrop != nullptr)
+            setCachedComponentImage (new Picture (*this));
+        else
+            setBufferedToImage (false);
+        repaint();
+    }
+
+protected:
+    void paint (juce::Graphics& g) override
+    {
+        if (backdrop != nullptr)
+        {
+            const juce::Graphics::ScopedSaveState saved (g);
+            g.addTransform (juce::AffineTransform::translation ((float) -getX(), (float) -getY()));
+            backdrop (g);
+        }
+        IconButton::paint (g);
+    }
+
+private:
+    std::function<void (juce::Graphics&)> backdrop;
+    struct Picture final : public juce::CachedComponentImage
+    {
+        explicit Picture (juce::Component& c) : owner (c) {}
+        void paint (juce::Graphics& g) override
+        {
+            const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+            const auto bounds = owner.getLocalBounds();
+            const auto pixels = (bounds.toFloat() * scale).getSmallestIntegerContainer();
+            if (pixels.isEmpty())
+                return;
+            if (image.isNull() || image.getBounds() != pixels)
+            {
+                image = juce::Image (juce::Image::RGB, pixels.getWidth(), pixels.getHeight(), true);
+                valid = false;
+            }
+            if (! valid)
+            {
+                juce::Graphics picture (image);
+                picture.addTransform (juce::AffineTransform::scale (scale));
+                owner.paintEntireComponent (picture, true);
+                valid = true;
+            }
+            g.setColour (juce::Colours::black.withAlpha (owner.getAlpha()));
+            g.drawImageTransformed (image, juce::AffineTransform::scale ((float) bounds.getWidth() / (float) image.getWidth(),
+                                                                         (float) bounds.getHeight() / (float) image.getHeight()), false);
+        }
+        bool invalidateAll() override { valid = false; return true; }
+        bool invalidate (const juce::Rectangle<int>&) override { valid = false; return true; }
+        void releaseResources() override { image = {}; valid = false; }
+        juce::Component& owner;
+        juce::Image image;
+        bool valid = false;
+    };
+};
+
 class LyricsPanel;
 class NotesPanel;
+namespace startpageui
+{
+struct Host; // ui/StartPage.h (round 191u)
+}
 namespace toolsguide
 {
 class Guide; // ui/ToolsGuide.h (round 190vg)
@@ -85,6 +163,9 @@ public:
     // which must outlive the window); --tempomarkershot paints it
     static juce::AlertWindow* buildSaveCopyWindow (const juce::String& json, std::shared_ptr<juce::TextEditor> list);
     void backupNowForTest() { autosave(); } // --rtstress --backuptest (round 177d)
+    // --rtstress --savetest (round 190zu-C, M-saveLoad 00d385): the in-app save (Ctrl+S's writeProjectFile) to `file`;
+    // `done` runs on the message thread once the file is written
+    void saveNowForTest (const juce::File& file, std::function<void()> done) { writeProjectFile (file, std::move (done), false); }
     // `restoreUserSettings`: load/save the workspace layout, key map and UI options from the user
     // settings (off for --snapshot, which must look the same on every machine).
     explicit MainComponent (AudioEngine& engine, bool restoreUserSettings = true);
@@ -132,6 +213,8 @@ public:
     // LYNX SHARE window (its own process, as a second start already is) with `file`, or with the start-up project when
     // `file` is empty. False when it could not be started.
     bool openInNewWindow (const juce::File& file);
+    // Round 190yw (J-multiWindow, LYNX extra): the process id of another LYNX SHARE window that has `file` open, 0 = none.
+    static int otherWindowWith (const juce::File& file);
 
     // For --snapshot mode: 0 = Channel Rack, 1 = Piano Roll (on the channel with the most notes), 2 = Playlist, 3 = Mixer,
     // each maximized on the workspace; showDesktopForSnapshot shows the default layout (with `extraPanels`, the
@@ -146,6 +229,9 @@ public:
     // View › Reset layout: the default window layout, then the layout style's own panels (applyStyleDefaultPanels)
     void resetLayoutForStyle();
     void startNewProjectForSnapshot (Song song) { startNewProject (std::move (song), {}); } // (round 190oj: File › New's path)
+    void runStartTask (int task); // round 190zg-A (C-startPage 379581): FL's task starters, 0..3 (MainOnboarding.cpp)
+    void chooseSongToRemix();     // (its Remix a song: Browse...)
+    bool pickerHiddenIn (layoutstyle::Style style) const; // round 190zg-A (c9b8d2): FL's Picker panel only in the Pattern layout
     // The Clip-launch workflow's layout (round 181a): the clip grid beside the Playlist, or flipped. Nothing exists until
     // it is first turned on. Moves panels only; the project does not change, except that it gets an (empty) grid.
     void setClipLaunchWorkflow (bool on, bool swapLayout = true) { setLayoutStyle (on ? layoutstyle::Style::clipLaunch : layoutstyle::Style::pattern, swapLayout); }
@@ -207,6 +293,9 @@ public:
     static std::function<void (const juce::KeyPress&)> keySeenForCheck; // (tests: every key MainComponent::keyPressed gets)
     static std::function<void()> exitForCheck; // (round 190uk: file.exit calls it instead of quitting)
     keys::KeyMap& keyMapForOsKeys() noexcept { return keyMap; } // (round 190uk: macOS's key monitor asks for the user's keys)
+    // issue #533 (round 191j): whether an open menu hands this key on to run (JUCE fix 471's hook; core/InputExtras.h)
+    bool menuKeyLeaves (const juce::KeyPress& key) const;
+    static inline std::vector<MainComponent*> menuShortcutOwners; // (the live windows; the newest one's key map answers the hook)
     // round 190mz (--undoshot190mz): Settings › General › "Alternate undo mode"
     bool getAlternateUndo() const noexcept { return alternateUndo; }
     void setAlternateUndoForSnapshot (bool on) noexcept { alternateUndo = on; }
@@ -218,7 +307,7 @@ public:
     void showLyrics (bool floating);
     void hideLyrics();
     bool isLyricsShowing() const;
-    void showReferenceMatch();
+    void showReferenceMatch (const juce::File& reference = {}); // (round 190zc-W: `reference` measured at once)
     LyricsPanel* getLyricsPanelForSnapshot(); // (docked, made if needed)
     void commitSongNotes(); // what is being typed in the Lyrics / Notes panels reaches the project now (before a save)
     // round 190tj (issue #358, LYNX's own; REAPER SWS's Notes): the Notes window — project, track, insert, marker and clip
@@ -237,7 +326,7 @@ public:
     void reopenProjectWindows (const std::vector<juce::String>& keys); // (round 190oa, DF-130)
     void applyProjectWindowLayout (const ProjectFile::WindowLayout& layout);
     bool layoutInSaves = false; // (--details190mrshot: the off-screen window keeps its layout in saves too)
-    void warnIfProjectTooBig (const juce::File& file); // round 190mr (DF-147)
+    void warnIfProjectTooBig (const juce::File& file, std::int64_t bytes = -1); // round 190mr (DF-147); bytes -1: read the file's size
     // round 190mr (DF-34): something dragged inside LYNX over a window button shows that window in front (FL's toolbar)
     void revealPanelUnderDrag();
     int dragRevealPanel = -1;
@@ -255,16 +344,25 @@ public:
     Workspace& workspaceForTest() { return workspace; } // --plugwintest dock mode (issue #116)
     void showActionSearchForCheck (bool pinPick = false) { showActionSearch (pinPick); } // (round 190ur: #387 check; 190vm: #413)
     juce::Component* actionSearchForCheck() const { return actionSearch.get(); } // (null: the palette is closed)
+    // Issue #541 (round 191ab): LYNX left the front (appLeftFront, ui/WindowOwner.h): its own transient popups close, as its
+    // menus do (JUCE fix 610): the Search palette, the Plugin / Project pickers, call-out boxes (colour pickers, the
+    // metronome's volume, the tuner...), the quick tip and the value read-out. Detached windows and plugin windows stay. The
+    // timer runs it once each time LYNX leaves the front; returns how many it closed (the self-test reads it).
+    int closeTransientPopupsForAppChange();
     const keys::KeyMap& getKeyMapForSnapshot() const { return keyMap; }
     keys::KeyMap& keyMapForCheck() { return keyMap; } // (round 190sj: a remap, as Manage shortcuts makes one)
     juce::Component* setupOverlayForTest() const { return setupOverlay.get(); }
     // --- round 190np: first-run onboarding (core/Onboarding.h, ui/Onboarding.h, ui/MainOnboarding.cpp) ---------------------
     // The welcome card ("Where are you coming from?"): at the first start of a fresh profile, and from Help › Welcome...
     // in every layout. `firstRun`: the background plugin scan starts and the answer is what setup-done.txt records.
-    void showWelcomeCard (bool firstRun);
+    // reask (round 191u c5): the card asked once more of a profile set up before it existed ("Keep my setup" first); the
+    // start page follows any answer when it is on
+    void showWelcomeCard (bool firstRun, bool reask = false);
     // Issue #252 (round 190oq, LYNX extra; core/StartPage.h): the start page over the window — recent projects and
     // templates; at start-up when switched on (never over the welcome card), and File › Start page... at any time.
     void showStartPage();
+    bool isStartPageShowing() const; // (issue #449, round 190xm: the Start page action closes it when it is up)
+    void closeStartPage();
     // issue #433 (round 190vu): what openStartupProject did at this start ("default project", "last project", "last project
     // gone", "default template", "template missing", "template unreadable", "safe start: the default project"; for checks)
     const juce::String& startupOutcomeForCheck() const noexcept { return startupOutcome; }
@@ -272,6 +370,30 @@ public:
     // A choice (Choice::none = Skip / × / Esc): its layout through the runtime switch (as View › Layout style), its starter,
     // then the "Next: 3 things" card. Skip changes nothing (the Pattern layout).
     void applyWelcomeChoice (onboarding::Choice choice);
+    // Round 191u (item c1): Help › Work like ▸ and the Try it of the "Three ways to work" entry. The choice's layout and its
+    // plugin-window default (onboarding::detachFor), remembered as the welcome card's answer; never a starter, a tour or the
+    // Next-3 card (the project stays as it is). A hint says what changed.
+    void applyWorkLike (onboarding::Choice choice);
+    juce::PopupMenu workLikeMenu();
+    // Round 191u (item d1): FL's "Detach all new plugins" (Settings › General), set and saved as the Settings page does
+    void setDetachNewPlugins (bool on);
+    // Round 191u (item b3): the "What's new" notice, once per version; `running` / `lastSeen` override the app's version and
+    // the profile's whats-new-shown.txt for checks (empty: the real ones). Returns the feature ids it listed.
+    juce::StringArray showWhatsNewForCheck (const juce::String& running, const juce::String& lastSeen) { return whatsNew (running, lastSeen, true); }
+    // Round 191u: a FeatureMap entry's Try it (core/FeatureMap.h); false when it has none or it is unknown
+    bool runTryIt (const std::string& tryIt);
+    // Round 191u (round 2, ui/MainDiscover.cpp): a built-in instrument / effect by its English name, as this layout adds one
+    // (a channel, a Simple track; an effect into the selected insert's first empty slot); false: unknown or not added
+    bool addBuiltinPlugin (const std::string& english, bool instrument);
+    void addInstrumentFromPalette (ChannelDef c);
+    bool addEffectFromPalette (EffectSlot fx, const juce::String& name);
+    // Help › What LYNX can do...: the Tools guide on its "LYNX's own" group
+    void showWhatLynxCanDo();
+    // Help › What's new in this version... (and the notice's button): the "New in <version>" card, the entries newer than
+    // `lastSeen` ("" = this version's); overrides for checks. Returns the card (in its tool window).
+    juce::Component* showWhatsNewCard (const juce::String& runningOverride = {}, const juce::String& lastSeenOverride = {});
+    // the Tools guide's openers ("panel:", "action:", "window:"), also a Try it's
+    void openGuideTarget (const std::string& what);
     void showGettingStarted(); // Help › Getting started: the Next-3 card of the remembered choice (or of this layout)
     void hideGettingStarted();
     // Help › First-song tour in every layout (the Simple layout first; round 190rs G-11: from another layout it asks before
@@ -297,6 +419,7 @@ public:
     bool mixerShownForCheck() const { return workspace.isPanelVisible (workspace::Panel::mixer); }
     bool panelShownForCheck (workspace::Panel panel) const { return workspace.isPanelVisible (panel); } // (round 190qp)
     void hidePanelForCheck (workspace::Panel panel) { workspace.hide (panel); refreshPanelButtons(); }
+    void showPanelForCheck (workspace::Panel panel) { showPanel (panel); } // (round 191u)
     void updateOnboarding(); // the song or the view changed: the Next-3 ticks and the empty-state hint
     // --demo (ui/DemoMode.cpp): the Remote Control API's ui.* / session.* operations, run on the message thread
     juce::var handleDemoOp (const juce::String& op, const juce::var& args);
@@ -304,6 +427,9 @@ public:
     void waitForBrowserForSnapshot() { browser.waitForListing (5000); }
     // --no-plugins project.lynx (round 190ap): the next .lynx project opens with its third-party plugins off
     void openNextWithoutPlugins (bool on) { nextOpenWithoutPlugins = on; }
+    // round 190zo-D: .lynx opens read their samples behind the progress panel (the app's window; command-line modes and
+    // checks open synchronously, unless a check turns this on)
+    void setAsyncLynxOpen (bool on) { asyncLynxOpen = on; }
     juce::StringArray getMenuNamesForSnapshot() { return getMenuBarNames(); }
     juce::PopupMenu getMenuForSnapshot (int index) { return getMenuForIndex (index, {}); }
     juce::Component& typingPianoButtonForTest() noexcept { return typingPianoButton; } // (hotfix 0.1.31.2, round 190ra)
@@ -320,6 +446,15 @@ public:
     juce::Component& windowAudioBarForSnapshot() { return windowAudioBar; }
     // a message from another LYNX SHARE window (ui/LynxWindows.h): activate, the audio device's hand-over, hello / bye
     void windowMessage (const juce::String& verb, int from);
+    // Round 190xd: a file another start of LYNX SHARE handed to this window (ui/LynxWindows.h handOff); waits while recording
+    void openHandedOffFile (const juce::File& file);
+    juce::File pendingHandedOff;
+    const juce::File& currentFileForChecks() const noexcept { return currentFile; }
+    struct HandOffWait final : juce::Timer
+    {
+        std::function<void()> tick;
+        void timerCallback() override { tick(); }
+    } handOffWait;
     juce::PopupMenu getPanelMenuForSnapshot (workspace::Panel panel)
     {
         juce::PopupMenu menu;
@@ -395,12 +530,17 @@ public:
     toolbar::PerformanceMeter& getPerfMeterForSnapshot() noexcept { return perfMeter; }
     ui::HintBar& getHintBarForSnapshot() noexcept { return hintBar; }
     // `onManageShortcuts` (issue #234, round 190ns): the sheet's "Manage shortcuts..." link (none when empty)
+    // `maxWidth` (round 190zp-a, audit K-scaling d811da): the room the sheet has; 0 = its full 1500 px (four columns)
     static std::unique_ptr<juce::Component> makeHelpContent (const keys::KeyMap* keyMap = nullptr, // nullptr: the defaults
-                                                             std::function<void()> onManageShortcuts = {});
+                                                             std::function<void()> onManageShortcuts = {}, int maxWidth = 0);
     static std::unique_ptr<juce::AlertWindow> makeAboutWindow(); // result 1 = OK, 2 = "Support LYNX SHARE"
     // round 190fq: the start-up support note (ui/SupportLynx.h), once per normal start; `quietRun` = test mode / CI
     void startSupportNote (bool quietRun);
     support::StartupNote& supportNoteForSnapshot();
+    // Round 190xd (core/LatencyOffer.h): the latency ping offered once per new audio device pair (a card, never the ping)
+    void checkLatencyOffer();
+    latencynotice::Card* showLatencyNoticeForSnapshot (const juce::String& devices); // (shots and checks: the card alone)
+    latencynotice::Card* latencyNoticeCard() const noexcept { return latencyCard.get(); }
     supportnote::Moment supportNoteMoment(); // a dialog / overlay in front, playing, recording
     std::unique_ptr<juce::AlertWindow> makeConfirmDiscardWindow();
     PianoRollComponent& getPianoRollForSnapshot() { return pianoRoll; }
@@ -414,6 +554,13 @@ public:
     // the Multilink button's right-click menu (round 190ey: shown by it, and the shot route's)
     juce::PopupMenu getMultilinkMenuForSnapshot();
     PlaylistComponent& getPlaylistForSnapshot() { return playlist; }
+    void outputGuardTrippedForCheck() { outputGuardTripped(); } // (issue #468, round 190wm: the notice, for checks and shots)
+    void loopGuardTripped(); // issue #468 (round 191m)
+    // round 190xw (checks): the Clip-launch view shown / kept with the project, the Playlist panel's title, a Live set's view
+    PlaylistArea::GridView shownGridViewForCheck() const noexcept { return shownGridView; }
+    int projectGridViewForCheck() const noexcept { return projectGridView; }
+    juce::String playlistTitleForCheck() const;
+    static int alsSavedViewForCheck (const juce::File& file);
     // round 190sq (issue #251 follow-up): Save / Save as with the dialog's answer given (no dialog), the dialog's title,
     // and the project file now
     void saveForCheck (bool askForFile, const juce::File& answer = {}) { saveChoiceForCheck = answer; save (askForFile); }
@@ -438,6 +585,12 @@ public:
     void newProjectForCheck() { newProject (false); }
     juce::Button& openButtonForCheck() { return openButton; }
     juce::Component* discardQuestionForCheck() const { return discardQuestion.getComponent(); }
+    // round 191s: a recording the system refused (the notice the engine sends), the folder recordings go to now
+    bool explainRecordingFailureForCheck (const AudioEngine::RecordingNotice& notice) { return explainRecordingFailure (notice); }
+    juce::File recordingFolderForCheck() const { return recordingFolderFor (currentFile); }
+    void setRecordingFolderOverrideForCheck (const juce::File& folder) { recordingFolderOverride = folder; }
+    // issue #479 (round 190yr): why turning the Swing knob changes nothing in this song ("" when it does, or no notes)
+    static juce::String swingSilentReason (const Song& song);
     juce::Component& panelButtonForSnapshot (workspace::Panel p) { return panelButtons[(std::size_t) p]; }
     juce::Component& getRackViewportForSnapshot() { return rackViewport; }
     std::unique_ptr<juce::Component> makeQuickAddForSnapshot();
@@ -459,6 +612,9 @@ private:
     void importFlp (const juce::File& file);
     void flpImported (const juce::File& file); // after the import: title, recent files, missing files
     void openLynxProject (const juce::File& file, bool withoutPlugins = false);
+    // round 190zo-D: the open once the song is read (and, behind the panel, its samples): into the engine, then the rest
+    void finishLynxOpen (const juce::File& file, Song song, bool withoutPlugins, const juce::String& savedBy,
+                         const ProjectFile::WindowLayout& layout);
     // round 190ap: "Open without third-party plugins" (File menu; --no-plugins on the command line): the project opens
     // with every hosted plugin switched off, its settings kept; the panel switches them back on
     void chooseFileToOpenWithoutPlugins();
@@ -476,21 +632,61 @@ private:
     // its action (and leaves it pinned) instead of running it
     void showActionSearch (bool pinPick = false);
     std::vector<PaletteItem> commandPaletteItems(); // round 190on (P2): what the command palette lists
+    void addContextMenusToPalette (std::vector<PaletteItem>& items); // round 190zg-b (K-a11yKeyboard 8571de)
+    void nameContextPluginRows (std::vector<PaletteItem>& items, std::size_t from, const juce::String& base, const juce::String& subject); // (round 191u)
+    // round 191u (round 2, item a1): the plugin / guide / layout rows (built on the palette's first open, kept while the
+    // stamp holds: layout, plugin count, language), Help's rows tagged as help, other apps' words on every row
+    void addDiscoverPaletteItems (std::vector<PaletteItem>& items);
+    // round 191u (round 2, item b1): the start page's "Did you know" strip (ui/MainDiscover.cpp), and core/FeatureMap.h's
+    // bit for the layout in use
+    void addStartPageSuggestions (startpageui::Host& host);
+    unsigned featureLayoutBit() const;
+public:
+    // round 191u (round 3, items c4 and f1; ui/MainDiscover.cpp): "Coming from Ableton Live?" and the "Did you know" tips.
+    // noteLiveSignal: an .als opened (strong: at once) or a free Live key (the second in a session); noteTipSignal: one of
+    // core/FeatureMap.h tipTriggers' signals. A tip that may not show yet (10 minutes, playing) waits for tipTick().
+    void noteLiveSignal (bool strong);
+    bool maybeSuggestLayout();
+    void noteTipSignal (const std::string& signal);
+    bool maybeShowTip (const std::string& featureId);
+    void tipTick();
+    bool tipsBusy() const;
+    int liveKeyPresses = 0;
+    std::map<std::string, int> tipSignalCounts;
+    bool didYouKnowShown = false;
+    std::string pendingTip;
+    double tipSessionStartMs = juce::Time::getMillisecondCounterHiRes();
+    std::int64_t todayOverrideForCheck = -1; // (checks: the day number used instead of today's)
+    double secondsSinceStartOverrideForCheck = -1.0;
+private:
+    std::vector<PaletteItem> discoverPaletteCache;
+    juce::String discoverPaletteStamp;
     double lastPaletteOpenMs = 0.0;                 // (how long the last open took: --snapshot)
     bool indexingMenusForPalette = false;           // (getMenuForIndex leaves the Add menu's generator tree out meanwhile)
 public:
     ActionSearchOverlay* actionSearchForSnapshot() const { return actionSearch.get(); }
     double paletteOpenMsForSnapshot() const noexcept { return lastPaletteOpenMs; }
     juce::Component& paletteButtonForSnapshot() noexcept { return paletteButton; }
+    // round 191u (a1, checks): "field" (the "Search ( ? )" field shown), "icon" (the magnifier alone) or "" (hidden)
+    juce::String paletteFieldForCheck() const { return ! paletteButton.isVisible() ? juce::String() : paletteFieldLook ? "field" : "icon"; }
+    // round 191u (c3, checks): the layout switch's text when shown ("" hidden), and its menu
+    juce::String layoutSwitchForCheck() const;
+    juce::PopupMenu layoutSwitchMenuForCheck() { return layoutSwitchMenu(); }
+    juce::Rectangle<int> layoutSwitchBoundsForCheck() const { return layoutSwitchButton.getBounds(); }
     void closeActionSearchForSnapshot() { actionSearch = nullptr; } // (the box goes at once, not on the next message)
 private:
     std::unique_ptr<ActionSearchOverlay> actionSearch;
+    juce::String lastPaletteQuery; // round 190zc-W (C-palette acc5ed): the query the palette had when it closed
+    bool previewInTimeChosen = false; // round 190zc-W (a8a9ad): ui-options.txt has the Browser's "Preview in time"
     int scansSeen = 0; // background plugin scans already announced in the hint bar
     int pluginCrashesSeen = 0; // hosted plugins that crashed (engine/PluginHost.h) and were already announced
     int editorCrashesSeen = 0; // faults in plugin editor windows (ui/PluginWindow.h, issue #32) already announced
+    int stateNoticesSeen = 0;  // round 191p: plugins whose settings could not be read in time (engine/PluginSandbox.h)
+    juce::StringArray capturePluginStatesForSave();
+    void tellStatesNotSaved (const juce::StringArray& plugins, std::function<void()> afterSaved);
     int sandboxDeathsSeen = 0; // separate-process plugins that died (engine/PluginSandbox.h, round 176a) already announced
     void announceEditorCrash (const juce::String& plugin);
-    void announceSeparateProcessCrash (const juce::String& plugin, bool crashed, bool bits32, const juce::StringArray& withIt = {});
+    void announceSeparateProcessCrash (const juce::String& plugin, bool crashed, bool bits32, const juce::StringArray& withIt = {}, int instances = 1);
     void reloadCrashedPlugins (const juce::String& plugin); // round 190ao: a crash prompt's "Reload"
     void showHelp();
     void closeUnfocusedWindows();
@@ -506,6 +702,8 @@ private:
     void showStopMenu(); // right-click on Stop: "remember seek time", panic // the Stop button
     double playStartTicks = 0.0;
     int markerStopsSeen = 0, markerMetronomeSeen = 0; // (issue #304, round 190sv: the command markers' events handled)
+    std::uint32_t outputGuardSeen = 0; // (issue #468, round 190wm: the output guard's mutes handled)
+    void outputGuardTripped(); // (issue #468: reset the effects, tell the user)
     // FL's seek mark (issue #169, transportedit::stopReturnTarget): where Stop / Space go back to, its mode, the ruler
     // clicks already taken in (EditorGlobals::seekMarkSerial), and whether the transport is paused (Ctrl+Space)
     double returnTicks = -1.0;
@@ -526,6 +724,13 @@ private:
     // too takes the plain letter keys for the piano: P / E / R played notes and K (next channel) did nothing.
     bool typingPiano = true;
     int typingOctave = keys::typingpiano::defaultOctave, typingRoot = 0; // the button's right-click menu, as FL's
+    // round 190yl: Live's Computer MIDI Keyboard in the Clip-launch layout (Z / X octave, C / V velocity; core/LiveKeys.h)
+    int liveTypingOctave = 0, liveTypingVelocity = livekeys::liveTypingVelocityStart;
+    bool liveTypingActive() const noexcept;
+    bool typingPianoClipLaunch = false, typingPianoElsewhere = true; // round 190yl: the typing keyboard per layout (Live: off)
+    int announcedTransport = -1; // round 190yl (a11y): the transport state last announced (0 stopped, 1 playing, 2 recording)
+    int typingVelocity = 100; // round 190yw (LYNX extra "typing.velocityKeys", core/InputExtras.h): C / V step it by 20
+    bool captureDot = false; // (round 190zb sub-round a: the Capture MIDI dot on Record)
     int typingLayout = keys::typingpiano::pianoLayout();
     // the typing keyboard's notes launching performance clips (FL: they are MIDI channel 1, see keyPressed): its own
     // offsets and modifier keys (notes 120..127), and the keys held down with the notes they launched
@@ -556,6 +761,7 @@ private:
     // patterns
     void selectPattern (int index);
     void nextEmptyPattern();
+    void appendNewPattern(); // (round 190zp-c: the "New pattern" commands other than the toolbar's "+")
     void insertPatternHere();
     void deleteCurrentPattern();
     void splitPatternByChannelNow();
@@ -605,6 +811,22 @@ private:
     void loadUiSettings();
     void saveUiSettings();
     bool persistent = true;
+    // round 190zx (190zp's monkey gate: a 2.1 s UI stall in setLayoutStyle): the three styles' workspace layout texts.
+    // A switch keeps the old style's text here and writes its file on safewrite's writer thread; the other styles' files
+    // are read once on a background thread (prefetchStyleLayouts, started with the first switch call), so a switch reads
+    // no file on the message thread unless that read has not finished yet. An entry with no value = not read yet; an
+    // empty string = the style has no saved layout.
+    struct StyleLayoutTexts
+    {
+        std::mutex lock;
+        std::array<std::optional<juce::String>, 3> text;
+        bool started = false; // (message thread only)
+    };
+    std::shared_ptr<StyleLayoutTexts> styleLayoutTexts = std::make_shared<StyleLayoutTexts>();
+    void prefetchStyleLayouts();
+    juce::String styleLayoutText (layoutstyle::Style style); // the saved text ("" = none); reads the file only on a miss
+    // (round 190zo-D: setAsyncLynxOpen; LYNX_SYNC_OPEN=1 in the environment: the open as before, for A/B measurements)
+    bool asyncLynxOpen = persistent && juce::SystemStats::getEnvironmentVariable ("LYNX_SYNC_OPEN", {}).isEmpty();
     bool nextOpenWithoutPlugins = false; // --no-plugins (round 190ap)
     bool shownPluginsOff = false;        // what the title says now
     StartupOptions startup; // splash screen and start-up sound (read by Main.cpp before this window exists)
@@ -616,9 +838,27 @@ private:
     // its id ("File", ... "Help", "Window"), and any menu Customize › Menus lists, built as it would open now
     juce::PopupMenu buildBarMenu (int index, const juce::String& name);
     std::string barMenuId (int index) const;
+    // round 190xw (B8, UX-simpleTimeline-A19 / K-layoutClipLaunch): the Simple and Clip-launch layouts have no PATTERNS
+    // menu (FL's pattern model; Live and BandLab have none). The bar's index of a menu → its index in the Pattern layout's
+    // order (File Edit Add Patterns View Options Tools [Window] Help). The palette and Customize › Menus still list it.
+    bool patternsMenuHidden() const noexcept { return layoutStyle != layoutstyle::Style::pattern && ! indexingMenusForPalette; }
+    int fullBarIndex (int barIndex) const noexcept { return patternsMenuHidden() && barIndex >= 3 ? barIndex + 1 : barIndex; }
     juce::PopupMenu menuForCustomize (const std::string& id);
     void menuItemSelected (int, int) override {}
     void rememberRecent (const juce::File& file);
+    // round 190zu-C: recentes.txt written on a worker (the newest text; the destructor waits for it)
+    struct RecentWriter
+    {
+        std::mutex mutex;
+        juce::String pending;
+        bool running = false;
+        juce::WaitableEvent idle { true };
+    };
+    std::shared_ptr<RecentWriter> recentWriter = std::make_shared<RecentWriter>();
+    juce::String recentWritten;
+    void writeRecentInBackground (const juce::String& text);
+    void forgetRecent (const juce::File& file); // round 190yl: off File › Open recent's list (the start page's row menu)
+    void locateRecent (const juce::File& file); // round 190yl: a moved project: off the list, then File › Open from its old folder
     // `picked`: the patterns picked in the Playlist picker when the menu opens from there (FL renders all of them)
     juce::PopupMenu makePatternMenu (std::vector<int> picked = {});
     juce::PopupMenu playlistTrackExportMenu (bool groups); // File › Export / Playlist Tools: the three starts (round 168e)
@@ -637,6 +877,8 @@ private:
     void importMidiFile (const juce::File& file, const MidiFileIo::ImportOptions& options);
     static float& lastTweakedClipboard();
     void setTweakedValue (const AutomationTarget& target, float value);
+    // (round 190xd, UBSan selftest: declared before menuBar, whose constructor already asks getMenuBarNames for it)
+    bool windowMenuShown = false;
     juce::MenuBarComponent menuBar { this };
     juce::RecentlyOpenedFilesList recent;
     // The main toolbar is two rows high, laid out the way FL Studio arranges its panels (docs/WORKFLOW_FL.md,
@@ -656,9 +898,13 @@ private:
     juce::Rectangle<int> modeArea; // the Pattern / Song switch (painted as one control) // a narrow window: four recording switches per row (round 170e3)
     void applyIconSizing (toolbarlayout::IconSize size);
     void setToolbarLayout (const toolbarlayout::Layout& layout, bool save = true);
+    // round 190zg-c (K-scaling 599de9): the one-time Interface size hint for a 4K or a small screen (ui/ScaleHint190zg.inc);
+    // `force`: shown whatever was shown before and in any mode (checks)
+    void offerInterfaceSize (bool force = false);
     // Settings › Link › Show Link Toggle (round 190gl): shows / hides the toolbar's Link toggle (from then on by hand)
     void showLinkToggle (bool on);
     double shownLinkTempo = 0.0; // (round 190gl) the Link tempo the tempo display last drew
+    linksync::AloneWatch linkAlone; // (round 190yw) Link on, no other peer seen: the hint bar says where to look, once
     juce::PopupMenu makeToolbarMenu();
     void showToolbarMenu();
     void showCustomizeToolbar();
@@ -690,12 +936,17 @@ private:
     void toggleProjectPicker(); // (round 190my, DF-143)
     std::unique_ptr<juce::Component> setupOverlay; // the first-start / Options > Setup wizard, over everything
     std::unique_ptr<support::StartupNote> supportNote; // round 190fq (made on first use)
+    std::unique_ptr<latencynotice::Card> latencyCard;   // round 190xd
+    juce::String latencyCheckedPair;                    // (the device pair checkLatencyOffer last decided for)
+    void closeLatencyCard();
+    void placeLatencyCard();
     void hostSetupOverlayNatively(); // issue #116: in front of the native panels (ui/NativeChild.h)
     toolbar::EditOverlay::Bounds panelBounds {}; // each shown toolbar panel (for the edit mode)
     juce::Rectangle<int> fixedToolbarArea;       // the menu and the hint bar
     void newProject (bool askAlways = false); // File › New: the New project window unless turned off
     void startNewProject (Song song, const juce::File& file);
     static Song withClipLaunchStrips (Song song); // round 190oo (CS O-2)
+    static bool isLynxNewProject (const Song& song); // round 190ye: File > New's own song, untouched (Clip-launch: Live's default set)
     void saveAsTemplate();
     void saveCopyForOlder(); // round 190hq (B20): File › "Save a copy for an older LYNX..."
     void chooseFileToOpen();
@@ -719,10 +970,13 @@ private:
         juce::String stem;       // the backups' name (rotated once the copy is good)
         std::function<void()> onSaved; // message thread, after a good write
         bool ok = false, backupOk = false, finished = false;
-        juce::String error;
+        juce::String error, backupError; // (backupError: why the copy failed; round 190xu, audit J-saveSafety row 1336)
+        std::int64_t bytes = -1; // round 190zu-C: the written file's size, known on the worker (-1: not written)
+        bool rotated = false;    // round 190zu-C: the worker rotated the backups after a good copy
         juce::WaitableEvent written { true }; // (manual reset: it stays signalled once the file is written)
     };
     std::shared_ptr<SaveJob> pendingSave;
+    std::int64_t pendingSaveBytes = -1; // round 190zu-C: the size of the file finishSave's onSaved reports (-1: unknown)
     // the copy of the song and the layout go to the worker; `onSaved` runs on the message thread after a good write
     void writeProjectInBackground (const juce::File& file, bool keepReplacedCopy, std::function<void()> onSaved);
     void finishSave (const std::shared_ptr<SaveJob>& job);
@@ -785,16 +1039,37 @@ private:
     void startLiveFromCommandLine();     // --live-host code.txt / --live-join CODE|@code.txt (scripted GUI checks)
     void collectSamples();
     void rotateBackups (const juce::String& stem);
+    // round 190zu-C: the same for any thread (a save's worker rotates after its copy: the deletions waited on the disk's
+    // journal behind the project's write when they ran on the message thread)
+    static void rotateBackupsIn (const juce::File& folder, const juce::String& stem, int keep);
+public:
+    // Round 190xd (audit W6 J-saveSafety): deletes the hidden ".<stem>_temp<hex>.lynx" files a save cut short left in
+    // `folder` (stem "" = any project's; safety::isStaleSaveTemp) that are older than this session's start (a save running
+    // now, here or in another LYNX window, is newer). On open (beside the project) and in the backup rotation (the backup
+    // folder). Returns how many went.
+    static int sweepSaveTemps (const juce::File& folder, const juce::String& stem);
+private:
     // unused recordings (REA round 134, FL's "Delete unused recorded files" / "Delete unused files and save project")
     void offerToDeleteUnusedRecordings (bool keepsCurrentState, std::function<void()> then);
     void deleteUnusedRecordingsAndSave();
+    void showProjectFiles191k(); // round 191k-B (191h D4): File › Project files... (ui/ProjectFilesWindow.h)
     void saveToNewProjectFolder();                    // FL's File › "Save to new project folder..."
     juce::File recordingFolderFor (const juce::File& projectFile) const;
+    // Round 191s (Discord, a take Windows did not let LYNX write): a recording, save or export the system refused says why
+    // (ui/WriteBlockedDialog.h). True when the explaining dialog was shown; false: the caller shows its short message.
+    // "Choose another folder": recordings go to the folder picked (recordingFolderOverride, this session), a save opens
+    // Save as, an export the Export window.
+    bool explainRecordingFailure (const AudioEngine::RecordingNotice& notice);
+    bool explainSaveFailure (const juce::File& file, const juce::String& error);
+    juce::File recordingFolderOverride; // (round 191s: none, or the folder "Choose another folder" picked)
     std::vector<std::string> savedSamples;            // samples of the project as it is on disk (when last unmodified)
     bool askUnusedRecordings = true;                  // Settings › General › Backup
     bool askSaveWindow = true;                        // round 190ue: the Save as window for a new project (Settings › General › Backup)
     void startSession();                              // crash detection: a marker that a clean exit removes
     void checkPreviousSession (juce::Time sessionStart);
+    // round 190zb_b (audit J-safeStart 3d44a7): the last session crashed after its start finished and left no newer
+    // backup: once, a notice offers to open the project again without third-party plugins
+    void offerPluginFreeStart();
 public:
     // round 190rp (0.1.32 Q4, decision O-2): the plugin whose window was open when the last session ended (Main.cpp's
     // uncleanCause), set before the recovery box shows: the box then names it and opens the backup without third-party
@@ -812,12 +1087,21 @@ private:
     int autosaveTicks = 0;
     std::shared_ptr<std::atomic<bool>> autosaveRunning = std::make_shared<std::atomic<bool>> (false); // the backup file is being written
     int autosaveMinutes = 2, autosaveKeep = 10; // Settings › General › Backup
+    bool autosaveBeforeRisky = false; // round 190yw: FL's "& before risky operations" levels (prefs::editBackup)
+    // round 190yw (J-multiWindow): "Open here too" answered (the next openFile asks nothing), and the file another window
+    // also has that "Save anyway" was answered for (asked once per file)
+    bool openElsewhereConfirmed = false;
+    juce::File sharedSaveConfirmed;
+    void backupBeforeEdit (bool riskyEdit); // (round 190yw, AudioEngine::onBeforeRiskyEdit)
+public:
+    void backupBeforeExport(); // (round 190zn, issue #517: core/ExportDone.h beforeExport)
+private:
     juce::int64 lastBackupMs = 0;  // when the last timed backup was written, and for which project (Song::projectId)
     std::string lastBackupProject;
     juce::String simpleSaveStatus() const;
 public:
     // --simpleshot: the status texts as drawn (saved, not saved yet, backed up now / minutes ago)
-    static juce::String simpleSaveStatusText (bool modified, bool hasFile, juce::int64 backupMs, juce::int64 nowMs);
+    static juce::String simpleSaveStatusText (bool modified, bool hasFile, juce::int64 backupMs, juce::int64 nowMs, const juce::String& importedFrom = {});
 private:
     bool backupWaitsForQuiet = true;              // (round 177d) also while playing / right after MIDI input
     int backupLongestWaitMinutes = prefs::defaultBackupLongestWaitMinutes; // ...but a backup is written after this long
@@ -856,6 +1140,21 @@ private:
     void openRecent (int index); // round 190ih: Alt+1 … Alt+0
     bool runLiveKey (livekeys::Command command); // round 190ih: Live's keys in the Clip-launch layout
     PlaylistArea::GridView shownGridView = PlaylistArea::GridView::beside;
+    // round 190xw (B8, C-clipGrid A05 / A06 / C03): the project's Clip-launch view, as a Live set keeps its view: picked by
+    // the user (or read from the project / the .als), saved with the project (ProjectFile::WindowLayout::clipLaunchView),
+    // shown again on every entry to the Clip-launch layout; -1 = none yet (LYNX's "Both")
+    int projectGridView = -1;
+    // round 190y0 (part A2, owner rule: Clip-launch = Live-exact): a song without a view of its own shows Live's Session
+    // when it is a new song (Live 12 opens a new set in Session, 190xw l05), LYNX's "Both" when it was opened or imported
+    // (an older .lynx, an .flp: its arrangement stays in sight)
+    bool gridViewNewSong = true;
+    PlaylistArea::GridView unpickedGridView() const noexcept { return gridViewNewSong ? PlaylistArea::GridView::grid : PlaylistArea::GridView::beside; }
+    PlaylistArea::GridView projectGridViewOr (PlaylistArea::GridView fallback) const noexcept
+    {
+        return projectGridView >= 0 && projectGridView <= 2 ? (PlaylistArea::GridView) projectGridView : fallback;
+    }
+    void projectGridViewChanged(); // the project's view now shows (in the Clip-launch layout)
+    void titlePlaylistPanel();     // "Playlist" (FL), or Live's "Session" / "Arrangement" in the Clip-launch layout
     void updateSaveReminder();   // round 190ih: backups off = a reminder every 10 min, Save blinks
     int saveReminderTicks = 0;
 public:
@@ -867,6 +1166,7 @@ public:
 private:
     std::uint32_t shownLiveNote = 0;
     void openPianoRoll();
+    void openPianoRollAt (double patternTick); // (round 190zp-c: -1 = openPianoRoll())
     void toggleMode();
     void refreshModeButton();
     void showPatternMenu();
@@ -879,8 +1179,32 @@ private:
     // FL's toolbar "Open audio editor / New audio editor" (round 190mv, DF-35; capture 190mv A9): left = the Master's audio
     // editor (Edison into the Master's first empty slot, or the one there), right = a new one
     IconButton audioEditorButton { "audioEditor", Icon::scissors };
-    IconButton paletteButton { "commandPalette", Icon::search }; // round 190on (P2): beside the menus, opens the command palette
-    void placePaletteButton (juce::Rectangle<int>& row, bool atRight = false); // (takes its square from the row, or hides it)
+    BackdropIconButton paletteButton { "commandPalette", Icon::search }; // round 190on (P2): beside the menus, opens the command palette
+    bool paletteFieldLook = false; // round 191u (a1): the button is drawn as the "Search ( ? )" field (not flat)
+    // (takes its square, or the Search field, from the row, or hides it; the row keeps `fieldKeep` px beside the field and
+    // `iconKeep` beside the magnifier: FL's hint bar keeps its 240 px, round 191u)
+    // (round 191u) the Search field's and the layout switch's text widths for the toolbar's floor, measured once per text,
+    // height and font (text measuring is the costly part of a layout)
+    struct IdealWidthMemo
+    {
+        juce::String text;
+        int height = -1, width = 0;
+        float fontHeight = -1.0f;
+    };
+    IdealWidthMemo searchWidthMemo, switchWidthMemo, searchPlaceMemo, switchPlaceMemo;
+    static int memoIdealWidth (IdealWidthMemo& memo, const IconButton& button, const juce::String& text, int height); // (`text`: the one just set)
+    void placePaletteButton (juce::Rectangle<int>& row, bool atRight = false, int fieldKeep = 150, int iconKeep = 40);
+    // round 191u (round 3, item c3; extra toolbar.layoutSwitch): "<icon> Pattern" right of the menus; a click: the three
+    // layouts and Work like. placeLayoutSwitch takes its width from the row's left (keeping `keep` px), or hides it.
+    BackdropIconButton layoutSwitchButton { "layoutSwitch", Icon::panelMenu };
+    // round 191u (perf): the two buttons above draw paint()'s pixels under them into their pictures (BackdropIconButton);
+    // paint() redraws those pictures when the colours or the band change (a new layout places them again, which does too)
+    bool paintingBackdrop = false;
+    std::uint64_t buttonBackdropKey = 0;
+    void refreshButtonBackdrops();
+    bool placeLayoutSwitch (juce::Rectangle<int>& row, int keep = 60, bool iconOnly = false, bool atRight = false);
+    void showLayoutSwitchMenu();
+    juce::PopupMenu layoutSwitchMenu();
     void openMasterAudioEditor (bool newOne);
     IconButton playButton { "play", Icon::play };
     IconButton stopButton { "stop", Icon::stop };
@@ -902,6 +1226,12 @@ private:
     stepedit::Writer stepWriter;               // Step edit: where the next played note goes (core/StepEdit.h)
     double stepSeekTick = -1.0, stepPrevTick = -1.0; // the position step edit last moved to / moved from
     void applyStepEdit();
+    // round 190xr: FL's step edit keys (Number pad * / /) and the helpers applyStepEdit shares with them
+    bool stepEditKey (bool forward);
+    void stepEditSkip (std::int64_t step);
+    void syncStepWriter();
+    std::int64_t stepEditStep() const;
+    void seekToStepWriter();
     void refreshRecordOptionButtons();
     void showRecordMenu();
     juce::PopupMenu buildRecordMenu(); // (what showRecordMenu shows)
@@ -909,6 +1239,8 @@ private:
     void showMetronomeMenu();
     void showTypingPianoMenu();
     int reloadTypingLayouts (const std::string& keep); // issue #270: the user's .scr layouts read again
+    void prefetchTypingLayouts();                     // round 190wv: the same files read on a thread at start-up
+    std::vector<juce::File> typingLayoutFolders();
     static juce::File typingLayoutsFolder();
     bool typingLayoutsRead = false; // (the .scr folders were read; false: the next typing keyboard menu reads them)
     juce::PopupMenu buildTypingPianoMenu(); // (what showTypingPianoMenu shows; also the Options / View menus' submenu)
@@ -932,7 +1264,8 @@ private:
     // 190dx, core/OneClickRec.h): `into` = 3 (Edison) or 2 (Playlist), FL's modes
     void oneClickRecord (int into);
     void setControlHints(); // the hint bar text of every toolbar control (markup, see ui/HintBar.h)
-    juce::String keyMarkup (const char* actionId) const; // "[Ctrl][S]" for the action's first key ("" when unbound)
+    juce::String keyMarkup (const char* actionId) const;
+    juce::Component* menuKeyPanel(); // round 190yv (a11yKeyboard 4d044a): the focused panel's editor for Shift+F10 / the Menu key // "[Ctrl][S]" for the action's first key ("" when unbound)
 
     // tempo: a number dragged by its digits (whole BPM or decimals), with tap tempo in its menu
     class TempoDisplay final : public juce::Component,
@@ -965,7 +1298,11 @@ private:
         // whole number and its '.', 0.1 / 0.01 / 0.001 on the decimals); from the last paint
         double unitAt (int x) const;
 
+        // round 191p: a tempo clip or event moves the tempo shown (a repaint only when the number changes)
+        void follow();
+
     private:
+        double followed = 0.0;
         bool isOnDecimals (int x) const;
         void setBpm (double bpm);
         ui::ValueSpec spec() const;
@@ -1069,6 +1406,7 @@ private:
         void resized() override { if (layout) layout(); }
     };
     RackTitleTools rackTitleTools;
+    ui::RackNameGrip rackNameGrip { rack, [this] { saveUiSettings(); } }; // round 190zg-b (rack-0183): FL's splitter after the filter box
     FilterBox rackFilterBox;
     IconButton rackGraphButton { "rackGraph", Icon::graph };
     IconButton rackPianoRollButton { "rackPianoRoll", Icon::pianoRoll };
@@ -1078,7 +1416,7 @@ private:
     static constexpr int rackPatternSelectorWidth = 132;
     static constexpr int rackLengthBoxWidth = 40;
     static constexpr int rackFilterBoxWidth = 108;
-    static constexpr int rackTitleToolsWidth = rackPatternSelectorWidth + 6 + rackFilterBoxWidth + 4 + 26 + 4 + rackLengthBoxWidth + 4 + 24 + 4 + 24 + 4 + 24 + 4 + 24 + 4 + 24;
+    static constexpr int rackTitleToolsWidth = rackPatternSelectorWidth + 6 + rackFilterBoxWidth + 4 + ui::RackNameGrip::width + 4 + 26 + 4 + rackLengthBoxWidth + 4 + 24 + 4 + 24 + 4 + 24 + 4 + 24 + 4 + 24;
     // one icon per workspace panel (F5..F9): click toggles, right-click shows it maximized
     std::array<IconButton, workspace::panelCount> panelButtons { IconButton { "playlistPanel", Icon::playlist },
                                                                  IconButton { "rackPanel", Icon::channelRack },
@@ -1185,6 +1523,15 @@ private:
     void migratePins();                                      // (round 190ss: translated menu paths -> English, once)
     bool pinsMigrated = false;
     void placePinnedRow();                                   // the own row under the toolbar (or hides it)
+    // round 190xm (#458 pin pages, #425 their shortcuts, #430 colours, #438 the flash): the shown page's pins to the bar
+    void pinsToBar();
+    void stepPinPage (int delta);                            // (the bar's arrows, the key-map actions)
+    void showPinPage (int page);
+    void showPinPagesMenu();
+    void addPinPageItems (juce::PopupMenu& menu);            // New page, Rename / Delete this page, the pages
+    void addPinItems190xm (juce::PopupMenu& menu, int index); // a pin's menu: Set color, Move to page
+    int keyActionOn (const std::string& id) const;           // a key-map action's on state: 1 on, 0 off, -1 none (#438)
+    std::uint64_t pinWindowsStamp = 0;                       // (toolWindowsStamp when the pins' states were asked)
     void showWorkTimeMenu();
     void openPlayedInstrument();                             // #307: the typing keyboard's instrument, else the Channel rack
     int handWidth (toolbarlayout::Group g, int natural, int least) const; // a width set by hand, or `natural`
@@ -1197,19 +1544,41 @@ public:
     toolbar::WorkTimePanel& workTimeForSnapshot() noexcept { return workTimePanel; }
     juce::PopupMenu pinnedActionsMenuForSnapshot() { return pinnedActionsMenu(); }
     void refreshPinStatesForSnapshot() { refreshPinStates(); }
+    int lastPinMenu190wc = -1;    // (issue #459, round 190wc: the pin whose own menu opened last; the checks)
+    int pinsRun190wc = 0;         // (issue #459: pins run so far; the checks)
     void migratePinsForSnapshot() { migratePins(); }
     void showCustomizeForSnapshot (int tab) { showCustomize (tab); }
     juce::PopupMenu presetsMenuForSnapshot() { juce::PopupMenu m; addPresetItems (m); return m; }
     toolbar::CustomizePanel* customizeForSnapshot() const noexcept { return customizeDialog.getComponent(); }
     // round 190tr (#300, src/Round190trCheck.inc): the palette's list, and a bar menu as LYNX builds it (no user edits)
-    std::vector<PaletteItem> paletteItemsForCheck() { return commandPaletteItems(); }
+    std::vector<PaletteItem> paletteItemsForCheck() { return commandPaletteItems(); } // (what opening the palette builds)
+    std::vector<PaletteItem> paletteItemsFullForCheck() // round 191u: with the rows a search adds (ActionSearchOverlay::moreItems)
+    {
+        auto items = commandPaletteItems();
+        addDiscoverPaletteItems (items);
+        return items;
+    }
     juce::PopupMenu barMenuForCheck (int index, const juce::String& name) { return buildBarMenu (index, name); }
     toolbar::CustomizePanel::Host customizeHostForSnapshot() { return customizeHost(); }
     void openPlayedInstrumentForSnapshot() { openPlayedInstrument(); }
     int pinRowHeightForSnapshot() const noexcept { return pinRowHeight; }
+    void showPinMenuForCheck (int index) { showPinMenu (index); } // (round 190xm)
+    juce::PopupMenu pinPagesMenuForCheck() { juce::PopupMenu m; addPinPageItems (m); return m; }
+    void runPinForCheck (int index) { runPin (index); }
     juce::Rectangle<int> panelBoundsForSnapshot (toolbarlayout::Group g) const { return panelBounds[(std::size_t) g]; }
     juce::Rectangle<int> fixedToolbarAreaForSnapshot() const { return fixedToolbarArea; }
     PaletteItem resolvePaletteEntry (const std::string& id); // a palette entry by its id (run / state), without the whole list
+    // round 190zp-c (C-palette 3a8b63; ui/CustomActions190zp.inc): Custom actions (core/CustomActions.h)
+    bool runCustomAction (int slot);
+    void addCustomActionsToPalette (std::vector<PaletteItem>& items);
+    void showCustomActions();
+    std::unique_ptr<juce::Component> makeCustomActionsPanel();
+    void customActionForCheck (int slot, const juce::String& name, const std::vector<std::string>& steps); // (round 190zp-c)
+    juce::PopupMenu pinnedBarMenu();  // (round 190zp-c: Customise190ss.inc's menus as builders, for the checks)
+    juce::PopupMenu workTimeMenu();
+    juce::PopupMenu presetItemsForCheck() { juce::PopupMenu m; addPresetItems (m); return m; }
+    IconButton& newPatternButtonForCheck() noexcept { return newPatternButton; } // (round 190zp-c, C-patterns 81f060)
+    juce::PopupMenu playlistPanelMenuForCheck() { juce::PopupMenu m; addPanelMenuItems (Panel::playlist, m); return m; }
 private:
     void updateLookFields();                                // the main window's timer: signature, quantisation, states
     void refreshSaveStatus();
@@ -1224,6 +1593,9 @@ private:
     // round 190lx (DL-61): Live's Loop and Punch-Out switches beside the Punch-In one (punchButton) in the Clip-launch bar
     IconButton liveLoopButton { "liveLoop", Icon::liveLoop };
     IconButton punchOutButton { "punchOut", Icon::punchOut };
+    // round 190yl (audit C-liveArrangement 2c7ece): Live's Loop Start and Loop Length boxes around them
+    toolbar::LoopField liveLoopStartField { engine, toolbar::LoopField::Kind::start };
+    toolbar::LoopField liveLoopLengthField { engine, toolbar::LoopField::Kind::length };
     toolbar::PhaseNudge nudgeDownButton { engine, false }, nudgeUpButton { engine, true }; // round 190mv (DL-51): Live's phase nudge
     void toggleLiveLoop();
     bool punchHintLive = false; // (the punch button's hint is Live's Punch-In one)
@@ -1410,12 +1782,13 @@ private:
     StartupStep stepBrowser { "  window: browser" };
     Workspace workspace; // after the panels' contents: it is destroyed first
     updater::UpdateBar updateBar; // "LYNX SHARE x.y.z is available" under the toolbar (round 166b)
+    // round 190zb_b (audit J-safeStart be1c9f): "Safe start: ..." with Restart normally, for the whole safe session
+    std::unique_ptr<SafeStartBar> safeStartBar;
     juce::Label remoteControlBar;
     // issue #232 stage 2 (round 190nz): "<device> plays in another LYNX SHARE window" under the toolbar, with "Make this
     // window the one that plays" (ui/WindowAudio.h); the Window menu while other LYNX SHARE windows are open
     windowaudio::Bar windowAudioBar;
     std::unique_ptr<windowaudio::Link> windowAudio;
-    bool windowMenuShown = false;
     juce::PopupMenu windowMenu();
     std::unique_ptr<juce::Component> danceStage; // the dance channels' dancers over the workspace (ui/DanceView.h, round 165e)
 
@@ -1426,11 +1799,19 @@ private:
     juce::File saveWindowFolderForCheck; // round 190ue: the Save as window's Location for a new project in a check
     juce::String saveDialogTitleForCheck; // round 190sq: the last save dialog's title
     juce::File importedFlpFile; // the .flp the current project was imported from (until another project is opened)
+    // round 190zc (C-playlist ebbd49, C-detailView e8f28f; decision D1 a): the project file the views on screen belong to,
+    // and its views kept per user (ui/ProjectViewState.h, project-views.json), never in the project file
+    juce::File viewProjectFile;
+    void rememberProjectView();
+    void restoreProjectView (const juce::File& project);
     juce::String importedSuffix; // " (imported from FL Studio)" in the title until saved as .lynx
+    juce::String importedFileName; // round 190xw: that file's name ("Ookay - Thief.flp"), for the Simple save status
     juce::String projectName; // suggested name for export (also from an imported .flp)
     juce::String startupOutcome; // issue #433 (round 190vu): what openStartupProject did (startupOutcomeForCheck)
     HeldNotes heldKeys; // notes the typing piano is playing (tag: the key code)
     bool wasForeground = true; // (the Plugin database folder is read again when LYNX comes back to the front: issue #104)
+    // (issue #541: this window saw LYNX in front, and closeTransientPopupsForAppChange ran for this time out of front)
+    bool popupsFrontSeen = false, popupsClosedForLeave = false;
     // round 190bf: the Plugin database folder's watcher (core/FolderWatcher.h); its thread only posts to this one
     std::unique_ptr<folderwatch::Watcher> pluginDatabaseWatcher;
     void readPluginDatabaseAgain();
@@ -1443,6 +1824,7 @@ private:
     onboarding::TipGate tipGate;
     bool onboardingOn = false; // the real window (or a shot that asked for it)
     int onboardingTicks = 0;
+    int metronomeHintClick = -1, metronomeHintProject = -1; // (the hint is rebuilt only when these change)
     bool mixerAfterFirstTrack = false; // the timeline group's Mixer: shown with the first track
     bool welcomeUpdates = true; // the welcome card's "Check for updates automatically" as last answered (issue #233)
     std::unique_ptr<onboardui::Next3Card> next3Card;
@@ -1459,6 +1841,9 @@ private:
     bool maybeShowWindowTip (onboarding::Tip tip, juce::Component* window);
     juce::Component* guideAnchor (howto::Window w);
     void showWhatsNewNotice();
+    juce::StringArray whatsNew (const juce::String& running, const juce::String& lastSeen, bool force);
+    void addLayoutStyleSubmenu (juce::PopupMenu& menu, bool flExact); // round 191u (c2): View's "Layout: <name>" or 0.1.34's "Layout style"
+    void showChangedDefaultsNotice(); // round 190zb_b (audit J-profile 244538)
     void windowTipTick();
     bool windowTipsPending() const noexcept;
     int windowTipTicks = 0;
@@ -1474,6 +1859,21 @@ private:
         MainComponent& owner;
     };
     TouchWatcher touchWatcher { *this };
+    // issue #498 (round 190xm, LYNX extra core/WorkClock.h): when the mouse last moved or clicked anywhere in LYNX (a key in
+    // the main window counts too); the working time pauses after 5 minutes without one when the extra is on
+    struct WorkInput final : public juce::MouseListener
+    {
+        double lastMs = juce::Time::getMillisecondCounterHiRes();
+        void mouseMove (const juce::MouseEvent&) override { lastMs = juce::Time::getMillisecondCounterHiRes(); }
+        void mouseDown (const juce::MouseEvent&) override { lastMs = juce::Time::getMillisecondCounterHiRes(); }
+        void mouseDrag (const juce::MouseEvent&) override { lastMs = juce::Time::getMillisecondCounterHiRes(); }
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override { lastMs = juce::Time::getMillisecondCounterHiRes(); }
+    };
+    WorkInput workInput;
+    // issue #515 (round 190zn-B, ui/StaleDrag.h): on X11 a drag whose release the window manager took ends at once
+    ui::staledrag::Guard staleDragGuard;
+    double workClockCheckedMs = 0.0;
+    void workClockTick();
     std::unique_ptr<juce::Component> touchSuggestion;
     bool touchMadeLarge = false; // Touch mode switched Large controls on (and switches them off again)
     void hideTouchSuggestion();

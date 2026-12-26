@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![A janela principal com o projeto de demonstração: barra de ferramentas no topo, Browser à esquerda, Playlist ao fundo e o Channel Rack flutuando sobre ela](/assets/img/wiki/desktop.webp)
 
@@ -23,7 +23,7 @@ Da esquerda para a direita, com o layout padrão:
 |---|---|
 | Menu e barra de dicas | Os menus `Arquivo`, `Editar`, `Adicionar`, `Patterns`, `Exibir`, `Opções`, `Ferramentas` e `Ajuda`, com a barra de dicas embaixo deles. Sempre primeiro |
 | Transporte | Os botões de modo `Pattern` e `Song`, Tocar, Parar e Gravar, o tempo em BPM e a posição como compasso, tempo e step |
-| Volume e pitch master | O knob de volume `MASTER` e o knob `AFINAÇÃO`, em cents |
+| Volume e pitch master | O knob de volume `MASTER` e o knob `PITCH`, em cents |
 | Opções de gravação | Metrônomo, contagem, gravação em loop, edição por steps e as outras chaves de gravação |
 | Snap e pattern | A grade principal (`Linha (segue o zoom)` por padrão), o pattern atual, um botão de novo pattern e o menu de patterns |
 | Atalhos das janelas | Um botão por janela, e o seletor de plugins |
@@ -48,7 +48,7 @@ Existe também um grupo chamado `Multilink para controladores`, oculto por padr�
 
 ## A barra de dicas
 
-Em repouso, a barra de dicas mostra `Point at anything for help`, com `F1` para a folha de atalhos, `F5` a `F9` para as janelas e `Space` para tocar e parar. Sobre um controle, ela nomeia o controle e lista o que arrastar, `Ctrl`, `Alt` e o clique com o botão direito fazem ali. Tarefas longas, como o exame de plugins em segundo plano, informam o progresso nela.
+Em repouso, a barra de dicas mostra `Aponte para qualquer coisa para ver ajuda`, com `F1` para a folha de atalhos, `F5` a `F9` para as janelas e `Space` para tocar e parar. Sobre um controle, ela nomeia o controle e lista o que arrastar, `Ctrl`, `Alt` e o clique com o botão direito fazem ali. Tarefas longas, como o exame de plugins em segundo plano, informam o progresso nela.
 
 ## As cinco janelas
 
@@ -93,7 +93,7 @@ O Guia de ferramentas também está na paleta de comandos (`?`). Ele não tem te
 - Até você mover, redimensionar ou destacar alguma coisa, as janelas voltam às posições padrão sempre que a janela principal muda de tamanho. Depois disso, o seu arranjo é lembrado e escala com a janela.
 - `F12` fecha as janelas de plugin, de configurações de canal e de ferramentas. Não fecha as cinco janelas principais.
 - Enquanto o piano do teclado de digitação está ligado (`Ctrl+T`), as teclas de letra tocam notas e a maioria dos atalhos de uma letra fica em pausa.
-- `Exibir › Estilo de layout` alterna entre o layout Pattern (o padrão) e o layout de lançamento de clipes, que acrescenta uma grade de clipes ao lado da Playlist.
+- `Exibir › Layout` alterna entre o layout Pattern (o padrão) e o layout de lançamento de clipes, que acrescenta uma grade de clipes ao lado da Playlist.
 
 ## Veja também
 

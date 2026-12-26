@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <cctype>
 #include <cmath>
@@ -21,9 +22,13 @@
 #include <utility>
 
 #include "core/AlsDevices.h"
+#include "core/Braid.h"
+#include "core/FmSynth.h"
 #include "core/AlsImport.h"
 #include "core/AlsSkeleton.h"
+#include "core/ChannelLoops.h" // round 190y6 (issue #451)
 #include "core/ClipLauncher.h"
+#include "core/Comping.h"
 #include "core/Effects.h"
 #include "core/FlWrapper.h"
 #include "core/Groove.h"
@@ -436,7 +441,13 @@ struct Exporter
     bool live11 = false;
     std::set<std::string> noted;
     int sceneCount = 1; // the set's scenes: the clip grid's rows (round 181c), else one
+    std::set<int> audioLaneRows; // (round 190xe) Playlist rows written as take lanes of their track
+    std::map<std::pair<int, int>, int> liveDeviceAt; // (round 190xe) (insert, slot) → its written-back device's place on the track
+    // (round 190yw, audit G-alsExport b27041) (insert, slot) → the place on the track of a LYNX rack written as Live's rack:
+    // its macros (the slot's parameters 0…15, 0..1 = Live's 0…127, as the import reads them) keep their envelopes
+    std::map<std::pair<int, int>, int> rackDeviceAt;
     std::vector<int> exportReturns; // round 190kc: the inserts written as return tracks, in order
+    std::map<int, int> trackIdOfInsert; // round 190zu-C: insert → the Id of the Live track that carries it (side-chain sources)
 
     void note (const std::string& what)
     {
@@ -612,7 +623,9 @@ struct Exporter
                     const auto& node = doc.nodes[(std::size_t) n];
                     Node d;
                     bool made = false;
-                    if (! node.generator && node.effect.kind == EffectKind::plugin)
+                    if (! node.generator && liveOriginDevice (node.effect, ret.name, d))
+                        made = true;
+                    else if (! node.generator && node.effect.kind == EffectKind::plugin)
                         made = pluginDevice (node.effect.plugin, false, node.effect.enabled, d);
                     else if (! node.generator && rack::isRack (node.effect))
                         made = rackDevice (node.effect.patcher, node.effect.enabled, node.label, d, 1);
@@ -870,7 +883,9 @@ struct Exporter
                         note ("Plugin left out of the Live rack preset (Live 12.4 closes on it): " + patcher::nodeName (node));
                         continue;
                     }
-                    if (node.generator && node.channel.instrument == InstrumentKind::plugin)
+                    if (! node.generator && liveOriginDevice (node.effect, chain.name, d))
+                        made = true;
+                    else if (node.generator && node.channel.instrument == InstrumentKind::plugin)
                         made = pluginDevice (node.channel.plugin, true, true, d);
                     else if (drum && node.generator && node.channel.instrument == InstrumentKind::sampler) // (round 190ec)
                         made = simplerDevice (node.channel, d);
@@ -1037,6 +1052,14 @@ struct Exporter
         {
             mixer->value ("Volume/Manual", num (std::clamp (t.gain, minGain, maxGain)));
             mixer->value ("Pan/Manual", num ((double) std::clamp (t.pan, -1.0f, 1.0f)));
+            // round 190zp-B (287434): Live's Split Stereo Pan Mode (PanMode 1, SplitStereoPanL / R; see AlsImport.cpp)
+            if (t.insert > 0 && t.insert < (int) song.mixer.size() && t.ownsInsert && song.mixer[(std::size_t) t.insert].splitPan)
+            {
+                const auto& m = song.mixer[(std::size_t) t.insert];
+                mixer->value ("PanMode", num (1));
+                mixer->value ("SplitStereoPanL/Manual", num ((double) std::clamp (m.panLeft, -1.0f, 1.0f)));
+                mixer->value ("SplitStereoPanR/Manual", num ((double) std::clamp (m.panRight, -1.0f, 1.0f)));
+            }
             mixer->value ("Speaker/Manual", boolean (! t.muted));
             mixer->value ("SoloSink", boolean (t.solo));
             // round 190kc: Live's Crossfade Assign (0 A, 1 none, 2 B)
@@ -1110,6 +1133,150 @@ struct Exporter
         }
     }
 
+    // Round 190xe (G-alsExport): an effect an .als import translated goes back as the Live device it came from
+    // (EffectSlot::liveOrigin) — as it was when unchanged; otherwise the changed settings are mapped back through the
+    // translator's laws (alsdev::ParamLink, inverted numerically over the parameter's own range). False: no origin.
+    // The Live value of `link`'s parameter that the translator's law turns into LYNX value `target`: a scan of the
+    // parameter's own range (MidiControllerRange [DATA]), narrowed round the best point (the laws are monotonic in pieces)
+    static bool liveValueFor (const alsdev::ParamLink& link, const xml::Element& device, double target, double& out)
+    {
+        const auto range = device.path (link.live + "/MidiControllerRange");
+        const auto now = device.number (link.live + "/Manual", 0.0);
+        auto lo = range ? range.number ("Min", now) : now - 10.0 * std::max (1.0, std::abs (now));
+        auto hi = range ? range.number ("Max", now) : now + 10.0 * std::max (1.0, std::abs (now));
+        if (! (hi > lo) || ! link.value)
+            return false;
+        const auto err = [&] (double x) { return std::abs ((double) link.value (x) - target); };
+        auto best = lo;
+        for (int pass = 0; pass < 4; ++pass)
+        {
+            const auto step = (hi - lo) / 256.0;
+            for (int k = 0; k <= 256; ++k)
+                if (const auto x = lo + step * k; err (x) < err (best))
+                    best = x;
+            lo = std::max (lo, best - step);
+            hi = std::min (hi, best + step);
+        }
+        out = best;
+        return true;
+    }
+
+    // (round 190xe) an instrument an .als import translated whose engine still is the translation's: Live's device goes back
+    static bool liveInstrument (const ChannelDef& ch)
+    {
+        return ! ch.liveOrigin.empty() && (ch.instrument == InstrumentKind::tetra || ch.instrument == InstrumentKind::braid);
+    }
+
+    // Round 191h-A (G-alsExport 874f25): an edited Operator (Tetra) / Meld (Braid) goes back as Live's device with the
+    // edited values written into it — exact, since both keep Live's units (alsdev::instrumentValueLinks: the state index and
+    // the element). False: a changed value has no element (Meld's modulation matrix, a LYNX-only value, the wheel's range):
+    // those stay as imported and the caller says so.
+    bool liveInstrumentEdits (const xml::Element& origin, const ChannelDef& ch, Node& device)
+    {
+        ChannelDef imported;
+        alsdev::Notes ignored;
+        const auto ok = ch.instrument == InstrumentKind::tetra ? alsdev::operatorToTetra (origin, imported, ignored) : alsdev::meldToBraid (origin, imported, ignored);
+        if (! ok || imported.instrument != ch.instrument)
+            return false;
+        std::set<int> written;
+        for (const auto& link : alsdev::instrumentValueLinks (origin))
+        {
+            if (link.index < 0 || (std::size_t) link.index >= ch.modelParams.size() || (std::size_t) link.index >= imported.modelParams.size())
+                continue;
+            const auto now = ch.modelParams[(std::size_t) link.index];
+            written.insert (link.index);
+            if (now == imported.modelParams[(std::size_t) link.index])
+                continue;
+            auto* element = device.at (link.path);
+            if (element == nullptr)
+                continue;
+            auto* target = element->child ("Manual") != nullptr ? element->child ("Manual") : element;
+            const auto old = target->get ("Value");
+            target->set ("Value", old == "true" || old == "false" ? boolean (now >= 0.5f) : num ((double) now));
+        }
+        auto pitchRange = ch.misc.pitchRange == imported.misc.pitchRange;
+        if (! pitchRange && ch.instrument == InstrumentKind::tetra) // Operator's own wheel range (semitones, as the import reads it)
+            if (auto* range = device.at ("Globals/PitchBendRange"); range != nullptr && range->child ("Manual") != nullptr)
+            {
+                range->child ("Manual")->set ("Value", num ((double) ch.misc.pitchRange));
+                pitchRange = true;
+            }
+        bool rest = ch.modelParams.size() != imported.modelParams.size() || ! pitchRange;
+        for (std::size_t i = 0; ! rest && i < ch.modelParams.size(); ++i)
+            rest = written.count ((int) i) == 0 && ch.modelParams[i] != imported.modelParams[i];
+        return ! rest;
+    }
+
+    bool liveOriginDevice (const EffectSlot& fx, const std::string& where, Node& out)
+    {
+        if (fx.liveOrigin.empty())
+            return false;
+        xml::Document doc;
+        if (! doc.parse (fx.liveOrigin.xml()) || ! doc.root())
+            return false;
+        const auto device = doc.root();
+        out = fromElement (device);
+        out.value ("On/Manual", boolean (fx.enabled));
+        // round 190zu-C: the side-chain input names its source by this set's track Id and Live's tap point (Pre FX / Post FX
+        // / Post Mixer, EffectSlot::sideTap); the device as imported named the old set's Id
+        if (auto* target = out.at ("SideChain/RoutedInput/Routable/Target"); target != nullptr && fx.sidechain > 0)
+            if (const auto id = trackIdOfInsert.find (fx.sidechain); id != trackIdOfInsert.end())
+            {
+                target->set ("Value", "AudioIn/Track." + std::to_string (id->second) + "/" + alsdev::liveSideTapName ((std::uint8_t) fx.sideTap));
+                if (auto* lower = out.at ("SideChain/RoutedInput/Routable/LowerDisplayString"))
+                    lower->set ("Value", alsdev::liveSideTapText ((std::uint8_t) fx.sideTap));
+            }
+        if (! fx.title.empty())
+            out.value ("UserName", fx.title);
+        ++result.liveDevicesWritten;
+        if (liveOriginFingerprint (fx) == fx.liveOrigin.fingerprint)
+            return true;
+        alsdev::Context context;
+        context.bpm = song.bpm;
+        const auto t = alsdev::effectFromLiveDevice (device, context);
+        if (! t || t->slot.kind != fx.kind || fx.kind == EffectKind::patcher)
+        {
+            note ("Changes made in LYNX to a device imported from Live are not exported (it goes back as imported): " + where);
+            return true;
+        }
+        bool unmapped = false, inexact = false;
+        for (std::size_t i = 0; i < fx.params.size(); ++i)
+        {
+            if (std::abs (fx.params[i] - t->slot.params[i]) < 1.0e-6f)
+                continue;
+            const auto link = std::find_if (t->links.begin(), t->links.end(), [i] (const alsdev::ParamLink& l) { return l.param == (int) i && (bool) l.value; });
+            auto* manualNode = link != t->links.end() ? out.at (link->live + "/Manual") : nullptr;
+            if (manualNode == nullptr)
+            {
+                unmapped = true;
+                continue;
+            }
+            double best = 0.0;
+            if (! liveValueFor (*link, device, (double) fx.params[i], best))
+            {
+                inexact = true;
+                continue;
+            }
+            const auto manualValue = manualNode->get ("Value");
+            const auto isBool = manualValue == "true" || manualValue == "false";
+            if (isBool)
+                best = best >= 0.5 ? 1.0 : 0.0;
+            // round 191h-A (G-alsExport 874f25): only where the inverse is exact — Live's value read back through the import's
+            // law gives LYNX's value (within a 1/2000 of the control's travel); else the device keeps its imported value
+            if (std::abs ((double) link->value (best) - (double) fx.params[i]) > 5.0e-4)
+            {
+                inexact = true;
+                continue;
+            }
+            manualNode->set ("Value", isBool ? boolean (best >= 0.5) : num (best));
+        }
+        if (unmapped)
+            note ("Settings changed in LYNX that have no counterpart in Live's " + t->from + " are not exported: " + where);
+        if (inexact)
+            note ("Settings changed in LYNX that Live's " + t->from + " cannot hold exactly are not exported (it keeps them as imported): " + where);
+        return true;
+    }
+
     void insertEffects (Node& track, int insert)
     {
         if (insert < 0 || insert >= (int) song.mixer.size())
@@ -1117,8 +1284,16 @@ struct Exporter
         // round 190bu: a Live track has no dry/wet for its whole device chain
         if (const auto& m = song.mixer[(std::size_t) insert]; m.chainBlend < 1.0f && ! m.effects.empty())
             note ("The effect chain's Blend is not exported (the devices play at full): " + m.name);
-        for (const auto& fx : song.mixer[(std::size_t) insert].effects)
+        for (std::size_t slotIndex = 0; slotIndex < song.mixer[(std::size_t) insert].effects.size(); ++slotIndex)
         {
+            const auto& fx = song.mixer[(std::size_t) insert].effects[slotIndex];
+            if (Node d; liveOriginDevice (fx, song.mixer[(std::size_t) insert].name, d))
+            {
+                if (const auto* devices = track.at ("DeviceChain/DeviceChain/Devices"))
+                    liveDeviceAt[{ insert, (int) slotIndex }] = (int) devices->kids.size();
+                addDevice (track, std::move (d));
+                continue;
+            }
             if (fx.kind == EffectKind::plugin)
             {
                 Node d;
@@ -1137,6 +1312,8 @@ struct Exporter
                 {
                     if (! fx.title.empty()) // (round 190vt)
                         d.value ("UserName", fx.title);
+                    if (const auto* devices = track.at ("DeviceChain/DeviceChain/Devices")) // (round 190yw)
+                        rackDeviceAt[{ insert, (int) slotIndex }] = (int) devices->kids.size();
                     addDevice (track, std::move (d));
                     continue;
                 }
@@ -1438,6 +1615,77 @@ struct Exporter
     bool onMutedRow (const Clip& clip) const noexcept
     {
         return song.isTrackMuted (clip.track); // (as Song's automation playback asks)
+    }
+
+    // Round 190xe (G-alsExport, take lanes 26 → 0 in 190ww): a Playlist row that is a take lane (core/Comping.h: a lane of a
+    // comp group, or a lane an .als import made under its track) and the row it is a lane of (the nearest row above that
+    // is none), with its place among that row's lanes. Live 12 keeps them as the track's TakeLanes [DATA, LIVE 12.4.16:
+    // 190ug's s9-takelanes-live.als]: TakeLanes/TakeLanes/TakeLane{LomId, Height, IsContentSelectedInDocument,
+    // ClipAutomation/Events (the lane's clips, as arrangement clips), Name, Annotation, Audition,
+    // ArrangementClipsListWrapper}, AreTakeLanesFolded; each clip's TakeId = its lane's number (1 …).
+    struct LaneOf
+    {
+        int parent = -1, index = -1;
+    };
+    LaneOf laneOf (int row) const
+    {
+        if (row < 0 || row >= (int) song.playlistTracks.size() || ! comp::isTakeLane (song, row))
+            return {};
+        int parent = row - 1;
+        while (parent >= 0 && comp::isTakeLane (song, parent))
+            --parent;
+        if (parent < 0)
+            return {};
+        return { parent, row - parent - 1 };
+    }
+    void addTakeLane (Node& track, int laneRow, std::vector<Node> clips)
+    {
+        auto* lanes = track.at ("TakeLanes/TakeLanes");
+        if (lanes == nullptr)
+            return;
+        Node lane = named ("TakeLane");
+        lane.set ("Id", num ((int) lanes->kids.size()));
+        lane.add (scalar ("LomId", "0"));
+        lane.add (scalar ("Height", "51"));
+        lane.add (scalar ("IsContentSelectedInDocument", "false"));
+        Node automation = named ("ClipAutomation");
+        Node events = named ("Events");
+        const auto take = (int) lanes->kids.size() + 1;
+        for (auto& c : clips)
+        {
+            c.value ("TakeId", num (take));
+            events.add (std::move (c));
+        }
+        automation.add (std::move (events));
+        lane.add (std::move (automation));
+        const auto& row = song.playlistTracks[(std::size_t) laneRow];
+        lane.add (scalar ("Name", row.name.empty() ? "Take " + std::to_string (take) : row.name));
+        lane.add (scalar ("Annotation", ""));
+        lane.add (scalar ("Audition", "false"));
+        Node wrapper = named ("ArrangementClipsListWrapper");
+        wrapper.set ("LomId", "0");
+        lane.add (std::move (wrapper));
+        lanes->add (std::move (lane));
+        ++result.takeLanesWritten;
+    }
+    // every lane of Playlist row `parent`, in order (empty ones too: Live numbers its lanes), each with its clips
+    void addTakeLanes (Node& track, int parent, const std::function<std::vector<Node> (int row)>& clipsOf)
+    {
+        const auto timeOf = [] (const Node& c) {
+            double x = 0.0;
+            std::istringstream in (c.get ("Time")); // (num()'s text, read in the classic locale; libc++ has no from_chars for double)
+            in.imbue (std::locale::classic());
+            in >> x;
+            return x;
+        };
+        for (int r = parent + 1; r < (int) song.playlistTracks.size() && laneOf (r).parent == parent; ++r)
+        {
+            auto clips = clipsOf (r);
+            std::stable_sort (clips.begin(), clips.end(), [&timeOf] (const Node& a, const Node& b) { return timeOf (a) < timeOf (b); });
+            addTakeLane (track, r, std::move (clips));
+        }
+        if (auto* folded = track.at ("TakeLanes/AreTakeLanesFolded"); folded != nullptr && parent < (int) song.playlistTracks.size())
+            folded->set ("Value", boolean (song.playlistTracks[(std::size_t) parent].collapsed));
     }
 
     // Round 190sa (Q6, LYNX's .als opened in Live 12.4.16): Live keeps a track's arrangement clips in time order, one at a
@@ -1792,6 +2040,43 @@ struct Exporter
                 pointee = sendPlaceholder + std::to_string (r->second);
                 map = [] (float v) { return std::clamp ((double) faderGain (v), minGain, 1.0); };
             }
+            // round 190xp (audit 0.1.35 G-alsExport): a parameter of an effect on the track's own insert that goes back
+            // as its Live device (190xe's EffectSlot::liveOrigin) → that device parameter's clip envelope, LYNX's values
+            // mapped through the translator's law as the arrangement envelopes are; the device's place on the track is
+            // only known once the track's devices are written (placeholder, clipEnvelopeTargets)
+            else if (track.ownsInsert && t.index == track.insert && t.kind == AutomationTargetKind::effectParam && t.index >= 0
+                     && t.index < (int) song.mixer.size() && t.slot >= 0 && t.slot < (int) song.mixer[(std::size_t) t.index].effects.size())
+            {
+                const auto& fx = song.mixer[(std::size_t) t.index].effects[(std::size_t) t.slot];
+                auto parsed = std::make_shared<xml::Document>();
+                if (! fx.liveOrigin.empty() && parsed->parse (fx.liveOrigin.xml()) && parsed->root())
+                {
+                    alsdev::Context context;
+                    context.bpm = song.bpm;
+                    if (const auto tr = alsdev::effectFromLiveDevice (parsed->root(), context))
+                        if (const auto link = std::find_if (tr->links.begin(), tr->links.end(),
+                                                            [&] (const alsdev::ParamLink& l) { return l.param == t.param && (bool) l.value; });
+                            link != tr->links.end())
+                        {
+                            pointee = devicePlaceholder + std::to_string (t.index) + ":" + std::to_string (t.slot) + ":" + link->live;
+                            map = [parsed, l = *link] (float v) {
+                                double x = 0.0;
+                                liveValueFor (l, parsed->root(), (double) v, x);
+                                return x;
+                            };
+                        }
+                }
+            }
+            // round 190yw (audit G-alsExport b27041): a macro of a LYNX rack on the track's own insert that goes back as
+            // Live's rack (rackDevice): the macro's clip envelope (Patience's Session clips move 228 macros), 0..1 → 0…127
+            if (pointee.empty() && track.ownsInsert && t.index == track.insert && t.kind == AutomationTargetKind::effectParam
+                && t.param >= 0 && t.param < rackMacroCount && t.index >= 0 && t.index < (int) song.mixer.size() && t.slot >= 0
+                && t.slot < (int) song.mixer[(std::size_t) t.index].effects.size()
+                && rack::isRack (song.mixer[(std::size_t) t.index].effects[(std::size_t) t.slot]))
+            {
+                pointee = devicePlaceholder + std::to_string (t.index) + ":" + std::to_string (t.slot) + ":MacroControls." + std::to_string (t.param);
+                map = [] (float v) { return std::clamp ((double) v, 0.0, 1.0) * 127.0; };
+            }
             if (pointee.empty())
             {
                 note ("Pattern events on a device or another track's control are not written into Live's Session clips: " + p.name);
@@ -1870,6 +2155,7 @@ struct Exporter
     static constexpr const char* sendPlaceholder = "@lynx-send-";
     static constexpr const char* clipVolumePlaceholder = "@lynx-clip-volume";
     static constexpr const char* clipPanPlaceholder = "@lynx-clip-pan";
+    static constexpr const char* devicePlaceholder = "@lynx-device-"; // (round 190xp) + "<insert>:<slot>:<the parameter's path>"
 
     // after the renumbering: each track's clip envelope placeholders → its own targets' ids
     void clipEnvelopeTargets (Node& track)
@@ -1881,6 +2167,7 @@ struct Exporter
         const auto* mixVol = track.at ("DeviceChain/Mixer/Volume/AutomationTarget");
         const auto* mixPan = track.at ("DeviceChain/Mixer/Pan/AutomationTarget");
         auto* sends = track.at ("DeviceChain/Mixer/Sends");
+        auto* devices = track.at ("DeviceChain/DeviceChain/Devices");
         std::function<void (Node&)> walk = [&] (Node& n) {
             if (n.name == "PointeeId")
             {
@@ -1900,11 +2187,43 @@ struct Exporter
                         if (const auto* at = sends->kids[(std::size_t) k].at ("Send/AutomationTarget"))
                             n.set ("Value", at->get ("Id"));
                 }
+                else if (v.rfind (devicePlaceholder, 0) == 0 && devices != nullptr) // (round 190xp)
+                {
+                    int insert = -1, slot = -1, used = 0;
+                    if (std::sscanf (v.c_str() + std::strlen (devicePlaceholder), "%d:%d:%n", &insert, &slot, &used) == 2 && used > 0)
+                    {
+                        // (round 190yw: a rack's macro, MacroControls.<k>, on the rack written back by rackDevice)
+                        int place = -1;
+                        if (const auto d = liveDeviceAt.find ({ insert, slot }); d != liveDeviceAt.end())
+                            place = d->second;
+                        else if (const auto r = rackDeviceAt.find ({ insert, slot }); r != rackDeviceAt.end())
+                            place = r->second;
+                        if (place >= 0 && place < (int) devices->kids.size())
+                            if (const auto* at = devices->kids[(std::size_t) place].at (
+                                    v.substr (std::strlen (devicePlaceholder) + (std::size_t) used) + "/AutomationTarget"))
+                                n.set ("Value", at->get ("Id"));
+                    }
+                }
             }
             for (auto& k : n.kids)
                 walk (k);
         };
         walk (track);
+        // (round 190xp) a device envelope whose device did not go back as a Live device: dropped, and listed
+        std::function<void (Node&)> drop = [&] (Node& n) {
+            if (n.name == "Envelopes")
+                for (auto k = n.kids.begin(); k != n.kids.end();)
+                    if (const auto* id = k->at ("EnvelopeTarget/PointeeId"); k->name == "ClipEnvelope" && id != nullptr && id->get ("Value").rfind (devicePlaceholder, 0) == 0)
+                    {
+                        note ("A clip envelope of a device that is not written back as a Live device is not exported");
+                        k = n.kids.erase (k);
+                    }
+                    else
+                        ++k;
+            for (auto& k : n.kids)
+                drop (k);
+        };
+        drop (track);
     }
 
     // ---- the clip grid → Session view (round 181c). Launch numbers as read in Live 12's Clip View [LIVE: REA_rodada181a.md]
@@ -2098,7 +2417,8 @@ struct Exporter
                 continue;
             // (a plugin or an Instrument Rack (round 183c) is a device of its own: its track goes out even with no notes)
             const auto plugin = ch.instrument == InstrumentKind::plugin || rack::isRack (ch);
-            const auto native = ch.instrument == InstrumentKind::helix; // (a LYNX engine with a Live twin, round 190ja)
+            const auto native = ch.instrument == InstrumentKind::helix // (a LYNX engine with a Live twin, round 190ja)
+                                || liveInstrument (ch);                     // (round 190xe: Live's own Operator / Meld back)
             if (! plays[i] && ! plugin && ! native)
                 continue;
             LiveTrack t;
@@ -2119,6 +2439,18 @@ struct Exporter
             rows[c->track].push_back (c);
         for (const auto* c : gridAudioClips)
             rows[c->track].push_back (c);
+        // (round 190xe) an audio take lane goes into its track's TakeLanes, not a track of its own
+        for (auto it = rows.begin(); it != rows.end();)
+        {
+            const auto lane = laneOf (it->first);
+            if (lane.parent >= 0 && rows.count (lane.parent) > 0)
+            {
+                audioLaneRows.insert (it->first);
+                it = rows.erase (it);
+            }
+            else
+                ++it;
+        }
         for (const auto& [row, clips] : rows)
         {
             LiveTrack t;
@@ -2295,6 +2627,10 @@ struct Exporter
         std::vector<int> trackIds (ordered.size());
         for (std::size_t i = 0; i < ordered.size(); ++i)
             trackIds[i] = 8 + (int) i;
+        trackIdOfInsert.clear();
+        for (std::size_t i = 0; i < ordered.size(); ++i)
+            if (ordered[i].insert > 0 && ordered[i].ownsInsert)
+                trackIdOfInsert.emplace (ordered[i].insert, trackIds[i]);
         std::vector<Node> nodes;
         int clipId = 0;
         for (std::size_t i = 0; i < ordered.size(); ++i)
@@ -2345,6 +2681,18 @@ struct Exporter
                     else
                         note ("Helix not exported (this Live version's set has no Wavetable skeleton): " + ch.name);
                 }
+                else if (liveInstrument (ch)) // (round 190xe: the Operator / Meld it was imported from)
+                {
+                    xml::Document doc;
+                    if (doc.parse (ch.liveOrigin.xml()) && doc.root())
+                    {
+                        auto device = fromElement (doc.root());
+                        if (liveOriginFingerprint (ch) != ch.liveOrigin.fingerprint && ! liveInstrumentEdits (doc.root(), ch, device))
+                            note ("Changes made in LYNX to an instrument imported from Live are not exported (Live's device goes back as imported): " + ch.name);
+                        addDevice (n, std::move (device));
+                        ++result.liveDevicesWritten;
+                    }
+                }
                 else if (rack::isRack (ch)) // (round 183c: an Instrument Rack)
                 {
                     Node d;
@@ -2354,6 +2702,7 @@ struct Exporter
                     if (rackDevice (ch.patcher, true, {}, d))
                         addDevice (n, std::move (d));
                 }
+                std::map<int, std::vector<Node>> midiLanes; // (round 190xe) lane row → its clips of this channel
                 if (auto* events = n.at ("DeviceChain/MainSequencer/ClipTimeable/ArrangerAutomation/Events"))
                     for (const auto* c : patternClips)
                     {
@@ -2361,6 +2710,12 @@ struct Exporter
                         const auto has = std::any_of (p.notes.begin(), p.notes.end(), [&] (const Note& x) {
                             return x.channel == t.channel && x.start >= c->offset && x.start < c->offset + c->length;
                         });
+                        if (has && laneOf (c->track).parent >= 0)
+                        {
+                            midiLanes[c->track].push_back (midiClip (p, t.channel, c->start, c->length, c->offset, c->muted, clipId++, true));
+                            setClipGroove (midiLanes[c->track].back(), c->groove);
+                            continue;
+                        }
                         if (has)
                         {
                             events->add (midiClip (p, t.channel, c->start, c->length, c->offset, c->muted || onMutedRow (*c), clipId++, true));
@@ -2383,6 +2738,16 @@ struct Exporter
                     if (! putSessionClip (n, slot.scene, std::move (clip)))
                         note ("Grid clips of one channel in the same scene: only the first is exported (" + ch.name + ")");
                 }
+                std::set<int> parents;
+                for (const auto& [row, clips] : midiLanes)
+                    parents.insert (laneOf (row).parent);
+                if (parents.size() > 1)
+                    note ("Take lanes of one channel under several Playlist tracks: all are written as lanes of its Live track (" + t.name + ")");
+                for (const auto parent : parents)
+                    addTakeLanes (n, parent, [&midiLanes] (int row) {
+                        auto it = midiLanes.find (row);
+                        return it != midiLanes.end() ? std::move (it->second) : std::vector<Node> {};
+                    });
             }
             else if (t.kind == LiveTrack::Kind::audio)
             {
@@ -2390,6 +2755,16 @@ struct Exporter
                     for (const auto* c : audioClips)
                         if (c->track == t.row)
                             events->add (audioClip (*c, clipId++, c->muted || onMutedRow (*c)));
+                // (round 190xe) its take lanes
+                if (std::any_of (audioLaneRows.begin(), audioLaneRows.end(), [&] (int r) { return laneOf (r).parent == t.row; }))
+                    addTakeLanes (n, t.row, [&] (int row) {
+                        std::vector<Node> clips;
+                        if (audioLaneRows.count (row) > 0)
+                            for (const auto* c : audioClips)
+                                if (c->track == row)
+                                    clips.push_back (audioClip (*c, clipId++, c->muted));
+                        return clips;
+                    });
                 for (const auto* c : gridAudioClips)
                     if (c->track == t.row)
                     {
@@ -2437,6 +2812,9 @@ struct Exporter
         auto* main = set.child (mainName());
         if (main != nullptr)
         {
+            // round 190xe [LIVE 12.4.16]: an empty EffectiveName showed as "-3 Main"; Live saves "Main" ("Master" in Live 11)
+            if (main->at ("Name/EffectiveName") != nullptr)
+                main->value ("Name/EffectiveName", live11 ? "Master" : "Main");
             main->value ("DeviceChain/Mixer/Tempo/Manual", num (song.bpm));
             // round 190kc: Live's crossfader position and curve
             main->value ("DeviceChain/Mixer/CrossFade/Manual", num ((double) std::clamp (song.crossfader, -1.0f, 1.0f)));
@@ -2614,8 +2992,93 @@ struct Exporter
             int sendIndex = -1;
             bool gain = false;
             std::function<double (float)> map;
+            const Node* direct = nullptr; // (round 190xe) a written-back Live device's parameter
             switch (a.target.kind)
             {
+                // round 190xe: a parameter of an effect written back as its Live device (EffectSlot::liveOrigin): the
+                // device's own parameter, LYNX's values mapped back through the translator's law
+                case AutomationTargetKind::effectParam:
+                    // round 190yw (audit G-alsExport b27041): a macro of a LYNX rack written back as Live's rack: the
+                    // macro's own envelope (0..1 → 0…127, the import's law turned round)
+                    if (const auto at = rackDeviceAt.find ({ a.target.index, a.target.slot });
+                        at != rackDeviceAt.end() && a.target.param >= 0 && a.target.param < rackMacroCount)
+                    {
+                        if (auto* o = ownerOf (a.target.index))
+                            if (auto* devices = o->at ("DeviceChain/DeviceChain/Devices"); devices != nullptr && at->second < (int) devices->kids.size())
+                                if ((direct = devices->kids[(std::size_t) at->second].at ("MacroControls." + std::to_string (a.target.param) + "/AutomationTarget")) != nullptr)
+                                {
+                                    owner = o;
+                                    map = [] (float v) { return std::clamp ((double) v, 0.0, 1.0) * 127.0; };
+                                }
+                        break;
+                    }
+                    if (const auto at = liveDeviceAt.find ({ a.target.index, a.target.slot }); at != liveDeviceAt.end())
+                        if (auto* o = ownerOf (a.target.index))
+                            if (auto* devices = o->at ("DeviceChain/DeviceChain/Devices"); devices != nullptr && at->second < (int) devices->kids.size())
+                            {
+                                const auto& fx = song.mixer[(std::size_t) a.target.index].effects[(std::size_t) a.target.slot];
+                                auto parsed = std::make_shared<xml::Document>();
+                                if (! parsed->parse (fx.liveOrigin.xml()))
+                                    break;
+                                alsdev::Context context;
+                                context.bpm = song.bpm;
+                                const auto tr = alsdev::effectFromLiveDevice (parsed->root(), context);
+                                if (! tr)
+                                    break;
+                                const auto link = std::find_if (tr->links.begin(), tr->links.end(), [&] (const alsdev::ParamLink& l) { return l.param == a.target.param && (bool) l.value; });
+                                if (link == tr->links.end())
+                                    break;
+                                direct = devices->kids[(std::size_t) at->second].at (link->live + "/AutomationTarget");
+                                if (direct == nullptr)
+                                    break;
+                                owner = o;
+                                std::map<float, double> cache;
+                                map = [parsed, l = *link, cache] (float v) mutable {
+                                    if (const auto c = cache.find (v); c != cache.end())
+                                        return c->second;
+                                    double x = 0.0;
+                                    liveValueFor (l, parsed->root(), (double) v, x);
+                                    cache[v] = x;
+                                    return x;
+                                };
+                            }
+                    break;
+                // round 191h-A (G-alsExport b27041): a parameter of an instrument written back as its Live device (an
+                // Operator's on Tetra, a Meld's on Braid: liveInstrument) — the device parameter's own envelope, the value
+                // in Live's units (both engines keep them: low + v · span, the import's law turned round). The convention
+                // (PointeeId = the parameter's AutomationTarget Id) is the one Live's own saves use for instrument
+                // parameters (Patience's Meld, Drift and Simpler envelopes [DATA])
+                case AutomationTargetKind::channelParam:
+                    if (a.target.index >= 0 && a.target.index < (int) song.channels.size() && liveInstrument (song.channels[(std::size_t) a.target.index]))
+                    {
+                        const auto& ch = song.channels[(std::size_t) a.target.index];
+                        Node* trackNode = nullptr;
+                        for (std::size_t i = 0; i < ordered.size() && trackNode == nullptr; ++i)
+                            if (ordered[i].kind == LiveTrack::Kind::midi && ordered[i].channel == a.target.index && i < trackList->kids.size())
+                                trackNode = &trackList->kids[i];
+                        auto* devices = trackNode != nullptr ? trackNode->at ("DeviceChain/DeviceChain/Devices") : nullptr;
+                        const auto tag = ch.instrument == InstrumentKind::tetra ? "Operator" : "InstrumentMeld";
+                        Node* deviceNode = nullptr;
+                        for (std::size_t k = 0; devices != nullptr && k < devices->kids.size() && deviceNode == nullptr; ++k)
+                            if (devices->kids[k].name == tag)
+                                deviceNode = &devices->kids[k];
+                        if (deviceNode == nullptr)
+                            break;
+                        std::string element;
+                        if (ch.instrument == InstrumentKind::braid)
+                            element = a.target.param >= 0 && a.target.param < braid::paramCount ? braid::liveName (a.target.param) : std::string();
+                        else if (xml::Document origin; origin.parse (ch.liveOrigin.xml()) && origin.root())
+                            for (const auto& link : alsdev::instrumentValueLinks (origin.root()))
+                                if (link.index == a.target.param)
+                                    element = link.path;
+                        const auto& table = ch.instrument == InstrumentKind::tetra ? tetraEngineParams() : braidEngineParams();
+                        const auto* ep = findEngineParam (table, a.target.param);
+                        if (element.empty() || ep == nullptr || (direct = deviceNode->at (element + "/AutomationTarget")) == nullptr)
+                            break;
+                        owner = trackNode;
+                        map = [lo = (double) ep->low, span = (double) (ep->high - ep->low)] (float v) { return lo + std::clamp ((double) v, 0.0, 1.0) * span; };
+                    }
+                    break;
                 case AutomationTargetKind::tempo:
                     owner = main;
                     path = "DeviceChain/Mixer/Tempo/AutomationTarget";
@@ -2655,8 +3118,10 @@ struct Exporter
                 note ("Automation not exported: " + a.name);
                 continue;
             }
-            const Node* t = nullptr;
-            if (sendIndex >= 0)
+            const Node* t = direct;
+            if (direct != nullptr)
+                ;
+            else if (sendIndex >= 0)
             {
                 if (auto* sends = owner->at ("DeviceChain/Mixer/Sends"); sends != nullptr && sendIndex < (int) sends->kids.size())
                     t = sends->kids[(std::size_t) sendIndex].at ("Send/AutomationTarget");
@@ -2767,6 +3232,14 @@ struct Exporter
         scan (set);
         set.value ("NextPointeeId", num (maxId + 10));
 
+        // round 190xe [LIVE 12.4.16]: a Live device written back as it came (liveOriginDevice) may be a class the 12.0
+        // skeleton's schema does not know: Live refused the set ("Unknown class 'AutoFilter2' encountered"). Such a set
+        // says 12.4's schema, as 190ug's probe sets did (12.0_12402, SchemaChangeCount 1: Live 12.4.16 opened them)
+        if (result.liveDevicesWritten > 0 && ! live11)
+        {
+            root.set ("MinorVersion", "12.0_12402");
+            root.set ("SchemaChangeCount", "1");
+        }
         root.kids.clear();
         root.add (std::move (set));
         result.xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -2804,6 +3277,16 @@ AlsExportResult exportAls (const Song& input, const AlsExportOptions& options)
         const auto off = mixerops::foldEffectsSwitch (*stripped);
         result.notes.push_back ("Effects switched off on " + std::to_string (off.size()) + " insert(s): written with every device off (Live has no switch for a track's whole device chain)");
     }
+    // round 190y6 (issue #451): the Channel rack's loops (FL's loop points, and the rows with a step length of their own
+    // that count them in their steps) play their repeats; Live's MIDI clips have one loop for all their notes, so the
+    // repeats are written out as notes, as LYNX plays them (channelloops::expandSong, the engine's own expansion)
+    if (const auto looping = std::count_if (input.patterns.begin(), input.patterns.end(), [] (const Pattern& p) { return p.loopOn; }); looping > 0)
+    {
+        if (! stripped)
+            stripped = input;
+        channelloops::expandSong (*stripped);
+        result.notes.push_back ("Channel rack loops: " + std::to_string (looping) + " pattern(s) with looping channels written out as notes (a Live clip has one loop for all its notes)");
+    }
     const auto& song = stripped ? *stripped : input;
     Exporter e { song, options, sk, result, false, {} };
     e.run();
@@ -2827,6 +3310,54 @@ AlsExportResult exportLiveRackPreset (const PatcherDoc& rack, const std::string&
             result.notes.push_back ("not a rack");
     }
     return result;
+}
+
+std::string alsElementXml (const xml::Element& element)
+{
+    std::string out;
+    if (element)
+        write (fromElement (element), out, 0);
+    return out;
+}
+
+std::uint64_t liveOriginFingerprint (const EffectSlot& slot)
+{
+    // FNV-1a over what the translator set: the kind, the parameters, the slot mix, a rack's devices (their kinds and
+    // parameters, recursively); not the on switch, the name or the place (the export writes those anyway)
+    std::uint64_t h = 1469598103934665603ull;
+    const auto mixIn = [&h] (const void* data, std::size_t size) {
+        const auto* b = static_cast<const std::uint8_t*> (data);
+        for (std::size_t i = 0; i < size; ++i)
+            h = (h ^ b[i]) * 1099511628211ull;
+    };
+    std::function<void (const EffectSlot&)> add = [&] (const EffectSlot& s) {
+        const auto kind = (int) s.kind;
+        mixIn (&kind, sizeof (kind));
+        mixIn (s.params.data(), sizeof (float) * s.params.size());
+        mixIn (&s.mix, sizeof (s.mix));
+        for (const auto& n : s.patcher.nodes)
+            if (! n.generator)
+                add (n.effect);
+    };
+    add (slot);
+    return h;
+}
+
+std::uint64_t liveOriginFingerprint (const ChannelDef& channel)
+{
+    // (round 190xe) FNV-1a over what the instrument translators set: the engine, its state, the wheel's range
+    std::uint64_t h = 1469598103934665603ull;
+    const auto mixIn = [&h] (const void* data, std::size_t size) {
+        const auto* b = static_cast<const std::uint8_t*> (data);
+        for (std::size_t i = 0; i < size; ++i)
+            h = (h ^ b[i]) * 1099511628211ull;
+    };
+    const auto kind = (int) channel.instrument;
+    mixIn (&kind, sizeof (kind));
+    mixIn (channel.modelParams.data(), sizeof (float) * channel.modelParams.size());
+    mixIn (channel.pluginState.data(), channel.pluginState.size());
+    mixIn (&channel.misc.pitchRange, sizeof (channel.misc.pitchRange));
+    return h;
 }
 
 bool alsSampleNeedsWav (const std::string& extension, const std::uint8_t* head, std::size_t size)

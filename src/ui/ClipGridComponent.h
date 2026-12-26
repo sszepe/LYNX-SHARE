@@ -24,6 +24,8 @@ enum class GridPick { select, openClip, openTrack };
 void setClipGridPickListener (juce::Component& grid, std::function<void (int track, int scene, GridPick pick)> listener);
 // Round 190bv: shows or hides the Groove Pool under the grid (ui/GroovePoolComponent.h).
 void setClipGridGroovePoolShown (juce::Component& grid, bool shown);
+// Round 190yl: Live's Ctrl+T / Ctrl+Shift+T (core/LiveKeys.h): an audio / MIDI track right of the selected one.
+void clipGridInsertTrack (juce::Component& grid, bool midi);
 // Round 190iv (design190ia CL-25): the footer row of buttons. Live's look (the Clip-launch control bar) hides it: Back to
 // Arrangement, Session Record and the launch quantisation are in the control bar, Stop All Clips in the Main column's
 // status cell, the Groove Pool and the mixer sections in the View and "⋯" menus. Shown again as an option.
@@ -64,6 +66,18 @@ bool& clipGridRecordOnSceneLaunch();
 // Round 190ig: View › "Classic LYNX look for the clip grid" (a preference, off by default: the grid takes Live's look in the
 // Clip-launch layout; on: round 181a's look); refreshClipGrid after a change.
 bool& clipGridClassicLook();
+// Round 190zp-B (audit be0689): Live's View › Overview (Ctrl+Alt+O) in the Session view: the Arrangement's overview strip
+// above the grid (PlaylistArea places it; ui/SessionOverviewStrip.h); off by default, kept with the UI settings. The
+// listener runs on the grid's own frame step (only while the grid is on screen).
+bool& clipGridOverviewShown();
+void setClipGridTickListener (juce::Component& grid, std::function<void()> listener);
+// Round 190zp-B (audit b98e4f; Live 12 capture lv09): Live's track width (a drag of a title's right edge) and the grid's
+// scroll, kept per user with the project's views (project-views.json, section "clipGrid"; never in the .lynx):
+// { "scrollX", "scrollY", "widths": [[track, px]...] }. A width for checks (the column's width in px).
+juce::var clipGridViewState (juce::Component& grid);
+void setClipGridViewState (juce::Component& grid, const juce::var& state);
+int clipGridTrackWidthForCheck (juce::Component& grid, int track);
+void setClipGridTrackWidthForCheck (juce::Component& grid, int track, int width);
 // Round 190ig (--design190igs4shot): draw the waiting launches' blink in one phase (0 dark, 1 lit; -1: by the clock, as normal).
 void setClipGridBlinkPhaseForSnapshot (int phase);
 // Round 190im (--details190imshot): a scene launched as its button launches it (its pulse, the next scene selected); one
@@ -84,11 +98,23 @@ juce::Rectangle<int> clipGridCellForSnapshot (juce::Component& grid, int kind, i
 void clipGridHoverForSnapshot (juce::Component& grid, int kind, int track, int scene);
 void clipGridSelectRangeForSnapshot (juce::Component& grid, int track0, int scene0, int track1, int scene1);
 int clipGridSelectedCountForSnapshot (juce::Component& grid);
+// round 190xt (190xe KLM gap 1): a Ctrl+click on a slot (adds it to the selection or takes it out)
+void clipGridPickSlotForSnapshot (juce::Component& grid, int track, int scene);
 std::pair<int, bool> clipGridSceneSelectionForSnapshot (juce::Component& grid);
 void selectClipGridSlotForSnapshot (juce::Component& grid, int track, int scene);
 std::pair<juce::String, juce::String> clipGridHintForSnapshot (juce::Component& grid, juce::Point<int> p);
 bool clipGridKeyForSnapshot (juce::Component& grid, const juce::KeyPress& key);
 void refreshClipGrid (juce::Component& grid);
+// Round 190yv (d7af48): a song with clips only in the Arrangement (an .flp opened in Clip-launch) gets a card over the
+// empty grid: Create scenes from sections, Create scenes from markers (sections from the markers, then their scenes), or
+// how to start by hand. The switch (on by default; refreshClipGrid after a change), the card's step as the self-tests read
+// it ("": hidden, "scenesFromSections", "scenesFromMarkers", "byHand"), and its button pressed (false: no button).
+bool& clipGridFillHintEnabled();
+juce::String clipGridFillHintForCheck (juce::Component& grid);
+bool runClipGridFillHintForCheck (juce::Component& grid);
+// Round 190yv (5701b1): the width that shows every track column, the returns and the Main column (the "Both" split can
+// give the grid this much, as Live's Session shows its tracks whole)
+int clipGridWantedWidth (juce::Component& grid);
 // Round qafix190kq (QA-2): the Playlist track of each grid column, left to right (take lanes have none); --gridshot
 // lists them.
 std::vector<int> clipGridColumnTracks (juce::Component& grid);
@@ -113,4 +139,6 @@ juce::String playlistClipDragDescription (int index, std::uint64_t uid = 0);
 bool playlistClipDrag (const juce::var& description, int& index);
 // Round 190rw (Q1): the Playlist clip at the description's index is still the one dragged (by uid; true without one)
 bool playlistClipDragHolds (const Song& song, const juce::var& description);
+// Round 190zg-A (b98e4f): the tracks a Group Track's slot (`track`, `scene`) launches: its group's tracks with a clip there
+std::vector<int> clipGridGroupSlotMembers (const Song& song, int track, int scene);
 } // namespace lynx

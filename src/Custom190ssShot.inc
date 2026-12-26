@@ -387,8 +387,13 @@
             l.hintWidth = 900;
             ui.setToolbarLayoutForSnapshot (l);
             pump (60);
-            check ("widths: a width bigger than the room left sends no panel to the overflow", ui.getToolbarOverflowForSnapshot() == baseOverflow
-                                                                                                && ui.checkToolbarItemsForSnapshot().isEmpty());
+            // (round 191u: "no panel sent": every item in » was there at the default widths. The default may have fewer on the
+            // bar: its Search field and layout switch send the display-only panels first, which a hand-set hint width does not)
+            const auto& nowOverflow = ui.getToolbarOverflowForSnapshot();
+            check ("widths: a width bigger than the room left sends no panel to the overflow",
+                   std::all_of (nowOverflow.begin(), nowOverflow.end(),
+                                [&] (auto i) { return std::find (baseOverflow.begin(), baseOverflow.end(), i) != baseOverflow.end(); })
+                       && ui.checkToolbarItemsForSnapshot().isEmpty());
             ui.setToolbarLayoutForSnapshot (base);
             pump (60);
         }
@@ -489,7 +494,7 @@
             i18n::apply ("de");
             ui.refreshPinStatesForSnapshot();
             const auto inGerman = ui.resolvePaletteEntry (menuPin.toStdString());
-            check ("#352 pinned in English, the language switched to German: still active (\"" + juce::String::fromUTF8 (inGerman.entry.text.c_str()) + "\")",
+            check ("#352 pinned in English, the language switched to German: still active (\"" + lynx::utf8text::toJuce (inGerman.entry.text) + "\")",
                    inGerman.run != nullptr && inGerman.entry.enabled && ui.pinnedBarForSnapshot().hasPins());
             // a pin kept under its German path (before the ids were English) is read back into the English one
             juce::String germanId;
@@ -510,7 +515,7 @@
             ui.migratePinsForSnapshot();
             const auto& now = ui.getToolbarLayoutForSnapshot().pins;
             check ("#352 a pin saved under the German path (" + germanId + ") is migrated to the English id",
-                   germanId.isNotEmpty() && germanId != menuPin && now.size() == 1 && juce::String::fromUTF8 (now[0].id.c_str()) == menuPin);
+                   germanId.isNotEmpty() && germanId != menuPin && now.size() == 1 && lynx::utf8text::toJuce (now[0].id) == menuPin);
             i18n::apply (langWas);
             l.pins.clear();
             ui.setToolbarLayoutForSnapshot (l);

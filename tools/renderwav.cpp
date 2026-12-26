@@ -8,11 +8,21 @@
 //   LYNX_REALTIME=1   paces the blocks at real time (the workers sleep between blocks, as with a sound card)
 //   LYNX_WARMUP=n     n samples of stopped-transport silence before the song, like FL's render warm-up (1536–2304
 //                     samples, REA round 154): the effects' parameter glides settle as in a running app (round 170i)
+//   LYNX_SONGEND=stop the transport stops at the song's end (before round 190xx; voices of engines whose stop kills
+//                     them, as Ogun / Drumpad / Sakura / BooBass, were cut there). Default: "song" renders play through
+//                     their empty tail as the app's export does, so the voices ring out (FL's render)
+//   LYNX_TRIM_PDC=0   keep the delay compensation's silence at the start (before round 190xx). Default: dropped, as the
+//                     app's export does (Export window "Trim PDC", on by default) and FL's render
 //   LYNX_STRETCH=0    keep-pitch samples unstretched (default since rollup 0.1.31 step 8: stretched to the tempo, as the app)
 //   LYNX_PROFILE=1    per-channel / per-insert-effect CPU time, heaviest first
 //   LYNX_ALLOCS=1     counts the heap allocations made while a block is processed (the audio thread and the
 //                     workers; round 167e) and prints where the first distinct ones came from (Linux: addresses for
 //                     addr2line -e renderwav)
+//   LYNX_EFFECT_REV=n / LYNX_CHANNEL_REV=n  every insert slot / channel at most at engine revision n (attribution)
+//   LYNX_EFFECT_REV_SET=n / LYNX_CHANNEL_REV_SET=n  exactly at revision n (round 190zf: a lab binary renders a new revision)
+//   LYNX_PDC_TRIM=0   keep the reported plug-in delay at the start (default since round 190wp: trimmed, as the app's export)
+//   LYNX_STOP_AT_END=1 "song": stop the transport at the music's end (default since round 190wp: it plays through the
+//                     1 s tail, as the app's export and FL's render)
 // The block timing report (budget = block duration) is always printed.
 
 #include <cctype>
@@ -44,6 +54,12 @@
  #include <mmsystem.h>
 #endif
 
+#if defined(__linux__)
+ #include <linux/perf_event.h>
+ #include <sys/ioctl.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+#endif
 #include "WavReader.h"
 #include "core/FlpImport.h"
 #include "core/PluginSubstitutes.h"
@@ -198,6 +214,9 @@ int main (int argc, char** argv)
 
     lynx::FlpImportOptions options;
     options.roots = { flRoot, flRoot + "/Data", "" };
+    // round 191g-C: LYNX_CHANNEL_REV_SET also reaches the import's own revision-gated choices (FlpImportOptions::channelRev)
+    if (const char* e = std::getenv ("LYNX_CHANNEL_REV_SET"); e != nullptr && std::atoi (e) > 0)
+        options.channelRev = std::atoi (e);
     options.fileExists = [&] (const std::string& p) { return std::filesystem::exists (toLocal (p)); };
     options.readFile = [&] (const std::string& p) { // (the rack compressors' presets of Harmless/Harmor)
         std::ifstream f (toLocal (p), std::ios::binary);
@@ -312,6 +331,68 @@ int main (int argc, char** argv)
                 song.channels[i].muted = true;
     }
 
+    // LYNX_EFFECT_REV=n / LYNX_CHANNEL_REV=n: every insert slot / channel at most at that engine revision (round 190wp: which
+    // revision-gated engine change moved a render, e.g. a gold song's hash). LYNX_EFFECT_REV_SET=n / LYNX_CHANNEL_REV_SET=n
+    // (round 190zf): exactly n, also upwards (a lab binary whose core was built with the older defaults renders a new
+    // revision's law as a new import would get it)
+    const bool setRev = std::getenv ("LYNX_EFFECT_REV_SET") != nullptr || std::getenv ("LYNX_CHANNEL_REV_SET") != nullptr;
+    if (setRev)
+    {
+        // (round 190zq: _putenv_s on Windows: the cross-OS CI job builds renderwav with MinGW, which has no setenv)
+        const auto put = [] (const char* name, const char* value) {
+#if defined(_WIN32)
+            _putenv_s (name, value);
+#else
+            setenv (name, value, 1);
+#endif
+        };
+        if (const char* e = std::getenv ("LYNX_EFFECT_REV_SET"); e != nullptr)
+            put ("LYNX_EFFECT_REV", e);
+        if (const char* e = std::getenv ("LYNX_CHANNEL_REV_SET"); e != nullptr)
+            put ("LYNX_CHANNEL_REV", e);
+    }
+    if (std::getenv ("LYNX_EFFECT_REV") != nullptr || std::getenv ("LYNX_CHANNEL_REV") != nullptr)
+    {
+        // (round 190yu: the slots inside a container too, e.g. an FL Studio Mobile Rack FX's modules, and a Patcher's
+        // nodes: its effects, their split-band heads and its generators, in mixer slots and in Patcher channels)
+        const int fxCap = std::getenv ("LYNX_EFFECT_REV") != nullptr ? std::atoi (std::getenv ("LYNX_EFFECT_REV")) : 1 << 30;
+        const int chCap = std::getenv ("LYNX_CHANNEL_REV") != nullptr ? std::atoi (std::getenv ("LYNX_CHANNEL_REV")) : 1 << 30;
+        struct Cap
+        {
+            int fx, ch;
+            bool exact;
+            void patch (lynx::PatcherDoc& doc) const
+            {
+                for (auto& node : doc.nodes)
+                {
+                    slot (node.effect);
+                    channel (node.channel);
+                    for (auto& b : node.busHeads)
+                        if (b.head.has_value())
+                            slot (*b.head);
+                }
+            }
+            void slot (lynx::EffectSlot& s) const
+            {
+                s.engineRev = exact && fx != (1 << 30) ? fx : std::min (s.engineRev, fx);
+                for (auto& b : s.branches)
+                    for (auto& child : b.chain)
+                        slot (child);
+                patch (s.patcher);
+            }
+            void channel (lynx::ChannelDef& c) const
+            {
+                c.engineRev = exact && ch != (1 << 30) ? ch : std::min (c.engineRev, ch);
+                patch (c.patcher);
+            }
+        } const cap { fxCap, chCap, setRev };
+        for (auto& track : song.mixer)
+            for (auto& fx : track.effects)
+                cap.slot (fx);
+        for (auto& c : song.channels)
+            cap.channel (c);
+    }
+
     // LYNX_SUBSTITUTES=1: third-party effects become their LYNX substitutes, as in the app when none is installed
     // (otherwise they stay unresolved, i.e. silent pass-through); LYNX_DISABLE="t.k t.k": those insert slots off
     if (const char* e = std::getenv ("LYNX_SUBSTITUTES"); e != nullptr && std::atoi (e) != 0)
@@ -363,11 +444,16 @@ int main (int argc, char** argv)
 
     // "song" instead of the index: the whole song (playlist), like the app's export
     const bool wholeSong = argc > 3 && std::string (argv[3]) == "song";
-    std::int64_t songTicks = 0;
+    std::int64_t songTicks = 0, playedTail = 0;
 
     if (wholeSong) // with the app's empty tail (1 s), so the song does not wrap to its start inside the rendered tail
     {
         const auto tail = (std::int64_t) std::ceil (lynx::ticksPerSample (song.bpm, 44100) * 44100.0);
+        // round 190wp: the transport keeps playing through the tail, as in the app's export (the tail is an empty
+        // pattern of the export song) and FL's render; before, it stopped at the music's end and cut releases (Sytrus'
+        // Cicada fell to zero at 2 s where FL rings to 4.6 s). LYNX_STOP_AT_END=1: the old behaviour
+        if (! std::getenv ("LYNX_STOP_AT_END"))
+            playedTail = tail;
         // round 190pr: following the Start / skip / pause markers, as the app's export (and FL's) when Song::exportMarkers is on
         if (const auto spans = lynx::exportopts::exportSpans (song); spans.size() > 1 || (spans.size() == 1 && spans.front().first > 0))
         {
@@ -422,6 +508,7 @@ int main (int argc, char** argv)
 
     // like the app's export: instruments with FL render-quality settings use them (LYNX_LIVE=1: the live ones)
     lynx::setOfflineRendering (std::getenv ("LYNX_LIVE") == nullptr);
+    lynx::setRenderInProgress (true); // (an export, whatever its quality: FL's generator calls as FL's /R, core/FlCalls.h)
     std::map<std::string, std::shared_ptr<const lynx::SampleData>> cache;
     const auto buildStart = std::chrono::steady_clock::now();
     lynx::RackState::Factories factories;
@@ -503,6 +590,23 @@ int main (int argc, char** argv)
 #endif
     renderer.setProfiling (profile);
 
+    // round 190wp: like the app's export (ExportOptions::trimPdc, on by default) and FL's render, the latency the Master
+    // output carries (the effects' look-ahead: Fruity Limiter 2 ms, Maximus's LMH delay) is cut from the start, so the
+    // file lines up with the project's timeline; the render runs that much longer so the length stays the same.
+    // LYNX_PDC_TRIM=0: the old file (the reported latency left in it: W1's 88 / 153-sample "lags" against FL)
+    // (round 190xx built the same trim as LYNX_TRIM_PDC: either variable at 0 keeps the latency; rollup 190yj)
+    const bool pdcTrimOn = (std::getenv ("LYNX_PDC_TRIM") == nullptr || std::getenv ("LYNX_PDC_TRIM")[0] != '0')
+                           && (std::getenv ("LYNX_TRIM_PDC") == nullptr || std::getenv ("LYNX_TRIM_PDC")[0] != '0');
+    const auto pdcTrim = pdcTrimOn ? (std::size_t) std::max (0, state->pdc.total) : 0;
+    const auto keptSamples = totalSamples;
+    totalSamples += pdcTrim;
+    if (pdcTrim > 0)
+        std::printf ("PDC trim: %zu samples (the Master's reported latency; LYNX_PDC_TRIM=0 keeps it)\n", pdcTrim);
+
+    // round 190xx: a "song" render plays on through its empty tail, as the app's export (the render song's tail clip keeps
+    // the transport running); stopping at the music's end called every instrument's transportStopped(), which ends the
+    // voices of Ogun, Drumpad, Sakura and BooBass at once where FL (and the app) let them ring out
+    const bool playThroughTail = wholeSong && (std::getenv ("LYNX_SONGEND") == nullptr || std::string (std::getenv ("LYNX_SONGEND")) != "stop");
     std::vector<float> left (totalSamples), right (totalSamples);
     // the units whose latency is only known after their first block (the app then re-plans PDC once)
     const auto latenciesBefore = state->currentLatencies();
@@ -534,15 +638,47 @@ int main (int argc, char** argv)
         }
     }
 
+    // round 191g-B: LYNX_BLOCKINSTR=1 counts the user-space instructions of every block (Linux perf counter) and prints
+    // the median / p99 / worst block and where the worst ones are (exact numbers for the spikes of a preset's note-ons)
+    std::vector<long long> blockInstr;
+#if defined(__linux__)
+    int instrFd = -1;
+    if (std::getenv ("LYNX_BLOCKINSTR") != nullptr)
+    {
+        perf_event_attr a {};
+        a.type = PERF_TYPE_HARDWARE;
+        a.size = sizeof (a);
+        a.config = PERF_COUNT_HW_INSTRUCTIONS;
+        a.disabled = 1;
+        a.exclude_kernel = 1;
+        a.exclude_hv = 1;
+        instrFd = (int) syscall (SYS_perf_event_open, &a, 0, -1, -1, 0);
+        if (instrFd < 0)
+            std::printf ("LYNX_BLOCKINSTR: no instruction counter here\n");
+    }
+#endif
     for (std::size_t pos = 0; pos < totalSamples; pos += blockSize)
     {
         const auto n = (int) std::min<std::size_t> (blockSize, totalSamples - pos);
-        const bool playing = tick < (double) lengthTicks;
+        const bool playing = playThroughTail || tick < (double) (lengthTicks + playedTail);
         const auto t0 = std::chrono::steady_clock::now();
         const auto c0 = threadCpuMs();
         const auto allocsBefore = allocs::count.load();
         allocs::counting.store (countAllocs);
+#if defined(__linux__)
+        if (instrFd >= 0)
+            ioctl (instrFd, PERF_EVENT_IOC_RESET, 0), ioctl (instrFd, PERF_EVENT_IOC_ENABLE, 0);
+#endif
         renderer.process (state.get(), playing, tick, n, left.data() + pos, right.data() + pos);
+#if defined(__linux__)
+        if (instrFd >= 0)
+        {
+            ioctl (instrFd, PERF_EVENT_IOC_DISABLE, 0);
+            long long v = -1;
+            if (::read (instrFd, &v, sizeof (v)) == (ssize_t) sizeof (v))
+                blockInstr.push_back (v);
+        }
+#endif
         allocs::counting.store (false);
         blocksWithAllocs += allocs::count.load() != allocsBefore;
         wallMs.push_back (std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count());
@@ -563,6 +699,26 @@ int main (int argc, char** argv)
                                  lynx::effectInfo (song.mixer[t].effects[k].kind).name, latenciesBefore[index], after[index]);
     }
     std::printf ("render: %.0f ms\n", std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - started).count());
+    if (! blockInstr.empty())
+    {
+        auto v = blockInstr;
+        std::sort (v.begin(), v.end());
+        const auto med = (double) std::max (1LL, v[v.size() / 2]);
+        const auto p99 = (double) v[std::min (v.size() - 1, (std::size_t) (0.99 * (double) v.size()))];
+        long long sum = 0;
+        for (auto x : blockInstr)
+            sum += x;
+        std::printf ("block instructions: %zu blocks, per sample %.1f, median %.0f, p99 %.0f, worst %lld; p99 / median %.3f, worst / median %.3f\n",
+                     v.size(), (double) sum / (double) totalSamples, med, p99, v.back(), p99 / med, (double) v.back() / med);
+        std::vector<std::size_t> order (blockInstr.size());
+        for (std::size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::sort (order.begin(), order.end(), [&] (std::size_t a, std::size_t b) { return blockInstr[a] > blockInstr[b]; });
+        std::printf ("worst blocks:");
+        for (std::size_t i = 0; i < order.size() && i < 8; ++i)
+            std::printf (" %.3fs=%.2fx", (double) (order[i] * (std::size_t) blockSize) / sampleRate, (double) blockInstr[order[i]] / med);
+        std::printf ("\n");
+    }
     {
         auto report = [&] (const char* what, std::vector<double> v) {
             if (v.empty())
@@ -666,6 +822,13 @@ int main (int argc, char** argv)
             for (std::size_t c = 0; c < state->instruments.size(); ++c)
                 if (const auto& i = state->instruments[c]; i != nullptr && i->pitchShiftersHeld() > 0)
                     std::printf ("  shifters %2zu %-28s %d\n", c, song.channels[c].name.c_str(), i->pitchShiftersHeld());
+    }
+
+    if (pdcTrim > 0)
+    {
+        left.erase (left.begin(), left.begin() + (std::ptrdiff_t) pdcTrim);
+        right.erase (right.begin(), right.begin() + (std::ptrdiff_t) pdcTrim);
+        totalSamples = keptSamples;
     }
 
     // LYNX_RAW=path: also write the un-normalized float samples (L block then R block), for bit-exact comparisons

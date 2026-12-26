@@ -72,7 +72,12 @@ struct Image
     const std::uint8_t* pixel (int x, int y) const noexcept { return bgr.data() + 3 * ((std::size_t) y * (std::size_t) width + (std::size_t) x); }
 };
 
-// uncompressed 24/32-bit BMP (BITMAPINFOHEADER or later); bottom-up or top-down
+// uncompressed 16/24/32-bit BMP (BITMAPINFOHEADER or later); bottom-up or top-down. Round 190wp: 16 bits per pixel
+// (BI_RGB, X1R5G5B5) is what FL's six factory "duda" channel presets store. FL's own bitmap class loads it with 5-5-5
+// masks but converts it to 32 bits reading each 16-bit pixel through the 8-8-8 masks of the new format [DECOMP
+// BeepMap_x64.dll FUN_007300d0 → FUN_0061cac0 / FUN_0061ce20, the loader FUN_0060f5c0, the mask helpers FUN_0060e020 /
+// FUN_0060e190]: red 0, green = the high byte, blue = the low byte. Heard in FL's renders: the left channel (red) is
+// silent and the right one about 6 dB below a 5-to-8-bit widening [EXEC: FL's renders of duda1/3/4/6]
 bool decodeBmp (const std::uint8_t* b, std::size_t n, Image& out)
 {
     if (n < 54 || b[0] != 'B' || b[1] != 'M')
@@ -84,7 +89,7 @@ bool decodeBmp (const std::uint8_t* b, std::size_t n, Image& out)
     const auto w = i32At (b + 18), hRaw = i32At (b + 22);
     const auto bpp = (int) (b[28] | b[29] << 8);
     const auto compression = (std::uint32_t) i32At (b + 30);
-    if (w <= 0 || w > 1 << 16 || hRaw == 0 || std::abs ((long long) hRaw) > 1 << 16 || (bpp != 24 && bpp != 32)
+    if (w <= 0 || w > 1 << 16 || hRaw == 0 || std::abs ((long long) hRaw) > 1 << 16 || (bpp != 16 && bpp != 24 && bpp != 32)
         || ! (compression == 0 || (compression == 3 && bpp == 32)))
         return false;
     const auto h = std::abs (hRaw);
@@ -98,7 +103,17 @@ bool decodeBmp (const std::uint8_t* b, std::size_t n, Image& out)
         const auto src = hRaw > 0 ? h - 1 - y : y; // bottom-up files store the last row first
         const auto* row = b + offset + stride * (std::size_t) src;
         for (int x = 0; x < w; ++x)
-            std::memcpy (out.bgr.data() + 3 * ((std::size_t) y * (std::size_t) w + (std::size_t) x), row + (std::size_t) x * (std::size_t) (bpp / 8), 3);
+        {
+            auto* px = out.bgr.data() + 3 * ((std::size_t) y * (std::size_t) w + (std::size_t) x);
+            if (bpp == 16)
+            {
+                px[0] = row[2 * x];     // blue: the low byte
+                px[1] = row[2 * x + 1]; // green: the high byte
+                px[2] = 0;              // red: none
+            }
+            else
+                std::memcpy (px, row + (std::size_t) x * (std::size_t) (bpp / 8), 3);
+        }
     }
     return true;
 }
@@ -535,6 +550,7 @@ struct Setup
     Params P;
     int ppq = 96;
     double tempo = 140.0;
+    std::int32_t knobModX = 256, knobModY = 0; // (issue #502: the snapshot's Mod X / Y before the Levels offsets)
 };
 
 class BeepMapInstrument final : public Instrument
@@ -572,6 +588,7 @@ public:
         const auto ppq = channel.modelParams.empty() ? 96 : std::clamp ((int) channel.modelParams[0], 1, 1 << 16);
         const auto tempo = bpm > 0.0 ? bpm : 140.0;
         const auto levelX = channel.misc.levels.modX, levelY = channel.misc.levels.modY; // (round 190rt, issue #311)
+        levelsLive.store (channel.engineRev >= 17, std::memory_order_relaxed); // (issue #502)
         if (channel.pluginState == state && ppq == lastPpq && tempo == lastTempo && levelX == lastLevelX && levelY == lastLevelY)
             return;
         Params p;
@@ -588,6 +605,8 @@ public:
         lastMaxHeight = p.P[14];
         auto s = std::make_unique<Setup>();
         s->P = std::move (p);
+        std::memcpy (&s->knobModX, s->P.snap.data() + 0x15c, 4);
+        std::memcpy (&s->knobModY, s->P.snap.data() + 0x160, 4);
         flvoice::addLevelOffsets (s->P.snap.data(), levelX, levelY);
         s->ppq = ppq, s->tempo = tempo;
         state = channel.pluginState, lastPpq = ppq, lastTempo = tempo, lastLevelX = levelX, lastLevelY = levelY;
@@ -701,7 +720,17 @@ public:
         }
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportPosition; } // (round 190zj: only setSongPosition)
     bool idle() const noexcept override { return engine->count == 0; }
+    int voicesSounding() const noexcept override { return engine->count; } // (issue #496)
+    // round 190yt (channel Mono, revision 17): a voice of this key not yet released (a released one is not taken over)
+    int keySounding (int key) const noexcept override
+    {
+        for (int i = 0; i < engine->count; ++i)
+            if (const auto& v = engine->voices[(std::size_t) engine->order[(std::size_t) i]]; v.key == key && ! v.proc.released)
+                return 1;
+        return 0;
+    }
 
     void setSongPosition (double ticks) noexcept override
     {
@@ -787,11 +816,29 @@ private:
             if (newImage)
                 engine->reset(); // (FL: loading a bitmap kills every voice, FUN_0072f780)
             engine->P = current.P;
+            levelOffsets.knobX = current.knobModX, levelOffsets.knobY = current.knobModY; // (issue #502)
+            levelOffsets.live = levelsLive.load (std::memory_order_relaxed);
+            levelOffsets.write (engine->P.snap.data(), engine->S.modX, engine->S.modY);
             engine->timing (current.ppq, current.tempo);
             engine->update();
             retired.store (s);
         }
     }
+
+public:
+    // Issue #502 (round 190yt, revision 17 on): a clip on the Levels adjustment's Mod X / Y offsets moves the channel
+    // filter's Mod X / Y (Settings::modX / modY, read by every filter step), as the saved offsets do at configure
+    void setLevelModOffsets (float x, float y) noexcept override
+    {
+        take();
+        levelOffsets.live = levelsLive.load (std::memory_order_relaxed);
+        if (levelOffsets.take (x, y))
+            levelOffsets.write (engine->P.snap.data(), engine->S.modX, engine->S.modY);
+    }
+
+private:
+    flvoice::LiveLevelOffsets levelOffsets; // (audio thread)
+    std::atomic<bool> levelsLive { false };
 
     static constexpr int blockSize = 512;
     std::unique_ptr<Engine> engine;

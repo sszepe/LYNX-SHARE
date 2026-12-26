@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/ModRing.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "engine/SafeWrite.h" // (rollup 0.1.32 step 6: Gross Beat's .fnv save, ui/GrossBeatEditor.inc)
@@ -17,6 +19,7 @@
 #include "ui/VisualEditors.h"
 #include "ui/FlExtraEditors.h"
 #include "ui/PluginEditors.h"
+#include "ui/BaseDiag.h"
 #include "core/EditorScale.h"
 #include "core/EditorLimit.h"
 #include "core/LuxeVerb.h"
@@ -25,6 +28,7 @@
 
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <array>
 #include <optional>
 
@@ -56,6 +60,10 @@
 #include "core/LovePhilter.h"
 #include "core/HardwareInsert.h"
 #include "core/Diptych.h"
+#include "core/Surround.h" // round 190ya
+#include "core/DistructorFx.h" // round 190zz-A: the module bar and peak meters (ui/DistructorEditor.inc)
+#include "core/ChoiceText.h" // round 190zz-A: one text per choice (190zv O5)
+#include "ui/I18nEntry.h"
 #include "engine/Text.h"
 #include "ui/DynamicsDisplays.h"
 #include "ui/HintBar.h"
@@ -70,14 +78,19 @@
 #include "core/EffectPresets.h"
 #include "ui/PluginHeader.h"
 #include "ui/PluginSkin.h"
+#include "ui/ImageReadback.h" // (round 190zy-A: the base picture)
+#include "ui/PaintAB.h"
 #include "ui/Theme.h"
 #include "ui/ValueControl.h"
+#include "ui/CaptionRoom.h" // round 190zp-a
+#include "ui/TextCache.h"
 #include "ui/WindowOwner.h"
 #include "ui/FileChoosers.h"
 #include "engine/FlStudio.h"
 #include "platform/Paths.h"
 
 #include "core/PeakShapes.h"
+#include "core/DynamicsSuite.h" // (round 190zj: Prism's EQ Three face)
 #include "ui/DesignDisplays.inc" // round 168r: the graphs of the designed editors
 
 namespace lynx
@@ -97,6 +110,13 @@ bool hasStyle (const LayoutItem& item, std::uint32_t flag) noexcept
 }
 
 // a row of tabs drawn as a column (taller than wide: Maximus' band selector)
+// round 190zj: a Prism Multiband slot the .als import made from Live's EQ Three (its face: plugui::eqThreeLayout)
+bool eqThreeFaceOf (const EffectSlot& fx) noexcept
+{
+    return fx.kind == EffectKind::prismMultiband && fx.params.size() > (std::size_t) dyn::prism::eqThreeFace
+           && fx.params[(std::size_t) dyn::prism::eqThreeFace] >= 0.5f;
+}
+
 bool isVertical (const LayoutItem& item) noexcept
 {
     return item.type == Item::tabs && item.h > item.w * 1.2f;
@@ -181,6 +201,8 @@ public:
             if (kind == EffectKind::maximus) // Soundgoodizer runs on the Maximus engine: its own page
                 if (const auto blob = maximusfx::unpack (fx->state); blob && blob->build == hlfx::MaximusBuild::soundgoodizer)
                     layout = &plugui::soundgoodizerLayout();
+            if (eqThreeFaceOf (*fx)) // round 190zj: a Prism Multiband slot imported from Live's EQ Three shows Live's face
+                layout = &plugui::eqThreeLayout();
             if (isSoundgoodizerApprox (*fx)) // without FL's preset files: the same page drives the approximation
             {
                 sgApprox = true;
@@ -373,7 +395,7 @@ public:
                 text = pluginheader::modeLine (kind, fx->params, engine.getSong().bpm);
         g.setColour (colour::textSecondary);
         g.setFont (font (type::small));
-        g.drawFittedText (text, area.reduced (10.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
+        lynx::textcache::drawFittedText (g, text, area.reduced (10.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
     }
 
     // round 135: the MIX caption of a LYNX engine toggles the mix lock (the reference reverbs: click the MIX label)
@@ -419,6 +441,12 @@ public:
 
     bool visible (const LayoutItem& item) const
     {
+        if (paintShownSet) // (round 190zy-A: inside paint(), read once for all its items)
+        {
+            const auto& items = activeLayout().items;
+            if (const auto k = &item - items.data(); k >= 0 && k < (std::ptrdiff_t) paintShown.size() && &items[(std::size_t) k] == &item)
+                return paintShown[(std::size_t) k] != 0;
+        }
         const auto* fx = current();
         return fx != nullptr && plugui::isShown (kind, item, page, fx->params, &fx->state.vec());
     }
@@ -498,7 +526,11 @@ public:
     // Controls stored in the slot's state (core/StateParams.h: Maximus' bands, Delay Bank's banks, band tables...)
     // edit those bytes instead of EffectSlot::params
     // the header's undo / A-B / preset bar (round 129): every editor whose setting is its parameters
-    bool usesBar() const { return ! node.locate && ! stateBacked() && layout != &plugui::soundgoodizerLayout() && layout != nullptr; }
+    // (round 190zj: Distructor keeps its bar: its module controls live in the state, which the bar's undo and A / B keep too)
+    bool usesBar() const
+    {
+        return ! node.locate && (! stateBacked() || kind == EffectKind::distructor) && layout != &plugui::soundgoodizerLayout() && layout != nullptr;
+    }
 
     // an edit of this editor's slot (a mixer slot or a Patcher node's)
     void editSlot (std::function<void (EffectSlot&)> change)
@@ -526,7 +558,15 @@ public:
         const auto* fx = current();
         if (isStateParam (param))
             return fx != nullptr ? plugui::stateValue01 (kind, param, fx->state) : 0.0f;
+        if (fx != nullptr && kind == EffectKind::utility && (param == utilstage::width || param == utilstage::bassHz)) // round 190yz
+            return utilstage::knobOf (fx->params[(std::size_t) param], utilityDefault (param));
         return fx != nullptr && param >= 0 && param < maxEffectParams ? fx->params[(std::size_t) param] : 0.0f;
+    }
+
+    // round 190yz: the knob position of Live Utility's controls at their defaults (100 %, 120 Hz; off)
+    static float utilityDefault (int param)
+    {
+        return param == utilstage::width ? utilstage::widthDefaultKnob : param == utilstage::bassHz ? utilstage::bassDefaultKnob() : 0.0f;
     }
 
     // round 190kl (issue #197): the Peak Controller's LYNX extra LFO shape shown on FL's Shape menu (0 = FL's shape)
@@ -548,7 +588,12 @@ public:
             const auto raw = plugui::stateRaw (kind, param, value);
             if (stateTable().get (fx->state, s) == raw)
                 return;
-            editSlot ([bytes = stateTable().with (fx->state, s, raw)] (EffectSlot& target) { target.state = bytes; });
+            auto bytes = stateTable().with (fx->state, s, raw);
+            if (bytes == fx->state.vec())
+                return; // (round 190zj: a control this state cannot take, e.g. a Distructor module that is not there)
+            if (usesBar())
+                bar.willEdit();
+            editSlot ([bytes = std::move (bytes)] (EffectSlot& target) { target.state = bytes; });
             return;
         }
         if (current() == nullptr || param < 0 || param >= maxEffectParams)
@@ -583,12 +628,34 @@ public:
             setParams ({ { param, value }, { peakshapes::extraShapeParam, 0.0f } });
             return;
         }
+        if (layout == &plugui::eqThreeLayout()) // round 190zj: Live's EQ Three face (its kill keys and slope move other controls)
+        {
+            setParams (dyn::prism::eqThreeEdit (current()->params, param, juce::jlimit (0.0f, 1.0f, value)));
+            if (param == dyn::prism::eqThreeFace && value < 0.5f && track >= 0 && node.locate == nullptr)
+                NativeEffectWindows::switchEmberEditor (engine, track, slot, false); // (Prism's own page)
+            return;
+        }
         if (usesBar())
             bar.willEdit();
+        if (kind == EffectKind::utility && (param == utilstage::width || param == utilstage::bassHz)) // round 190yz: 1 + the knob
+        {
+            editSlot ([param, v = utilstage::storedOf (value)] (EffectSlot& target) { target.params[(std::size_t) param] = v; });
+            return;
+        }
         editSlot ([param, v = juce::jlimit (0.0f, 1.0f, value)] (EffectSlot& target) { target.params[(std::size_t) param] = v; });
         // round tp172d: "Advanced" (the Voicing off) swaps this Classic panel for Ember's multiband page
         if (kind == EffectKind::ember && param == (int) mixsuite::ember::voicing && value < 0.5f && track >= 0 && node.locate == nullptr)
             NativeEffectWindows::switchEmberEditor (engine, track, slot, false);
+    }
+
+    // Round 190ye (ledger C-nativeEditorKit 2067f5): a knob's read-out in its column. Whole when it fits (never squeezed:
+    // issue #379); else its short form, without the part in brackets ("1/8 dot. (375 ms)" -> "1/8 dot."). The hint bar keeps the
+    // whole value.
+    static juce::String shortReadout (const juce::String& full, const juce::Font& f, float width)
+    {
+        if (lynx::textcache::stringWidth (f, full) <= width || ! full.contains (" ("))
+            return full;
+        return full.upToFirstOccurrenceOf (" (", false, false).trimEnd();
     }
 
     juce::String valueText (int param, float value) const
@@ -615,12 +682,12 @@ public:
         {
             const auto mode = hwinsert::outputModeOf (p);
             const auto names = engine.getOutputChannelNames();
-            auto text = juce::String::fromUTF8 (outputTargetName (channel, mode, names, false).c_str());
+            auto text = lynx::utf8text::toJuce (outputTargetName (channel, mode, names, false));
             return text.replace ("(mono)", tr ("(mono)")).replace ("(missing)", tr ("(missing)"));
         }
         const auto stereo = p[hwinsert::inputStereo] >= 0.5f;
         const auto names = engine.getInputChannelNames();
-        return juce::String::fromUTF8 (inputSourceName (channel, stereo, names).c_str());
+        return lynx::utf8text::toJuce (inputSourceName (channel, stereo, names));
     }
 
     // the hardware insert's channel menus: the device's pairs, then every channel alone (as the mixer lists them)
@@ -646,7 +713,7 @@ public:
             {
                 const auto isMono = t.mode != OutputMode::stereo;
                 const auto busy = t.channel < 2 && engine.getSong().mixer[0].outputChannel == outputDefault; // the Master's own pair
-                auto name = juce::String::fromUTF8 (t.name.c_str()) + (isMono ? " " + tr ("(mono)") : juce::String());
+                auto name = lynx::utf8text::toJuce (t.name) + (isMono ? " " + tr ("(mono)") : juce::String());
                 if (busy)
                     name += "  " + tr ("(the Master plays here)");
                 menu.addItem (name, true, chosen == t.channel && mono == isMono,
@@ -665,7 +732,7 @@ public:
                     repaint();
                 });
             for (const auto& source : inputSources (names))
-                menu.addItem (juce::String::fromUTF8 (source.name.c_str()), true, chosen == source.channel && stereo == source.stereo,
+                menu.addItem (lynx::utf8text::toJuce (source.name), true, chosen == source.channel && stereo == source.stereo,
                               [apply, source] { apply ({ { hwinsert::input, hwinsert::channelValue (source.channel) }, { hwinsert::inputStereo, source.stereo ? 1.0f : 0.0f } }); });
         }
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (r.toNearestInt())));
@@ -675,7 +742,7 @@ public:
     juce::String insertName (int t) const
     {
         const auto& mixer = engine.getSong().mixer;
-        const auto name = t > 0 && t < (int) mixer.size() ? juce::String::fromUTF8 (mixer[(std::size_t) t].name.c_str()) : juce::String();
+        const auto name = t > 0 && t < (int) mixer.size() ? lynx::utf8text::toJuce (mixer[(std::size_t) t].name) : juce::String();
         return name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (t) });
     }
 
@@ -686,7 +753,7 @@ public:
         const auto& mixer = engine.getSong().mixer;
         if (track == 0)
             return tr ("Master");
-        const auto name = track < (int) mixer.size() ? juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str()) : juce::String();
+        const auto name = track < (int) mixer.size() ? lynx::utf8text::toJuce (mixer[(std::size_t) track].name) : juce::String();
         return name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) });
     }
 
@@ -714,6 +781,18 @@ public:
             return spec;
         }
 
+        if (kind == EffectKind::utility && param >= (int) info.params.size()) // round 190yz: Live Utility's controls (hidden)
+            if (const auto* hidden = hiddenEffectParamName (kind, param))
+            {
+                spec.name = trackName() + " - " + utf8 (info.name) + " - " + utf8 (hidden);
+                spec.defaultValue = utilityDefault (param);
+                spec.pixelsForRange = 180.0;
+                if (param < utilstage::width)
+                    spec.interval = 1.0;
+                spec.toText = [this, param] (double v) { return valueText (param, (float) v); };
+                spec.fromText = ui::inverseOf (spec.toText, 0.0, 1.0);
+                return spec;
+            }
         if (param < 0 || param >= (int) info.params.size())
             return spec;
 
@@ -762,11 +841,18 @@ public:
     void paint (juce::Graphics& g) override
     {
         const PaintCount counted (kind == EffectKind::grossBeat, g);
+        ++paintSerial; // (round 190zy-A: roomyCaption reads which items show once per paint)
         using namespace theme;
         const skin::StyleScope styleScope (editorStyle(), artNow());
-        accent = editorStyle() == skin::Style::themed ? skin::artAccent (artNow()) : familyAccent;
-        skin::canvas (g, getLocalBounds().toFloat(), accent);
+        accent = editorStyle() == skin::Style::themed ? skin::artAccent (artNow()) : familyAccent.get();
         const auto* fx = current();
+        // round 190zy-A: which items show, read once for this paint (visible() was asked per item, per neighbour of a
+        // caption and per section ordinal: O(items²) condition look-ups a paint)
+        const ShownForPaint shownForPaint (*this, fx);
+        // round 190zy-A: the canvas and the sections from the base picture (paintBase), else drawn as before
+        const auto based = fx != nullptr && paintBase (g, *fx);
+        if (! based && probeItem < 0) // (round 191t: a probe paints its one item alone)
+            skin::canvas (g, getLocalBounds().toFloat(), accent);
 
         if (fx == nullptr)
         {
@@ -779,12 +865,13 @@ public:
         // round 190ih: Gross Beat's live parts (the locator, the playing cells) repaint small areas 30 times a second
         // while the song plays: only the items they touch are drawn then (its 72 slot thumbnails are not cheap)
         const auto cull = artLayer != nullptr || kind == EffectKind::grossBeat;
-        if (! cull || g.clipRegionIntersects (headerArea().getSmallestIntegerContainer()))
+        if (! based && probeItem < 0 && (! cull || g.clipRegionIntersects (headerArea().getSmallestIntegerContainer()))) // (round 190zy-A: else in the base)
             paintHeader (g, *fx);
 
         const auto& items = activeLayout().items;
+        const juce::ScopedValueSetter<bool> wellsSkipped (wellsInBase, based); // (paintDisplay leaves the base's wells out)
         for (int i = 0; i < (int) items.size(); ++i)
-            if (visible (items[(std::size_t) i])
+            if ((probeItem < 0 || i == probeItem) && visible (items[(std::size_t) i]) && ! (based && items[(std::size_t) i].type == Item::section && inBase (i, *fx))
                 && (! cull || g.clipRegionIntersects (rectOf (items[(std::size_t) i]).expanded (40.0f, 24.0f).getSmallestIntegerContainer())))
             {
                 // round 170j: a partial repaint of the art draws only what it touches; round 170c: a control another mode bypasses is drawn dimmed
@@ -795,10 +882,592 @@ public:
                 skin::setOnDarkFill (false);
                 if (idle) g.endTransparencyLayer();
             }
-        if (hasHelpLine())
+        if (probeItem < 0 && hasHelpLine())
             paintHelpLine (g);
     }
 
+    // --- round 190zy-A: the paint's shown items and the static base picture ------------------------------------------
+    struct ShownForPaint
+    {
+        ShownForPaint (NativeEffectEditor& e, const EffectSlot* fx) : editor (e), was (e.paintShownSet)
+        {
+            const auto& items = e.activeLayout().items;
+            e.paintShown.assign (items.size(), 0);
+            if (fx != nullptr)
+                for (std::size_t k = 0; k < items.size(); ++k)
+                    e.paintShown[k] = plugui::isShown (e.kind, items[k], e.page, fx->params, &fx->state.vec()) ? 1 : 0;
+            e.paintShownSet = true;
+        }
+        ~ShownForPaint() { editor.paintShownSet = was; } // (a paint inside a paint: the base check)
+        NativeEffectEditor& editor;
+        const bool was;
+    };
+    std::vector<char> paintShown;
+    bool paintShownSet = false;
+    skin::EditorCacheUse editorCacheUse; // (round 190zy-A: the skin's pictures emptied a while after the last editor closes)
+
+public:
+    // Round 190zy-A: the editor's static base: the canvas, the header, the shown sections with their titles and the
+    // displays' wells, drawn as paint() draws them, kept in a picture (drawn at the editor's place in its window) and copied
+    // in at each paint (the sections' glass alone was up to half of a themed editor's paint). Made again when the size,
+    // style, accent, page, language, palette, the shown sections / displays or the header's own pixels change (at the 2nd
+    // paint with the same key: a first frame and a resize drag are drawn straight). The picture moves the sections and
+    // wells ahead of the controls listed before them, so it is used only after a whole paint with it gave the same pixels
+    // as one without it (samePaints, once per layout key); at the display's scale 1 (a copy, no resampling), not on macOS
+    // (CoreGraphics, as the Pro editors' paint shortcuts). baseCache = false: drawn as before (--editorshots' base check).
+    // (Linux only: on Windows JUCE 8 makes a juce::Image a Direct2D bitmap AND a software copy, and the window paints
+    // at the display's scale where the picture is not used anyway; CI's Windows build measured +12-16 MB private per
+    // open editor on the integrated head: round 190zy-A keeps the pictures off there and on macOS)
+   #if JUCE_LINUX
+    static inline bool baseCache = true;
+   #else
+    static inline bool baseCache = false;
+   #endif
+    bool usesBasePicture() const { return baseUsable && baseImage.isValid(); }
+    bool runPendingBaseCheck() // (the harnesses: the check a window's loop runs between frames, without its other messages)
+    {
+        if (! baseCheckPending)
+            return false;
+        runDeferredBaseCheck();
+        return true;
+    }
+
+private:
+    juce::Image baseImage;
+    std::vector<std::int64_t> baseKey, baseCandidate;
+    bool baseUsable = false, headerBarInBase = false, wellsInBase = false;
+    // The header is in the base too (it shows no live value; its hover, preset name, A / B and LED change only with a
+    // gesture or an edit, which repaint it whole): its own pixels (its rows and 40 below, where its glows end), drawn alone,
+    // are compared whenever a paint covers it; another picture of it is a new generation, and the base is made again
+    juce::Image headerShot;
+    std::uint64_t headerGen = 0;
+    std::uint64_t headerGeneration (juce::Graphics& g, const EffectSlot& fx)
+    {
+        const auto rows = headerArea().withTrimmedBottom (-40.0f).getSmallestIntegerContainer().getIntersection (getLocalBounds());
+        // (read when the paint reaches the header's own rows: whatever changes it repaints them; a live display's repaint
+        // under the header, 30 times a second, does not pay for it)
+        if (rows.isEmpty() || (headerShot.isValid() && ! g.getClipBounds().contains (headerArea().getSmallestIntegerContainer())))
+            return headerGen;
+        juce::Image shot (juce::Image::ARGB, rows.getWidth(), rows.getHeight(), true);
+        {
+            juce::Graphics hg (shot);
+            paintHeader (hg, fx);
+        }
+        const auto same = [] (const juce::Image& a, const juce::Image& b) {
+            if (! a.isValid() || ! b.isValid() || a.getBounds() != b.getBounds())
+                return false;
+            const juce::Image::BitmapData pa (a, juce::Image::BitmapData::readOnly), pb (b, juce::Image::BitmapData::readOnly);
+            for (int y = 0; y < pa.height; ++y)
+                if (std::memcmp (pa.getLinePointer (y), pb.getLinePointer (y), (std::size_t) (pa.width * pa.pixelStride)) != 0)
+                    return false;
+            return true;
+        };
+        if (! same (shot, headerShot))
+        {
+            headerShot = shot;
+            ++headerGen;
+        }
+        return headerGen;
+    }
+
+    bool paintBase (juce::Graphics& g, const EffectSlot& fx)
+    {
+        if (baseMode == 1 || probeItem >= 0 || ! baseCache || ! ui::paintCache() || getWidth() <= 0 || getHeight() <= 0 || g.getInternalContext().getPhysicalPixelScaleFactor() != 1.0f)
+            return false;
+        if (baseMode == 2) // (the base check's paint with the picture just made)
+        {
+            if (usesBasePicture())
+                g.drawImageAt (baseImage, 0, 0);
+            return usesBasePicture();
+        }
+        const auto& items = activeLayout().items;
+        // (where this lies in its window: the base is drawn there, as the window's paint draws it)
+        const auto off = baseOffset();
+        if (off.x < 0 || off.y < 0 || off.x > getWidth() || off.y > getHeight())
+            return false;
+        auto key = baseLayoutKey (fx, off);
+        if (key == baseCheckedKey && ! baseCheckedSame) // (the whole-paint check refused this layout: drawn as before)
+            return false;
+        // (a first paint with this layout is drawn straight: the header's picture is only read from the second on)
+        const auto layoutSeen = baseCandidate.size() == key.size() + 1 && std::equal (key.begin(), key.begin() + 14, baseCandidate.begin())
+                                && std::equal (key.begin() + 14, key.end(), baseCandidate.begin() + 15);
+        key.insert (key.begin() + 14, layoutSeen || usesBasePicture() ? (std::int64_t) headerGeneration (g, fx) : (std::int64_t) -1);
+        if (layoutSeen && baseCandidate[14] == -1)
+            baseCandidate[14] = key[14];
+        if (key != baseKey)
+        {
+            // (made at the second paint in a row with the same key: the first frame of an editor, and each frame of a
+            // resize drag, is drawn straight, without the picture's extra work)
+            if (key != baseCandidate)
+            {
+                baseCandidate = std::move (key);
+                baseImage = {};
+                baseUsable = false;
+                return false;
+            }
+            baseKey = std::move (key);
+            baseImage = {};
+            // (round 190zy, lead: Gemini Doubler draws its fader's track past the fader's own rectangle, over a section's rim
+            // in one state (every parameter at 0: 224 px up to 86 levels in the base check); the overlap rule cannot see the
+            // track, so its editor keeps the straight paint)
+            if (baseDroppedLayout != &activeLayout()) // (round 191t: the elements drawn in their turn, per layout)
+            {
+                baseDropped.assign (items.size(), 0);
+                baseDroppedLayout = &activeLayout();
+            }
+            // (round 191t: no rule on controls that merely touch a section ahead of the check: RC-3's own rule never refused,
+            // its diagnostics helper returns false, and the whole-paint check with the base check's five states finds no
+            // difference there; Surround Panner's knobs touching their sections' rims by 2 px would cost two sections a paint)
+            baseUsable = kind != EffectKind::geminiDoubler; // (and then the whole-paint check below)
+            if (! baseUsable) // (remembered as refused: later paints of this layout skip the key's header picture)
+            {
+                baseCheckedKey = baseKey;
+                baseCheckedKey.erase (baseCheckedKey.begin() + 14);
+                baseCheckedSame = false;
+            }
+            if (baseUsable)
+            {
+                auto layoutKey = baseKey;
+                layoutKey.erase (layoutKey.begin() + 14); // (the header's generation)
+                if (layoutKey != baseCheckedKey)
+                {
+                    // RC-4 191x (perf): the one-time check of a new layout (the picture, the probe of the items' spills,
+                    // the whole paint without and with the picture) runs off the frame, from the message loop just after
+                    // it, as an idle job: this frame is drawn straight, as the first one was, and the frames after the
+                    // check use the picture (the editor's second frame was its costliest: +8-27 % over RC-3 with 191t's
+                    // probe in it)
+                    baseImage = {};
+                    baseUsable = false;
+                    deferBaseCheck();
+                }
+                else
+                {
+                    makeBasePicture (off, fx);
+                    if (! baseCheckedSame)
+                    {
+                        baseImage = {};
+                        baseUsable = false;
+                    }
+                }
+            }
+        }
+        if (! usesBasePicture())
+            return false;
+        g.drawImageAt (baseImage, 0, 0);
+        return true;
+    }
+    // where the editor lies in its top-level window (the base picture is drawn there, as the window's paint draws it)
+    juce::Point<int> baseOffset() const
+    {
+        const auto* top = getTopLevelComponent();
+        return top != nullptr && top != this ? top->getLocalPoint (this, juce::Point<int>()) : juce::Point<int>();
+    }
+    // the base picture's key without the header's generation (paintBase inserts that at index 14): the size, style, accent,
+    // page, language, palette, place in the window, the base elements with their idle state and which items show
+    std::vector<std::int64_t> baseLayoutKey (const EffectSlot& fx, juce::Point<int> off) const
+    {
+        const auto& items = activeLayout().items;
+        std::vector<std::int64_t> key { getWidth(), getHeight(), (std::int64_t) accent.getARGB(), (std::int64_t) editorStyle(), (std::int64_t) artNow(),
+                                        fx.enabled ? 1 : 0, page, (std::int64_t) (std::intptr_t) &activeLayout(), (std::int64_t) theme::paletteStampNow(),
+                                        skin::reducedEffects() ? 1 : 0, lynx::i18n::current().hashCode64(), ui::pictureLossCount(), off.x, off.y };
+        for (int i = 0; i < (int) items.size(); ++i)
+            if (baseElement (i, fx))
+            {
+                key.push_back (i);
+                key.push_back (plugui::isIdle (kind, items[(std::size_t) i], fx.params) ? 1 : 0);
+            }
+        // (and which other items show: one that appears ahead of a section, e.g. Gemini's fader when its switch is off,
+        // changes the order the base takes over, so the whole-paint check runs again)
+        std::int64_t shownBits = 0;
+        for (int i = 0; i < (int) items.size(); ++i)
+        {
+            shownBits = shownBits * 3 + (visible (items[(std::size_t) i]) ? 1 : 0);
+            if ((i & 31) == 31)
+            {
+                key.push_back (shownBits);
+                shownBits = 0;
+            }
+        }
+        key.push_back (shownBits);
+        return key;
+    }
+    // the base picture, drawn at the editor's place in its window, as on screen (gradients round by device coordinates)
+    void makeBasePicture (juce::Point<int> off, const EffectSlot& fx)
+    {
+        const auto& items = activeLayout().items;
+        juce::Image image (juce::Image::ARGB, off.x + getWidth(), off.y + getHeight(), true);
+        {
+            juce::Graphics ig (image);
+            ig.setOrigin (off);
+            skin::canvas (ig, getLocalBounds().toFloat(), accent);
+            paintHeader (ig, fx); // (in paint()'s order: the header, then the items)
+            for (int i = 0; i < (int) items.size(); ++i)
+                if (inBase (i, fx))
+                    paintBaseElement (ig, i, fx);
+        }
+        baseImage = off.isOrigin() ? image : image.getClippedImage ({ off.x, off.y, getWidth(), getHeight() });
+    }
+    // RC-4 191x: the check of a new layout, posted once to the message loop (it runs after the frame that found it)
+    bool baseCheckPending = false, baseCheckPosted = false;
+    void deferBaseCheck()
+    {
+        if (LYNX_BASE_DIAG_ON())
+            std::fprintf (stderr, "BASE_DIAG native kind %d: check deferred (posted %d)\n", (int) kind, (int) baseCheckPosted);
+        baseCheckPending = true;
+        if (baseCheckPosted)
+            return;
+        baseCheckPosted = true;
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<NativeEffectEditor> (this)] {
+            if (safe != nullptr)
+                safe->runDeferredBaseCheck();
+        });
+    }
+    void runDeferredBaseCheck()
+    {
+        baseCheckPosted = false;
+        if (! baseCheckPending)
+        {
+            if (LYNX_BASE_DIAG_ON())
+                std::fprintf (stderr, "BASE_DIAG native kind %d: deferred check: nothing pending\n", (int) kind);
+            return;
+        }
+        baseCheckPending = false;
+        const auto* fxp = current();
+        if (fxp == nullptr || baseKey.size() < 15 || ! baseCache || ! ui::paintCache() || getWidth() <= 0 || getHeight() <= 0)
+        {
+            if (LYNX_BASE_DIAG_ON())
+                std::fprintf (stderr, "BASE_DIAG native kind %d: deferred check: no slot / key / cache / size\n", (int) kind);
+            return;
+        }
+        const auto& fx = *fxp;
+        // (in paint()'s scope: the style, the accent and the shown items, as the frame that asked for it had them)
+        const skin::StyleScope styleScope (editorStyle(), artNow());
+        accent = editorStyle() == skin::Style::themed ? skin::artAccent (artNow()) : familyAccent.get();
+        const ShownForPaint shownForPaint (*this, fxp);
+        const auto off = baseOffset();
+        auto layoutKey = baseKey;
+        layoutKey.erase (layoutKey.begin() + 14); // (the header's generation)
+        // (what changed since that frame, e.g. a resize, a page or a parameter that shows or hides a section: its next
+        // frames set the key up again; a layout already checked keeps its verdict)
+        if (layoutKey != baseLayoutKey (fx, off) || layoutKey == baseCheckedKey)
+        {
+            if (LYNX_BASE_DIAG_ON())
+            {
+                const auto now = baseLayoutKey (fx, off);
+                juce::String at;
+                for (std::size_t i = 0; i < juce::jmin (now.size(), layoutKey.size()); ++i)
+                    if (now[i] != layoutKey[i])
+                        at << (int) i << ":" << juce::String ((juce::int64) layoutKey[i]) << "->" << juce::String ((juce::int64) now[i]) << " ";
+                std::fprintf (stderr, "BASE_DIAG native kind %d: deferred check %s (sizes %d / %d; %s)\n", (int) kind,
+                              layoutKey == baseCheckedKey ? "already checked" : "stale", (int) layoutKey.size(), (int) now.size(), at.toRawUTF8());
+            }
+            return;
+        }
+        baseCheckedKey = std::move (layoutKey);
+        baseUsable = true;
+        // The whole paint with the picture must be the paint without it (what paint() leaves to the items after
+        // the header and a section, e.g. a font, is part of it): checked once per layout, size, style and set of
+        // shown sections (not again for a new picture of the header), else the editor draws as before.
+        // Round 191t: where the two differ, the latest base element there (a well or a section something listed
+        // ahead of it draws onto: LYNX Tune's lit page tab glowing over its pitch display) leaves the picture and is
+        // drawn in its turn, as without the picture, and the check runs again (up to 3 times); nothing to leave:
+        // refused, as before.
+        // (round 191t: what reaches past its own rectangle onto a later base element; probed before the picture is made,
+        // as the probe paints without it, so the picture is made once)
+        dropBaseSpills (fx);
+        makeBasePicture (off, fx);
+        juce::Rectangle<int> differs;
+        auto paysOff = true;
+        baseCheckedSame = samePaints (off, &differs, &paysOff);
+        for (int round = 0; round < 3 && ! baseCheckedSame && dropBaseElementAt (differs, fx); ++round)
+        {
+            makeBasePicture (off, fx);
+            baseCheckedSame = samePaints (off, &differs, &paysOff);
+        }
+        // (with elements drawn in their turn, the picture must still make the paint cheaper: Surround
+        // Panner's two sections under its controls cost more as a picture plus their own paint)
+        if (baseCheckedSame && ! paysOff && std::find (baseDropped.begin(), baseDropped.end(), (char) 1) != baseDropped.end())
+        {
+            if (LYNX_BASE_DIAG_ON())
+                std::fprintf (stderr, "BASE_DIAG native kind %d: refused, the picture does not make the paint cheaper\n", (int) kind);
+            baseCheckedSame = false;
+        }
+        if (LYNX_BASE_DIAG_ON())
+            std::fprintf (stderr, "BASE_DIAG native kind %d: deferred check ran: %s\n", (int) kind, baseCheckedSame ? "picture used" : "refused");
+        if (! baseCheckedSame)
+        {
+            baseImage = {};
+            baseUsable = false;
+        }
+    }
+    // element `i` drawn in its turn, and with it every later base element it meets (else that one, in the picture, would lie
+    // under it where the paint without the picture draws it over)
+    void dropBaseElement (int i, const EffectSlot& fx)
+    {
+        const auto& items = activeLayout().items;
+        if (i < 0 || i >= (int) baseDropped.size() || baseDropped[(std::size_t) i] != 0)
+            return;
+        baseDropped[(std::size_t) i] = 1;
+        for (int j = i + 1; j < (int) items.size(); ++j)
+            if (inBase (j, fx) && rectOf (items[(std::size_t) j]).intersects (rectOf (items[(std::size_t) i]).expanded (2.0f)))
+                dropBaseElement (j, fx);
+    }
+    // (the whole-paint check found `differs`, in its picture's pixels) the latest base element there leaves the picture;
+    // false when none is there
+    bool dropBaseElementAt (juce::Rectangle<int> differs, const EffectSlot& fx)
+    {
+        const auto* top = getTopLevelComponent();
+        const auto off = top != nullptr && top != this ? top->getLocalPoint (this, juce::Point<int>()) : juce::Point<int>();
+        const auto local = differs.translated (-off.x, -off.y).toFloat();
+        const auto& items = activeLayout().items;
+        for (int i = (int) items.size(); --i >= 0;)
+            if (inBase (i, fx) && rectOf (items[(std::size_t) i]).expanded (6.0f).intersects (local))
+            {
+                if (LYNX_BASE_DIAG_ON())
+                    std::fprintf (stderr, "BASE_DIAG native kind %d: element %d '%s' drawn in its turn (the paints differ in %s)\n", (int) kind, i,
+                                  items[(std::size_t) i].label ? items[(std::size_t) i].label : "", differs.toString().toRawUTF8());
+                dropBaseElement (i, fx);
+                return true;
+            }
+        return false;
+    }
+    // Round 191t: the whole-paint check leaves the displays' content out (it moves with each paint), so a display (or
+    // control) whose paint reaches past its own rectangle onto a base element listed after it (LYNX Tune's correction ring:
+    // its bloom over the boxed section below it, which the paint without the picture draws over the bloom) is found by
+    // painting each such item alone: a base element its painted pixels meet is drawn in its turn. True when one was.
+    bool dropBaseSpills (const EffectSlot& fx)
+    {
+        const auto& items = activeLayout().items;
+        int lastBase = -1;
+        for (int i = 0; i < (int) items.size(); ++i)
+            if (inBase (i, fx))
+                lastBase = i;
+        bool dropped = false;
+        for (int k = 0; k < lastBase; ++k)
+        {
+            const auto& item = items[(std::size_t) k];
+            if (item.type == Item::section || ! visible (item)) // (a display whose well is in the picture: its content is not)
+                continue;
+            const auto own = rectOf (item);
+            // (RC-4 191x, perf: the probe's box lies inside its area, so an item whose area meets no later base element
+            // has nothing to drop: not painted at all; the same verdicts, without the paint)
+            const auto area = probeArea (own);
+            auto meets = false;
+            for (int j = k + 1; j < (int) items.size() && ! meets; ++j)
+                meets = inBase (j, fx) && rectOf (items[(std::size_t) j]).intersects (area.toFloat());
+            if (! meets)
+                continue;
+            const auto box = paintedBox (k, own);
+            if (box.isEmpty() || own.expanded (1.0f).contains (box))
+                continue;
+            for (int j = k + 1; j < (int) items.size(); ++j)
+                if (inBase (j, fx) && rectOf (items[(std::size_t) j]).intersects (box))
+                {
+                    if (LYNX_BASE_DIAG_ON())
+                        std::fprintf (stderr, "BASE_DIAG native kind %d: item %d '%s' paints %s, past its own %s onto element %d: drawn in its turn\n", (int) kind, k,
+                                      item.label ? item.label : (item.display ? item.display : ""), box.toString().toRawUTF8(), own.toString().toRawUTF8(), j);
+                    dropBaseElement (j, fx);
+                    dropped = true;
+                }
+        }
+        return dropped;
+    }
+    // where the probe looks for what item `k` (rectangle `own`) paints: a margin around it, inside the editor
+    juce::Rectangle<int> probeArea (juce::Rectangle<float> own) const
+    {
+        const auto margin = juce::jmax (48.0f, 0.6f * juce::jmax (own.getWidth(), own.getHeight()));
+        return own.expanded (margin).getSmallestIntegerContainer().getIntersection (getLocalBounds());
+    }
+    // the box of what item `k` paints alone, looked for within a margin around its rectangle `own`
+    juce::Rectangle<float> paintedBox (int k, juce::Rectangle<float> own)
+    {
+        const auto area = probeArea (own);
+        if (area.isEmpty())
+            return {};
+        juce::Image image (juce::Image::ARGB, area.getWidth(), area.getHeight(), true);
+        {
+            juce::Graphics pg (image);
+            pg.setOrigin (-area.getPosition());
+            const juce::ScopedValueSetter<int> probe (probeItem, k);
+            paint (pg);
+        }
+        const juce::Image::BitmapData d (image, juce::Image::BitmapData::readOnly);
+        const auto lit = [&d] (int x, int y) { return reinterpret_cast<const juce::PixelARGB*> (d.getLinePointer (y) + x * d.pixelStride)->getAlpha() != 0; };
+        // (RC-4 191x, perf: the caller asks only whether the box stays inside `own` grown by 1 px, so the pixels wholly
+        // inside that are read only when one outside it is lit; then the whole box, as before)
+        {
+            const auto inner = own.expanded (1.0f).translated ((float) -area.getX(), (float) -area.getY());
+            const auto ix0 = juce::jmax (0, (int) std::ceil (inner.getX())), iy0 = juce::jmax (0, (int) std::ceil (inner.getY()));
+            const auto ix1 = juce::jmin (d.width, (int) std::floor (inner.getRight())), iy1 = juce::jmin (d.height, (int) std::floor (inner.getBottom()));
+            auto outside = false;
+            for (int y = 0; y < d.height && ! outside; ++y)
+            {
+                const auto rowInside = y >= iy0 && y < iy1 && ix0 < ix1;
+                for (int x = 0; x < d.width; ++x)
+                {
+                    if (rowInside && x == ix0)
+                        x = ix1;
+                    if (x < d.width && lit (x, y))
+                    {
+                        outside = true;
+                        break;
+                    }
+                }
+            }
+            if (! outside) // (nothing lit past `own`: an empty box or one inside it, both "nothing to drop" for the caller)
+                return {};
+        }
+        int x0 = d.width, y0 = d.height, x1 = -1, y1 = -1;
+        for (int y = 0; y < d.height; ++y)
+        {
+            const auto* row = d.getLinePointer (y);
+            for (int x = 0; x < d.width; ++x)
+                if (reinterpret_cast<const juce::PixelARGB*> (row + x * d.pixelStride)->getAlpha() != 0)
+                {
+                    x0 = juce::jmin (x0, x);
+                    x1 = juce::jmax (x1, x);
+                    y0 = juce::jmin (y0, y);
+                    y1 = juce::jmax (y1, y);
+                }
+        }
+        if (x1 < 0)
+            return {};
+        return juce::Rectangle<int> (x0, y0, x1 - x0 + 1, y1 - y0 + 1).translated (area.getX(), area.getY()).toFloat();
+    }
+    int probeItem = -1; // (round 191t: paint() draws this item alone: paintedBox)
+    std::vector<char> baseDropped; // (round 191t: the base elements drawn in their turn, for baseDroppedLayout)
+    const void* baseDroppedLayout = nullptr;
+    static bool LYNX_BASE_DIAG_ON()
+    {
+        static const bool on = juce::SystemStats::getEnvironmentVariable ("LYNX_BASE_DIAG", {}) == "1";
+        return on;
+    }
+    // the pictures go when the editor is hidden or minimised (made again at its 2nd paint; the check's verdict stays)
+    void releaseBasePicture()
+    {
+        if (baseImage.isNull() && headerShot.isNull())
+            return;
+        baseImage = {};
+        headerShot = {};
+        baseKey.clear();
+        baseCandidate.clear();
+        baseUsable = false;
+        baseCheckPending = false; // (RC-4 191x: a posted check finds nothing to do)
+    }
+    int baseMode = 0; // (1: paint() without the picture, 2: with the one made, as it is: samePaints)
+    std::vector<std::int64_t> baseCheckedKey;
+    bool baseCheckedSame = false;
+    // the editor's own paint (not its children) without and with the base picture, at its place in its window: the same?
+    bool samePaints (juce::Point<int> off, juce::Rectangle<int>* differs = nullptr, bool* paysOff = nullptr)
+    {
+        const auto render = [this, off] (int mode) {
+            juce::Image image (juce::Image::ARGB, off.x + getWidth(), off.y + getHeight(), true);
+            {
+                juce::Graphics vg (image);
+                vg.setOrigin (off);
+                vg.reduceClipRegion (getLocalBounds()); // (as the window's paint clips it)
+                const juce::ScopedValueSetter<int> using_ (baseMode, mode);
+                paint (vg);
+            }
+            return image;
+        };
+        const skin::ScopedStretchPicturesFrozen frozen; // (round 191t: both paints draw each stretched sprite the same way)
+        const basediag::PaintCost cost;
+        const auto without = render (1);
+        const auto withoutCost = cost.now();
+        const auto with = render (2);
+        if (paysOff != nullptr)
+        {
+            auto withCost = cost.now() - withoutCost;
+            // (and what a whole paint with the picture adds: the header drawn alone for its generation, headerGeneration)
+            const auto rows = headerArea().withTrimmedBottom (-40.0f).getSmallestIntegerContainer().getIntersection (getLocalBounds());
+            if (const auto* fx = current(); fx != nullptr && ! rows.isEmpty())
+            {
+                const auto before = cost.now();
+                juce::Image shot (juce::Image::ARGB, rows.getWidth(), rows.getHeight(), true);
+                {
+                    juce::Graphics hg (shot);
+                    paintHeader (hg, *fx);
+                }
+                withCost += cost.now() - before;
+            }
+            *paysOff = withCost < withoutCost;
+        }
+        const juce::Image::BitmapData a (without, juce::Image::BitmapData::readOnly), b (with, juce::Image::BitmapData::readOnly);
+        for (int y = 0; y < a.height; ++y)
+            if (std::memcmp (a.getLinePointer (y), b.getLinePointer (y), (std::size_t) (a.width * a.pixelStride)) != 0)
+            {
+                basediag::dump ("native-" + juce::String ((int) kind), without, with); // (round 191t: LYNX_BASE_DIAG_DIR)
+                if (differs != nullptr)
+                    *differs = basediag::differingBox (a, b, y);
+                return baseDiag (-1, y);
+            }
+        return true;
+    }
+
+    // the displays drawn on a well (paintDisplay's first layer); round 137: the fader scale is bare text beside its fader;
+    // tp172b4: the decay EQ lies on the field; round 190zj: Vocodex's gender icons lie on the panel, as FL draws them
+    static bool displayWell (const juce::String& id)
+    {
+        return id != "faderscale" && id != "decayeq" && id != "pitchport" && id != "mbspeed" && id != "vxgender"
+               && id != "distrbar"; // (round 190zz-A: Distructor's module bar is its own panel)
+    }
+    // round 190zy-A: a shown display whose well goes into the base picture (not one drawn dimmed: its well is inside the
+    // item's transparency layer)
+    bool baseWell (const LayoutItem& item, const EffectSlot& fx) const
+    {
+        return item.type == Item::display && displayWell (item.display != nullptr ? item.display : "") && ! plugui::isIdle (kind, item, fx.params);
+    }
+    // a shown section, or a display's well, that the base picture may take (round 191t: inBase, unless drawn in its turn)
+    bool baseElement (int i, const EffectSlot& fx) const
+    {
+        const auto& item = activeLayout().items[(std::size_t) i];
+        return visible (item) && (item.type == Item::section || baseWell (item, fx));
+    }
+    bool inBase (int i, const EffectSlot& fx) const
+    {
+        return baseElement (i, fx) && ! (i < (int) baseDropped.size() && baseDropped[(std::size_t) i] != 0 && baseDroppedLayout == &activeLayout());
+    }
+    bool inBase (const LayoutItem& item, const EffectSlot& fx) const // (paintDisplay's item: its index in the layout)
+    {
+        const auto& items = activeLayout().items;
+        if (items.empty() || &item < items.data() || &item >= items.data() + items.size())
+            return false;
+        return inBase ((int) (&item - items.data()), fx);
+    }
+    // base element `i` drawn as paint() draws it: a section whole, a display's well alone
+    void paintBaseElement (juce::Graphics& g, int i, const EffectSlot& fx)
+    {
+        const auto& item = activeLayout().items[(std::size_t) i];
+        if (item.type == Item::section)
+        {
+            const auto idle = plugui::isIdle (kind, item, fx.params);
+            if (idle) g.beginTransparencyLayer (0.35f);
+            paintItem (g, item, i, fx);
+            if (idle) g.endTransparencyLayer();
+            return;
+        }
+        skin::setOnDarkFill (onDarkFill (i));
+        skin::well (g, rectOf (item), theme::radius::md * scale(), fx.enabled ? accent : juce::Colours::transparentBlack);
+        skin::setOnDarkFill (false);
+    }
+
+    bool baseDiag (int section, int item) const // (LYNX_BASE_DIAG=1: why an editor draws without its base picture; false)
+    {
+        static const bool on = juce::SystemStats::getEnvironmentVariable ("LYNX_BASE_DIAG", {}) == "1";
+        if (on && section < 0)
+            std::fprintf (stderr, "BASE_DIAG native kind %d: the paint with the base differs from the paint without it, row %d\n", (int) kind, item);
+        else if (on)
+        {
+            const auto& items = activeLayout().items;
+            std::fprintf (stderr, "BASE_DIAG native kind %d section %d '%s' %s, item %d '%s' %s\n", (int) kind, section, items[(std::size_t) section].label ? items[(std::size_t) section].label : "",
+                          rectOf (items[(std::size_t) section]).toString().toRawUTF8(), item, item >= 0 && items[(std::size_t) item].label ? items[(std::size_t) item].label : "",
+                          item >= 0 ? rectOf (items[(std::size_t) item]).toString().toRawUTF8() : "header");
+        }
+        return false;
+    }
+
+public:
     juce::Rectangle<float> headerArea() const { return { 0.0f, 0.0f, (float) getWidth(), headerHeight }; }
     // round 190in (design190ia FW-9): the header's slots come from the one grid every native editor shares
     pluginheader::HeaderSlots slots() const { return pluginheader::headerSlots (headerArea()); }
@@ -807,20 +1476,28 @@ public:
     juce::Rectangle<float> prevButton() const { return slots().prev; }
     juce::Rectangle<float> presetBox() const { return slots().preset; }
 
+    // the header's first layers: the bar, the options arrow, LYNX's mark and the bypass LED (its glow reaches a few
+    // pixels under the header: round 190zy-A puts these into the base picture, under the sections, as paint() orders them)
+    void paintHeaderStart (juce::Graphics& g, const EffectSlot& fx)
+    {
+        using namespace theme;
+        const auto grid = slots();
+        skin::headerBar (g, headerArea(), accent);
+        // options menu (FL's arrow at the left of the plugin's title)
+        drawArrow (g, grid.menu, 0.0f, hoverHeader == 1 ? accent : colour::textSecondary);
+        // LYNX's mark (not in the compact grid), bypass LED, name, where it is
+        if (! grid.logo.isEmpty())
+            skin::brandMark (g, grid.logo);
+        skin::powerLed (g, grid.led, pluginheader::ledDiameter, fx.enabled);
+    }
+
     void paintHeader (juce::Graphics& g, const EffectSlot& fx)
     {
         using namespace theme;
         const auto area = headerArea();
         const auto grid = slots();
-        skin::headerBar (g, area, accent);
-
-        // options menu (FL's arrow at the left of the plugin's title)
-        drawArrow (g, grid.menu, 0.0f, hoverHeader == 1 ? accent : colour::textSecondary);
-
-        // LYNX's mark (not in the compact grid), bypass LED, name, where it is
-        if (! grid.logo.isEmpty())
-            skin::brandMark (g, grid.logo);
-        skin::powerLed (g, grid.led, pluginheader::ledDiameter, fx.enabled);
+        if (! headerBarInBase) // (round 190zy-A: else the base picture has these four, drawn right after the canvas as here)
+            paintHeaderStart (g, fx);
         const auto name = headerName();
         auto text = grid.title;
         if (usesBar())
@@ -840,7 +1517,7 @@ public:
         g.setFont (font (type::small));
         g.setColour (colour::textSecondary);
         // where it is: only when it fits whole (round 170k2: no "(I…" stub beside the name)
-        if (const auto where = "(" + trackName() + ")"; ! plugui::hostedElsewhere && juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), where) <= text.getWidth() - 9.0f)
+        if (const auto where = "(" + trackName() + ")"; ! plugui::hostedElsewhere && lynx::textcache::stringWidth (g.getCurrentFont(), where) <= text.getWidth() - 9.0f)
             g.drawText (where, text.withTrimmedLeft (8.0f), juce::Justification::centredLeft, false);
 
         if (usesBar())
@@ -915,7 +1592,7 @@ public:
         const auto locked = isMixItem (item) && pluginheader::isMixLocked (kind);
         if (locked) // round 135: the locked MIX caption is boxed in the accent colour
         {
-            const auto w = juce::jmin (r.getWidth(), juce::GlyphArrangement::getStringWidth (font (juce::jmax (8.0f, 9.5f * scale()), true), caps (tr (item.label))) + 10.0f);
+            const auto w = juce::jmin (r.getWidth(), lynx::textcache::stringWidth (font (juce::jmax (8.0f, 9.5f * scale()), true), caps (tr (item.label))) + 10.0f);
             g.setColour (accent.withAlpha (0.25f));
             g.fillRoundedRectangle (r.withSizeKeepingCentre (w, r.getHeight()), 3.0f);
             g.setColour (accent);
@@ -923,10 +1600,85 @@ public:
         }
         g.setColour (locked ? theme::colour::textPrimary : hasStyle (item, plugui::dim) ? colour::textDisabled : skin::captionColour());
         // tp172d (look slice): a printed scale word with a unit ("20 Hz", "-24 dB") keeps its case
-        const auto text = tr (item.label);
+        auto text = tr (item.label);
         const auto printedUnit = hasStyle (item, plugui::dim) && text.containsAnyOf ("0123456789");
-        ui::drawFittingText (g, skin::lowerCaptions() ? text.toLowerCase() : printedUnit ? text : caps (text), r.expanded (0.0f, (skin::captionScale() - 1.0f) * 6.0f * scale()), j,
-                            font (juce::jmax (8.0f, 9.5f * scale() * skin::captionScale()), true), 7.0f); // (round 165: fit, no "..."; tp172d: themed size)
+        const auto look = [&] (const juce::String& t) { return skin::lowerCaptions() ? t.toLowerCase() : printedUnit ? t : caps (t); };
+        auto shown = look (text);
+        const auto captionFont = font (juce::jmax (8.0f, 9.5f * scale() * skin::captionScale()), true);
+        auto box = r.expanded (0.0f, (skin::captionScale() - 1.0f) * 6.0f * scale());
+        if (! locked) // round 190zp-a (text-fit): a caption too long for its box at the 7 px floor takes the free room beside it
+        {
+            box = roomyCaption (item, box, j, captionFont.withHeight (7.0f), shown);
+            // ... and when even that is not enough, the language's short form of the caption ("@knob caption: Feedback")
+            if (textcache::stringWidth (captionFont.withHeight (7.0f), shown) > box.getWidth())
+                if (const auto brief = ui::captionroom::shortForm (item.label); brief.isNotEmpty())
+                    shown = look (brief);
+        }
+        ui::drawFittingText (g, shown, box, j, captionFont, 7.0f); // (round 165: fit, no "..."; tp172d: themed size)
+    }
+
+    // round 190zp-a: `box` widened into the free room beside `item` (ui/CaptionRoom.h) when `text` in `floorFont` does not fit
+    juce::Rectangle<float> roomyCaption (const LayoutItem& item, juce::Rectangle<float> box, juce::Justification j, const juce::Font& floorFont,
+                                         const juce::String& text) const
+    {
+        if (textcache::stringWidth (floorFont, text) <= box.getWidth())
+            return box;
+        const auto s = scale();
+        const auto& items = activeLayout().items;
+        // round 190zy-A: the room depends on the layout, the size and which items show; it is kept per caption box until
+        // one of them changes. Which items show is read once per paint (paintSerial), not once per neighbour and caption
+        if (roomPaint != paintSerial || roomShown.size() != items.size())
+        {
+            roomPaint = paintSerial;
+            std::vector<bool> shown (items.size());
+            for (std::size_t k = 0; k < items.size(); ++k)
+                shown[k] = visible (items[k]);
+            const auto geometry = std::make_tuple (&activeLayout(), getWidth(), getHeight(), s, headerHeight, lynx::i18n::current());
+            if (shown != roomShown || geometry != roomGeometry)
+            {
+                roomShown = std::move (shown);
+                roomGeometry = geometry;
+                roomBoxes.clear();
+            }
+        }
+        const RoomKey key { (int) (&item - items.data()), box.getX(), box.getY(), box.getWidth(), box.getHeight(), j.getFlags() };
+        if (const auto known = roomBoxes.find (key); known != roomBoxes.end())
+            return known->second;
+        const auto room = ui::captionroom::widen (box, rectOf (item), getLocalBounds().toFloat(), 36.0f, 3.0f * s, j, [&] (auto&& visit) { // (36 px: inside the cull margin of paint())
+            for (std::size_t k = 0; k < items.size(); ++k)
+                if (const auto& other = items[k]; &other != &item && roomShown[k])
+                    visit (other.type == Item::section ? rectOf (other) : captionExtent (other), other.type == Item::section);
+        });
+        roomBoxes.emplace (key, room);
+        return room;
+    }
+    // (round 190zy-A: roomyCaption's memory; paintSerial counts paint() calls)
+    using RoomKey = std::tuple<int, float, float, float, float, int>;
+    mutable std::map<RoomKey, juce::Rectangle<float>> roomBoxes;
+    mutable std::vector<bool> roomShown;
+    mutable std::tuple<const plugui::Layout*, int, int, float, float, juce::String> roomGeometry { nullptr, 0, 0, 0.0f, 0.0f, {} };
+    mutable std::uint64_t roomPaint = 0;
+    std::uint64_t paintSerial = 0;
+
+    // round 190zp-a: where an item's own caption may already reach (a fader's caption is 18 units wider on each side, a
+    // caption-above knob's 10, a knob with captionW that wide): a neighbour's caption that grows stops halfway to it
+    // (ru Vintage Phaser: "МАКС.ВРУЧНУЮ" ran into "FEEDBACK")
+    juce::Rectangle<float> captionExtent (const LayoutItem& item) const
+    {
+        const auto r = rectOf (item);
+        const auto s = scale();
+        if (item.label == nullptr || *item.label == 0 || hasStyle (item, plugui::noCaption))
+            return r;
+        auto box = r;
+        if (item.type == Item::vslider && ! hasStyle (item, plugui::captionLeft))
+            box = r.expanded (18.0f * s, 0.0f);
+        else if (item.type == Item::knob && hasStyle (item, plugui::captionAbove))
+            box = r.expanded (10.0f * s, 0.0f);
+        else if (item.type == Item::knob && item.captionW * s > r.getWidth())
+            box = r.withSizeKeepingCentre (item.captionW * s, r.getHeight());
+        // (only as far as its text needs, at the captions' size: a short caption leaves the room to its neighbours)
+        const auto need = textcache::stringWidth (theme::font (juce::jmax (8.0f, 9.5f * s), true), theme::caps (tr (item.label)));
+        return need <= r.getWidth() ? r : r.withSizeKeepingCentre (juce::jmin (box.getWidth(), need), r.getHeight());
     }
 
     // round tp172d: does item `index` sit on a top-level section the theme fills dark (the last one under its centre)?
@@ -1139,7 +1891,7 @@ public: // (the class stays public from here, as before)
                     auto f = juce::Font (font (r.getHeight() * 0.78f, false));
                     f.setExtraKerningFactor (0.55f);
                     const auto gap = r.getHeight() * 0.35f;
-                    const auto w1 = juce::GlyphArrangement::getStringWidth (f, first), w2 = juce::GlyphArrangement::getStringWidth (f, second);
+                    const auto w1 = lynx::textcache::stringWidth (f, first), w2 = lynx::textcache::stringWidth (f, second);
                     auto x = r.getCentreX() - (w1 + gap + w2) * 0.5f;
                     g.setFont (f);
                     g.setColour (skin::captionColour().withAlpha (0.42f));
@@ -1156,7 +1908,7 @@ public: // (the class stays public from here, as before)
                     {
                         juce::Font f (font (r.getHeight() * 0.62f, true));
                         f.setExtraKerningFactor (0.12f);
-                        const auto tw = juce::jmin (r.getWidth() * 0.7f, juce::GlyphArrangement::getStringWidth (f, item.label));
+                        const auto tw = juce::jmin (r.getWidth() * 0.7f, lynx::textcache::stringWidth (f, item.label));
                         g.setFont (f);
                         g.drawText (item.label, r, juce::Justification::centred, false);
                         const auto gap = 8.0f * s, y = r.getCentreY() - 1.0f * s;
@@ -1184,8 +1936,15 @@ public: // (the class stays public from here, as before)
                 g.setColour (hot ? accent : (fx.enabled ? (skin::captionScale() > 1.0f ? skin::valueColour (false) : colour::textPrimary) : colour::textDisabled));
                 g.setFont (hasStyle (item, plugui::big) ? font (juce::jmax (12.0f, 19.0f * s)) // round tp172b4: a big read-out (LuxeVerb's Space time)
                                                        : font (juce::jmax (8.0f, 11.0f * s * juce::jmin (1.25f, skin::captionScale())), skin::captionScale() > 1.0f));
-                g.drawFittedText (valueText (param, value), r.toNearestInt(),
-                                  hasStyle (item, plugui::alignLeft) ? juce::Justification::centredLeft : juce::Justification::centred, 1, 1.0f);
+                {
+                    // round 190zp-a (text-fit gate: EQUO's "10.2…", Atrium's "8.00 k…"): a read-out takes a smaller size down
+                    // to 7 px, then the free room beside it, before any "…" (a boxed one keeps to its plate)
+                    const auto text = valueText (param, value);
+                    const auto j = hasStyle (item, plugui::alignLeft) ? juce::Justification::centredLeft : juce::Justification::centred;
+                    const auto valueFont = g.getCurrentFont();
+                    const auto box = hasStyle (item, plugui::boxed) ? r : roomyCaption (item, r, j, valueFont.withHeight (7.0f), text);
+                    ui::drawFittingText (g, text, box, j, valueFont, juce::jmin (valueFont.getHeight(), 7.0f));
+                }
                 break;
 
             case Item::knob:
@@ -1195,6 +1954,8 @@ public: // (the class stays public from here, as before)
                 look.value = value;
                 look.bipolar = hasStyle (item, plugui::bipolar);
                 look.accent = item.colour >= 0 ? peqview::bandColour (item.colour) : accent;
+                if (kind == EffectKind::distructor && item.colour >= 0)
+                    look.ring = look.accent; // round 190zv: the module kind's colour in the Themed style too (its art lights rings in `ring`)
                 look.hover = glow;
                 look.active = index == dragItem;
                 look.enabled = fx.enabled;
@@ -1214,7 +1975,7 @@ public: // (the class stays public from here, as before)
                     skin::valuePlate (g, box, radius::sm);
                     g.setColour (hot ? colour::textPrimary : colour::textSecondary);
                     g.setFont (font (juce::jmax (8.0f, 9.0f * s)));
-                    g.drawFittedText (valueText (param, value), box.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                    lynx::textcache::drawFittedText (g, valueText (param, value), box.toNearestInt(), juce::Justification::centred, 1, 1.0f);
                 }
                 if (hasStyle (item, plugui::captionAbove))
                 {
@@ -1223,7 +1984,10 @@ public: // (the class stays public from here, as before)
                         break;
                     g.setColour (hot ? look.accent.brighter (0.3f) : skin::valueColour (false));
                     g.setFont (font (juce::jmax (8.0f, 10.5f * s * skin::captionScale()), skin::captionScale() > 1.0f));
-                    g.drawFittedText (valueText (param, value), below.withHeight (13.0f * s * skin::captionScale()).expanded (10.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                    {
+                        const auto box = below.withHeight (13.0f * s * skin::captionScale()).expanded (10.0f * s, 0.0f);
+                        lynx::textcache::drawFittedText (g, shortReadout (valueText (param, value), g.getCurrentFont(), box.getWidth()), box.toNearestInt(), juce::Justification::centred, 1, 1.0f); // (round 190ye)
+                    }
                 }
                 else if (hasStyle (item, plugui::hoverValue)) // round tp172b5: the caption, the value under it on hover / drag
                 {
@@ -1238,12 +2002,20 @@ public: // (the class stays public from here, as before)
                 }
                 else if (! hasStyle (item, plugui::noCaption))
                 {
-                    caption (g, item, below.withHeight (12.0f * s));
+                    // round 190yo (ledger B-LYNXTune aacac3, B-Filter 41bdc4, B-Platter / Pocket grids): a knob given the room
+                    // beside it (captionW) writes its caption and value across it, whole
+                    const auto wide = item.captionW * s > below.getWidth() ? below.withSizeKeepingCentre (item.captionW * s, below.getHeight()) : below;
+                    caption (g, item, wide.withHeight (12.0f * s));
                     if (hasStyle (item, plugui::showValue))
                     {
                         g.setColour (hot ? look.accent.brighter (0.3f) : skin::valueColour (false));
                         g.setFont (font (juce::jmax (8.0f, 10.5f * s * skin::captionScale()), skin::captionScale() > 1.0f));
-                        g.drawFittedText (valueText (param, value), below.withTrimmedTop (12.0f * s).withHeight (13.0f * s * skin::captionScale()).toNearestInt(),
+                        // round 190ye (ledger C-nativeEditorKit 2067f5, "1/8 dot...." / "+0.0 ..."): the read-out is the only place
+                        // the value shows, so it takes the gap beside the knob (its short form when that is not enough)
+                        auto box = below.withTrimmedTop (12.0f * s).withHeight (13.0f * s * skin::captionScale()).expanded (10.0f * s, 0.0f);
+                        if (wide.getWidth() > box.getWidth())
+                            box = box.withSizeKeepingCentre (wide.getWidth(), box.getHeight());
+                        g.drawFittedText (shortReadout (valueText (param, value), g.getCurrentFont(), box.getWidth()), box.toNearestInt(),
                                           juce::Justification::centred, 1, 1.0f);
                     }
                 }
@@ -1292,8 +2064,9 @@ public: // (the class stays public from here, as before)
                             g.drawRect (cell, 1.0f);
                         }
                         g.setColour (o == chosen ? colour::textPrimary : colour::textSecondary);
-                        if (! drawWaveGlyph (g, cell.reduced (cell.getWidth() * 0.25f, cell.getHeight() * 0.28f), juce::String::fromUTF8 (labels[(std::size_t) o].c_str())))
-                            g.drawFittedText (texts[(std::size_t) o], cell.reduced (2.0f, 0.0f).toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        if (! drawWaveGlyph (g, cell.reduced (cell.getWidth() * 0.25f, cell.getHeight() * 0.28f), lynx::utf8text::toJuce (labels[(std::size_t) o])))
+                            ui::drawFittingText (g, texts[(std::size_t) o], cell.reduced (2.0f, 0.0f), juce::Justification::centred, // round 190yz
+                                                 g.getCurrentFont(), juce::jmax (7.0f, 7.5f * s)); // (B-GrossBeat 3754e8: FL's rule, the font shrinks before any "…")
                     }
                     break;
                 }
@@ -1328,9 +2101,12 @@ public: // (the class stays public from here, as before)
                         g.drawEllipse (dot, 1.0f);
                     }
                     g.setColour (o == chosen ? colour::textPrimary : (hot ? colour::textSecondary : colour::textDisabled));
-                    g.setFont (font (juce::jmax (8.0f, 9.5f * s)));
-                    g.drawFittedText (texts[(std::size_t) o], row.withTrimmedLeft (12.0f * s).toNearestInt(),
-                                      juce::Justification::centredLeft, 1, 1.0f);
+                    // (round 190zp-a, text-fit gate: Effector's "Squ…": 7 px, then the free room to its right, before any "…")
+                    const auto optionFont = font (juce::jmax (8.0f, 9.5f * s));
+                    const auto text = row.withTrimmedLeft (12.0f * s);
+                    ui::drawFittingText (g, texts[(std::size_t) o],
+                                         roomyCaption (item, text, juce::Justification::centredLeft, optionFont.withHeight (7.0f), texts[(std::size_t) o]),
+                                         juce::Justification::centredLeft, optionFont, 7.0f);
                 }
                 break;
             }
@@ -1461,7 +2237,7 @@ public: // (the class stays public from here, as before)
                             }
                             g.setColour (o == chosen && fx.enabled ? juce::Colours::white : juce::Colours::white.withAlpha (hot ? 0.95f : 0.75f));
                             g.setFont (font (juce::jmax (7.0f, juce::jmin (h * 0.58f, 8.5f * s)), true));
-                            g.drawFittedText (caps (texts[(std::size_t) o]), cell.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                            lynx::textcache::drawFittedText (g, caps (texts[(std::size_t) o]), cell.toNearestInt(), juce::Justification::centred, 1, 1.0f);
                             continue;
                         }
                         g.setColour (juce::Colours::black.withAlpha (0.5f));
@@ -1489,9 +2265,13 @@ public: // (the class stays public from here, as before)
                     // the chosen tab's text is dark there)
                     g.setColour (o != chosen ? colour::textSecondary
                                              : theme::contrast (colour::textPrimary, litFill) >= 3.0f ? colour::textPrimary : juce::Colour (0xff1b1d22));
-                    g.setFont (font (juce::jmax (8.0f, 10.0f * s), true));
-                    g.drawFittedText (caps (texts[(std::size_t) o]), cell.toNearestInt(),
-                                      juce::Justification::centred, 1, 1.0f);
+                    // (round 190zp-a, text-fit gate: Horizon's "DOT…" / "TRIP…": the 7 px floor before any "…"; then the language's
+                    // short form, "@knob caption: <English>", as for the captions: the Vocoder's "MODULATOR" in its third of 96)
+                    auto tabText = caps (texts[(std::size_t) o]);
+                    if (textcache::stringWidth (font (7.0f, true), tabText) > cell.getWidth())
+                        if (const auto brief = ui::captionroom::shortForm (labels[(std::size_t) o].c_str()); brief.isNotEmpty())
+                            tabText = caps (brief);
+                    ui::drawFittingText (g, tabText, cell, juce::Justification::centred, font (juce::jmax (8.0f, 10.0f * s), true), 7.0f);
                 }
                 break;
             }
@@ -1499,6 +2279,22 @@ public: // (the class stays public from here, as before)
             case Item::toggle:
             {
                 const auto on = (value >= 0.5f) != hasStyle (item, plugui::inverted) && ! hasStyle (item, plugui::momentary);
+                // round 190zv: Distructor's switches light in their module kind's colour (FL's per-kind modules)
+                const auto accent = kind == EffectKind::distructor && item.colour >= 0 ? peqview::bandColour (item.colour) : this->accent;
+                if (kind == EffectKind::distructor && item.colour >= 0 && ! hasStyle (item, plugui::boxed)) // CENTER / SMOOTH: FL's
+                {                                                                                          // round light, lit in that colour
+                    const auto d = juce::jmin (r.getHeight() * 0.62f, 12.0f * s);
+                    const auto led = juce::Rectangle<float> (d, d).withCentre ({ r.getX() + 9.0f * s, r.getCentreY() });
+                    g.setColour (juce::Colours::black.withAlpha (0.6f));
+                    g.fillEllipse (led.expanded (1.5f * s));
+                    const auto c = on && fx.enabled ? accent : accent.withSaturation (0.25f).darker (0.75f);
+                    g.setGradientFill (juce::ColourGradient (c.brighter (0.4f), led.getX(), led.getY(), c.darker (0.3f), led.getRight(), led.getBottom(), false));
+                    g.fillEllipse (led);
+                    g.setColour (on && fx.enabled ? colour::textPrimary : colour::textSecondary);
+                    if (item.label != nullptr)
+                        ui::drawFittingText (g, caps (tr (item.label)), r.withTrimmedLeft (21.0f * s), juce::Justification::centredLeft, font (juce::jmax (8.0f, 9.5f * s), true), 7.0f);
+                    break;
+                }
                 if (hasStyle (item, plugui::batToggle)) // round tp172d (slice 8): AUTO MAKEUP — a bat toggle, the caption above
                 {                                        // (lit while on, lever up), OFF under it (lit while off)
                     const auto f = font (juce::jmax (8.0f, 10.5f * s * skin::captionScale()), true);
@@ -1553,7 +2349,7 @@ public: // (the class stays public from here, as before)
                     skin::hwKey (g, key, on && fx.enabled, hot);
                     g.setColour (on ? juce::Colours::white : juce::Colours::white.withAlpha (0.7f));
                     g.setFont (font (juce::jmax (7.0f, k * 0.4f), true));
-                    g.drawFittedText (on ? tr ("ON") : tr ("OFF"), key.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                    lynx::textcache::drawFittedText (g, on ? tr ("ON") : tr ("OFF"), key.toNearestInt(), juce::Justification::centred, 1, 1.0f);
                     g.setColour (skin::captionColour().getAlpha() > 0 ? skin::captionColour() : colour::textPrimary);
                     if (item.label != nullptr)
                         ui::drawFittingText (g, caps (tr (item.label)), r.withTrimmedLeft (k * 1.3f + 6.0f * s), juce::Justification::centredLeft,
@@ -1568,8 +2364,13 @@ public: // (the class stays public from here, as before)
                                                                                                           : offLabel.darker (0.6f)) // a light panel: lit = darker
                                  : (! offLabel.isTransparent() ? (hot ? offLabel.brighter (0.3f) : offLabel)
                                                                     : (hot ? colour::textSecondary : colour::textDisabled)));
-                if (item.label != nullptr)
-                    ui::drawFittingText (g, caps (tr (item.label)), text, juce::Justification::centredLeft, font (juce::jmax (8.0f, 9.5f * s), true), 7.0f);
+                if (item.label != nullptr) // (round 190zp-a, text-fit gate: Edison's / Newtone's long switch names take the room to their right)
+                {
+                    const auto label = caps (tr (item.label));
+                    const auto labelFont = font (juce::jmax (8.0f, 9.5f * s), true);
+                    ui::drawFittingText (g, label, roomyCaption (item, text, juce::Justification::centredLeft, labelFont.withHeight (7.0f), label),
+                                         juce::Justification::centredLeft, labelFont, 7.0f);
+                }
                 break;
             }
 
@@ -1589,12 +2390,12 @@ public: // (the class stays public from here, as before)
                 drawSmallArrow (g, arrows.removeFromTop (arrows.getHeight() * 0.5f), true);
                 drawSmallArrow (g, arrows, false);
                 g.setColour (colour::textPrimary);
-                g.setFont (font (juce::jmax (8.0f, 11.0f * s), true));
-                // (Love Philter's type box: FL's short names; the hint and the list keep the long ones)
-                g.drawFittedText (kind == EffectKind::lovePhilter && juce::String (item.param).endsWith (" type")
-                                      ? juce::String (philter::typeShortName (juce::roundToInt (value * 11.0f)))
-                                      : valueText (param, value),
-                                  box.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                // (Love Philter's type box: FL's short names; the hint and the list keep the long ones; round 190zp-a: 7 px
+                // before any "…")
+                ui::drawFittingText (g, kind == EffectKind::lovePhilter && juce::String (item.param).endsWith (" type")
+                                            ? juce::String (philter::typeShortName (juce::roundToInt (value * 11.0f)))
+                                            : valueText (param, value),
+                                     box, juce::Justification::centred, font (juce::jmax (8.0f, 11.0f * s), true), 7.0f);
                 break;
             }
 
@@ -1612,10 +2413,10 @@ public: // (the class stays public from here, as before)
                     g.setColour ((target > 0 ? accent : colour::accentMuted).withAlpha (hot ? 1.0f : 0.85f));
                     g.fillRoundedRectangle (r, radius::sm * s);
                     g.setColour (target > 0 ? colour::onAccent : colour::textSecondary);
-                    g.setFont (font (juce::jmax (8.0f, 10.0f * s), true));
-                    g.drawFittedText (target > 0 ? tr ("Send to {0}", { juce::String (target) + "  " + insertName (target) })
-                                                 : tr ("Send to") + juce::String (juce::CharPointer_UTF8 (" \xe2\x80\xa6")),
-                                      r.reduced (4.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                    // (round 190zp-a, text-fit gate: "Send to …" read as a cut text; LYNX's "..." for a choice still to make, and
+                    // the 7 px floor before any "…" for a long insert name)
+                    ui::drawFittingText (g, target > 0 ? tr ("Send to {0}", { juce::String (target) + "  " + insertName (target) }) : tr ("Send to") + "...",
+                                         r.reduced (4.0f * s, 0.0f), juce::Justification::centred, font (juce::jmax (8.0f, 10.0f * s), true), 7.0f);
                     break;
                 }
                 if (kind == EffectKind::fruitySend) // the destination insert (FL's tinted box; "…" = none)
@@ -1625,22 +2426,31 @@ public: // (the class stays public from here, as before)
                     g.fillRoundedRectangle (r, radius::sm * s);
                     g.setColour (target > 0 ? colour::onAccent : colour::textSecondary);
                     g.setFont (font (juce::jmax (8.0f, 9.0f * s), true));
-                    g.drawFittedText (target > 0 ? insertName (target) : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\xa6")),
-                                      r.reduced (2.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 2, 1.0f);
+                    if (target > 0)
+                        g.drawFittedText (insertName (target), r.reduced (2.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 2, 1.0f);
+                    else // (round 190zp-a: FL's "…" for none drawn as its three dots, not as a text the text-fit gate reads as cut)
+                        for (int d = -1; d <= 1; ++d)
+                        {
+                            const auto dot = juce::jmax (1.5f, 1.6f * s);
+                            g.fillEllipse (juce::Rectangle<float> (dot, dot).withCentre (r.getCentre().translated ((float) d * dot * 2.2f, dot)));
+                        }
                     break;
                 }
                 const auto chosen = plugui::optionAt (item, value);
                 if (hasStyle (item, plugui::plainMenu)) // round tp172d: the value as plain text (a click opens the menu)
                 {
                     const auto labels = plugui::optionLabels (item);
-                    auto t = chosen < (int) labels.size() ? tr (labels[(std::size_t) chosen]) : valueText (param, value);
+                    auto t = chosen < (int) labels.size() ? optionText (item, labels, chosen) : valueText (param, value);
                     if (skin::lowerCaptions())
                         t = t.toLowerCase();
                     g.setColour (skin::captionColour().withAlpha (hot ? 0.85f : 0.55f));
-                    g.setFont (font (juce::jmax (9.0f, r.getHeight() * 0.62f), false));
-                    g.drawFittedText (t, r.toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
+                    {
+                        const auto menuFont = font (juce::jmax (9.0f, r.getHeight() * 0.62f), false); // (round 190zp-a: 7 px, then room, before "…")
+                        ui::drawFittingText (g, t, roomyCaption (item, r, juce::Justification::centredLeft, menuFont.withHeight (7.0f), t),
+                                             juce::Justification::centredLeft, menuFont, 7.0f);
+                    }
                     if (hot)
-                        g.fillRect (juce::Rectangle<float> (r.getX(), r.getBottom() - 2.0f * s, juce::jmin (r.getWidth(), juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), t)), 1.0f * s));
+                        g.fillRect (juce::Rectangle<float> (r.getX(), r.getBottom() - 2.0f * s, juce::jmin (r.getWidth(), lynx::textcache::stringWidth (g.getCurrentFont(), t)), 1.0f * s));
                     break;
                 }
                 if (skin::ledReadouts() && hasStepArrows (item)) // round tp172d: EchoBoy's style display — a red LED window, step arrows left
@@ -1654,12 +2464,13 @@ public: // (the class stays public from here, as before)
                         g.setColour (juce::Colours::white.withAlpha (0.85f));
                         drawSmallArrow (g, half.reduced (3.0f * s), up);
                     }
-                    ledReadout (g, r.withTrimmedLeft (16.0f * s), chosen < (int) labels.size() ? tr (juce::String::fromUTF8 (labels[(std::size_t) chosen].c_str())) : valueText (param, value),
+                    ledReadout (g, r.withTrimmedLeft (16.0f * s), chosen < (int) labels.size() ? optionText (item, labels, chosen) : valueText (param, value),
                                 s, fx.enabled, juce::Justification::centredLeft);
                     break;
                 }
                 const auto off = chosen == 0 && kind == EffectKind::parametricEq;
-                if (item.colour >= 0)
+                const auto tintedText = kind == EffectKind::distructor && item.colour >= 0; // round 190zv: FL's per-kind module text
+                if (item.colour >= 0 && ! tintedText)
                 {
                     const auto c = peqview::bandColour (item.colour);
                     g.setColour ((fx.enabled && ! off ? c : c.withSaturation (0.0f).darker (0.6f)).withAlpha (hot ? 1.0f : 0.85f));
@@ -1691,16 +2502,24 @@ public: // (the class stays public from here, as before)
                         }
                         textArea = r.reduced (edge, 0.0f);
                     }
-                    g.setColour (colour::textPrimary);
-                    g.setFont (font (juce::jmax (9.0f, juce::jmin (12.0f * s, r.getHeight() * 0.55f)), true));
+                    g.setColour (tintedText && fx.enabled ? peqview::bandColour (item.colour) : colour::textPrimary);
+                    // (round 190zp-a, text-fit gate: the choice shown in a menu box takes the 7 px floor before any "…")
+                    const auto menuFont = font (juce::jmax (9.0f, juce::jmin (12.0f * s, r.getHeight() * 0.55f)), true);
+                    const auto show = [&] (const juce::String& t, juce::Rectangle<float> area) {
+                        ui::drawFittingText (g, t, area, juce::Justification::centred, menuFont, 7.0f);
+                    };
                     if (kind == EffectKind::lynxTune && param == lynxtune::scale && fx.params[lynxtune::moreScales] >= 0.25f)
-                        g.drawFittedText (tr (fx.params[lynxtune::moreScales] >= 0.75f ? "Diminished" : "Whole tone"), textArea.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        show (tr (fx.params[lynxtune::moreScales] >= 0.75f ? "Diminished" : "Whole tone"), textArea);
                     else if (const auto extra = peakExtraShape (param, fx); extra != 0) // round 190kl: LYNX's extra LFO shape
-                        g.drawFittedText (tr (peakshapes::name (extra)), textArea.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        show (tr (peakshapes::name (extra)), textArea);
                     else if (kind == EffectKind::hardwareInsert) // the device's channel names (round 164d)
-                        g.drawFittedText (valueText (param, value), textArea.reduced (4.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        show (valueText (param, value), textArea.reduced (4.0f * s, 0.0f));
+                    else if (chosen < (int) labels.size() && kind == EffectKind::soundboard) // round 190zv: the list's own translation, as
+                        show (optionTexts (item)[(std::size_t) chosen], textArea); // its menu shows
+                    else if (chosen < (int) labels.size() && tintedText && item.y < 30.0f) // round 190zv: FL writes the module kind in capitals
+                        show (caps (optionText (item, labels, chosen)), textArea); // (round 190zz-A: the choice's own translation)
                     else if (chosen < (int) labels.size())
-                        g.drawFittedText (tr (juce::String::fromUTF8 (labels[(std::size_t) chosen].c_str())), textArea.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+                        show (optionText (item, labels, chosen), textArea);
                 }
                 break;
             }
@@ -1736,7 +2555,7 @@ public: // (the class stays public from here, as before)
         g.setFont (f);
         const auto area = r.reduced (5.0f * s, 0.0f).toNearestInt();
         g.setColour (juce::Colour (0xffff3020).withAlpha (enabled ? 1.0f : 0.45f));
-        g.drawFittedText (text, area, j, 1, 1.0f);
+        lynx::textcache::drawFittedText (g, text, area, j, 1, 1.0f);
     }
 
     // a small drawing of an EQ band's response (peak, shelves, cuts, band-pass, notch)
@@ -2314,7 +3133,8 @@ public: // (the class stays public from here, as before)
                     tuneLatch = ! tuneLatch;
                 else if (b == tbSend) // round 150: this scale to every other LYNX Tune with Receive on
                 {
-                    engine.editSong ([t = track, sl = slot] (Song& song) { lynxtune::sendScaleToAll (song, t, sl); });
+                    if (! node.locate) // (round 191ad: a Patcher node has no mixer slot to send from)
+                        engine.editSong ([t = track, sl = slot] (Song& song) { lynxtune::sendScaleToAll (song, t, sl); });
                     tuneSendFlash = 8;
                 }
                 else if (b == tbReceive) // on: take the scale sent last now, and the ones sent later
@@ -2610,21 +3430,41 @@ public: // (the class stays public from here, as before)
     }
 
     // the captions of a radio's options (Gross Beat: the slot names saved in the state)
+    // round 190zz-A (190zv O5): the text of choice o, the same on the menu button and in its list (core/ChoiceText.h: the
+    // choice in its parameter's context "@Resolution: High", else its place in the list's translation, else the word)
+    static std::optional<std::string> tableText (const std::string& key)
+    {
+        // (an entry that keeps the English text, e.g. "Classic|Vintage", counts: the list's names stay as they are)
+        if (const auto t = lynx::trEntry (lynx::utf8text::toJuce (key)))
+            return t->toStdString();
+        return std::nullopt;
+    }
+    juce::String optionText (const LayoutItem& item, const std::vector<std::string>& labels, int o) const
+    {
+        if (o < 0 || o >= (int) labels.size())
+            return {};
+        return lynx::utf8text::toJuce (lynx::choicetext::shown (tableText, item.param != nullptr ? item.param : "", item.options != nullptr ? item.options : "",
+                                                                labels, (std::size_t) o));
+    }
+
     std::vector<juce::String> optionTexts (const LayoutItem& item) const
     {
         std::vector<juce::String> out;
         const auto labels = plugui::optionLabels (item);
-        // the whole list is one translation ("Mono|Stereo|Ping pong|Off"); single words are translated alone
-        const auto whole = juce::StringArray::fromTokens (tr (juce::String::fromUTF8 (item.options != nullptr ? item.options : "")), "|", "");
+        // round 190zz-A (190zv O5): each choice as the menu button shows it (optionText: its context key, else its place in
+        // the list's translation "Mono|Stereo|Ping pong|Off", else the word alone)
+        const std::string list = item.options != nullptr ? item.options : "";
+        const auto listText = tableText (list); // (looked up once for every choice)
+        const auto find = [&] (const std::string& key) { return key == list ? listText : tableText (key); };
         for (std::size_t o = 0; o < labels.size(); ++o)
-            out.push_back (whole.size() == (int) labels.size() ? whole[(int) o] : tr (juce::String::fromUTF8 (labels[o].c_str())));
+            out.push_back (lynx::utf8text::toJuce (lynx::choicetext::shown (find, item.param != nullptr ? item.param : "", list, labels, o)));
         if (kind == EffectKind::grossBeat && item.columns > 0)
             if (const auto* fx = current())
             {
                 const auto names = grossbeat::slotNames (fx->state, std::strcmp (item.param, "Volume slot") == 0);
                 for (std::size_t i = 0; i < names.size() && i < out.size(); ++i)
                     if (! names[i].empty())
-                        out[i] = juce::String::fromUTF8 (names[i].c_str());
+                        out[i] = lynx::utf8text::toJuce (names[i]);
             }
         return out;
     }
@@ -2713,9 +3553,9 @@ public: // (the class stays public from here, as before)
         g.setColour (target > 0 ? accent : colour::accentMuted);
         g.fillRoundedRectangle (r, radius::sm * s);
         g.setColour (target > 0 ? colour::onAccent : colour::textSecondary);
-        g.setFont (font (juce::jmax (8.0f, 10.0f * s), true));
-        const auto text = target > 0 ? tr ("Send to {0}", { juce::String (target) + "  " + insertName (target) }) : tr ("Send to") + juce::String (juce::CharPointer_UTF8 (" \xe2\x80\xa6"));
-        g.drawFittedText (text, r.reduced (4.0f * s, 0.0f).toNearestInt(), juce::Justification::centred, 1, 1.0f);
+        // (round 190zp-a: "Send to..." as the Transporter's: the "…" read as a cut text; 7 px before a long insert name is cut)
+        const auto text = target > 0 ? tr ("Send to {0}", { juce::String (target) + "  " + insertName (target) }) : tr ("Send to") + "...";
+        ui::drawFittingText (g, text, r.reduced (4.0f * s, 0.0f), juce::Justification::centred, font (juce::jmax (8.0f, 10.0f * s), true), 7.0f);
     }
 
     void showTransmitterSendMenu (int part, juce::Rectangle<float> r)
@@ -2844,10 +3684,22 @@ public: // (the class stays public from here, as before)
         using namespace theme;
         const auto s = scale();
         const juce::String id (item.display != nullptr ? item.display : "");
-        if (id != "faderscale" && id != "decayeq" && id != "pitchport" && id != "mbspeed") // round 137: the fader scale is bare text beside its fader (tp172b4: the decay EQ lies on the field)
+        if (id == "distrbar") // round 190zz-A: Distructor's module bar (its own panel) and meters (in the well)
+        {
+            paintDistrBar (g, item, r, fx);
+            return;
+        }
+        if (displayWell (id) && ! (wellsInBase && inBase (item, fx))) // (round 190zy-A: else the base picture has it)
             skin::well (g, r, radius::md * s, fx.enabled ? accent : juce::Colours::transparentBlack);
+        if (baseMode != 0) // (round 190zy-A: samePaints compares the base's part only: a display's content moves with each
+            return;        // paint, e.g. the VU needle's inertia, and is drawn over its own well the same way in both)
         const auto curveColour = fx.enabled ? accent : colour::textDisabled;
         const auto inner = r.reduced (6.0f * s);
+        if (id == "distrmeter")
+        {
+            paintDistrMeter (g, item, r, fx);
+            return;
+        }
         if (dynui::paint (g, id, r, s, fx, [this] (int k) { return liveMeter (k); }, dynHistory)) // the dynamics suite
             return;
         if (designui::paint (g, id, r, s, fx, accent, designHistory, demoDisplays, item.param)) // round 168r
@@ -2862,7 +3714,7 @@ public: // (the class stays public from here, as before)
             const auto port = effectMidiInPort (fx);
             const juce::Font f (theme::font (juce::jmax (8.0f, 11.0f * scale())));
             const auto caption = tr ("MIDI Input Port Number:");
-            const auto w = juce::GlyphArrangement::getStringWidth (f, caption) + 6.0f * scale();
+            const auto w = lynx::textcache::stringWidth (f, caption) + 6.0f * scale();
             g.setFont (f);
             g.setColour (theme::colour::textSecondary);
             g.drawText (caption, r.withWidth (w).toNearestInt(), juce::Justification::centredLeft, false);
@@ -3540,6 +4392,54 @@ public: // (the class stays public from here, as before)
             }
             return;
         }
+        else if (id == "surroundradar") // round 190ya (issue #289): the Surround Panner's ring, its speakers and the source
+        {
+            namespace sp = surround::panner;
+            const auto channels = sp::layoutChannels (fx.params[(std::size_t) sp::layout]);
+            const auto azimuth = sp::azimuthDegrees (fx.params[(std::size_t) sp::azimuth]);
+            const auto spread = juce::jlimit (0.0f, 1.0f, fx.params[(std::size_t) sp::spread]);
+            std::array<float, surround::maxChannels> gains {};
+            surround::vbapGains (channels, azimuth, spread, gains);
+            const auto area = r.reduced (6.0f * s);
+            const auto side = juce::jmin (area.getWidth(), area.getHeight());
+            const auto circle = juce::Rectangle<float> (side, side).withCentre (area.getCentre()).reduced (14.0f * s);
+            const auto c = circle.getCentre();
+            const auto radius = circle.getWidth() * 0.5f;
+            const auto at = [&] (float degrees, float k) {
+                const auto a = juce::degreesToRadians (degrees);
+                return juce::Point<float> (c.x + radius * k * std::sin (a), c.y - radius * k * std::cos (a));
+            };
+            g.setColour (colour::bg0);
+            g.fillEllipse (circle);
+            g.setColour (colour::gridBar);
+            g.drawEllipse (circle, 1.0f);
+            g.drawEllipse (circle.reduced (radius * 0.5f), 1.0f);
+            g.drawLine (c.x, circle.getY(), c.x, circle.getBottom(), 1.0f);
+            g.drawLine (circle.getX(), c.y, circle.getRight(), c.y, 1.0f);
+            // the speakers: lit by the gain they get now
+            const auto ring = surround::ringOf (channels);
+            g.setFont (font (juce::jmax (7.5f, 9.0f * s), true));
+            for (int i = 0; i < ring.count; ++i)
+            {
+                const auto k = ring.channel[(std::size_t) i];
+                const auto p = at (ring.azimuth[(std::size_t) i], 1.0f);
+                const auto lit = juce::jlimit (0.0f, 1.0f, gains[(std::size_t) k]);
+                g.setColour (colour::bg4.interpolatedWith (accent, lit));
+                g.fillEllipse (juce::Rectangle<float> (11.0f * s, 11.0f * s).withCentre (p));
+                g.setColour (lit > 0.05f ? colour::textPrimary : colour::textSecondary);
+                const auto label = at (ring.azimuth[(std::size_t) i], 1.0f + 15.0f * s / radius);
+                g.drawText (surround::channelLabel (channels, k), juce::Rectangle<float> (30.0f * s, 12.0f * s).withCentre (label), juce::Justification::centred, false);
+            }
+            // the source: nearer the centre as it spreads
+            const auto src = at (azimuth, 1.0f - 0.7f * spread);
+            g.setColour (colour::textSecondary.withAlpha (0.5f));
+            g.drawLine (c.x, c.y, src.x, src.y, 1.0f);
+            g.setColour (fx.enabled ? accent : colour::textDisabled);
+            g.fillEllipse (juce::Rectangle<float> (13.0f * s, 13.0f * s).withCentre (src));
+            g.setColour (colour::textPrimary);
+            g.drawEllipse (juce::Rectangle<float> (13.0f * s, 13.0f * s).withCentre (src), 1.0f);
+            return;
+        }
         else if (id == "panpos") // round 135: where the panner has the sound now (the rhythmic panners' L … C … R strip)
         {
             const auto at = juce::jlimit (0.0f, 1.0f, liveMeter (1));
@@ -3597,13 +4497,13 @@ public: // (the class stays public from here, as before)
                 g.setFont (font (juce::jmax (7.0f, 8.5f * s), true));
                 if (k == 1 && ioClip) // round 135w: the output clipped since the last click
                 {
-                    g.setColour (juce::Colour (0xffe5383b));
+                    g.setColour (colour::meterClip);
                     g.fillRoundedRectangle (column.withY (top.getY()).withHeight (labelH).reduced (4.0f * s, 1.0f * s), radius::sm);
                     g.setColour (colour::textPrimary);
                 }
                 g.drawText (caps (tr (names[k])), column.withY (top.getY()).withHeight (labelH), juce::Justification::centred, false);
                 const auto peakDb = ioMeters[(std::size_t) k].peak * 48.0f - 48.0f;
-                g.setColour (peakDb > -0.1f ? juce::Colour (0xffe5383b) : colour::textPrimary);
+                g.setColour (peakDb > -0.1f ? colour::meterClip : colour::textPrimary);
                 g.setFont (font (juce::jmax (7.0f, 8.5f * s)));
                 g.drawText (ioMeters[(std::size_t) k].peak > 0.001f ? juce::String (peakDb, 1) : juce::String ("-inf"),
                             column.withY (bottom.getY()).withHeight (readH), juce::Justification::centred, false);
@@ -3653,7 +4553,7 @@ public: // (the class stays public from here, as before)
             g.setFont (font (juce::jmax (8.0f, 9.5f * s), true));
             g.setColour (colour::textSecondary);
             g.drawText (caps (tr ("Mode")) + " " + juce::String (m.name) + "   " + juce::String (m.rateHz, 2) + " Hz   "
-                            + juce::String (m.baseMs - d::offsetMs (m) - 0.5 * m.sweepMs, 2) + juce::String::fromUTF8 (" \xe2\x80\xa6 ")
+                            + juce::String (m.baseMs - d::offsetMs (m) - 0.5 * m.sweepMs, 2) + juce::String::fromUTF8 (" \xe2\x80\x93 ") // round 190yz: a range dash (the "…" read as cut text)
                             + juce::String (m.baseMs + d::offsetMs (m) + 0.5 * m.sweepMs, 2) + " ms",
                         area.withHeight (13.0f * s), juce::Justification::topLeft, false);
             g.setColour (lineColour[0]);
@@ -3701,7 +4601,7 @@ public: // (the class stays public from here, as before)
             g.fillRoundedRectangle (lineWell, radius::sm);
             const auto lineY = [&lineWell] (float v) { return lineWell.getBottom() - lineWell.getHeight() * juce::jlimit (0.0f, 1.0f, v / 2.0f); };
             const auto level = juce::jlimit (0.0f, 2.0f, lineHold);
-            const auto hot = juce::Colour (0xffe5383b);
+            const auto hot = colour::meterClip;
             g.setColour ((fx.enabled ? (level > 1.0f ? hot : accent) : colour::textDisabled).withAlpha (0.85f));
             g.fillRoundedRectangle (lineWell.withTop (lineY (level)).reduced (2.0f * s, 0.0f), radius::sm);
             g.setColour (hot.withAlpha (0.7f));
@@ -3777,7 +4677,7 @@ public: // (the class stays public from here, as before)
             const auto lamp = area.removeFromTop (lampH).withSizeKeepingCentre (juce::jmin (area.getWidth(), 16.0f * s), lampH - 2.0f * s);
             area.removeFromTop (2.0f * s);
             const auto bottom = area.removeFromBottom (readH);
-            g.setColour (outClip ? juce::Colour (0xffe5383b) : colour::bg3);
+            g.setColour (outClip ? colour::meterClip : colour::bg3); // (round 190zp-a: the one clip red, theme::colour::meterClip)
             g.fillRoundedRectangle (lamp, radius::sm);
             const auto scaleW = juce::jmin (16.0f * s, area.getWidth() * 0.45f);
             auto bar = area.withTrimmedLeft (scaleW).reduced (2.0f * s, 0.0f);
@@ -3793,7 +4693,7 @@ public: // (the class stays public from here, as before)
             }
             skin::meter (g, bar, outMeter.level, outMeter.peak, true);
             const auto maxDb = 20.0f * std::log10 (juce::jmax (1e-6f, outMax));
-            g.setColour (maxDb > -0.1f ? juce::Colour (0xffe5383b) : colour::textPrimary);
+            g.setColour (maxDb > -0.1f ? colour::meterClip : colour::textPrimary);
             g.setFont (font (juce::jmax (7.0f, 8.5f * s)));
             g.drawText (outMax > 1e-5f ? juce::String (maxDb, 1) : juce::String ("-inf"), bottom, juce::Justification::centred, false);
             return;
@@ -4042,7 +4942,7 @@ public: // (the class stays public from here, as before)
         {
             g.setColour (colour::bg2);
             g.setFont (font (juce::jmax (10.0f, juce::jmin (28.0f, r.getHeight() * 0.22f)), true));
-            g.drawFittedText (caps (utf8 (effectInfo (kind).name)), r.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+            lynx::textcache::drawFittedText (g, caps (utf8 (effectInfo (kind).name)), r.toNearestInt(), juce::Justification::centred, 1, 1.0f);
         }
 
         if (item.label != nullptr && *item.label != 0)
@@ -4058,6 +4958,7 @@ public: // (the class stays public from here, as before)
 #include "ui/GrossBeatEditor.inc"
 #include "ui/MaximusCurveEditor.inc"
 #include "ui/LovePhilterEditor.inc"
+#include "ui/DistructorEditor.inc"
 
     // --- the parametric EQ's graph (FL's Parametric EQ 2 arrangement) -----------------------------------
 
@@ -4100,7 +5001,7 @@ public: // (the class stays public from here, as before)
             g.setColour (colour::bg3);
             g.fillRect (plate);
             g.setColour (colour::textSecondary);
-            g.drawFittedText (caps (tr (range.name)), plate.toNearestInt(), juce::Justification::centred, 1, 1.0f);
+            lynx::textcache::drawFittedText (g, caps (tr (range.name)), plate.toNearestInt(), juce::Justification::centred, 1, 1.0f);
         }
 
         drawParametricEqCurve (g, graph, fx.params, juce::jmax (8000.0, engine.getTransport().sampleRate.load()), fx.enabled, eqSelected, eqRange, false,
@@ -4232,7 +5133,7 @@ public: // (the class stays public from here, as before)
         if (fx == nullptr)
             return {};
         return tr ("Main level") + ": "
-               + juce::String::fromUTF8 (formatEffectParam (fx->kind, peq::outputParam, fx->params[(std::size_t) peq::outputParam], engine.getSong().bpm, fx->params).c_str());
+               + lynx::utf8text::toJuce (formatEffectParam (fx->kind, peq::outputParam, fx->params[(std::size_t) peq::outputParam], engine.getSong().bpm, fx->params));
     }
 
     void eqMouseDrag (const juce::MouseEvent& e)
@@ -4285,8 +5186,7 @@ public: // (the class stays public from here, as before)
 
     void writeSoundgoodizerApprox (int preset, int amount)
     {
-        engine.editSong ([t = track, sl = slot, rebuilt = soundgoodizerApproxSlot (preset, amount)] (Song& song) {
-            auto& fx = song.mixer[(std::size_t) t].effects[(std::size_t) sl];
+        editSlot ([rebuilt = soundgoodizerApproxSlot (preset, amount)] (EffectSlot& fx) { // (round 191ad: a Patcher node's too)
             fx.branches = rebuilt.branches;
             fx.state = rebuilt.state;
         });
@@ -4305,9 +5205,7 @@ public: // (the class stays public from here, as before)
 
     void writeSoundgoodizer (const maximusfx::Blob& blob)
     {
-        engine.editSong ([t = track, sl = slot, bytes = maximusfx::pack (blob)] (Song& song) {
-            song.mixer[(std::size_t) t].effects[(std::size_t) sl].state = bytes;
-        });
+        editSlot ([bytes = maximusfx::pack (blob)] (EffectSlot& fx) { fx.state = bytes; }); // (round 191ad: a Patcher node's too)
     }
 
     void setSoundgoodizerAmount (float v)
@@ -4333,7 +5231,7 @@ public: // (the class stays public from here, as before)
             const auto roots = findFlStudioRoots();
             juce::MemoryBlock data;
             if (! roots.factoryData.empty()
-                && juce::File (juce::String::fromUTF8 (roots.factoryData.c_str()))
+                && juce::File (lynx::utf8text::toJuce (roots.factoryData))
                        .getChildFile ("Plugins/Fruity/Effects/Soundgoodizer/Data/Presets")
                        .getChildFile (maximusfx::soundgoodizerPresetFile (preset))
                        .loadFileAsData (data))
@@ -4616,9 +5514,7 @@ public: // (the class stays public from here, as before)
         s.unipolar = wsUnipolar();
         if (usesBar())
             bar.willEdit();
-        engine.editSong ([t = track, sl = slot, bytes = flshape::writeWaveShaper (s, fx->state)] (Song& song) {
-            song.mixer[(std::size_t) t].effects[(std::size_t) sl].state = bytes;
-        });
+        editSlot ([bytes = flshape::writeWaveShaper (s, fx->state)] (EffectSlot& target) { target.state = bytes; }); // (round 191ad: a Patcher node's too)
         repaint();
     }
 
@@ -4868,6 +5764,8 @@ public: // (the class stays public from here, as before)
             return;
         if (kind == EffectKind::maximus && mxMouseMove (i >= 0 ? activeLayout().items[(std::size_t) i] : LayoutItem {}, p)) // round 168x
             return;
+        if (kind == EffectKind::distructor && dmMouseMove (i >= 0 ? activeLayout().items[(std::size_t) i] : LayoutItem {}, p)) // round 190zz-A
+            return;
         if ((kind == EffectKind::lovePhilter || kind == EffectKind::convolver || kind == EffectKind::vocodex) && lpMouseMove (i >= 0 ? activeLayout().items[(std::size_t) i] : LayoutItem {}, p)) // round 173d3
             return;
         if (i >= 0 && isWaveShaperGraph (activeLayout().items[(std::size_t) i])) // round 165: points and handles light up
@@ -4956,6 +5854,8 @@ public: // (the class stays public from here, as before)
             }
 
         if (kind == EffectKind::grossBeat && gbMouseDown (e, item, index)) // round 168m: the envelope editor and slot settings
+            return;
+        if (kind == EffectKind::distructor && distrMouseDown (e, item)) // round 190zz-A: the module bar
             return;
         if (isVocBands (item) && e.mods.isLeftButtonDown()) // round 190oa (DP-33): FL's band levels drawn with the mouse
         {
@@ -5392,8 +6292,11 @@ public: // (the class stays public from here, as before)
             }
             juce::PopupMenu menu;
             for (int o = 0; o < (int) labels.size(); ++o)
-                menu.addItem (optionTexts (item)[(std::size_t) o], true, o == chosen,
-                              [this, param, v = plugui::optionValue (item, o)] { setValue (param, v); });
+                if (kind == EffectKind::distructor && labels[(std::size_t) o].size() > 1 && labels[(std::size_t) o][0] == '-')
+                    menu.addSectionHeader (lynx::utf8text::toJuce (labels[(std::size_t) o].substr (1))); // round 190zj: the cabinet list's headings
+                else
+                    menu.addItem (optionTexts (item)[(std::size_t) o], true, o == chosen,
+                                  [this, param, v = plugui::optionValue (item, o)] { setValue (param, v); });
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (r.toNearestInt())));
             return;
         }
@@ -6034,6 +6937,8 @@ private:
         const auto& item = activeLayout().items[(std::size_t) index];
         if (kind == EffectKind::grossBeat && isGbItem (item, "gbjog")) // round 190oa (DP-8): the scratch dial
         {
+            if (! ui::wheelTurnsKnobs (e)) // (issue #457, round 190wc: Settings › "Mouse wheel on knobs and faders")
+                return juce::Component::mouseWheelMove (e, wheel);
             gbScratchWheel (wheel);
             return;
         }
@@ -6060,6 +6965,8 @@ private:
                 b = eqSelected;
             if (b < 0)
                 return;
+            if (! ui::wheelTurnsKnobs (e)) // (issue #457, round 190wc: the band's width is a knob too)
+                return juce::Component::mouseWheelMove (e, wheel);
             eqSelected = b;
             const auto q = fx->params[(std::size_t) peq::param (b, 3)];
             // wheel up = narrower; FL's width grows the other way
@@ -6126,6 +7033,18 @@ private:
             case 7: return { pluginheader::ledHint(), {}, false, false };
             default: break;
         }
+        if (kind == EffectKind::hardcore) // round 190yz (B-Hardcore 40d519): an empty pedal box says how to fill it
+            if (const auto* fx = current())
+                for (int box = 0; box < 5; ++box)
+                {
+                    const auto x0 = 22.0f + 147.0f * (float) box; // (PluginLayoutFx.inc hardcoreLayout: the box's cell)
+                    LayoutItem cell;
+                    cell.x = x0, cell.y = 150.0f, cell.w = 130.0f, cell.h = 300.0f; // (the cell and the pedal menu under it)
+                    const auto pedal = plugui::paramIndex (kind, ("Box " + std::to_string (box + 1) + " pedal").c_str());
+                    if (pedal >= 0 && pedal < (int) fx->params.size() && fx->params[(std::size_t) pedal] < 0.5f / 11.0f
+                        && rectOf (cell).contains (p) && itemAt (p) < 0)
+                        return { tr ("Empty pedal slot: choose a pedal in the menu under it"), {}, false, false };
+                }
         const auto index = itemAt (p);
         if (index < 0)
             return {};
@@ -6196,6 +7115,8 @@ private:
             return { mxHint (item, p), {}, false, true };
         if (isPhilterCurve (item)) // round 173d3
             return { lpHint (item, p), {}, false, true };
+        if (isDistrBar (item)) // round 190zz-A
+            return { dmHint (item, p), {}, false, false };
         if (item.type == Item::display && juce::String (item.display) == "pitchport") // round 190ez
             return { tr ("MIDI input port number: drag up / down (\"...\" = none). The MIDI Out channels on this port play Pitcher's MIDI mode and Harmonize"), {}, false, false };
         if (item.type == Item::display && juce::String (item.display) == "equosend") // round 173d3: FL's hint
@@ -6231,7 +7152,7 @@ private:
         // folder's own presets before its subfolders, numbers as numbers
         for (const auto& plugin : flPluginsForEffect (kind))
             for (const auto& p : presetcycle::listPresets (presetcycle::pluginPresetFolders (roots, false, plugin)))
-                all.add (juce::File (juce::String::fromUTF8 (p.path.c_str())));
+                all.add (juce::File (lynx::utf8text::toJuce (p.path)));
         return all;
     }
 
@@ -6256,8 +7177,7 @@ private:
         const auto hybrid = presetmix::hybridizeMode() && current() != nullptr;
         const auto published = (int) effectInfo (kind).params.size();
         const auto seed = (std::uint32_t) juce::Random::getSystemRandom().nextInt();
-        engine.editSong ([t = track, s = slot, fx = *fx, hybrid, published, seed] (Song& song) {
-            auto& target = song.mixer[(std::size_t) t].effects[(std::size_t) s];
+        editSlot ([fx = *fx, hybrid, published, seed] (EffectSlot& target) { // (round 191ad: a Patcher node's too)
             const auto enabled = target.enabled;
             const auto mix = target.mix;
             const auto before = target.params;
@@ -6530,10 +7450,10 @@ public:
             {
                 const auto& table = stateTable();
                 for (int p = 0; p < (int) table.params.size(); ++p)
-                    bytes = table.with (bytes, p, table.params[(std::size_t) p].defaultValue);
+                    if (kind != EffectKind::distructor || p % distructor::stateControlsPerModule != 0) // (round 190zj: the modules stay)
+                        bytes = table.with (bytes, p, table.params[(std::size_t) p].defaultValue);
             }
-            engine.editSong ([t = track, s = slot, info, bytes, state = stateBacked()] (Song& song) {
-                auto& fx = song.mixer[(std::size_t) t].effects[(std::size_t) s];
+            editSlot ([info, bytes, state = stateBacked()] (EffectSlot& fx) { // (round 191ad: a Patcher node's too)
                 for (std::size_t i = 0; i < info.params.size() && i < fx.params.size(); ++i)
                     fx.params[i] = info.params[i].defaultValue;
                 fx.presetName.clear();
@@ -6634,7 +7554,15 @@ public:
 private:
     void timerCallback() override
     {
-        if (! isShowing()) return; // a hidden editor costs nothing
+        if (! isShowing()) // a hidden editor costs nothing (round 190zy-A: nor keeps its base picture)
+        {
+            if (LYNX_BASE_DIAG_ON() && ! (baseImage.isNull() && headerShot.isNull()))
+                std::fprintf (stderr, "BASE_DIAG native kind %d: hidden, pictures released\n", (int) kind);
+            releaseBasePicture();
+            return;
+        }
+        if (artLayer != nullptr && ! artLayer->animating() && isMouseOver (true)) // round 190zp: the art moves under the pointer
+            artLayer->kick();
         if (! node.locate && shownSlot.changed (engine.getAutomationDisplay(), track, slot)) // the controls follow their automation
             repaint();
         if (levelMeter && ! node.locate) // the dynamics curves' live trail (the wells themselves: levelFrame)
@@ -6657,6 +7585,8 @@ private:
             vocoderBandsTick();
         if (kind == EffectKind::fruityMultiband && ! node.locate) // round 190mf (DP-29): the band meters
             mbMetersTick();
+        if (kind == EffectKind::distructor) // round 190zz-A: the peak meters (only the strips that move)
+            dmMetersTick();
         if (! liveDisplays) return;
         learnScaleFromMidi();
         if (kind == EffectKind::hardwareInsert)
@@ -6734,7 +7664,7 @@ private:
     int hoverItem = -1, hoverHeader = 0, dragItem = -1;
     float modDepthAnchor = 0.0f; // (round 190ox: an armed modulator's depth drag)
     juce::Colour accent { skin::colour::crimson }; // the plugin family's accent (ui/PluginSkin.h); the art's when Themed
-    juce::Colour familyAccent { skin::colour::crimson };
+    theme::LiveColour familyAccent { skin::colour::crimson }; // (issue #454, round 190wm: crimson follows a live accent change)
     std::unique_ptr<skin::ArtLayer> artLayer; // round 170j: the art's moving part
     skin::Animator anim;                            // hover fades (runs only while something moves)
     int quietFrames = 1000; // frames since the live meters last moved (the displays start at rest)
@@ -7423,9 +8353,11 @@ class NativeEffectWindow final : public juce::DocumentWindow
 {
 public:
     NativeEffectWindow (AudioEngine& engine, int track, int slot, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
+        : DocumentWindow (title, theme::colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
+        // (round 190wv, W4 item 1: made off the desktop; dockOrKeepAbove docks it, or puts it on the desktop when it does
+        // not dock, without a top-level window made and made again for each editor first)
         setUsingNativeTitleBar (true);
         auto* editor = new NativeEffectEditor (engine, track, slot, 1.25f, 0);
         const auto design = editor->designSize();
@@ -7441,9 +8373,9 @@ public:
             c->setMaximumSize (design.x * 3, design.y * 3 + 200);
         }
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
         markLinkedWindow (*this, -1, track); // FL's Auto select linked modules (round 187a)
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev)
         skin::playOpenAnimation (*editor, editor->editorStyle()); // round 126: fade / scale in
     }
 
@@ -7516,6 +8448,29 @@ void NativeEffectWindow::closeButtonPressed()
 void setNativeEditorDemo (bool on)
 {
     demoDisplays = on;
+}
+
+void setNativeEditorBasePicture (bool on)
+{
+    NativeEffectEditor::baseCache = on;
+}
+
+int nativeEditorsUsingBasePicture (juce::Component& c)
+{
+    auto n = dynamic_cast<NativeEffectEditor*> (&c) != nullptr && dynamic_cast<NativeEffectEditor*> (&c)->usesBasePicture() ? 1 : 0;
+    for (auto* child : c.getChildren())
+        n += nativeEditorsUsingBasePicture (*child);
+    return n;
+}
+
+int runNativeEditorBaseChecks (juce::Component& c)
+{
+    auto n = 0;
+    if (auto* editor = dynamic_cast<NativeEffectEditor*> (&c); editor != nullptr && editor->runPendingBaseCheck())
+        ++n;
+    for (auto* child : c.getChildren())
+        n += runNativeEditorBaseChecks (*child);
+    return n;
 }
 
 juce::Point<int> nativeEditorMinimumSize (juce::Component& editor)
@@ -7787,7 +8742,7 @@ void open (AudioEngine& engine, int track, int slot)
     // round 136: Ember in its Classic voicing opens the layout editor (the Classic controls); the Pro editor is Ember's own
     const bool emberClassic = kind == EffectKind::ember && fxSlot.params.size() > (std::size_t) mixsuite::ember::voicing
                               && fxSlot.params[(std::size_t) mixsuite::ember::voicing] > 0.5f;
-    if (ProEditorWindows::handles (kind) && ! emberClassic) // display-first editors of the dynamics / saturation engines (REA round 114)
+    if (ProEditorWindows::handles (kind) && ! emberClassic && ! eqThreeFaceOf (fxSlot)) // display-first editors of the dynamics / saturation engines (REA round 114)
     {
         ProEditorWindows::open (engine, track, slot);
         return;
@@ -7807,7 +8762,7 @@ void open (AudioEngine& engine, int track, int slot)
         open.erase (it); // the slot now holds another effect
     }
 
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     // round 190in (FW-8): the FL name of an editor that follows an FL plugin, as its header shows it
     const auto* flName = plugui::hasFlLayout (kind) ? plugui::layoutFor (kind).fl : nullptr;
     const auto* shown = isSoundgoodizerApprox (fxSlot) ? "Soundgoodizer"

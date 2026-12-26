@@ -1,6 +1,8 @@
+#include "core/SafeLimits.h"
 #include "core/DawProject.h"
 #include "core/TrackVersions.h"
 #include "core/MixerOps.h"
+#include "core/ChannelLoops.h" // round 190y9
 
 #include <algorithm>
 #include <charconv>
@@ -417,7 +419,8 @@ namespace
 using xml::Element;
 using namespace dawproject;
 
-std::int64_t ticksOf (double beats) noexcept { return (std::int64_t) std::llround (beats * ppq); }
+// (round 190yb: as AlsImport's, finite and within ±10^9 beats — llround of a larger value is undefined)
+std::int64_t ticksOf (double beats) noexcept { return (std::int64_t) std::llround (std::clamp (std::isfinite (beats) ? beats : 0.0, -1e9, 1e9) * ppq); }
 
 double numberOf (const std::string& s, double fallback) noexcept
 {
@@ -674,6 +677,10 @@ struct Imp
     const zip::Reader& zipr;
     Song song;
     std::map<std::string, Element> byId;
+    std::vector<std::size_t> followedReferences; // round 190wx (G-2): the clip references being read
+    std::size_t referenceBudget = 200000;
+    static constexpr std::uint64_t embeddedEntryCap = 512u << 20; // round 190wx (G-9)
+    std::uint64_t embeddedBudget = 2048ull << 20;
     std::string masterChannelId;
     struct ChannelInfo
     {
@@ -740,8 +747,23 @@ struct Imp
     std::vector<std::uint8_t> embedded (const std::string& path, const std::string& what)
     {
         std::string err;
-        if (auto bytes = zipr.extract (path, &err))
-            return std::move (*bytes);
+        // round 190wx (G-9): what a file inside the project may unpack to. A 1 MB project held 1 GiB of zeros (47 s,
+        // 1.1 GB of RAM): one entry is at most 512 MB, all of them together 2 GB, and a large entry that inflates more
+        // than 200 times its packed size (not audio, not a plug-in state: a zip bomb) is skipped. The entry's declared
+        // size is a real bound: ZipLite stops inflating at it and checks the CRC.
+        if (const auto index = zipr.find (path); index >= 0)
+        {
+            const auto& entry = zipr.entries()[(std::size_t) index];
+            const bool bomb = entry.size > (64u << 20) && entry.size / std::max<std::uint64_t> (1, entry.compressedSize) > 200;
+            if (entry.size > embeddedEntryCap || entry.size > embeddedBudget || bomb)
+            {
+                note (&FlpImportReport::notReproduced, what + " too large to unpack (skipped: " + path + ")");
+                return {};
+            }
+            embeddedBudget -= entry.size;
+            if (auto bytes = zipr.extract (index, &err, embeddedEntryCap))
+                return std::move (*bytes);
+        }
         note (&FlpImportReport::notReproduced, what + " (file missing in the project: " + path + ")");
         return {};
     }
@@ -1251,7 +1273,7 @@ struct Imp
         r.name = name;
         r.colour = colour;
         r.grouped = depth > 0;
-        r.nest = std::max (0, depth - 1);
+        r.nest = std::clamp (depth - 1, 0, saferead::maxTrackNest); // (round 191d, B18: as the .als import)
         if (notes)
         {
             ChannelDef c;
@@ -1410,7 +1432,7 @@ struct Imp
         inner.top = false;
         inner.wins.clear();
         for (const auto& w : s.wins)
-            for (std::size_t k = 0; k < passes.size(); ++k)
+            for (std::size_t k = 0; k < passes.size() && inner.wins.size() < saferead::maxImportedClips; ++k) // (190yb: nested loops multiply)
             {
                 const auto& p = passes[k];
                 const auto dshift = tb + p.at - p.from; // content c → parent time c + dshift
@@ -1433,7 +1455,27 @@ struct Imp
         {
             const auto it = byId.find (clip.attr ("reference"));
             if (it != byId.end())
+            {
+                // round 190wx (G-2): a clip that refers to content holding it (directly or through other clips) was
+                // followed for ever (stack overflow); clips that refer to each other's lanes many times over could
+                // also multiply without end. A cycle or a chain past 64 is skipped and noted, with a total budget.
+                const auto target = it->second.index();
+                if (std::find (followedReferences.begin(), followedReferences.end(), target) != followedReferences.end()
+                    || followedReferences.size() >= 64)
+                {
+                    note (&FlpImportReport::notReproduced, "Clip that refers to itself");
+                    return;
+                }
+                if (referenceBudget == 0)
+                {
+                    note (&FlpImportReport::notReproduced, "Clips that refer to other clips too many times");
+                    return;
+                }
+                --referenceBudget;
+                followedReferences.push_back (target);
                 readTimeline (it->second, inner);
+                followedReferences.pop_back();
+            }
             else
                 note (&FlpImportReport::notReproduced, "Clip that refers to missing content");
             return;
@@ -1522,7 +1564,7 @@ struct Imp
                 c.length += c.start;
                 c.start = 0;
             }
-            if (c.length > 0)
+            if (c.length > 0 && clipsOut().size() < saferead::maxImportedClips)
                 clipsOut().push_back (c);
         }
     }
@@ -1739,7 +1781,7 @@ struct Imp
                 c.length += c.start;
                 c.start = 0;
             }
-            if (c.length > 0)
+            if (c.length > 0 && clipsOut().size() < saferead::maxImportedClips)
                 clipsOut().push_back (c);
         }
     }
@@ -2585,12 +2627,28 @@ struct Exp
         const MixerTrack* m = t.owns && t.insert >= 0 && t.insert < (int) song.mixer.size() ? &song.mixer[(std::size_t) t.insert] : nullptr;
         // destination
         std::string dest;
+        std::size_t destSend = 0; // (round 190yh) the send written as the destination when the insert is not on the Master
         if (m != nullptr && t.insert > 0)
         {
             if (! m->toMaster && ! m->sends.empty())
             {
-                if (const auto it = channelIdOfInsert.find (m->sends.front().target); it != channelIdOfInsert.end())
+                // (round 190yh, audit G-dawproject "the first send's level is lost": a Channel's destination has no level)
+                // the route written as the destination is a post-fader one at unity when the insert has one, so its
+                // level is kept; the others go out as Sends with theirs
+                destSend = 0;
+                for (std::size_t k = 0; k < m->sends.size(); ++k)
+                    if (std::abs (m->sends[k].level - 1.0f) < 1.0e-6f && ! m->sends[k].pre && channelIdOfInsert.count (m->sends[k].target) != 0)
+                    {
+                        destSend = k;
+                        break;
+                    }
+                const auto& first = m->sends[destSend];
+                if (const auto it = channelIdOfInsert.find (first.target); it != channelIdOfInsert.end())
                     dest = it->second;
+                if (std::abs (first.level - 1.0f) >= 1.0e-6f)
+                    note ("Insert output route levels (the route to its bus written at 100 %): " + m->name);
+                if (first.pre)
+                    note ("Pre-fader insert output routes (written post-fader): " + m->name);
             }
             else if (m->toMaster)
                 dest = masterChannelId;
@@ -2673,11 +2731,14 @@ struct Exp
             for (std::size_t k = 0; k < m->sends.size(); ++k)
             {
                 const auto& s = m->sends[k];
-                if (k == 0 && ! m->toMaster)
+                if (k == destSend && ! m->toMaster)
                     continue; // the destination
                 const auto it = channelIdOfInsert.find (s.target);
                 if (it == channelIdOfInsert.end())
+                {
+                    note ("Sends to inserts that are not written (left out)"); // (round 190yh: was silent)
                     continue;
+                }
                 auto& send = sends.add ("Send");
                 send.set ("id", newId()).set ("destination", it->second).set ("type", s.pre ? "pre" : "post");
                 const auto vid = newId();
@@ -2729,6 +2790,16 @@ DawProjectExportResult exportDawProject (const Song& input, const DawProjectExpo
             stripped = input;
         const auto off = mixerops::foldEffectsSwitch (*stripped);
         res.notes.push_back ("Effects switched off on " + std::to_string (off.size()) + " insert(s): written with every device disabled (DAWproject has no switch for a channel's whole device list)");
+    }
+    // round 190y9: the Channel rack's loops (FL's loop points, and the rows with a step length of their own that count them
+    // in their steps) play their repeats; a DAWproject clip has one loop for all its notes, so the repeats are written
+    // out as notes, as LYNX plays them (channelloops::expandSong, the engine's own expansion), as the .als export does
+    if (const auto looping = std::count_if (input.patterns.begin(), input.patterns.end(), [] (const Pattern& p) { return p.loopOn; }); looping > 0)
+    {
+        if (! stripped)
+            stripped = input;
+        channelloops::expandSong (*stripped);
+        res.notes.push_back ("Channel rack loops: " + std::to_string (looping) + " pattern(s) with looping channels written out as notes (a DAWproject clip has one loop for all its notes)");
     }
     const auto& song = stripped ? *stripped : input;
     Exp x (song, opt, res);

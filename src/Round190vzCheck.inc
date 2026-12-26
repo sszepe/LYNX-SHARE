@@ -17,7 +17,9 @@
         const std::string self = JUCE_APPLICATION_VERSION_STRING;
         // 1. the gate follows the downgrade steps
         const auto releases = olderlynx::releases(); // newest first
-        std::string next = self;
+        // (before the version bump the build still carries the newest step's number: that step's entry is then the next
+        // release, whatever it is)
+        std::string next = releases.isEmpty() || safety::compareVersions (self, releases[0].toStdString()) > 0 ? self : std::string();
         bool allCovered = true;
         juce::String uncovered;
         for (const auto& r : releases)
@@ -27,7 +29,7 @@
                 break;
             bool covered = false;
             for (const char* b : live::itemBoundaries)
-                covered = covered || (safety::compareVersions (b, step) > 0 && safety::compareVersions (b, next) <= 0);
+                covered = covered || (safety::compareVersions (b, step) > 0 && (next.empty() || safety::compareVersions (b, next) <= 0));
             if (! covered)
             {
                 allCovered = false;
@@ -53,7 +55,7 @@
         // 3. the notices in every language
         const char* const hostDiptych = "{0} uses LYNX SHARE {1}: update it so the Diptych effect stays in sync";
         const char* const guestDiptych = "The host uses LYNX SHARE {0}: ask the host to update it so the Diptych effect stays in sync";
-        const char* const toolate = "The Diptych effect is missing there too.";
+        const char* const toolate = "Its version also lacks the Diptych effect: updating adds it.";
         const auto languageWas = i18n::current();
         int languages = 0;
         juce::StringArray untranslated;

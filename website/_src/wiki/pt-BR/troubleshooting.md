@@ -1,5 +1,6 @@
 ---
-source: e5206a071d
+source: bdb709abb4
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 Cada título abaixo é um problema. Se o seu não está aqui, relate-o como descrito no final.
 
@@ -45,6 +46,37 @@ chmod +x LYNX-*.AppImage
 
 `./install.sh` instala o LYNX SHARE para o seu usuário em `~/.local`, com uma entrada de menu. `./install.sh --uninstall` o remove.
 
+### O LYNX SHARE não termina de iniciar
+
+Se uma inicialização termina antes de a janela estar pronta (uma falha, um travamento, ou o sistema encerrou o programa), a próxima inicialização é uma **inicialização segura**. O LYNX SHARE faz isso sozinho. Você não precisa fazer nada, e a inicialização depois da segura é uma normal.
+
+Uma inicialização segura pula o que uma inicialização lê da última sessão e dos seus plugins:
+
+- o projeto de inicialização: abre em seu lugar um projeto padrão vazio. Um arquivo que você deu na linha de comando abre sem os plugins de terceiros dele;
+- a página inicial;
+- a posição e o tamanho salvos da janela principal, e o layout dos painéis. Os dois arquivos são mantidos, renomeados para `main-window (before safe start).txt` e `workspace (before safe start).txt` na [pasta de configurações](/wiki/install/), e não são lidos;
+- a busca de plugins na inicialização e o carregamento de plugins LV2 dentro do programa.
+
+Um aviso chamado `Início seguro` informa isso. Seus projetos e as outras configurações não são tocados.
+
+Se você quer uma inicialização segura de propósito, por exemplo para descobrir qual plugin impede uma inicialização, execute:
+
+```
+LYNX.exe --safe-mode
+```
+
+A opção é a mesma em todos os sistemas. Veja [Linha de comando](/wiki/command-line/).
+
+### A inicialização segura também não termina
+
+Se uma inicialização segura também para cedo, a próxima é uma **inicialização limpa**. O LYNX SHARE move os arquivos de configurações para uma pasta chamada `Settings before the clean start <date>` dentro da pasta de configurações, e inicia como num computador novo. Nada é apagado. Seu idioma, a configuração inicial concluída, o histórico de falhas, suas cópias de segurança e seus projetos ficam onde estavam.
+
+A mensagem diz que as duas últimas inicializações não terminaram. Para achar o arquivo que causou isso, copie arquivos de volta da pasta nova um de cada vez e inicie o LYNX SHARE depois de cada um. Se uma inicialização limpa ainda não funcionar, [relate o problema](#report-a-problem) e anexe os arquivos de falha.
+
+### Um projeto que impede o LYNX SHARE de abrir
+
+Se é um projeto só que trava, use `Arquivo › Abrir sem plugins de terceiros...`. Cada plugin mantém as suas configurações. Veja [Plugins](/wiki/plugins/).
+
 ## Som
 
 ### Sem som, ou o dispositivo de áudio errado
@@ -60,6 +92,8 @@ chmod +x LYNX-*.AppImage
 | Linux | PipeWire (nativo), JACK e ALSA. Na primeira execução, o LYNX SHARE abre o primeiro deles que tiver dispositivos |
 
 ASIO é um modelo de driver do Windows e existe só no Windows. `Opções › Assistente de configuração (idioma, áudio, pastas de plugins)...` também testa o dispositivo de áudio. Veja [Configuração de áudio](/wiki/audio-setup/).
+
+O ASIO4ALL guarda uma escolha de dispositivos própria para cada programa, pelo caminho do programa. Uma instalação nova do LYNX SHARE, ou uma versão nova em outra pasta, pode começar num dispositivo que o próprio ASIO4ALL escolheu, muitas vezes não a sua interface. Se você não ouvir nada com o ASIO4ALL, clique em `Configurações do driver...` e ligue sua interface lá (e desligue os outros dispositivos).
 
 ### Linux: o som falha
 
@@ -164,3 +198,5 @@ Você também pode abrir uma issue em [github.com/Ka1-S/LYNX-SHARE/issues](https
 - [Instalação](/wiki/install/)
 - [FAQ](/faq/)
 - [Proteção contra falhas](/why/#crash)
+- [Dicas de desempenho](/wiki/performance-tips/)
+- [Apoie o projeto](/wiki/support/)

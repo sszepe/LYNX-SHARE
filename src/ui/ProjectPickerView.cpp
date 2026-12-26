@@ -1,4 +1,5 @@
 #include "ui/ProjectPickerView.h"
+#include "engine/SafeText.h"
 
 #include "core/PickerView.h"
 #include "engine/GeneratorCatalog.h"
@@ -9,6 +10,7 @@
 #include "ui/PlaylistComponent.h"
 #include "ui/PluginThumbs.h"
 #include "ui/Theme.h"
+#include "ui/Motion.h" // (round 190wd)
 
 namespace lynx
 {
@@ -58,7 +60,8 @@ public:
         setWantsKeyboardFocus (true);
         setOpaque (true);
         collectTiles();
-        setAlpha (0.0f); // (FL fades its picker form in; the mouse waits for most of it)
+        fade = ui::motion::enabled() ? 0.0f : 1.0f; // (FL fades its picker form in; the mouse waits for most of it; round 190wd: not with Animations off)
+        setAlpha (fade);
         openedAt = juce::Time::getMillisecondCounterHiRes();
         startTimerHz (60);
     }
@@ -69,6 +72,8 @@ public:
         const auto scale = display != nullptr ? display->scale : 1.0;
         backdrop = pickerlook::captureScreen ((logical.toDouble() * scale).toNearestInt());
         backdropShown = {};
+        if (backdrop.isValid()) // (round 190y4, as the Plugin picker: the fade is painted over the screen's picture)
+            setAlpha (1.0f);
     }
 
     void parentHierarchyChanged() override
@@ -98,7 +103,25 @@ public:
 
     void resized() override { layoutTiles(); }
 
+    // Round 190y4 (audit row 298, as the Plugin picker's PluginPickerView::fadesInPaint): on Windows the fade-in is painted
+    // over the screen's picture in an opaque window (a window alpha below 1 is JUCE's layered-window path there: every
+    // frame read back from the GPU and copied whole); without that picture the window's alpha fades as before
     void paint (juce::Graphics& g) override
+    {
+        const auto fading = fade < 1.0f && backdrop.isValid();
+        if (fading)
+        {
+            if (! backdropNative.isValid())
+                backdropNative = juce::NativeImageType().convert (backdrop);
+            g.drawImage (backdropNative, getLocalBounds().toFloat());
+            g.beginTransparencyLayer (fade);
+        }
+        paintContent (g);
+        if (fading)
+            g.endTransparencyLayer();
+    }
+
+    void paintContent (juce::Graphics& g)
     {
         using namespace theme;
         const auto pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
@@ -311,6 +334,7 @@ public:
     {
         backdrop = screen;
         backdropShown = {};
+        fade = 1.0f;
         setAlpha (1.0f);
     }
 
@@ -318,6 +342,7 @@ public:
 
     void hoverForSnapshot (juce::Point<int> p)
     {
+        fade = 1.0f;
         setAlpha (1.0f);
         setHover (tileAt (p));
     }
@@ -342,7 +367,7 @@ private:
             PTile t;
             t.kind = PTile::Kind::pattern;
             t.index = p;
-            t.name = juce::String::fromUTF8 (song.patterns[(std::size_t) p].name.c_str());
+            t.name = lynx::utf8text::toJuce (song.patterns[(std::size_t) p].name);
             t.colour = PlaylistComponent::patternColour (song, p);
             t.w = patternW;
             t.h = patternH;
@@ -374,7 +399,7 @@ private:
             const auto& ch = song.channels[(std::size_t) c];
             PTile t;
             t.index = c;
-            t.name = juce::String::fromUTF8 (ch.name.c_str());
+            t.name = lynx::utf8text::toJuce (ch.name);
             t.colour = ch.colour != 0 ? juce::Colour (ch.colour) : juce::Colour (0xff5f6b74);
             t.current = c == engine.getSelectedChannel();
             for (int p = 0; p < (int) song.patterns.size(); ++p)
@@ -391,7 +416,7 @@ private:
             {
                 t.kind = PTile::Kind::sample;
                 double seconds = 0.0;
-                if (const auto data = ch.samplePath.empty() ? nullptr : library.findLoaded (juce::String::fromUTF8 (ch.samplePath.c_str()));
+                if (const auto data = ch.samplePath.empty() ? nullptr : library.findLoaded (lynx::utf8text::toJuce (ch.samplePath));
                     data != nullptr && data->sampleRate > 0.0)
                 {
                     seconds = (double) data->frames() / data->sampleRate;
@@ -401,7 +426,7 @@ private:
                 const auto nameW = juce::GlyphArrangement::getStringWidthInt (nameFont, t.name) + 26; // (+ its glyph)
                 t.w = juce::jlimit (sampleMinW, sampleMaxW, juce::jmax (t.w, nameW));
                 if (t.peaks.size() != (std::size_t) t.w && ! t.peaks.empty())
-                    if (const auto data = library.findLoaded (juce::String::fromUTF8 (ch.samplePath.c_str())))
+                    if (const auto data = library.findLoaded (lynx::utf8text::toJuce (ch.samplePath)))
                         t.peaks = peaksOf (*data, t.w);
                 t.h = sampleH;
             }
@@ -435,7 +460,7 @@ private:
         if (ch.instrument == InstrumentKind::sampler)
             return tr ("Sampler");
         if (ch.instrument == InstrumentKind::plugin && ch.plugin.name.size() > 0)
-            return juce::String::fromUTF8 (ch.plugin.name.c_str());
+            return lynx::utf8text::toJuce (ch.plugin.name);
         for (const auto& e : entries)
             if (e.kind == ch.instrument && e.folder != 3)
                 return e.label;
@@ -500,7 +525,7 @@ private:
             c();
     }
 
-    bool ready() const noexcept { return getAlpha() >= 0.75f; }
+    bool ready() const noexcept { return fade >= 0.75f; }
 
     void setSearch (juce::String text)
     {
@@ -549,7 +574,7 @@ private:
         using namespace theme;
         // FL: a magnifier at the top centre; the typed text beside it in the highlight colour
         const auto area = searchBounds();
-        const auto f = juce::Font (font (34.0f));
+        const auto f = juce::Font (font (theme::px (34.0f)));
         const auto textWidth = searchText.isEmpty() ? 0 : juce::jmin (area.getWidth() - 40, juce::GlyphArrangement::getStringWidthInt (f, searchText) + 4);
         const auto x = area.getCentreX() - (textWidth + 30) / 2;
         const auto glass = juce::Rectangle<float> ((float) x, (float) area.getCentreY() - 12.0f, 24.0f, 24.0f);
@@ -792,9 +817,9 @@ private:
     juce::Rectangle<int> tabRect (int i) const
     {
         const auto cy = pickerview::tabCentreY (stripReach, getHeight(), 32);
-        const auto allW = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (26.0f)), tabLabel (0)) + 8;
-        const auto pw = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (19.0f)), tabLabel (1)) + 8;
-        const auto cw = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (19.0f)), tabLabel (2)) + 8;
+        const auto allW = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (theme::px (26.0f))), tabLabel (0)) + 8;
+        const auto pw = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (theme::px (19.0f))), tabLabel (1)) + 8;
+        const auto cw = juce::GlyphArrangement::getStringWidthInt (juce::Font (theme::font (theme::px (19.0f))), tabLabel (2)) + 8;
         // (FL on 1920 px: "All" centred at 852, Patterns at 941, Channels at 1049 — the three as one group)
         const auto total = allW + 30 + pw + 30 + cw;
         auto x = getWidth() / 2 - total / 2;
@@ -919,8 +944,16 @@ private:
                 close();
             return;
         }
-        if (getAlpha() < 1.0f)
-            setAlpha ((float) juce::jlimit (0.0, 1.0, (juce::Time::getMillisecondCounterHiRes() - openedAt) / 140.0));
+        if (fade < 1.0f)
+        {
+            fade = (float) juce::jlimit (0.0, 1.0, (juce::Time::getMillisecondCounterHiRes() - openedAt) / (double) ui::motion::fastMs); // (round 190zg-c: the motion token, as the Plugin picker; was 140)
+            if (backdrop.isValid())
+                repaint();
+            else
+                setAlpha (fade);
+            if (fade >= 1.0f)
+                backdropNative = {};
+        }
         else
             stopTimer(); // (nothing else to do: no idle work)
     }
@@ -928,7 +961,8 @@ private:
     AudioEngine& engine;
     ProjectPickerTargets targets;
     std::vector<PTile> tiles;
-    juce::Image backdrop, backdropShown;
+    juce::Image backdrop, backdropShown, backdropNative; // (backdropNative: the screen's picture as drawn during the fade)
+    float fade = 1.0f;                                   // round 190y4: the fade-in, 0..1
     juce::Rectangle<int> stripFor;
     int stripReach = 0;
     juce::String searchText;

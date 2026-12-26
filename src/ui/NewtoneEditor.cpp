@@ -1,6 +1,8 @@
 #include "core/ModifierMap.h"
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
+#include "ui/WindowHints.h"
 #include "ui/SlotWatch.h"
 #include "core/EditorGestures.h" // (issue #290, round 190sv: gesture::pinchZoomFactor)
 #include "core/KeyMap.h"
@@ -140,7 +142,7 @@ public:
         status.setColour (juce::Label::textColourId, theme::colour::textSecondary);
 
         load.setButtonText (tr ("Load sample..."));
-        analyse.setButtonText (tr ("Analyse"));
+        analyse.setButtonText (tr ("Analyze"));
         cutMode.setButtonText (tr ("Cut"));
         cutMode.setClickingTogglesState (true);
         cutMode.setColour (juce::TextButton::buttonOnColourId, theme::colour::accent);
@@ -1000,7 +1002,7 @@ private:
         if (fx->samplePath != samplePath || sample == nullptr)
         {
             samplePath = fx->samplePath;
-            sample = samplePath.empty() ? nullptr : engine.getSampleLibrary().load (juce::String::fromUTF8 (samplePath.c_str()));
+            sample = samplePath.empty() ? nullptr : engine.getSampleLibrary().load (lynx::utf8text::toJuce (samplePath));
             analyseView();
             readSampleTempo();
             fresh = true;
@@ -1043,7 +1045,7 @@ private:
     {
         sampleTempo = 0.0;
         tempoSync = false;
-        const juce::File f (juce::String::fromUTF8 (samplePath.c_str()));
+        const juce::File f (lynx::utf8text::toJuce (samplePath));
         if (! f.hasFileExtension ("wav") || f.getSize() > (juce::int64) 512 * 1024 * 1024)
             return;
         juce::MemoryBlock data;
@@ -1120,7 +1122,7 @@ private:
 
     void chooseSample()
     {
-        const juce::File current (juce::String::fromUTF8 (samplePath.c_str()));
+        const juce::File current (lynx::utf8text::toJuce (samplePath));
         chooser = lynx::ui::makeFileChooser (tr ("Source sample"), current.existsAsFile() ? current : juce::File(), engine.getSampleLibrary().wildcard());
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                               [safe = juce::Component::SafePointer<NewtoneEditor> (this)] (const juce::FileChooser& fc) {
@@ -1178,6 +1180,9 @@ private:
         previewSource = out;
         const auto from = carryOn ? (std::int64_t) std::max (0.0, engine.getPreviewPosition()) : (std::int64_t) 0;
         engine.previewSample (out, flLook() && looping, 0.8f, false, from);
+        // (Settings › Animations, round 190yd row 667: nothing in this editor animates — no fades, glides or blinks; the
+        // "fade" names here are a note's volume fades. This timer moves the preview's playhead and header meter, live views
+        // that keep moving with Animations off, as everywhere (ui/Motion.h); 30 Hz is under every Animation rate cap)
         startTimerHz (30);
     }
 
@@ -1215,7 +1220,7 @@ private:
         const auto part = flLook() && hasTimeSelection();
         if (part)
             out = newtonefx::cropped (*out, timeSelA, timeSelB);
-        const juce::File src (juce::String::fromUTF8 (samplePath.c_str()));
+        const juce::File src (lynx::utf8text::toJuce (samplePath));
         const auto folder = intoFolder != juce::File() ? intoFolder : juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("LYNX/Edits");
         folder.createDirectory();
         const auto title = src.getFileNameWithoutExtension().isNotEmpty() ? src.getFileNameWithoutExtension() : juce::String ("Dragged sample");
@@ -1289,7 +1294,7 @@ private:
     {
         const auto src = platform::localFile (samplePath);
         const auto folder = src.getParentDirectory().isDirectory() && src != juce::File() ? src.getParentDirectory() : juce::File::getSpecialLocation (juce::File::userMusicDirectory);
-        const auto name = juce::String::fromUTF8 (samplePath.c_str()).replaceCharacter ('\\', '/').fromLastOccurrenceOf ("/", false, false).upToLastOccurrenceOf (".", false, false);
+        const auto name = lynx::utf8text::toJuce (samplePath).replaceCharacter ('\\', '/').fromLastOccurrenceOf ("/", false, false).upToLastOccurrenceOf (".", false, false);
         return folder.getChildFile (juce::File::createLegalFileName (name.isNotEmpty() ? name : juce::String ("Sample")) + ending);
     }
 
@@ -1339,7 +1344,7 @@ private:
         juce::PopupMenu menu, channels;
         const auto& song = engine.getSong();
         for (int c = 0; c < (int) song.channels.size(); ++c)
-            channels.addItem (juce::String (c + 1) + ". " + juce::String::fromUTF8 (song.channels[(std::size_t) c].name.c_str()), [this, c] {
+            channels.addItem (juce::String (c + 1) + ". " + lynx::utf8text::toJuce (song.channels[(std::size_t) c].name), [this, c] {
                 const auto add = scoreNotes (c);
                 engine.editSong ([add] (Song& s) {
                     if (s.patterns.empty())
@@ -1422,7 +1427,8 @@ private:
             }
             commit();
         });
-        menu.addItem (p.enabled ? tr ("Mute") : tr ("Unmute"), [this, on = ! p.enabled] {
+        // (issue #429, round 190wm: one name, the tick shows the state; audit 190wd C5)
+        menu.addItem (tr ("Mute"), true, ! p.enabled, [this, on = ! p.enabled] {
             for (const auto q : selection())
                 notes.pitches[(std::size_t) q].enabled = on;
             commit();
@@ -1462,7 +1468,7 @@ private:
         juce::String text;
         if (sample != nullptr)
         {
-            const juce::File f (juce::String::fromUTF8 (samplePath.c_str()));
+            const juce::File f (lynx::utf8text::toJuce (samplePath));
             text = f.getFileName() + "  ·  " + juce::String ((double) frames() / sample->sampleRate, 2) + " s  ·  ";
             text += warpMode() ? tr ("{0} warp markers. Double-click: add a marker, drag it to move that point, right-click: remove", { juce::String ((int) warp.markers.size()) })
                     : cutMode.getToggleState()
@@ -2101,7 +2107,7 @@ private:
         g.drawText (tr ("TEMPO"), juce::Rectangle<float> (477.0f + shift, 61.0f, 37.0f, 9.0f), juce::Justification::centred, false);
         g.setColour (flnt::nameInk);
         g.setFont (juce::FontOptions (12.0f));
-        const juce::File f (juce::String::fromUTF8 (samplePath.c_str()));
+        const juce::File f (lynx::utf8text::toJuce (samplePath));
         g.drawText (sample != nullptr ? f.getFileName() : juce::String(), juce::Rectangle<float> (6.0f, 70.0f, 301.0f + shift, 14.0f), juce::Justification::centredLeft, true);
         g.setColour (flnt::valueInk);
         const auto lengthText = sample == nullptr ? juce::String()
@@ -2470,7 +2476,7 @@ private:
         m.addItem (tr ("Quantize time") + (modmap::hostOs() == modmap::Os::mac ? "\tCtrl+Alt+Q" : "\tCtrl+Q"), sample != nullptr, false, [this] { quantize(); });
         // round 190kx (LYNX extra; off = FL's analysis): notes a fraction of a semitone apart, or a new attack on one
         // pitch, become notes of their own (as Melodyne's Melodic detection), and the sample is analysed again
-        m.addItem (tr ("Separate close notes (analyse again)"), sample != nullptr && ! warpMode(), fineAnalysis, [this] {
+        m.addItem (tr ("Separate close notes (analyze again)"), sample != nullptr && ! warpMode(), fineAnalysis, [this] {
             fineAnalysis = ! fineAnalysis;
             reanalyse();
         });
@@ -2484,6 +2490,12 @@ private:
                 commit();
             });
             const auto natural = noteMode && notes.engine >= 1;
+            // round 190yd: the natural engine with the source's spectral envelope kept (revision 2; a project made with
+            // revision 1 keeps it until this is ticked)
+            m.addItem (tr ("Keep the timbre on pitch edits"), natural, notes.engine >= 2, [this] {
+                notes.engine = notes.engine >= 2 ? 1 : 2;
+                commit();
+            });
             auto amounts = [this] (bool modulation) {
                 juce::PopupMenu sub;
                 const auto* first = notes.pitches.empty() ? nullptr : &notes.pitches[(std::size_t) (selected.empty() ? 0 : *selected.begin())];
@@ -2500,6 +2512,26 @@ private:
             };
             m.addSubMenu (tr ("Pitch modulation"), amounts (true), natural);
             m.addSubMenu (tr ("Pitch drift"), amounts (false), natural);
+            // round 190yd (LYNX extras, Melodyne's laws measured on its exports): Sibilant balance of the selected notes
+            // (all when none is selected; below 0 the consonants quieter, above 0 the voice) and Center's law (small
+            // detunes kept, large ones pulled; off = FL's proportional law). The track's Center is applied again with it.
+            {
+                juce::PopupMenu sub;
+                const auto* first = notes.pitches.empty() ? nullptr : &notes.pitches[(std::size_t) (selected.empty() ? 0 : *selected.begin())];
+                const auto now = first == nullptr ? 0.0 : first->sibilant;
+                for (const auto v : { -100, -75, -50, -25, 0, 25, 50, 75, 100 })
+                    sub.addItem ((v > 0 ? "+" : "") + juce::String (v) + " %", true, std::abs (now * 100.0 - v) < 0.5, [this, v] {
+                        newtonefx::applySibilant (notes, v / 100.0, selection());
+                        commit();
+                    });
+                m.addSubMenu (tr ("Sibilant balance"), sub, natural);
+            }
+            m.addItem (tr ("Center keeps small detunes"), noteMode, notes.centreLaw == 1, [this] {
+                notes.centreLaw = notes.centreLaw == 1 ? 0 : 1;
+                if (notes.centre > 0.0)
+                    newtonefx::applyCentre (notes, notes.centre);
+                commit();
+            });
         }
         m.addSeparator();
         m.addItem (tr ("Advanced edit pitch") + "\tCtrl+E", sample != nullptr, advancedEdit, [this] { headerClick (Hit::advanced); });
@@ -2539,7 +2571,7 @@ private:
         m.addItem (tr ("Send to playlist as audio clip"), sample != nullptr, false, [this] { sendToPlaylist(); });
         const auto& song = engine.getSong();
         for (int c = 0; c < (int) song.channels.size(); ++c)
-            channels.addItem (juce::String (c + 1) + ". " + juce::String::fromUTF8 (song.channels[(std::size_t) c].name.c_str()), [this, c] { sendScoreTo (c, true); });
+            channels.addItem (juce::String (c + 1) + ". " + lynx::utf8text::toJuce (song.channels[(std::size_t) c].name), [this, c] { sendScoreTo (c, true); });
         m.addSubMenu (tr ("Send to piano roll"), channels, sample != nullptr && ! song.channels.empty() && ! song.patterns.empty());
         return m;
     }
@@ -2748,7 +2780,7 @@ private:
             return;
         if (hasTimeSelection())
             out = newtonefx::cropped (*out, timeSelA, timeSelB);
-        const juce::File src (juce::String::fromUTF8 (samplePath.c_str()));
+        const juce::File src (lynx::utf8text::toJuce (samplePath));
         const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LYNX")
                               .getChildFile (juce::File::createLegalFileName (src.getFileNameWithoutExtension() + " (Newtone).wav"));
         file.getParentDirectory().createDirectory();
@@ -3360,7 +3392,7 @@ class NewtoneWindow final : public juce::DocumentWindow
 {
 public:
     NewtoneWindow (AudioEngine& engine, int track, int slot, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton),
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
         setUsingNativeTitleBar (true);
@@ -3368,8 +3400,8 @@ public:
         setResizable (true, false);
         setResizeLimits (600, 400, 4000, 2000); // (round 190kj: FL's Newtone window is 735 px wide)
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
     }
 
     void closeButtonPressed() override;
@@ -3415,7 +3447,7 @@ void open (AudioEngine& engine, int track, int slot)
     if (track < 0 || track >= (int) mixer.size() || slot < 0 || slot >= (int) mixer[(std::size_t) track].effects.size())
         return;
     const auto kind = mixer[(std::size_t) track].effects[(std::size_t) slot].kind;
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     open[key] = std::make_unique<NewtoneWindow> (engine, track, slot,
                                                  utf8 (effectInfo (kind).name) + " - " + (name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) }))
                                                      + " (" + tr ("slot {0}", { juce::String (slot + 1) }) + ")");

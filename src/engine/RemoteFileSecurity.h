@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/RemoteJsonLimits.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include <juce_core/juce_core.h>
 #include <stdexcept>
 #include <vector>
@@ -203,6 +204,15 @@ inline void writeDiscovery (const juce::File& file, const juce::String& json)
 }
 #endif
 
+// Round 190zx: the checks writeDiscovery starts with (a private folder, made if missing; an existing record must be a
+// private regular file), without the write: the app runs them on the message thread so a refused folder still stops the
+// API at once, and leaves the write (its fsync) to the API's own thread.
+inline void checkDiscoveryTarget (const juce::File& file)
+{
+    ensurePrivateDirectory (file.getParentDirectory());
+    if (file.exists()) checkPrivateFile (file);
+}
+
 inline void removeDiscoveryIfOwned (const juce::File& file, const juce::String& token)
 {
     checkPrivateFile (file);
@@ -217,7 +227,7 @@ inline void removeDiscoveryIfOwned (const juce::File& file, const juce::String& 
     if (bytes.getSize() == 0 || bytes.getSize() > maxBytes
         || ! remote_json::withinNestingLimit ({ static_cast<const char*> (bytes.getData()), bytes.getSize() }, 8))
         return;
-    const auto record = juce::JSON::parse (juce::String::fromUTF8 (static_cast<const char*> (bytes.getData()), (int) bytes.getSize()));
+    const auto record = lynx::safejson::parse (juce::String::fromUTF8 (static_cast<const char*> (bytes.getData()), (int) bytes.getSize()));
     if (record["token"].toString() == token) file.deleteFile();
 }
 }

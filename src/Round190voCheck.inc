@@ -37,9 +37,9 @@
                     || fx[1]["kind"].toString() != "utility" || (bool) fx[1]["on"] || copy.lost.size() != 1)
                     return "ERROR the copy for 0.1.33 does not handle the effect kind " + own + " (slots " + juce::String (fx.size()) + ", lines " + juce::String ((int) copy.lost.size()) + ")";
             }
-            if (newer != 1)
-                return "ERROR the effect kinds after Harmonia: " + juce::String (newer) + " (Diptych only; a new kind needs a line in toRelease0133 and in this check)";
-            log << "new effect kinds since 0.1.33: " << newer << " (Diptych), each flattened in its slot\n";
+            if (newer != 2)
+                return "ERROR the effect kinds after Harmonia: " + juce::String (newer) + " (Diptych, round 190ya's Surround Panner; a new kind needs a line in toRelease0133 and in this check)";
+            log << "new effect kinds since 0.1.33: " << newer << " (Diptych, Surround Panner), each flattened in its slot\n";
         }
 
         auto song = Song::makeDefault(); // Kick 0, Clap 1, Hat 2, Snare 3, Synth 4
@@ -159,7 +159,7 @@
         // ---- 3. the copy for 0.1.32 = this copy, then the 0.1.32 step: the Diptych line once, the slots the same
         {
             const auto releases = olderlynx::releases();
-            if (releases.joinIntoString (" ") != "0.1.33 0.1.32 0.1.31 0.1.30 0.1.28 0.1.27")
+            if (releases.joinIntoString (" ") != "0.1.34 0.1.33 0.1.32 0.1.31 0.1.30 0.1.29 0.1.28 0.1.27 0.1.26")
                 return "ERROR the release list: " + releases.joinIntoString (" ");
             for (const auto* release : { "0.1.32", "0.1.31", "0.1.30", "0.1.28" })
             {

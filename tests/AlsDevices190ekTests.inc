@@ -108,7 +108,7 @@ TEST (als190ek_auto_filter_rates_and_depths_are_live_s)
     CHECK (near (autoFilter2LfoBeats (3, 1.0, 0.8, 9, 3, 120.0), 1.0) && near (autoFilter2LfoBeats (4, 1.0, 0.8, 9, 3, 120.0), 2.25));
     CHECK (near (autoFilter2LfoBeats (5, 1.0, 0.8, 9, 3, 120.0, &synced), 0.75) && synced);
     constexpr double unitsPerSemitone = 1.0 / 12.0 / 9.965784284662087;
-    // Lfo_Amount 0.5 → ±47 semitones [MEASURED 46.9 / 47.5], time mode 1 (0.8 s)
+    // Lfo_Amount 0.5 → ±47 semitones [MEASURED 46.9 / 47.5], time mode 1 (0.8 s) (round 190zv-A: ±48, fitted 48.000)
     {
         const auto t = als190ed::translate (als190ek::autoFilter2 (0.5, 1));
         CHECK (t.has_value() && t->modulator.has_value());
@@ -116,7 +116,7 @@ TEST (als190ek_auto_filter_rates_and_depths_are_live_s)
         {
             const auto c0 = (double) t->slot.params[1];
             const auto& m = *t->modulator;
-            CHECK (near (m.curve.front(), c0 - 47.0 * unitsPerSemitone, 1.0e-4) && near (m.curve.back(), c0 + 47.0 * unitsPerSemitone, 1.0e-4));
+            CHECK (near (m.curve.front(), c0 - 48.0 * unitsPerSemitone, 1.0e-4) && near (m.curve.back(), c0 + 48.0 * unitsPerSemitone, 1.0e-4));
             CHECK (near (m.controller.params[7], peakLfoSpeedValue (1.6), 1.0e-6) && m.controller.params[8] == 0.0f);
             CHECK (als190ek::hasNote (m.notes, "LFO rate 1.25 Hz held"));
         }
@@ -124,13 +124,14 @@ TEST (als190ek_auto_filter_rates_and_depths_are_live_s)
     // Envelope_Amount 0.5 → 48 semitones at a full-scale peak [MEASURED 47.8 per unit of peak]
     {
         const auto t = als190ed::translate (als190ek::autoFilter2 (0.0, 0, 0.5));
-        CHECK (t && t->modulator && near (t->modulator->curve.back() - t->modulator->curve.front(), 48.0 * unitsPerSemitone, 1.0e-4));
+        // (round 190zv-A: the curve carries 6 × the envelope's full scale, in 1025 points: the slope per full scale)
+        CHECK (t && t->modulator && near ((t->modulator->curve[1] - t->modulator->curve.front()) * 1024.0 / 6.0, 48.0 * unitsPerSemitone, 1.0e-4));
     }
     // the older device's ModHub: 0.94 semitone per unit at a full-scale peak [MEASURED at ±60: 56.4 semitones per unit of
     // peak, linear in the peak from −36 to −9 dBFS]; 30 here, so the curve stays inside the cutoff's range
     {
         const auto t = als190ed::translate (als190ek::autoFilterAt1Hz (0.0, 0, 30.0));
-        CHECK (t && t->modulator && near (t->modulator->curve.back() - t->modulator->curve.front(), 28.2 * unitsPerSemitone, 1.0e-4));
+        CHECK (t && t->modulator && near ((t->modulator->curve[1] - t->modulator->curve.front()) * 1024.0 / 4.0, 30.0 * unitsPerSemitone, 1.0e-4)); // (round 190zv-A: 1.0 per unit, 4 × headroom)
     }
     // shapes [MEASURED on the older device at 1 Hz]: 6 = random steps, four a cycle (as 5); the triangle starts at its
     // bottom (the controller's at its top: half a cycle on); a falling saw alone = the rising one, curve turned over
@@ -176,15 +177,26 @@ TEST (als190ek_drift_voice_modes_and_the_synths_measured_laws)
     }
     // osc 1 types 0 … 6 and osc 2 types 0 … 4 [MEASURED: osc 2's renders = osc 1's types 0, 1, 3, 4, 6], the filter
     // slopes [MEASURED: I 12 dB/oct, II 24 dB/oct], envelope 1 in seconds [MEASURED: peak at 10 ms, sustain 0.6]
-    static constexpr Waveform one[7] { Waveform::sine, Waveform::triangle, Waveform::saw, Waveform::sine, Waveform::saw, Waveform::square, Waveform::square };
+    static constexpr Waveform one[7] { Waveform::sine, Waveform::triangle, Waveform::triangle, Waveform::sine, Waveform::saw, Waveform::square, Waveform::square }; // (round 190y3: shark tooth as the triangle)
     static constexpr int twoAsOne[5] { 0, 1, 3, 4, 6 };
     for (int t = 0; t < 7; ++t)
     {
         ChannelDef c;
         Notes n;
-        CHECK (run (drift (0, t, t < 5 ? t : 0, t % 2), c, n) && c.synth.osc[0].wave == one[t] && c.synth.ladder == (t % 2 == 1));
+        // (round 190yg) at Shape 0 Drift's own waves [MEASURED m1: osc 1 types 0, 1, 2, 3, 5] through the synth's spectral
+        // table: the louder oscillator takes it (equal levels: osc 1), osc 2 too when it plays the same wave
+        static constexpr bool spectral1[7] { true, true, true, true, false, true, false };
+        static constexpr bool spectral2[5] { true, true, false, false, false };
+        CHECK (run (drift (0, t, t < 5 ? t : 0, t % 2), c, n) && c.synth.ladder == (t % 2 == 1));
+        CHECK (c.synth.osc[0].wave == (spectral1[t] ? Waveform::spectral : one[t]));
         if (t < 5)
-            CHECK (c.synth.osc[1].wave == one[twoAsOne[t]]);
+            CHECK (c.synth.osc[1].wave == (spectral2[t] ? Waveform::spectral : one[twoAsOne[t]]));
+        if (t == 0) // (type 0: a sine of peak 1 = π/2 with H2 -27.2 and H3 -21.1 dBc [MEASURED m1 r00])
+            CHECK (als190ek::near (c.synth.spectrum[0], 1.5708, 1.0e-3) && als190ek::near (c.synth.spectrum[1], 0.0688, 1.0e-3)
+                   && als190ek::near (c.synth.spectrum[2], 0.1386, 1.0e-3));
+        ChannelDef shaped;
+        CHECK (run (drift (0, t, 0, 0).insert (std::string ("<Drift Id=\"8\">").size(), par ("Oscillator1_Shape", 0.5)), shaped, n));
+        CHECK (shaped.synth.osc[0].wave == one[t]); // (a shape: the nearest wave, as before)
         CHECK (als190ek::near (c.synth.attack, 0.01, 1.0e-6) && als190ek::near (c.synth.sustain, 0.6, 1.0e-6) && als190ek::near (c.synth.release, 0.4, 1.0e-6));
     }
     // Operator [MEASURED, the wave menu: 0 Sine … 21 Noise White, 22 User] (round 190hs: Tetra keeps the wave number)

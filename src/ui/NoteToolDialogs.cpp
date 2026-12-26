@@ -1,4 +1,5 @@
 #include "ui/NoteToolDialogs.h"
+#include "engine/SafeText.h"
 #include "core/NoteNames.h"
 
 #include <limits>
@@ -586,7 +587,7 @@ private:
         const auto score = scoreFolder ("Arpeggiator").load (pattern);
         if (! score)
         {
-            status = tr ("The pattern could not be read.");
+            status = tr ("The pattern could not be read. Choose another file.");
             return true;
         }
         flarp::Options f;
@@ -995,23 +996,23 @@ private:
             {
                 juce::StringArray presets { tr ("(typed or generated)") };
                 for (const auto& p : progressionPresets())
-                    presets.add (juce::String::fromUTF8 (p.name.c_str()) + (p.minor ? " (" + tr ("minor") + ")" : juce::String()));
+                    presets.add (lynx::utf8text::toJuce (p.name) + (p.minor ? " (" + tr ("minor") + ")" : juce::String()));
                 juce::StringArray rhythms { tr ("Held chords") };
                 for (const auto& r : rhythmPresets())
-                    rhythms.add (juce::String::fromUTF8 (r.name.c_str()));
+                    rhythms.add (lynx::utf8text::toJuce (r.name));
 
                 const auto first = progressionPresets().empty() ? std::string ("I-V-vi-IV") : progressionPresets().front().numerals;
                 add ({ Control::choice, tr ("Key"), 0, 11, 1, 0, {}, pitchClassNames() });
                 add ({ Control::choice, tr ("Scale"), 0, 1, 1, 0, {}, { tr ("Major"), tr ("Minor") } });
                 const auto preset = add ({ Control::choice, tr ("Preset"), 0, 0, 1, 1, {}, presets });
-                add ({ Control::text, tr ("Progression"), 0, 0, 0, 0, {}, {}, juce::String::fromUTF8 (first.c_str()) });
+                add ({ Control::text, tr ("Progression"), 0, 0, 0, 0, {}, {}, lynx::utf8text::toJuce (first) });
                 controls[preset].onChange = [this, preset] {
                     const auto p = intValue (preset) - 1;
                     if (p < 0 || p >= (int) progressionPresets().size())
                         return;
                     const auto& pr = progressionPresets()[(std::size_t) p];
                     setValue (1, pr.minor ? 1 : 0);
-                    setText (3, juce::String::fromUTF8 (pr.numerals.c_str()));
+                    setText (3, lynx::utf8text::toJuce (pr.numerals));
                 };
                 controls[3].onChange = [this] { setValue (2, 0); };
                 add ({ Control::slider, tr ("Chords to generate"), 2.0, 16.0, 1.0, 4.0, [] (double v) { return juce::String (juce::roundToInt (v)); } });
@@ -1020,7 +1021,7 @@ private:
                 add ({ Control::slider, tr ("Octave"), 2.0, 7.0, 1.0, 4.0, [] (double v) { return "C" + juce::String (juce::roundToInt (v)); } });
                 add ({ Control::choice, tr ("Rhythm"), 0, 0, 1, 0, {}, rhythms });
                 add ({ Control::toggle, tr ("Bass note"), 0, 1, 1, 1 });
-                add ({ Control::toggle, tr ("Smooth voicing"), 0, 1, 1, 1 });
+                add ({ Control::toggle, tr ("Smooth voicing"), 0, 1, 1, 0 }); // (round 190zk-C: off = FL's render law, FL-exact)
                 // FL's MidiLearnCheckBox (round 190kd, coverage prtools-0117): the selected chord is replaced by the next
                 // chord played on a MIDI controller (or the typing keyboard)
                 add ({ Control::toggle, tr ("Learn from MIDI input"), 0, 1, 1, 0 });
@@ -1030,6 +1031,15 @@ private:
                     next.indent = 16;
                     add (std::move (next));
                 }
+                // FL's OneNotePreviewCheckBox (round 190zk-C): "Play notes from C5 to preview chords"
+                add ({ Control::toggle, tr ("One note preview"), 0, 1, 1, 0 });
+                // FL's Advanced tab (round 190zk-C, REA chordtool2-spec §3): the knobs LYNX's generator honours, FL's names
+                add ({ Control::slider, tr ("Chord repeats"), 0.0, 1.0, 0.01, 0.5, percent });                                // 14
+                add ({ Control::slider, tr ("Extensions: frequency"), 0.0, 1.0, 0.01, 0.5, percent });                        // 15
+                add ({ Control::slider, tr ("Looping bias"), 0.0, 1.0, 0.01, 0.0, percent });                                 // 16
+                add ({ Control::choice, tr ("Extensions: max per chord"), 0, 1, 1, 1, {}, { "1", "2" } });                   // 17
+                add ({ Control::choice, tr ("Lengths per loop"), 0, 3, 1, 2, {}, { "1", "2", "4", "8" } });                 // 18
+                add ({ Control::toggle, tr ("Fix generate seed"), 0, 1, 1, 0 });                                            // 19
                 // the strip follows the options (FL: Key tab, Count, Length with Rescale, Octave with Transpose)
                 controls[0].onChange = [this] { applyKeyFromControls(); };
                 controls[1].onChange = [this] { applyKeyFromControls(); };
@@ -1048,6 +1058,8 @@ private:
                 controls[4].onChange = [this] {
                     chordstrip::setCount (chordState.strip, intValue (4), chordLength(), chordGenOptions());
                     syncChordText();
+                    if (stripView != nullptr)
+                        stripView->remember(); // (round 190zk-C)
                 };
                 controls[5].onChange = [this] { chordState.adventure = (float) value (5); };
                 controls[6].onChange = [this] {
@@ -1067,6 +1079,12 @@ private:
                         setValue (11, 0);
                 };
                 controls[12].onChange = [this] { chordState.autoLearnNext = on (12); };
+                controls[13].onChange = [this] {
+                    if (stripView != nullptr)
+                        stripView->setOneNotePreview (on (13));
+                };
+                for (int k = 14; k <= 19; ++k)
+                    controls[(std::size_t) k].onChange = [this] { readAdvanced(); };
                 break;
             }
         }
@@ -1081,9 +1099,23 @@ private:
         return l < 2 ? (std::int64_t) ppq * lengths[l] : meter.bar() * (l == 2 ? 1 : 2);
     }
 
+    // (round 190zk-C) FL's Advanced knobs from the dialog's rows
+    void readAdvanced()
+    {
+        static const int loops[] = { 1, 2, 4, 8 };
+        auto& a = chordState.advanced;
+        a.repeats = (float) value (14);
+        a.extensions = (float) value (15);
+        a.loopBias = (float) value (16);
+        a.maxExtensions = juce::jlimit (0, 1, intValue (17)) + 1;
+        a.loopLength = loops[juce::jlimit (0, 3, intValue (18))];
+        a.fixSeed = on (19);
+    }
+
     chordstrip::GenerateOptions chordGenOptions() const
     {
         chordstrip::GenerateOptions o;
+        o.advanced = chordState.advanced;
         o.mode = chordState.mode;
         o.adventure = chordState.adventure;
         o.seed = chordState.seed;
@@ -1123,7 +1155,7 @@ private:
         // (Rework, following the notes found)
         stripFromText();
         chordstrip::generate (chordState.strip, existingNotes, chordGenOptions());
-        setText (3, juce::String::fromUTF8 (chordstrip::toText (chordState.strip).c_str()));
+        setText (3, lynx::utf8text::toJuce (chordstrip::toText (chordState.strip)));
         setValue (2, 0);
 
         stripView = std::make_unique<ChordStripView> (engine, chordState, channel);
@@ -1148,6 +1180,11 @@ private:
             chordState.snapBlocks.insert (block);
             preview();
         };
+        stripView->onUndo = [this] { // (round 190zk-C: the strip's own undo / redo put a progression back)
+            syncChordText();
+            preview();
+        };
+        stripView->remember();
         addAndMakeVisible (*stripView);
     }
 
@@ -1184,13 +1221,16 @@ private:
             setValue (4, (double) chords->size());
         }
         if (stripView != nullptr)
+        {
+            stripView->remember(); // (round 190zk-C)
             stripView->repaint();
+        }
     }
 
     // the progression field shows the blocks (FL's "Get current progression")
     void syncChordText()
     {
-        setText (3, juce::String::fromUTF8 (chordstrip::toText (chordState.strip).c_str()));
+        setText (3, lynx::utf8text::toJuce (chordstrip::toText (chordState.strip)));
         setValue (2, 0);
         setValue (4, (double) chordState.strip.blocks.size());
         if (stripView != nullptr)
@@ -1200,8 +1240,11 @@ private:
     // FL's Generate: the chosen mode on every unlocked block
     void generateChords()
     {
-        ++chordState.seed;
-        ++seed;
+        if (! chordState.advanced.fixSeed) // (FL's Fix generate seed: the knobs change the result, not a new draw)
+        {
+            ++chordState.seed;
+            ++seed;
+        }
         chordState.adventure = (float) value (5);
         chordstrip::generate (chordState.strip, existingNotes, chordGenOptions());
         setValue (0, chordState.strip.tonic);
@@ -1209,6 +1252,8 @@ private:
         chordState.snapBlocks.clear();
         syncChordText();
         preview();
+        if (stripView != nullptr)
+            stripView->remember(); // (round 190zk-C: the strip's own undo)
     }
 
 public:
@@ -1326,7 +1371,7 @@ private:
                 const auto groove = chosenScore ("Quantization", intValue (0), prtools::gridScore (grid, (float) value (1)));
                 if (! groove)
                 {
-                    status = tr ("This template could not be read.");
+                    status = tr ("This template could not be read. Choose another file.");
                     break;
                 }
                 prtools::QuantizeOptions o;
@@ -1343,7 +1388,7 @@ private:
                 const auto pattern = chosenScore ("Chopping", intValue (0), prtools::gridScore (grid));
                 if (! pattern)
                 {
-                    status = tr ("This pattern could not be read.");
+                    status = tr ("This pattern could not be read. Choose another file.");
                     break;
                 }
                 prtools::ChopOptions o;
@@ -1507,7 +1552,7 @@ private:
 
                 juce::StringArray names;
                 for (const auto& b : chordState.strip.blocks)
-                    names.add (juce::String::fromUTF8 (chordstrip::blockName (chordState.strip, b, false).c_str()));
+                    names.add (lynx::utf8text::toJuce (chordstrip::blockName (chordState.strip, b, false)));
                 chordNames = tr ("Chords") + ": " + names.joinIntoString ("  ");
                 break;
             }
@@ -1684,7 +1729,7 @@ const char* noteToolTitle (NoteTool tool)
         case NoteTool::strum: return TR_NOOP ("Strum");
         case NoteTool::arpeggiate: return TR_NOOP ("Arpeggiate");
         case NoteTool::flip: return TR_NOOP ("Flip");
-        case NoteTool::randomise: return TR_NOOP ("Randomise");
+        case NoteTool::randomise: return TR_NOOP ("Randomize");
         case NoteTool::scaleLevels: return TR_NOOP ("Scale levels");
         case NoteTool::limit: return TR_NOOP ("Limit");
         case NoteTool::quantize: return TR_NOOP ("Quantize");

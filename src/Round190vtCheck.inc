@@ -129,7 +129,40 @@
                 const auto zoomHint = ui::postedHint(); // (the Playlist's Shift+5 posts FL's "Zoom level N"; the view may glide there)
                 check ("F2 from the picker (two patterns) with Shift: their 4 clips selected and zoomed on",
                        both == 4 && mainUi.getPlaylistForSnapshot().getSelectedClips().size() == 4u && zoomHint.has_value()
-                           && zoomHint->text.startsWith (tr ("Zoom level")));
+                           && zoomHint->text.startsWith (tr ("Zoom level")),
+                       juce::String (both) + " picked, " + juce::String ((int) mainUi.getPlaylistForSnapshot().getSelectedClips().size())
+                           + " selected, hint: " + (zoomHint.has_value() ? zoomHint->text : juce::String ("none"))); // (round 190wt: why, when it fails)
+                // round 190zg (ledger rack-0004, FL's channel menu from the Playlist picker): an audio clip's channel has
+                // "Select in playlist" too: its clips selected (Shift: zoomed on)
+                {
+                    offline.editSongStructural ([bar = offline.getSong().barTicks()] (Song& s) {
+                        ChannelDef audio;
+                        audio.name = "Take 190zg";
+                        audio.instrument = InstrumentKind::audioClip;
+                        s.channels.push_back (audio);
+                        for (int k = 0; k < 2; ++k)
+                        {
+                            Clip c;
+                            c.kind = ClipKind::audio;
+                            c.channel = (int) s.channels.size() - 1;
+                            c.track = 5;
+                            c.start = (std::int64_t) (2 + k * 2) * bar;
+                            c.length = bar;
+                            s.playlist.push_back (c);
+                        }
+                    });
+                    const auto audioChannel = (int) offline.getSong().channels.size() - 1;
+                    const auto picked = mainUi.getPlaylistForSnapshot().selectChannelClips (audioChannel, false);
+                    check ("190zg rack-0004: Select in playlist for an audio clip's channel selects its 2 clips",
+                           picked == 2 && mainUi.getPlaylistForSnapshot().getSelectedClips().size() == 2u, juce::String (picked));
+                    offline.editSongStructural ([audioChannel] (Song& s) {
+                        s.playlist.erase (std::remove_if (s.playlist.begin(), s.playlist.end(),
+                                                          [audioChannel] (const Clip& c) { return c.kind == ClipKind::audio && c.channel == audioChannel; }),
+                                          s.playlist.end());
+                        s.channels.pop_back();
+                    });
+                    mainUi.getPlaylistForSnapshot().selectPatternClips ({}); // (none: the selection cleared)
+                }
                 mainUi.getWorkspaceForSnapshot().hide (workspace::Panel::browser);
                 mainUi.runActionForSnapshot ("pattern.openInBrowser");
                 settle (30);
@@ -179,7 +212,7 @@
                 check ("F12 a blank insert 3 after the selected insert 2, selected; Bass moved to 4",
                        song.mixer.size() >= size && song.mixer.size() <= size + 1 && song.mixer[4].name == "Bass" && song.mixer[3].effects.empty()
                            && mixer.getSelectedTrack() == 3,
-                       juce::String::fromUTF8 (song.mixer[3].name.c_str()) + " / " + juce::String::fromUTF8 (song.mixer[4].name.c_str()) + " / "
+                       lynx::utf8text::toJuce (song.mixer[3].name) + " / " + lynx::utf8text::toJuce (song.mixer[4].name) + " / "
                            + juce::String ((int) song.mixer.size()) + " of " + juce::String ((int) size)
                            + " / selected " + juce::String (mixer.getSelectedTrack()));
                 mixer.selectTrack (0);
@@ -706,7 +739,8 @@
                     offline.dispatchPendingMessages();
                     auto menu = dock->stepsRowMenuForCheck (0);
                     shootMenu ("simple-drum-row-menu", menu);
-                    check ("S2 the row menu: Rotate left, Rotate right", rows (menu).joinIntoString ("|") == tr ("Rotate left") + "|" + tr ("Rotate right"));
+                    // (round 190yv added the fills and Clear row below a separator: audit C-simpleDrumMachine 23729a)
+                    check ("S2 the row menu: Rotate left, Rotate right", rows (menu).joinIntoString ("|") == tr ("Rotate left") + "|" + tr ("Rotate right") + "|-|" + tr ("Fill each 2 steps") + "|" + tr ("Fill each 4 steps") + "|" + tr ("Clear row"));
                     run (menu, tr ("Rotate right"));
                     const auto& p = offline.getSong().patterns[(std::size_t) pattern];
                     check ("S2 Rotate right: steps 1, 5 and the last move to 2, 6 and 1", p.hasStep (row, 1) && p.hasStep (row, 5) && p.hasStep (row, 0)

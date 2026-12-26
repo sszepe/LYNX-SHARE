@@ -1,4 +1,7 @@
 #include "ui/PluginPresetMenu.h"
+#include "ui/TextCache.h" // (round 190zx: widths shaped once, not at every paint)
+#include "engine/PluginSandbox.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include "core/FlWrapper.h"
@@ -13,6 +16,7 @@
 #include "ui/I18n.h"
 #include "ui/PluginWindow.h"
 #include "ui/Theme.h"
+#include "ui/ValueControl.h" // (round 190zp-a: ui::drawFittingText)
 
 namespace lynx::pluginpresetui
 {
@@ -160,7 +164,7 @@ bool saveFx (juce::AudioPluginInstance& plugin, bool bank, const juce::String& n
 // Whether FL's wrapper record `f` (an .fst preset) is for this plugin: the same name, or the same VST2 id
 bool sameFlPlugin (const ForeignPlugin& f, const juce::PluginDescription& d)
 {
-    if (d.name.equalsIgnoreCase (juce::String::fromUTF8 (f.name.c_str())))
+    if (d.name.equalsIgnoreCase (lynx::utf8text::toJuce (f.name)))
         return true;
     return f.format == ForeignPlugin::Format::vst2 && f.vst2Id != 0 && d.pluginFormatName == Vst2PluginFormat::formatName
            && (juce::uint32) d.uniqueId == f.vst2Id;
@@ -185,7 +189,7 @@ juce::File presetsRoot()
 
 juce::File folderFor (const juce::String& pluginName)
 {
-    return presetsRoot().getChildFile (juce::String::fromUTF8 (pp::folderNameFor (pluginName.toStdString()).c_str()));
+    return presetsRoot().getChildFile (lynx::utf8text::toJuce (pp::folderNameFor (pluginName.toStdString())));
 }
 
 bool isPresetFile (const juce::File& file)
@@ -224,7 +228,7 @@ bool loadUnguarded (juce::AudioPluginInstance& plugin, const juce::File& file, j
         const auto id = pluginIdOf (plugin).toStdString();
         if (! preset->pluginId.empty() && preset->pluginId != id && preset->pluginName != plugin.getName().toStdString())
         {
-            error = tr ("This preset belongs to {0}.", { juce::String::fromUTF8 (preset->pluginName.c_str()) });
+            error = tr ("This preset belongs to {0}.", { lynx::utf8text::toJuce (preset->pluginName) });
             return false;
         }
         const ScopedClapStateContext forPreset (ClapStateContext::preset); // (round 190jg: a CLAP plugin's preset state)
@@ -243,14 +247,14 @@ bool loadUnguarded (juce::AudioPluginInstance& plugin, const juce::File& file, j
         }
         if (! sameFlPlugin (*f, plugin.getPluginDescription()))
         {
-            error = tr ("This preset belongs to {0}.", { juce::String::fromUTF8 (f->name.c_str()) });
+            error = tr ("This preset belongs to {0}.", { lynx::utf8text::toJuce (f->name) });
             return false;
         }
         juce::MemoryBlock state;
         const auto converted = PluginHost::stateFromFlWrapper (*f, plugin.getPluginDescription());
-        if (converted.empty() || ! state.fromBase64Encoding (juce::String::fromUTF8 (converted.c_str())))
+        if (converted.empty() || ! state.fromBase64Encoding (lynx::utf8text::toJuce (converted)))
         {
-            error = tr ("The settings of this preset can't be carried over to this version of the plugin (VST2 / VST3).");
+            error = tr ("The settings of this preset can't be carried over to this version of the plugin (VST2 / VST3). Load it in the other version of the plugin.");
             return false;
         }
         plugin.setStateInformation (state.getData(), (int) state.getSize());
@@ -260,7 +264,7 @@ bool loadUnguarded (juce::AudioPluginInstance& plugin, const juce::File& file, j
     juce::MemoryBlock data;
     if (! file.loadFileAsData (data) || data.getSize() == 0)
     {
-        error = tr ("The file could not be read.");
+        error = tr ("The file could not be read. Check that it still exists, then try again.");
         return false;
     }
     if (file.hasFileExtension ("fxp;fxb"))
@@ -326,6 +330,11 @@ bool save (juce::AudioPluginInstance& plugin, const juce::File& file, const juce
             const ScopedClapStateContext forPreset (ClapStateContext::preset); // (round 190jg: clap.state-context)
             plugin.getStateInformation (state);
         }
+        if (pluginStateNotRead (plugin)) // (round 191p: never a preset of older settings)
+        {
+            error = tr ("{0} did not answer in time, so its settings could not be read. Try again in a moment.", { plugin.getName() });
+            return false;
+        }
         pp::Preset p;
         p.name = presetName.toStdString();
         p.pluginName = plugin.getName().toStdString();
@@ -338,7 +347,7 @@ bool save (juce::AudioPluginInstance& plugin, const juce::File& file, const juce
     file.getParentDirectory().createDirectory();
     if (! safewrite::replaceWithData (file, bytes.data(), bytes.size()))
     {
-        error = tr ("The file could not be written.");
+        error = tr ("The file could not be written. Check that the folder exists and is not read-only, then try again.");
         return false;
     }
     return true;
@@ -362,7 +371,7 @@ bool applyFromBrowser (AudioEngine& engine, const juce::File& file, juce::String
     auto matches = [&] (juce::AudioPluginInstance& p) {
         if (preset)
             return preset->pluginId == pluginIdOf (p).toStdString() || preset->pluginName == p.getName().toStdString();
-        return folderName == juce::String::fromUTF8 (pp::folderNameFor (p.getName().toStdString()).c_str());
+        return folderName == lynx::utf8text::toJuce (pp::folderNameFor (p.getName().toStdString()));
     };
     std::vector<juce::AudioPluginInstance*> candidates = PluginWindows::openPlugins();
     if (auto* p = dynamic_cast<PluginInstrument*> (engine.getChannelInstrument (engine.getSelectedChannel()).get()))
@@ -396,7 +405,7 @@ bool applyFromBrowser (AudioEngine& engine, const juce::File& file, juce::String
         return false;
     }
     if (preset)
-        if (const auto d = engine.getPluginHost().find (juce::String::fromUTF8 (preset->pluginId.c_str())); d != nullptr && d->isInstrument)
+        if (const auto d = engine.getPluginHost().find (lynx::utf8text::toJuce (preset->pluginId)); d != nullptr && d->isInstrument)
         {
             PluginRef ref;
             ref.id = preset->pluginId;
@@ -413,7 +422,7 @@ bool applyFromBrowser (AudioEngine& engine, const juce::File& file, juce::String
             engine.setSelectedChannel ((int) engine.getSong().channels.size() - 1);
             return true;
         }
-    message = preset ? tr ("Open {0} first (its plugin window), then double-click the preset.", { juce::String::fromUTF8 (preset->pluginName.c_str()) })
+    message = preset ? tr ("Open {0} first (its plugin window), then double-click the preset.", { lynx::utf8text::toJuce (preset->pluginName) })
                      : tr ("Open the plugin first (its plugin window), then double-click the preset.");
     return false;
 }
@@ -428,7 +437,7 @@ bool applyFlPresetFromBrowser (AudioEngine& engine, const juce::File& file, juce
     const auto f = flWrapperOf (file);
     if (! f)
         return false;
-    const auto name = juce::String::fromUTF8 (f->name.c_str());
+    const auto name = lynx::utf8text::toJuce (f->name);
     // an open window of that plugin first (the last one used first), then the selected channel's plugin
     std::vector<juce::AudioPluginInstance*> candidates = PluginWindows::openPlugins();
     if (auto* p = dynamic_cast<PluginInstrument*> (engine.getChannelInstrument (engine.getSelectedChannel()).get()))
@@ -541,8 +550,13 @@ void PresetBar::paint (juce::Graphics& g)
         const auto mouse = getMouseXYRelative();
         const auto over = isMouseOver();
         g.setColour (over && r.contains (mouse) ? colour::textPrimary : colour::textSecondary);
-        g.setFont (font (type::small));
-        g.drawText (current.isEmpty() ? tr ("Presets") : current, r.withTrimmedRight (4), juce::Justification::centredRight, true);
+        // (round 190zp-a, text-fit gate: "Pr…" in a narrow title bar: the 7 px floor first; the "Presets" placeholder is left
+        // out where even that does not fit, the arrows stay)
+        const auto shown = current.isEmpty() ? tr ("Presets") : current;
+        const auto area = r.withTrimmedRight (4).toFloat();
+        constexpr float fitFloorPx = 7.0f; // (the fitting's floor, not a text size: round 191d, NOTES-SWEEP C7)
+        if (! current.isEmpty() || lynx::textcache::stringWidth (font (fitFloorPx), shown) <= area.getWidth())
+            ui::drawFittingText (g, shown, area, juce::Justification::centredRight, font (type::small), fitFloorPx);
         for (const auto left : { true, false })
         {
             const auto a = (left ? prevArea : nextArea).toFloat();
@@ -639,7 +653,12 @@ void PresetBar::apply (const Entry& entry)
     } };
     if (entry.program >= 0)
     {
-        if (! callPluginFromUi (plugin, "loading a program", [this, &entry] { plugin.setCurrentProgram (entry.program); }))
+        // issue #450 (round 190wc): the program changes while the plugin is not rendering (every format; LYNX's audio thread
+        // skips a block it can't lock rather than wait)
+        if (! callPluginFromUi (plugin, "loading a program", [this, &entry] {
+                const juce::ScopedLock lock (plugin.getCallbackLock());
+                plugin.setCurrentProgram (entry.program);
+            }))
             return; // (round 190gg: it crashed and was switched off; the "Plugin crashed" prompt says so)
         currentProgram = entry.program;
         currentFile = juce::File();

@@ -18,8 +18,9 @@ class Workspace;
 namespace PluginWindows
 {
 // Where the plugin's wrapper options live (REA round 146a: FL's plugin wrapper settings page). With an engine, the
-// window gets FL's wrapper header: the plugin's own editor and a "Wrapper settings" page with its processing, bridging
-// and MIDI options and what the plugin reports. `find` locates the PluginRef in the song (nullptr: gone).
+// window gets FL's wrapper header: the plugin's own editor ("Plugin editor") and a "Plugin options" page with its
+// processing, bridging and MIDI options and what the plugin reports; a channel's plugin also FL's "Miscellaneous
+// functions" tab, the channel's Misc page (round 191y). `find` locates the PluginRef in the song (nullptr: gone).
 struct WrapperContext
 {
     AudioEngine* engine = nullptr;
@@ -43,6 +44,8 @@ void setDockWorkspace (Workspace* workspace);
 void setDetached (juce::AudioPluginInstance& plugin, bool detached);
 // Round 190in (shots): FL's ▸ wrapper menu of the plugin's open window (nullopt: no window open).
 std::optional<juce::PopupMenu> wrapperMenuForSnapshot (juce::AudioPluginInstance& plugin);
+// Round 190ye (--selftest): an ARA editor's Detached (no plugin entry in the song) is kept for this run; "OK" or what failed.
+juce::String detachedWithoutEntryCheck (juce::AudioPluginInstance& plugin);
 // FL's Tools › Macros › "Switch all plugin editors to" › Attached / Detached (round 190i): every hosted plugin of the
 // song, and the open editors move to the other host.
 void setAllDetached (AudioEngine& engine, bool detached);
@@ -57,6 +60,20 @@ void* hostWindowHandle (const juce::AudioPluginInstance& plugin);
 bool isPinnedOnTop (const juce::AudioPluginInstance& plugin);
 void setPinnedOnTop (juce::AudioPluginInstance& plugin, bool pinned);
 void closeAll();
+// Round 190xd (crash class "attachPluginWindow <- PluginWindows::open"): --selftest "stab190xd"'s part for the VST3 view's
+// attach. A stand-in plugin that calls itself VST3 opens its window; its editor must first count as showing from the
+// message loop after open() returned, with the window's native window there. "OK" or "ERROR ...", the steps in `log`.
+juce::String deferredAttachCheck (juce::String& log);
+// Round 190zy-C (owner decision L4 A): --selftest "stab190xd" #7b: a stand-in plugin whose editor takes 300 ms to make opens
+// with FL's wrapper: open() returns at once with the frame showing "Loading <plugin>..." (no editor made yet), the editor
+// is made from the message loop after that frame was painted and then fills the frame at its own size. "OK" or "ERROR ...",
+// the steps in `log`; `loadingPng` (optional): a picture of the frame while it loads.
+juce::String loadingFrameCheck (juce::String& log, const juce::File& loadingPng = {});
+// Round 191u (item d2): --selftest "round191u"'s part for the pop-out button. A stand-in plugin's window opens docked (when
+// docking is on here: Windows, or LYNX_DOCKED_PLUGINS=1); its title strip's pop-out button detaches it, the detached window's
+// "Dock back" docks it again, and with the extra off the docked title has no button. Where docking is off, only that the
+// detached window offers no "Dock back". `shots` (optional): the docked title and the detached header as PNG files there.
+juce::String popOutCheck (juce::String& log, const juce::File& shots = {});
 // Closes now the windows whose plugin is no longer in the song (removed, replaced, its channel deleted); a timer
 // also does it on its own while a window is open.
 void closeOrphans();
@@ -107,16 +124,27 @@ std::unique_ptr<juce::Component> makeCrashNoticePanel (const juce::String& plugi
 // A parameter gesture in an open plugin editor (`starting` = begin, else end), on the UI thread; the plugin is only
 // compared, it may be gone (REA round 143: Last tweaked, automation recording).
 extern std::function<void (const juce::AudioPluginInstance&, int, bool)> onGesture;
+// Round 191c (H-pluginState): the same moves for the undo history, `real` = the plugin's own begin / end of a gesture
+// (called at once on the UI thread, before the plugin moves anything), else a move seen without one (a begin and an end
+// together, after it happened). The plugin is only compared, it may be gone.
+extern std::function<void (const juce::AudioPluginInstance&, bool starting, bool real)> onEditorEdit;
 // `window` is a plugin's window and that plugin has "Allow LYNX to process keyboard presses" on (issue #96)
 bool letsHostProcessKeys (juce::Component& window);
 // (round 187a's check) a PNG of a plugin window's Wrapper settings page
 bool saveSettingsPageShot (juce::Component& window, const juce::File& png);
 // Tests / shots (round 190ao): runs the open window's periodic check now (the crash notice follows the plugin) and
-// writes a PNG of its content: the editor page (or the crash notice in its place), or the Wrapper settings page.
-bool saveWindowShot (const juce::AudioPluginInstance& plugin, const juce::File& png, bool settingsPage);
-// Round 190pw (PR #259, tests): the open window shows the plugin's editor (`page` 0) or the Wrapper settings (1), as its
-// tabs do (-1: as it is); returns the window's bounds and its content's size (nullopt: no window)
+// writes a PNG of its content: the editor page (or the crash notice in its place), the Plugin options page (`page` 1) or
+// the Miscellaneous functions page (2, a channel's plugin); the tab shown before comes back after.
+bool saveWindowShot (const juce::AudioPluginInstance& plugin, const juce::File& png, int page);
+// Round 190pw (PR #259, tests): the open window shows the plugin's editor (`page` 0), the Plugin options (1) or, for a
+// channel's plugin, the Miscellaneous functions (2, round 191y), as its tabs do (-1: as it is); returns the window's
+// bounds and its content's size (nullopt: no window)
 std::optional<std::pair<juce::Rectangle<int>, juce::Rectangle<int>>> showWindowPage (const juce::AudioPluginInstance& plugin, int page);
+// Round 191y: the tab the open window shows (0 Plugin editor, 1 Plugin options, 2 Miscellaneous functions) and whether it
+// has the third; nullopt: no window. --selftest "round191y": what PluginWindows::tabsCheck reports ("OK" or "ERROR ...",
+// the steps in `log`; `shots`: PNGs of the three tabs of a stand-in channel plugin there).
+std::optional<std::pair<int, bool>> windowTab (const juce::AudioPluginInstance& plugin);
+juce::String tabsCheck (juce::String& log, const juce::File& shots = {});
 // Opens the open window's preset menu (FL's plugin menu), as a click on the preset name does.
 bool showPresetMenu (const juce::AudioPluginInstance& plugin);
 } // namespace PluginWindows

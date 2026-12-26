@@ -10,6 +10,8 @@
 #include "core/NativeData.h"
 #include "core/ModelParams.h"
 #include "core/HostSlide.h"
+#include "core/FxSleep.h" // round 190yp: fxsleep::enabled()
+#include "core/FlCalls.h"
 
 #include <algorithm>
 #include <array>
@@ -1328,14 +1330,19 @@ public:
     }
 
     // ---- sample rate (§3.5)
-    void setRate (double r)
+    // (round 190y8: `full` false is FL's rate set with a rate of 0, as its project load repeats it: Frida, no chorus line
+    // allocated and no depth set in sets 2 to 4. FUN_180008350 keeps the rate, the voices keep theirs, and FUN_180037480
+    // skips everything under `rate != 0`: the DC guard's and the decimator's coefficients and the effects' rate sets)
+    void setRate (double r, bool full = true)
     {
-        fs = r;
+        if (full)
+            fs = r;
         allNotesOffRaw();
         for (int j = 0; j < voiceCount; ++j) // FUN_180023140: every voice gets the rate and is reset
         {
             auto& v = voices[(std::size_t) j];
-            v.rate = (float) r;
+            if (full)
+                v.rate = (float) r;
             resetVoice (v); // FUN_180031130: FUN_180024db0 resets the voice, then it is reset once more
             resetVoice (v);
             v.gpos = 48.0f;
@@ -1346,6 +1353,8 @@ public:
         if (! arpStopped)
             arpStopped = true, arpAllNotesOff(), arpReset();
         // FUN_180037480
+        if (full)
+        {
         dc.set (4.0f, 1.0f, (float) r);
         chunk = 2 - (int) (r * -0.001);
         maxCut = (float) (121026.0 / r) * 0.166666672f;
@@ -1360,6 +1369,7 @@ public:
         delay.setRate (r);
         reverb.allocate (r), reverb.dirty = true; // (FUN_1800273f0 → FUN_180027400)
         reverb.setParam (5, 1.0f);
+        }
         for (int k = 0; k < 4; ++k)
             mixW[k] = mixT[k];
         lfoPh = 0.0;
@@ -2314,6 +2324,18 @@ public:
     };
     Engine eng;
     Slot slots[128];
+    // round 190y3 (ChannelDef::engineRev 12 on, X4): the rate sets the instance has been through when its first note
+    // comes. FL's /R render of a project: 4 (Frida on FL's process, 190y3 x4/: the DLL's generator at the first note-on is
+    // its fresh value after 576 voice-reset draws = 4 × 24 voices × 6); before revision 12: 1
+    int rateSets = 1;
+    // round 190y8 (ChannelDef::engineRev 13 on): how many of those rate sets come after the state is restored. FL's /R
+    // render (Frida, 190y8 lab/frida): constructor defaults, rate set, defaults, rate set, the state, rate set, rate set.
+    // A rate set snaps the filter output weights and the master gain to the current parameters, so the state's filter
+    // output (e.g. "FG Angry Walk": high pass) is there from the first sample; with all four before the state (revision
+    // 12) the weights glide from the default low pass during the first notes. With it, FL's repeated sets (2 to 4) are
+    // the partial ones (Engine::setRate `full` false): a full set after the state would put the chorus lines' depth
+    // back to 1 ("FG Iron Moog").
+    int rateSetsAfterState = 0;
     // FL's PITCH knob and main pitch, live (round 167a): the held keys move to the channel's pitch now (at once)
     void followPitch (float now) noexcept
     {
@@ -2349,6 +2371,8 @@ public:
         eng.setTable (table);
         construct();
         loadState (state);
+        for (int k = 0; k < std::min (rateSetsAfterState, rateSets - 1); ++k)
+            eng.setRate (44100.0, false);
         if (i32 (eng.fs) != i32 (fs))
             eng.setRate (fs);
         eng.npoly = maxPoly == 0 ? eng.maxVoices : std::min (maxPoly, eng.maxVoices); // ProcessEvent 1
@@ -2382,6 +2406,8 @@ public:
         for (int i = 0; i < paramCount; ++i)
             eng.setParam (i, defaultParam (i));
         eng.setRate (44100.0); // a fresh instance has been through one rate set (EXEC: 144 reset draws of the generator)
+        for (int k = 1; k < rateSets - std::min (rateSetsAfterState, rateSets - 1); ++k) // (revision 12: FL's project load, three more)
+            eng.setRate (44100.0, rateSetsAfterState == 0);
     }
 
     void noteOn (int key, double initVol, double fvol, double fpan, double pitchCents)
@@ -2494,6 +2520,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         rate.store (sr);
         {
@@ -2511,8 +2538,17 @@ public:
         tempo.store (bpm > 0.0 ? bpm : 120.0);
         const int mp = channel.maxPolyphony == 1 ? 1 : 0 /* FL tells the generator its Max polyphony, not the Mono box (round 168l) */;
         const std::lock_guard<std::mutex> lock (buildMutex);
-        if (channel.pluginState == loadedState && loadedRate == rate.load() && mp == loadedPoly && channel.samplePath == tablePath)
+        const int sets = channel.engineRev >= 12 ? 4 : 1; // round 190y3 (X4): FL's rate sets before the first note
+        const int after = channel.engineRev >= 13 ? 2 : 0; // round 190y8: two of them after the state, as FL
+        flCalls.store (channel.engineRev >= 13); // round 190y8: FL's calls of 1/96 beat while the song plays (render)
+        if (channel.pluginState == loadedState && loadedRate == rate.load() && mp == loadedPoly && channel.samplePath == tablePath && sets == loadedSets
+            && after == loadedAfter)
             return;
+        if (sets != loadedSets || after != loadedAfter)
+        {
+            loadedSets = sets, loadedAfter = after;
+            loadedState.clear(); // (a new instance: not a live parameter change)
+        }
         // only parameters changed (a knob of the editor, round 168q): the playing engine takes them, the notes go on
         if (channel.samplePath == tablePath && mp == loadedPoly && loadedRate == rate.load() && liveChange (loadedState, channel.pluginState))
         {
@@ -2541,13 +2577,14 @@ public:
     void setChannelPitchNow (float knob, float rest) noexcept override
     {
         live.set (knob, rest);
-        if (plugin != nullptr)
+        if (plugin != nullptr && ! (idleKnown == 1 && fxsleep::enabled())) // (round 190yp: idle, no key on)
             plugin->followPitch (live.now());
     }
 
     bool followsChannelPorta() const noexcept override { return true; } // (round 168l: HostSlide::anchor)
     void slideTo (int key, float cents, float samples) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin != nullptr)
             plugin->slide (100.0 * (std::clamp (key, 0, 127) - 60) + (double) pitchCents.load() + (double) cents, samples);
@@ -2555,6 +2592,7 @@ public:
 
     void noteOn (int key, float velocity) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin == nullptr)
             return;
@@ -2571,6 +2609,7 @@ public:
 
     void noteOff (int key) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         // (round 190ej: FL's Sawer keeps one note per key: a later note of the key takes it over and only the end of
         // the note holding it ends it; the earlier note's end does nothing [EXEC: /R render, round 190ej])
         if (! owners.ends (key, endingNoteId()))
@@ -2583,17 +2622,37 @@ public:
 
     void allNotesOff() noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin != nullptr)
             for (int k = 0; k < 128; ++k)
                 plugin->noteOff (k);
     }
 
-    bool idle() const noexcept override { return plugin == nullptr || plugin->idle(); }
+    // (round 190zj: reads all three transport calls; one call for them, the three below in their order, inline in this final class)
+    std::uint8_t transportNeeds() const noexcept override { return transportAll | transportAsOne; }
+    void setTransport (double bpm, bool songPlays, int ppqOfSong, double ticks) noexcept override
+    {
+        setSongTempo (bpm);
+        setSongPlaying (songPlays, ppqOfSong);
+        setSongPosition (ticks);
+    }
+    // round 190yp: with the sleep on, the plugin's answer is kept until a render, a note, a parameter or a new engine can
+    // change it (its scan of the voices and keys cost a few instructions per sample on an idle channel)
+    bool idle() const noexcept override
+    {
+        if (plugin == nullptr || ! fxsleep::enabled())
+            return plugin == nullptr || (plugin->idle() && calls.drained());
+        if (idleKnown < 0)
+            idleKnown = plugin->idle() ? 1 : 0;
+        return idleKnown != 0 && calls.drained();
+    }
+    mutable int idleKnown = -1;
 
     // automation of a parameter (round 168q): the clip's 0…1 over the parameter's range, as the editor's knob
     void setParameter (int index, float value) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (const auto* p = findEngineParam (sawerParams(), index); p != nullptr && std::isfinite (value) && plugin != nullptr)
             plugin->eng.setParam (index, p->raw (value));
@@ -2601,6 +2660,7 @@ public:
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin == nullptr)
             return;
@@ -2617,10 +2677,31 @@ public:
         }
         if (n <= 0)
             return;
-        plugin->render (left, right, n, -1.0);
+        if (calls.playing() && flCalls.load (std::memory_order_relaxed))
+        {
+            calls.render (left, right, n, rate.load(), tempo.load(), [this] (float* l, float* r, int len) { plugin->render (l, r, len, -1.0); });
+            return;
+        }
+        const auto rest = calls.stopped (left, right, n); // (the rest of a call when the song has just stopped)
+        if (rest < n)
+            plugin->render (left + rest, right + rest, n - rest, -1.0);
     }
 
+    void setSongPlaying (bool playing, int ppqOfSong) noexcept override { calls.setSongPlaying (playing, ppqOfSong); }
+    void setSongTempo (double bpm) noexcept override { calls.setSongTempo (bpm); }
+    void setSongPosition (double ticks) noexcept override { calls.setSongPosition (ticks); }
+
 private:
+    // Round 190y8 (revision 13): while the song plays FL calls a native generator once per tick of the project's PPQ
+    // (Frida on FL's /R render, engine_x64.dll's wrapper FUN_180004190: at PPQ 96, 120 bpm, 229 / 230 samples, call k
+    // from sample rint (k · 229.6875), ties to even — 600 / 600 calls; the same project at PPQ 960: 22 / 23), and
+    // Sawer's own control chunks start again at each call. So the engine renders whole calls (core/FlCalls.h, round
+    // 190yg), ahead, and the blocks read them out: the random state matches FL's at every call of the presets measured
+    // ("MC 80's Angry", "MC Chains": all of them). A note, a parameter or a slide that comes inside a call takes effect
+    // at the next one, as in FL. Stopped, the host's blocks (live playing).
+    std::atomic<bool> flCalls { false };
+    FlCalls calls;
+
     void rebuild (double sr) noexcept
     {
         loadedRate = sr;
@@ -2633,6 +2714,8 @@ private:
         {
             auto p = std::make_unique<Plugin>();
             p->eng.tempo = tempo.load();
+            p->rateSets = loadedSets;
+            p->rateSetsAfterState = loadedAfter;
             p->init (loadedState, table, sr, loadedPoly);
             delete incoming.exchange (p.release());
         }
@@ -2643,6 +2726,7 @@ private:
 
     void take() noexcept
     {
+        idleKnown = -1; // (round 190yp)
         if (clearPlugin.exchange (false))
             delete retired.exchange (plugin.release());
         if (auto* p = incoming.exchange (nullptr))
@@ -2694,6 +2778,8 @@ private:
     std::string tablePath;
     double loadedRate = 0.0;
     int loadedPoly = 0;
+    int loadedSets = 1; // round 190y3: Plugin::rateSets of the built instance
+    int loadedAfter = 0; // round 190y8: Plugin::rateSetsAfterState of the built instance
     double channelVol = 1.0, channelPan = 0.0;
     float notePan[128] {};
     float nextPan = 0.0f, nextCents = 0.0f;

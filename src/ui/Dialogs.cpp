@@ -1,4 +1,5 @@
 #include "ui/Dialogs.h"
+#include "engine/SafeText.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 
 #include <cmath>
@@ -360,7 +361,7 @@ public:
         for (const auto t : midiimport::tracksWithContent (midi))
         {
             const auto& name = t < (int) midi.trackNames.size() ? midi.trackNames[(std::size_t) t] : std::string();
-            tracks.addItem (juce::String (t + 1) + ". " + (name.empty() ? tr ("Track {0}", { juce::String (t + 1) }) : juce::String::fromUTF8 (name.c_str())),
+            tracks.addItem (juce::String (t + 1) + ". " + (name.empty() ? tr ("Track {0}", { juce::String (t + 1) }) : lynx::utf8text::toJuce (name)),
                             (int) trackIds.size() + 1);
             trackIds.push_back (t);
         }
@@ -860,7 +861,7 @@ void showSamplePitchDialog (AudioEngine& engine, int channel)
         return;
     const auto& c = channels[(std::size_t) channel];
     auto* window = new SamplePitchWindow (c.sampler.pitch, c.sampler.keepPitch, c.instrument == InstrumentKind::audioClip);
-    const auto path = juce::String::fromUTF8 (c.samplePath.c_str());
+    const auto path = lynx::utf8text::toJuce (c.samplePath);
     const auto settings = c; // its Trim and region, for the frames its clips play (round 180d)
     window->enterModalState (true, juce::ModalCallbackFunction::create ([window, &engine, channel, path, settings] (int result) {
                                  if (result == 0)
@@ -1013,6 +1014,8 @@ const std::vector<Entry>& all()
     static const std::vector<Entry> entries { { "DeleteMixerTrack", TR_NOOP ("Delete mixer track"), TR_NOOP ("File/Data") },
                                               { "TrimUnusedMixerTracks", TR_NOOP ("Trim unused mixer tracks"), TR_NOOP ("File/Data") },
                                               { "DeletePlugin", TR_NOOP ("Delete plugin"), TR_NOOP ("File/Data") }, // (round 190rx: the slot menu's Delete...)
+                                              // (round 190xt: the Channel rack's Delete..., FL's confirm seen on screen; FL's entry name not decoded)
+                                              { "DeleteChannel", TR_NOOP ("Delete channel"), TR_NOOP ("File/Data") },
                                               // (round 190vt, FL 26.1.1 #21861: "Delete file in FL Browser warning"; its heading not decoded)
                                               { "BrowserDeleteFile", TR_NOOP ("Delete file in Browser warning"), TR_NOOP ("File/Data") },
                                               { "RecAutoSwitchExternalInput", TR_NOOP ("Auto switch to external input only"), TR_NOOP ("Audio") } };

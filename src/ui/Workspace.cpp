@@ -6,6 +6,7 @@
 #include "ui/HowTo.h" // round 190qx
 #include "ui/Motion.h"
 #include "ui/TextCache.h"
+#include "ui/ReusedPaths.h" // round 190yn (the panel frame's edge)
 #include "ui/ThemeSettings.h"
 
 #include "engine/PluginHost.h"
@@ -229,7 +230,7 @@ public:
         if (! owner.isDetached (panel))
         {
             g.setColour (focused ? colour::borderStrong.brighter (0.15f) : colour::borderStrong);
-            g.drawRect (getLocalBounds(), 1);
+            ui::paths::drawRect (g, getLocalBounds(), 1); // (round 190yn: four rectangles, not an edge table of the whole panel)
         }
     }
 
@@ -860,7 +861,7 @@ Workspace::Workspace()
 
 Workspace::~Workspace()
 {
-    saveState();
+    saveState (true);
     nativeFader.reset();
     peerWatch.reset();
     // the native child frames go before the main window's native window does
@@ -913,6 +914,11 @@ void Workspace::setTitle (Panel panel, const juce::String& title)
 
     if (auto& w = windows[(std::size_t) panel])
         w->setName ("LYNX SHARE - " + title);
+}
+
+juce::String Workspace::getTitle (Panel panel) const
+{
+    return frames[(std::size_t) panel]->getTitle();
 }
 
 void Workspace::setTitleTooltip (Panel panel, const juce::String& tooltip)
@@ -1288,6 +1294,20 @@ void Workspace::removeDockedFrame (juce::Component& frame)
     dockedFrames.erase (std::remove_if (dockedFrames.begin(), dockedFrames.end(),
                                         [&frame] (const auto& f) { return f == nullptr || f.getComponent() == &frame; }),
                         dockedFrames.end());
+}
+
+void Workspace::fitDockedWindows()
+{
+    // (not while the main window is being built or is tiny: a window restored with the project keeps its size)
+    if (getWidth() < 240 || getHeight() < 160 || ! isShowing())
+        return;
+    std::vector<juce::Component::SafePointer<juce::Component>> windows (dockedFrames.begin(), dockedFrames.end());
+    for (auto& e : editorWindowList)
+        if (e->window != nullptr)
+            windows.emplace_back (e->window.getComponent());
+    for (auto& w : windows)
+        if (w != nullptr && w->isVisible())
+            fitDockedWindow (*w);
 }
 
 juce::Rectangle<int> Workspace::placeForDockedFrame (int width, int height) const
@@ -1678,7 +1698,7 @@ void Workspace::applyLayout (bool fadePanels)
                 nativeShown[(std::size_t) i] = show && ! shown;
                 // (round 190ev, issue #152 "flickering windows": not on Windows, where a fade by the window's alpha
                 // flashed the panel at its start and its end; core/DockStack.h panelFades)
-                if (show != shown && dockstack::panelFades (fadePanels && ui::motion::enabled(), true, nativeAlphaFlashes) && isShowing())
+                if (show != shown && dockstack::panelFades (fadePanels && ui::motion::enabled() && ui::motion::panelFade(), true, nativeAlphaFlashes) && isShowing())
                     nativeFader->start (frame, show);
                 else if (show != shown)
                 {
@@ -1688,7 +1708,7 @@ void Workspace::applyLayout (bool fadePanels)
             }
             // a panel the user opens or closes fades in or out (Settings › General › Animations, round 179a), after
             // the stacking order below is set
-            else if (fadePanels && ui::motion::enabled() && isShowing() && frame.isVisible() != state.visible)
+            else if (fadePanels && ui::motion::enabled() && ui::motion::panelFade() && isShowing() && frame.isVisible() != state.visible)
                 fades.push_back ({ &frame, state.visible });
             else
             {
@@ -1750,6 +1770,13 @@ void Workspace::resized()
 {
     if (getWidth() <= 0 || getHeight() <= 0)
         return;
+    // round 191t: the docked plugin and editor windows fit the new size (shrunk when they can be, title bar and close button
+    // inside), after the panels' layout below
+    struct FitDocked
+    {
+        Workspace& w;
+        ~FitDocked() { w.fitDockedWindows(); }
+    } fitDocked { *this };
 
     if (! layoutReady)
     {
@@ -1877,6 +1904,12 @@ void Workspace::mouseDoubleClick (const juce::MouseEvent& e)
     show (Panel::playlist);
 }
 
+void Workspace::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.eventComponent == this && e.mods.isMiddleButtonDown() && onMiddleClick)
+        onMiddleClick();
+}
+
 void Workspace::resetLayout()
 {
     layout = workspace::Layout::makeDefault (juce::jmax (1, getWidth()), juce::jmax (1, getHeight()));
@@ -1946,12 +1979,14 @@ void Workspace::setPersistent (bool shouldPersist)
     persistent = shouldPersist;
 
     if (persistent && ! layoutReady)
-        pendingState = stateFile().loadFileAsString();
+        pendingState = (safewrite::flushPendingWrites(), stateFile().loadFileAsString()); // (round 190wv: a save still on its way lands first)
 }
 
-void Workspace::saveState()
+void Workspace::saveState (bool wait)
 {
     if (persistent && layoutReady)
-        safewrite::replaceWithText (stateFile(), getLayoutText());
+        safewrite::replaceWithTextLater (stateFile(), getLayoutText());
+    if (wait)
+        safewrite::flushPendingWrites();
 }
 } // namespace lynx

@@ -1,4 +1,8 @@
 #include "ui/ToolsGuide.h"
+#include "ui/OpenLink.h" // round 190xr: links in offline mode
+#include "engine/SafeText.h"
+
+#include <map>
 
 #include "engine/SafeWrite.h"
 #include "platform/Paths.h"
@@ -6,10 +10,13 @@
 #include "ui/EditorTools.h"
 #include "ui/HintBar.h"
 #include "ui/I18n.h"
+#include "ui/Icons.h"
+#include "ui/RowHover.h"
 #include "ui/NativeChild.h"
 #include "ui/Theme.h"
 #include "ui/ToolWindow.h"
 
+#include "core/FeatureMap.h" // round 191u: the "LYNX's own" group
 #include "core/FirstSongTour.h" // tour::placeCard: the card beside its ring, as the first-song tour places it
 
 namespace lynx::toolsguide
@@ -20,7 +27,7 @@ constexpr const char* layerId = "toolsGuide.layer";
 constexpr const char* cardId = "toolsGuide.card";
 constexpr const char* windowKey = "toolsGuide";
 
-juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String str (const std::string& s) { return lynx::utf8text::toJuce (s); }
 std::string utf8 (const juce::String& s) { return s.toStdString(); }
 
 void styleButton (juce::TextButton& b, bool primary)
@@ -101,6 +108,34 @@ juce::Component* hostWindowOf (juce::Component& main, juce::Component& target)
     return top;
 }
 
+// Round 190zc-D (audit C-toolbar e041f5, K-icons 987a9c): each row's glyph, the one its control already shows in the app
+// (the toolbar's buttons, the window buttons, the Piano roll's chord box...). No new drawings: a row whose control has no
+// glyph of its own keeps an empty one. The editing tools take their tool button's; the instruments and effects the
+// Browser's plugin glyph.
+Icon glyphFor (const std::string& id)
+{
+    static const std::map<std::string, Icon> glyphs {
+        { "win.browser", Icon::browser }, { "win.channelRack", Icon::channelRack }, { "win.pianoRoll", Icon::pianoRoll },
+        { "win.playlist", Icon::playlist }, { "win.mixer", Icon::mixer }, { "win.clipGrid", Icon::sessionView },
+        { "win.liveArrangement", Icon::arrangementView }, { "win.audioEditor", Icon::scissors }, { "win.pluginPicker", Icon::pluginPicker },
+        { "win.settings", Icon::settings }, { "win.automation", Icon::automate }, { "win.controlMenu", Icon::rightClick },
+        { "win.pluginMonitor", Icon::graph }, { "win.pluginWindow", Icon::plugin }, { "win.slidePorta", Icon::slide },
+        { "win.patterns", Icon::pattern }, { "win.newProject", Icon::newFile }, { "win.sessionMixer", Icon::mixer },
+        { "simple.addTrack", Icon::plus }, { "simple.keyboard", Icon::keyboard }, { "simple.automation", Icon::automate },
+        { "tb.play", Icon::play }, { "tb.record", Icon::record }, { "tb.mode", Icon::song }, { "tb.metronome", Icon::metronome },
+        { "tb.typingPiano", Icon::keyboard }, { "tb.tapTempo", Icon::tapTempo }, { "tb.snap", Icon::magnet }, { "tb.pattern", Icon::pattern },
+        { "tb.masterVolume", Icon::mixer }, { "tb.cpu", Icon::graph }, { "tb.output", Icon::equalizer }, { "tb.undo", Icon::undo },
+        { "tb.save", Icon::save }, { "tb.export", Icon::exportAudio }, { "tb.stop", Icon::stop }, { "tb.countIn", Icon::countIn },
+        { "tb.waitInput", Icon::waitInput }, { "tb.blend", Icon::blend }, { "tb.loopRecord", Icon::loopRecord },
+        { "tb.stepEdit", Icon::stepEdit }, { "tb.multilink", Icon::link }, { "tb.punch", Icon::punch }, { "tb.masterPitch", Icon::tuningFork },
+        { "tb.open", Icon::open }, { "tb.redo", Icon::redo }, { "tb.recordOptions", Icon::mic }, { "tb.detectedChord", Icon::pianoRoll },
+        { "tool.chordStamp", Icon::chord }, { "help.palette", Icon::search },
+        { "start.pattern", Icon::channelRack }, { "start.clipLaunch", Icon::sessionView }, // (round 191d, A15d: the window it starts in)
+    };
+    const auto it = glyphs.find (id);
+    return it == glyphs.end() ? Icon::none : it->second;
+}
+
 const Row* findRow (const std::vector<Row>& rows, const std::string& id)
 {
     for (const auto& r : rows)
@@ -168,7 +203,7 @@ public:
         }
         g.setColour (theme::colour::bg2);
         g.fillPath (notch);
-        g.setColour (theme::colour::accent.withAlpha (0.7f));
+        g.setColour (theme::colour::accent.withAlpha (theme::alpha::bold));
         g.strokePath (notch, juce::PathStrokeType (1.2f));
     }
 
@@ -283,7 +318,7 @@ public:
         g.fillRoundedRectangle (r.translated (0.0f, 3.0f), theme::radius::lg + 1.0f);
         g.setColour (theme::colour::bg2);
         g.fillRoundedRectangle (r, theme::radius::lg);
-        g.setColour (theme::colour::accent.withAlpha (0.7f));
+        g.setColour (theme::colour::accent.withAlpha (theme::alpha::bold));
         g.drawRoundedRectangle (r.reduced (0.5f), theme::radius::lg, 1.2f);
 
         auto area = getLocalBounds().reduced (18, 14);
@@ -297,7 +332,7 @@ public:
             const auto seg = (bar.getWidth() - 4.0f * (float) (stopCount - 1)) / (float) stopCount;
             for (int i = 0; i < stopCount; ++i)
             {
-                g.setColour (i < stop ? theme::colour::accent : i == stop ? theme::colour::accent.withAlpha (0.55f) : theme::colour::bg5);
+                g.setColour (i < stop ? theme::colour::accent : i == stop ? theme::colour::accent.withAlpha (theme::alpha::line) : theme::colour::bg5);
                 g.fillRoundedRectangle ({ bar.getX() + (float) i * (seg + 4.0f), bar.getY(), seg, 3.0f }, 1.5f);
             }
         }
@@ -450,6 +485,73 @@ private:
     Guide& owner;
 };
 
+// --- the selected row's whole text, under the list --------------------------------------------------------------------
+// Round 190zc-D (audit C-toolsGuide 9df309, UX-toolsGuide-D02): a row shows one line of each text, cut at the list's width;
+// the selected row's full text (what it is, when to use it, where it is) is shown here, wrapped, so it is not only in the
+// tooltip. Painted only when the selection changes (no timer).
+class DetailText final : public juce::Component
+{
+public:
+    DetailText()
+    {
+        setComponentID ("toolsGuide.details");
+        setInterceptsMouseClicks (false, false);
+    }
+
+    void set (const juce::String& newWhat, const juce::String& newWhen, const juce::String& newWhere)
+    {
+        if (newWhat == what && newWhen == when && newWhere == where)
+            return;
+        what = newWhat;
+        when = newWhen;
+        where = newWhere;
+        repaint();
+    }
+    const juce::String& whatText() const noexcept { return what; }
+    const juce::String& whenText() const noexcept { return when; }
+    const juce::String& whereText() const noexcept { return where; }
+
+    // the height the three texts need at `width` (at most `maxHeight`)
+    int heightFor (int width, int maxHeight) const
+    {
+        const auto w = (float) juce::jmax (40, width - 2 * pad);
+        auto h = 2 * pad;
+        if (what.isNotEmpty())
+            h += textHeight (what, theme::font (theme::type::small), w);
+        for (const auto* t : { &when, &where })
+            if (t->isNotEmpty())
+                h += gap + textHeight (*t, theme::font (theme::type::caption), w);
+        return juce::jlimit (0, maxHeight, h);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        g.setColour (theme::colour::bg1);
+        g.fillRoundedRectangle (r, theme::radius::md);
+        g.setColour (theme::colour::border);
+        g.drawRoundedRectangle (r.reduced (0.5f), theme::radius::md, 1.0f);
+        auto area = getLocalBounds().reduced (pad);
+        const auto w = (float) area.getWidth();
+        const auto block = [&] (const juce::String& text, const juce::Font& font, juce::Colour colour) {
+            if (text.isEmpty() || area.getHeight() <= 0)
+                return;
+            const auto h = juce::jmin (area.getHeight(), textHeight (text, font, w));
+            g.setColour (colour);
+            g.setFont (font);
+            g.drawFittedText (text, area.removeFromTop (h), juce::Justification::topLeft, juce::jmax (1, (int) ((float) h / font.getHeight())), 1.0f);
+            area.removeFromTop (gap);
+        };
+        block (what, theme::font (theme::type::small), theme::colour::textPrimary);
+        block (when, theme::font (theme::type::caption), theme::colour::textSecondary);
+        block (where, theme::font (theme::type::caption), theme::colour::textSecondary.interpolatedWith (theme::colour::textPrimary, 0.3f));
+    }
+
+private:
+    static constexpr int pad = 8, gap = 3;
+    juce::String what, when, where;
+};
+
 // --- the guide's window -------------------------------------------------------------------------------------------------
 class Guide::Window final : public juce::Component,
                             private juce::ListBoxModel,
@@ -457,6 +559,7 @@ class Guide::Window final : public juce::Component,
 {
 public:
     static constexpr int rowHeight = 62;
+    static constexpr int glyphSize = 16, glyphColumn = glyphSize + 8; // (round 190zc-D)
 
     Window (Guide& g, std::vector<Row> all, const juce::String& query, int group, const std::string& selectedId)
         : owner (g), rows (std::move (all))
@@ -510,6 +613,8 @@ public:
         list.setComponentID ("toolsGuide.list");
         list.addKeyListener (this);
         addAndMakeVisible (list);
+        rowHover.attach (list); // (round 190yq, audit K-feedback 2456cc: the row under the mouse)
+        addChildComponent (details); // (round 190zc-D, 9df309: the selected row's whole text)
 
         for (auto* b : { &showButton, &howtoButton, &wikiButton })
         {
@@ -529,7 +634,7 @@ public:
         wikiButton.setComponentID ("toolsGuide.wiki");
         wikiButton.onClick = [this] {
             if (const auto* r = selected(); r != nullptr && ! r->wiki.empty())
-                juce::URL (str (r->wiki)).launchInDefaultBrowser();
+                lynx::openWebLink (str (r->wiki));
         };
         footerHint.setText (tr ("Enter or a double-click: Show me"), juce::dontSendNotification);
         footerHint.setColour (juce::Label::textColourId, theme::colour::textSecondary);
@@ -577,7 +682,10 @@ public:
         {
             const auto width = r.getWidth();
             int x = 0, y = 0;
-            for (auto* chip : chips)
+            std::vector<juce::TextButton*> ordered { chips[0] }; // (round 191u: All, then chipOrder: LYNX's own first)
+            for (const auto g : chipOrder)
+                ordered.push_back (chips[(int) g + 1]);
+            for (auto* chip : ordered)
             {
                 const auto w = juce::jmin (width, buttonWidth (*chip, 26));
                 if (x > 0 && x + w > width)
@@ -593,6 +701,13 @@ public:
         r.removeFromTop (10);
         auto footer = r.removeFromBottom (32);
         r.removeFromBottom (10);
+        // round 190zc-D (9df309): the selected row's whole text under the list, as tall as it needs (at most a quarter of
+        // the list's room, so the list keeps its rows)
+        if (const auto h = details.isVisible() ? details.heightFor (r.getWidth(), juce::jmax (48, r.getHeight() / 4)) : 0; h > 0)
+        {
+            details.setBounds (r.removeFromBottom (h));
+            r.removeFromBottom (8);
+        }
         list.setBounds (r);
         for (auto* b : { &showButton, &howtoButton, &wikiButton })
             if (b->isVisible())
@@ -617,9 +732,19 @@ public:
             g.setColour (theme::colour::accent);
             g.fillRect (0, 0, 3, height);
         }
+        else if (index == rowHover.row()) // (round 190yq, 2456cc: bg3 is the selected row's here, so one step under it)
+            ui::RowHover::fill (g, { width, height }, theme::colour::bg2);
         g.setColour (theme::colour::border.withAlpha (0.6f));
         g.fillRect (12, height - 1, width - 24, 1);
         auto r = juce::Rectangle<int> (0, 0, width, height).reduced (14, 6);
+        // round 190zc-D (e041f5, 987a9c): the control's own glyph in a column of its own; every row keeps the column, so
+        // the names line up whether a row has a glyph or not
+        {
+            auto column = r.removeFromLeft (glyphColumn);
+            if (row.glyph > 0 && row.glyph < iconCount)
+                icons::draw (g, (Icon) row.glyph, column.removeFromTop (20).withSizeKeepingCentre (glyphSize, glyphSize).toFloat(),
+                             isSelected ? theme::colour::textPrimary : theme::colour::textSecondary);
+        }
         auto line1 = r.removeFromTop (20);
         const auto small = theme::font (theme::type::small, true);
         if (! row.keys.empty())
@@ -640,6 +765,18 @@ public:
         g.setColour (theme::colour::textPrimary);
         g.setFont (nameFont);
         g.drawText (name, line1.removeFromLeft (nameW), juce::Justification::centredLeft, true);
+        if (row.own && line1.getWidth() > 48) // round 191u (b1): the LYNX mark on LYNX's own features and plugins
+        {
+            line1.removeFromLeft (8);
+            const auto markFont = theme::font (theme::type::caption, true);
+            const auto w = juce::roundToInt (juce::GlyphArrangement::getStringWidth (markFont, "LYNX")) + 10;
+            const auto mark = line1.removeFromLeft (w).withSizeKeepingCentre (w, 15).toFloat();
+            g.setColour (theme::colour::accent);
+            g.fillRoundedRectangle (mark, theme::radius::md);
+            g.setColour (juce::Colours::white);
+            g.setFont (markFont);
+            g.drawText ("LYNX", mark, juce::Justification::centred, false);
+        }
         const auto tag = ! row.category.empty() ? str (row.category) : groupShown < 0 ? tr (groupName (row.group)) : juce::String();
         if (tag.isNotEmpty() && line1.getWidth() > 40)
         {
@@ -647,7 +784,7 @@ public:
             const auto tagFont = theme::font (theme::type::caption);
             const auto w = juce::jmin (line1.getWidth(), juce::roundToInt (juce::GlyphArrangement::getStringWidth (tagFont, tag)) + 12);
             auto chip = line1.removeFromLeft (w).withSizeKeepingCentre (w, 16).toFloat();
-            g.setColour (theme::colour::accent.withAlpha (0.16f));
+            g.setColour (theme::colour::accent.withAlpha (theme::alpha::wash));
             g.fillRoundedRectangle (chip, theme::radius::md);
             g.setColour (theme::colour::textSecondary.interpolatedWith (theme::colour::textPrimary, 0.4f));
             g.setFont (tagFont);
@@ -667,6 +804,53 @@ public:
 
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { showSelected(); }
     void returnKeyPressed (int) override { showSelected(); }
+
+    // round 190yv (toolsGuide cc2a29): a right-click on a row selects it and offers the bar's own actions: Show me, How to
+    // use... (a window's card) and the wiki page (only rows that have one)
+    void listBoxItemClicked (int index, const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+            showRowMenu (index, true);
+    }
+
+    void showRowMenu (int index, bool atMouse)
+    {
+        if (! juce::isPositiveAndBelow (index, (int) shown.size()))
+            return;
+        if (list.getSelectedRow() != index)
+            list.selectRow (index);
+        const auto& row = rows[(std::size_t) shown[(std::size_t) index]];
+        juce::PopupMenu menu;
+        juce::Component::SafePointer<Window> safe (this);
+        menu.addItem (tr ("Show me"), [safe] {
+            if (safe != nullptr)
+                safe->showSelected();
+        });
+        if (row.howto >= 0 && owner.host.howto)
+            menu.addItem (tr ("How to use..."), [safe, howto = row.howto] {
+                if (safe != nullptr && safe->owner.host.howto)
+                    safe->owner.host.howto (howto);
+            });
+        if (! row.wiki.empty())
+            menu.addItem (tr ("Open the wiki page"), [link = str (row.wiki)] { lynx::openWebLink (link); });
+        auto options = juce::PopupMenu::Options().withTargetComponent (list.getComponentForRowNumber (index));
+        menu.showMenuAsync (atMouse ? options.withMousePosition() : options);
+    }
+    // (round 190yv: checks) the menu's items for a row, as showRowMenu builds them
+    juce::StringArray rowMenuForCheck (int index) const
+    {
+        juce::StringArray items;
+        if (! juce::isPositiveAndBelow (index, (int) shown.size()))
+            return items;
+        const auto& row = rows[(std::size_t) shown[(std::size_t) index]];
+        items.add (tr ("Show me"));
+        if (row.howto >= 0 && owner.host.howto)
+            items.add (tr ("How to use..."));
+        if (! row.wiki.empty())
+            items.add (tr ("Open the wiki page"));
+        return items;
+    }
+
     void selectedRowsChanged (int) override { updateButtons(); }
 
     juce::String getTooltipForRow (int index) override
@@ -733,7 +917,11 @@ private:
             auto* chip = chips[i + 1];
             chip->setButtonText ((i < 0 ? tr ("All") : tr (groupName ((Group) i))) + "  " + juce::String (n));
             chip->setToggleState (groupShown == i, juce::dontSendNotification);
+            // round 190zc-D (audit C-toolsGuide f8d158): a group with nothing to list can't be picked (dimmed); the group
+            // shown stays live, so it can be left
+            chip->setEnabled (n > 0 || groupShown == i);
         }
+        rowHover.reset(); // (round 190yq: the rows moved under the mouse)
         list.updateContent();
         list.repaint();
         repaint (search.getBounds()); // (the hint)
@@ -746,6 +934,10 @@ private:
     void updateButtons()
     {
         const auto* r = selected();
+        // round 190zc-D (9df309, e03a99): the selected row's whole text: what it is, when to use it, where it is
+        if (r != nullptr)
+            details.set (str (r->what), str (r->when), str (r->where));
+        details.setVisible (r != nullptr);
         showButton.setEnabled (r != nullptr);
         howtoButton.setVisible (r != nullptr && r->howto >= 0);
         wikiButton.setVisible (r != nullptr && ! r->wiki.empty());
@@ -763,6 +955,13 @@ private:
     juce::TextEditor search;
     juce::OwnedArray<juce::TextButton> chips;
     juce::ListBox list;
+    DetailText details; // (round 190zc-D)
+    ui::RowHover rowHover; // (round 190yq; after the list: detached first)
+
+public:
+    // (round 190zc-D: checks) the detail pane and the group chips
+    const DetailText& detailsForCheck() const noexcept { return details; }
+    juce::TextButton* chipForCheck (int group) const { return chips[group + 1]; }
 };
 
 // --- Guide ---------------------------------------------------------------------------------------------------------------
@@ -792,7 +991,7 @@ void Guide::save()
         safewrite::replaceWithText (stateFile(), str (serialize (saved)));
 }
 
-std::vector<Row> Guide::rows() const
+std::vector<Row> Guide::rows (bool withPlugins) const
 {
     const auto layout = host.layout ? host.layout() : layoutstyle::Style::pattern;
     const auto bit = layoutBit (layout);
@@ -804,8 +1003,9 @@ std::vector<Row> Guide::rows() const
             Row r;
             r.id = i.id;
             r.group = i.group;
-            r.name = utf8 (tr (i.name));
-            r.english = i.name;
+            // (round 190zp: a context key "@context: text" names the row through trc; its English is the text after ": ")
+            r.name = utf8 (trc (i.name));
+            r.english = *i.name == '@' ? juce::String (i.name).fromFirstOccurrenceOf (": ", false, false).toStdString() : std::string (i.name);
             r.what = utf8 (tr (i.what));
             r.whatEnglish = i.what;
             r.when = *i.when != 0 ? utf8 (tr (i.when)) : std::string();
@@ -814,31 +1014,65 @@ std::vector<Row> Guide::rows() const
             r.open = i.open;
             r.target = i.target;
             r.howto = i.howto;
+            r.keywords = i.keywords;
+            r.glyph = (int) glyphFor (r.id);
             out.push_back (std::move (r));
         }
-    // the editing tools of the Piano roll (the Playlist's own Slip): editTools(), their keys from the key map
-    if ((bit & pattern) != 0)
-        for (const auto& t : editTools())
+    // the editing tools of the Piano roll (the Playlist's own Slip): editTools(), their keys from the key map. Round 190xj (K-docs):
+    // Clip-launch and Simple show the Playlist's tool strip too, so they list the tools too (Show me points at the Playlist's strip)
+    for (const auto& t : editTools())
+    {
+        const auto inPlaylist = t.tool == EditTool::slip || (bit & pattern) == 0;
+        const std::string id = editToolId (t.tool);
+        Row r;
+        r.id = "tool." + id;
+        r.group = Group::editing;
+        r.name = utf8 (tr (t.name));
+        r.english = t.name;
+        r.what = utf8 (tr (t.description));
+        r.whatEnglish = t.description;
+        r.action = (inPlaylist ? "playlist.tool." : "pianoRoll.tool.") + id;
+        r.keys = keysOf (r.action);
+        r.open = inPlaylist ? "panel:playlist" : "panel:pianoRoll";
+        r.target = (inPlaylist ? "in:playlist/tip:" : "in:pianoRoll/tip:") + std::string (t.name);
+        // rollup 190yj (190xj's rows x 190xw's short tool sets): a tool the Simple / Clip-launch strip keeps in its
+        // "More tools" menu is shown there
+        if ((bit & pattern) == 0 && layoutstyle::shortToolSets && ! inShortToolSet ((bit & simple) != 0, t.tool))
+            r.target += "|in:playlist/id:moreTools";
+        r.howto = inPlaylist ? howtowin::playlist : howtowin::pianoRoll;
+        r.glyph = (int) t.icon;
+        out.push_back (std::move (r));
+    }
+    // round 191u (round 2, item b1): "LYNX's own", the FeatureMap's features of this layout; Show me runs their Try it
+    for (const auto& f : featuremap::features())
+        if (f.own && featuremap::fits (f, bit))
         {
-            const auto inPlaylist = t.tool == EditTool::slip;
-            const std::string id = editToolId (t.tool);
             Row r;
-            r.id = "tool." + id;
-            r.group = Group::editing;
-            r.name = utf8 (tr (t.name));
-            r.english = t.name;
-            r.what = utf8 (tr (t.description));
-            r.whatEnglish = t.description;
-            r.action = (inPlaylist ? "playlist.tool." : "pianoRoll.tool.") + id;
-            r.keys = keysOf (r.action);
-            r.open = inPlaylist ? "panel:playlist" : "panel:pianoRoll";
-            r.target = (inPlaylist ? "in:playlist/tip:" : "in:pianoRoll/tip:") + std::string (t.name);
-            r.howto = inPlaylist ? howtowin::playlist : howtowin::pianoRoll;
+            r.id = std::string ("lynx.") + f.id;
+            r.group = Group::lynxOwn;
+            r.name = utf8 (tr (f.title));
+            r.english = f.title;
+            r.what = utf8 (tr (f.line));
+            r.whatEnglish = f.line;
+            r.open = *f.tryIt != 0 ? std::string ("feature:") + f.id : std::string();
+            r.keywords = f.keywords;
+            r.own = true;
+            r.glyph = (int) Icon::help; // (the LYNX mark beside the name says whose it is)
             out.push_back (std::move (r));
         }
-    if (host.pluginRows)
+    if (host.pluginRows && withPlugins)
         for (auto& r : host.pluginRows())
+        {
+            // round 190zc-D (audit C-toolsGuide e03a99): the instruments' and effects' "when" (by their category) and "where"
+            const auto generator = r.group == Group::instruments;
+            if (r.when.empty())
+                r.when = utf8 (tr (pluginWhen (r.categoryId, generator)));
+            if (r.where.empty())
+                r.where = utf8 (tr (pluginWhere (generator, layout)));
+            if (r.glyph == 0)
+                r.glyph = (int) Icon::plugin;
             out.push_back (std::move (r));
+        }
     return out;
 }
 
@@ -878,6 +1112,16 @@ void Guide::showWindow()
     openToolWindow (std::move (content), tr ("Tools guide"), windowKey, true);
 }
 
+void Guide::showWindowOn (int group)
+{
+    lastGroup = juce::jlimit (-1, groupCount - 1, group);
+    lastQuery.clear();
+    lastSelected.clear();
+    if (windowContent() != nullptr)
+        closeWindow();
+    showWindow();
+}
+
 void Guide::closeWindow()
 {
     if (auto* c = windowContentPtr.getComponent())
@@ -894,6 +1138,16 @@ bool Guide::showMe (const std::string& rowId, bool fromGuide)
     const auto* row = findRow (all, rowId);
     if (row == nullptr)
         return false;
+    // round 191u (b1): a LYNX feature's row runs its Try it (core/FeatureMap.h), with no coach mark
+    if (row->open.rfind ("feature:", 0) == 0)
+    {
+        const auto* f = featuremap::find (row->open.substr (8));
+        if (fromGuide)
+            closeWindow();
+        if (f != nullptr && host.tryIt)
+            host.tryIt (f->tryIt);
+        return f != nullptr;
+    }
     if (mode == Mode::tour || mode == Mode::offer)
         stop = -1;
     closeCoach();
@@ -1142,9 +1396,35 @@ int Guide::listedForCheck() const
     return -1;
 }
 
+// round 190zc-D: the detail pane's three texts (none while it is hidden) and whether a group's chip can be clicked
+juce::StringArray Guide::detailsForCheck() const
+{
+    juce::StringArray out;
+    if (auto* w = dynamic_cast<Window*> (windowContentPtr.getComponent()))
+        if (const auto& d = w->detailsForCheck(); d.isVisible())
+            out.addArray ({ d.whatText(), d.whenText(), d.whereText() });
+    return out;
+}
+
+bool Guide::chipEnabledForCheck (int group) const
+{
+    if (auto* w = dynamic_cast<Window*> (windowContentPtr.getComponent()))
+        if (auto* chip = w->chipForCheck (group))
+            return chip->isEnabled();
+    return false;
+}
+
+juce::StringArray Guide::rowMenuForCheck (int row) const
+{
+    if (auto* w = dynamic_cast<Window*> (windowContentPtr.getComponent()))
+        return w->rowMenuForCheck (row);
+    return {};
+}
+
 juce::Component* Guide::coachTargetForCheck() const { return coachShowing() ? target.getComponent() : nullptr; }
 juce::Rectangle<int> Guide::ringForCheck() const { return layer != nullptr && coachShowing() ? layer->getRing() : juce::Rectangle<int>(); }
 juce::Component* Guide::cardForCheck() const { return coachShowing() ? card.get() : nullptr; }
 juce::Component* Guide::layerForCheck() const { return coachShowing() ? layer.get() : nullptr; }
 
+int glyphOf (const std::string& rowId) { return (int) glyphFor (rowId); } // (round 190zp-a)
 } // namespace lynx::toolsguide

@@ -2,6 +2,7 @@
 // layouts and formulas described in that document. Section numbers (§) below refer to it.
 
 #include "core/TransistorBass.h"
+#include "core/FileMemo.h"
 #include "core/Utf8Path.h"
 #include "core/ModelParams.h"
 #include "core/HostSlide.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -120,10 +122,13 @@ std::shared_ptr<const DllData> loadDll (const std::string& saved)
     if (saved.empty() || nativedata::isOwn (saved))
         return nullptr;
     const auto path = nativedata::locate (saved); // (round 190rh: FL at another place of this computer)
+    // round 190zy-B: kept for the process while the file is unchanged (core/FileMemo.h; was a weak reference, so each
+    // usability check with no instance alive read and hashed the whole DLL again)
+    filememo::Stamp stamp;
     static std::mutex lock;
-    static std::map<std::string, std::weak_ptr<const DllData>> cache;
+    static std::map<std::string, filememo::Kept<const DllData>> cache;
     std::lock_guard<std::mutex> g (lock);
-    if (auto t = cache[path].lock())
+    if (auto t = filememo::find (cache, path, stamp))
         return t;
     std::ifstream in (upath::fromUtf8 (path), std::ios::binary);
     if (! in)
@@ -134,7 +139,7 @@ std::shared_ptr<const DllData> loadDll (const std::string& saved)
     }
     if (! in)
         return nullptr;
-    const std::vector<std::uint8_t> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    const std::vector<std::uint8_t> b = filememo::readAll (in); // (round 190zy-B: at once)
     if (b.size() < 0x1000 || b[0] != 'M' || b[1] != 'Z')
         return nullptr;
     auto rd = [&] (std::size_t off, auto& v) { if (off + sizeof (v) <= b.size()) std::memcpy (&v, b.data() + off, sizeof (v)); };
@@ -189,7 +194,7 @@ std::shared_ptr<const DllData> loadDll (const std::string& saved)
     };
     if (! findSet (57, t->recorded) || ! findSet (55, t->recorded2))
         return nullptr;
-    cache[path] = t;
+    filememo::keep (cache, path, stamp, std::shared_ptr<const DllData> (t));
     return t;
 }
 
@@ -2928,7 +2933,10 @@ bool seqWriteInPlace (std::vector<std::uint8_t>& b, const State& st, int index, 
     switch ((index - tbseq::firstStep) % 5)
     {
         case 0: poke<std::int32_t> (b, at.note, std::clamp (v, 0, 131)); return true;
-        case 1: poke<std::int32_t> (b, at.note, std::min (131, std::clamp (q.steps[k].note, 0, 131) % 12 + 12 * std::clamp (v, 0, 10))); return true;
+        case 1: // (round 190xo: the note as the buffer holds it now, so an octave written after its note keeps that note;
+                // the parsed one undid a note write of the same edit, and the live edit then rebuilt the engine)
+            poke<std::int32_t> (b, at.note, std::min (131, std::clamp (peek<std::int32_t> (b, at.note), 0, 131) % 12 + 12 * std::clamp (v, 0, 10)));
+            return true;
         case 2: poke<std::int8_t> (b, at.gate, (std::int8_t) (v != 0 ? 1 : 0)); return true;
         case 3: poke<std::int8_t> (b, at.slide, (std::int8_t) (v != 0 ? 1 : 0)); return true;
         default:
@@ -3005,10 +3013,12 @@ public:
         tempo.store (bpm > 0.0 ? bpm : 140.0);
         channelCents.store (channel.sampler.pitch * 100.0f);
         const auto variant = transistorBassIsFlm (channel);
-        if (channel.pluginState == state && channel.samplePath == dllPath && variant == flmVariant)
+        const bool warm = channel.engineRev >= 20; // (round 190zf, see build)
+        if (channel.pluginState == state && channel.samplePath == dllPath && variant == flmVariant && warm == warmUp)
             return;
         // only the current patch's values changed (a knob of the editor, round 168q): the playing engine takes them
-        if (channel.samplePath == dllPath && variant == flmVariant && plugin != nullptr && liveChange (state, channel.pluginState))
+        if (channel.samplePath == dllPath && variant == flmVariant && warm == warmUp && plugin != nullptr
+            && liveChange (state, channel.pluginState))
         {
             state = channel.pluginState;
             parsed = parseState (state);
@@ -3017,6 +3027,7 @@ public:
         state = channel.pluginState;
         dllPath = channel.samplePath;
         flmVariant = variant;
+        warmUp = warm;
         parsed = parseState (state);
         data = cyclesFor (dllPath);
         // round 190mc: the program the new state edits is the instrument's at once — the page's follow timer must not
@@ -3043,6 +3054,8 @@ public:
         const auto mobile = plugin->isFlm();
         if (sounding[(std::size_t) k])
             mobile ? plugin->flmNoteOff (k) : plugin->noteOff (0, k);
+        else
+            ++soundingCount;
         sounding[(std::size_t) k] = true;
         notePan[(std::size_t) k] = nextPan;
         noteCents[(std::size_t) k] = (float) channelCents.load() + nextCents;
@@ -3054,6 +3067,7 @@ public:
             plugin->noteOn (0, k, v7);
         selected.store (plugin->editedProgram());
         sent[(std::size_t) k] = false;
+        unsent = true;
         nextPan = 0.0f, nextCents = 0.0f;
         quiet = 0;
     }
@@ -3065,6 +3079,7 @@ public:
         if (plugin == nullptr || ! sounding[(std::size_t) k])
             return;
         sounding[(std::size_t) k] = false;
+        --soundingCount;
         plugin->isFlm() ? plugin->flmNoteOff (k) : plugin->noteOff (0, k);
     }
 
@@ -3086,6 +3101,7 @@ public:
             noteOff (k);
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     // idle once no key is held and the output (synth, delay and reverb tails) stayed below −140 dB for half a second
     bool idle() const noexcept override { return plugin == nullptr || quiet >= (int) (rate.load() * 0.5); }
 
@@ -3094,11 +3110,24 @@ public:
         take();
         if (plugin == nullptr || n <= 0)
             return;
-        const auto vol = std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
-        auto pan = vol > 0.0 ? std::atan2 ((double) gr, (double) gl) * (4.0 / 3.141592653589793) - 1.0 : 0.0;
-        if (std::fabs (pan) < 1e-9)
-            pan = 0.0;
-        for (int k = 0; k < 128; ++k)
+        // (round 190zf: worked out again only when the gains change — the same values, without an arctangent and two
+        //  logarithms in every block)
+        if (std::bit_cast<std::uint32_t> (gl) != lastGl || std::bit_cast<std::uint32_t> (gr) != lastGr)
+        {
+            lastGl = std::bit_cast<std::uint32_t> (gl), lastGr = std::bit_cast<std::uint32_t> (gr);
+            gainVol = std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
+            gainPan = gainVol > 0.0 ? std::atan2 ((double) gr, (double) gl) * (4.0 / 3.141592653589793) - 1.0 : 0.0;
+            if (std::fabs (gainPan) < 1e-9)
+                gainPan = 0.0;
+            // FL's channel volume reaches the plugin only as MIDI CC 7 (Final.Vol is not read, §2.10): raw volume
+            // (0…12800)·128/12800 truncated, at most 127, as Kepler's host (REA_rodada165g-flbeta165k §3); LYNX's gains
+            // are channelGain(v) = (11^v − 1)/10, so v comes back as log(10·g + 1)/log 11 (round 169g2: was the channel
+            // gain on the output, 3 dB below FL at the default volume)
+            const auto v = gainVol > 0.0 ? std::log (10.0 * gainVol + 1.0) / std::log (11.0) : 0.0;
+            gainCc7 = (int) std::min<long long> (127, std::max<long long> (0, std::llround (v * 12800.0) / 100));
+        }
+        const auto vol = gainVol, pan = gainPan;
+        for (int k = 0; unsent && k < 128; ++k) // (round 190zf: only after a note-on)
             if (sounding[(std::size_t) k] && ! sent[(std::size_t) k])
             {
                 plugin->setCutExpression (0.0f);
@@ -3111,19 +3140,12 @@ public:
                     plugin->setPanExpression ((float) std::clamp ((double) notePan[(std::size_t) k] + pan, -1.0, 1.0));
                 sent[(std::size_t) k] = true;
             }
+        unsent = false;
         if (plugin->isFlm()) // FLM's module: the channel's pan and volume as plain gains (no MIDI volume)
             plugin->setFlmChannel ((float) pan, (float) vol);
         plugin->setTempo (tempo.load());
-        // FL's channel volume reaches the plugin only as MIDI CC 7 (Final.Vol is not read, §2.10): raw volume
-        // (0…12800)·128/12800 truncated, at most 127, as Kepler's host (REA_rodada165g-flbeta165k §3); LYNX's gains are
-        // channelGain(v) = (11^v − 1)/10, so v comes back as log(10·g + 1)/log 11 (round 169g2: was the channel gain on
-        // the output, 3 dB below FL at the default volume)
-        {
-            const auto v = vol > 0.0 ? std::log (10.0 * vol + 1.0) / std::log (11.0) : 0.0;
-            const auto cc7 = (int) std::min<long long> (127, std::max<long long> (0, std::llround (v * 12800.0) / 100));
-            if (cc7 != sentVolume)
-                plugin->setMidiVolume (sentVolume = cc7);
-        }
+        if (gainCc7 != sentVolume)
+            plugin->setMidiVolume (sentVolume = gainCc7);
         float peak = 0.0f;
         for (int done = 0; done < n;)
         {
@@ -3144,10 +3166,7 @@ public:
             }
             done += m;
         }
-        bool held = false;
-        for (const auto k : sounding)
-            held = held || k;
-        quiet = ! held && peak < 1.0e-7f ? std::min (quiet + n, 1 << 30) : 0;
+        quiet = soundingCount == 0 && peak < 1.0e-7f ? std::min (quiet + n, 1 << 30) : 0; // (round 190zf: a count, not a scan)
     }
 
 private:
@@ -3156,7 +3175,19 @@ private:
         // (FL Studio Mobile's build needs none of the installation's data)
         if (! parsed.usable || (data == nullptr && ! flmVariant))
             return nullptr;
-        return std::make_unique<Plugin> (parsed, data, rate.load(), flmVariant);
+        auto pl = std::make_unique<Plugin> (parsed, data, rate.load(), flmVariant);
+        if (warmUp && ! flmVariant)
+        {
+            // Round 190zf (ChannelDef::engineRev >= 20): FL's export runs the generator on silence for a moment before
+            // the song starts (1536 samples in most FL renders, as for the effects of round 190yu); the oscillator and
+            // filter run on through it, so the first notes start from where that run left them. FL's renders of
+            // "Empty" null at −72 dB with it (score 4 -> 10; 190zf banks/NOTES.md). Built here (not on the audio thread).
+            pl->setTempo (tempo.load());
+            std::array<float, 256> l {}, r {};
+            for (int left = flWarmUpSamples; left > 0; left -= (int) l.size())
+                pl->render (l.data(), r.data(), std::min (left, (int) l.size()));
+        }
+        return pl;
     }
 
     void take() noexcept
@@ -3168,6 +3199,7 @@ private:
             retired.store (plugin.release());
             plugin.reset (s);
             sounding.fill (false);
+            soundingCount = 0;
             quiet = 0;
             liveParams.clear(); // (built from the newest state)
             sentVolume = -1;
@@ -3204,8 +3236,19 @@ private:
             if (! a.usable)
                 return false;
         }
-        auto expected = base;
         std::vector<std::pair<int, float>> changed;
+        // round 190xs: a new Sequence number for the edited program — the steps are then the other sequence's, which
+        // the engine already holds; it takes the number first and the step values are compared in that sequence
+        if (const auto sa = seqValue (a, tbprog::sequence), sb = seqValue (b, tbprog::sequence); sa && sb && *sa != *sb)
+        {
+            if (! seqWriteInPlace (base, a, tbprog::sequence, *sb))
+                return false;
+            a = parseState (base);
+            if (! a.usable)
+                return false;
+            changed.emplace_back (tbprog::sequence, *sb);
+        }
+        auto expected = base;
         for (const auto& p : transistorBassParams())
         {
             const auto va = anyValue (a, base, p.index), vb = anyValue (b, after, p.index);
@@ -3250,11 +3293,19 @@ private:
     std::atomic<float> channelCents { 0.0f };
     std::atomic<int> selected { -1 }; // the plugin's program (selectedProgram)
     int sentVolume = -1;              // the MIDI volume sent to the plugin
+    // the last gains render had and what they gave (round 190zf: worked out once per change)
+    std::uint32_t lastGl = 0xffffffffu, lastGr = 0xffffffffu;
+    double gainVol = 0.0, gainPan = 0.0;
+    int gainCc7 = 0;
     bool flmVariant = false;          // FL Studio Mobile's module around the engine (transistorBassIsFlm)
+    bool warmUp = false;              // round 190zf (revision 20): a new engine first runs FL's warm-up on silence (build)
+    static constexpr int flWarmUpSamples = 1536;
     std::vector<std::uint8_t> state;
     std::string dllPath;
     int quiet = 0;
     std::array<bool, 128> sounding {}, sent {};
+    int soundingCount = 0; // (round 190zf: the keys `sounding` holds)
+    bool unsent = false;   // (round 190zf: a note-on whose expressions render has not sent yet)
     std::array<float, 128> notePan {}, noteCents {};
     HostSlide slide;   // a piano-roll slide note (issue #14)
     int slideKey = -1; // the last note started

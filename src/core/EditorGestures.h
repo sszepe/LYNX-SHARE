@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 
 namespace lynx
@@ -26,6 +27,14 @@ enum class EditTool
     listen, // click or drag to hear notes (Piano Roll) or play from there (Playlist)
     slip    // Playlist only: drag inside a clip to move its content under it
 };
+
+// Round 190xw (B8): the Playlist's short tool set of the Simple layout (BandLab's draw, split, delete and select) and of
+// the Clip-launch layout (Live's Draw and pointer), shown while the extra "playlist.shortToolSets" is on; the other tools
+// are in the strip's "More tools" menu (and their keys work). Shared by the Playlist and the Tools guide (rollup 190yj).
+inline bool inShortToolSet (bool simpleLayout, EditTool t) noexcept
+{
+    return t == EditTool::pencil || t == EditTool::lasso || (simpleLayout && (t == EditTool::knife || t == EditTool::eraser));
+}
 
 namespace gesture
 {
@@ -447,6 +456,53 @@ struct Glide
         if (std::abs (target - current) < settle)
             current = target;
         return current;
+    }
+};
+
+// Round 190wv (W4 P1): a wheel zoom spread over the display's frames, as the wheel scroll's glide (Glide above). One notch
+// was one jump, one repaint: the Playlist and the Piano roll changed 20 times a second under a wheel turned 20 notches a
+// second while the window around them presented 144 frames. Each frame now covers `fraction` of the remaining zoom
+// (in log scale, so zooming in and out feel alike) around the same anchor; the notch's own first step is at once, and
+// the last one lands exactly on the jump's zoom, so where a notch ends is unchanged. Settings › General › Animations
+// off (ui::motion) or a trackpad's smooth wheel: the jump, as before. LYNX_ZOOM_GLIDE=0: the jump (A/B).
+struct ZoomGlide
+{
+    double target = 0.0, anchorPixels = 0.0, last = 0.0;
+    bool active = false;
+
+    static bool enabled() noexcept
+    {
+        static const bool on = [] { const auto* v = std::getenv ("LYNX_ZOOM_GLIDE"); return v == nullptr || v[0] != '0'; }();
+        return on;
+    }
+
+    // a notch: the new target from the current one (a notch during a glide adds to where it is going)
+    void aim (double current, double factor, double lo, double hi, double anchor) noexcept
+    {
+        const auto from = active && last == current ? target : current;
+        target = std::clamp (from * factor, lo, hi);
+        anchorPixels = anchor;
+        active = true;
+        last = current;
+    }
+
+    // one frame: the next zoom (and the scroll that keeps the anchor's tick in place); false = done or given way
+    bool step (double& pixelsPerTick, double& scrollTicks, double fraction = 0.45) noexcept
+    {
+        if (! active)
+            return false;
+        if (pixelsPerTick != last || target <= 0.0) // (someone else zoomed: the glide gives way)
+        {
+            active = false;
+            return false;
+        }
+        const auto ratio = std::log (target / pixelsPerTick);
+        const auto next = std::abs (ratio) < 0.003 ? target : pixelsPerTick * std::exp (ratio * fraction);
+        scrollTicks = zoomAnchored (scrollTicks, pixelsPerTick, next, anchorPixels);
+        pixelsPerTick = next;
+        last = next;
+        active = next != target;
+        return true;
     }
 };
 

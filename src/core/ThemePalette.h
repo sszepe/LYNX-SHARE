@@ -15,6 +15,20 @@ namespace lynx::themes
 constexpr std::uint32_t defaultAccent = 0xffe5383b;     // LYNX red
 constexpr std::uint32_t defaultBackground = 0xff15161a; // the app background (token bg1)
 
+// Round 190zg-c: the state colours ui/Theme.h does not derive from the palette (fixed meanings: record stays red, owner decision C4).
+// ui/Theme.h initialises its tokens from these, so the colour-vision checks (core/ColourVision.h) read what the app draws.
+namespace fixed
+{
+inline constexpr std::uint32_t ledOn = 0xff3ddc84;      // an active / unmuted LED
+inline constexpr std::uint32_t record = 0xffff3b3f;     // armed, recording
+inline constexpr std::uint32_t meterLow = 0xff3ddc84;   // the meter's safe zone
+inline constexpr std::uint32_t meterMid = 0xfff5c542;   // the meter's hot zone
+inline constexpr std::uint32_t meterClip = 0xffff3b3f;  // clipping
+inline constexpr std::uint32_t automation = 0xff4cc9c0; // automation curves and clips
+inline constexpr std::uint32_t info = 0xff6ea8fe;       // secondary values (pan, links)
+inline constexpr std::uint32_t warning = 0xfff5b942;    // markers, missing items
+} // namespace fixed
+
 // Every themeable token of ui/Theme.h (ARGB).
 struct Palette
 {
@@ -40,6 +54,8 @@ struct Palette
 constexpr double textContrastFloor = 4.5;
 constexpr double partContrastFloor = 3.0;
 constexpr double disabledContrastFloor = 3.0;
+// round 190yv: a background this dark (pure black, the "High contrast" preset) gets derivePalette's high-contrast lifts
+constexpr double highContrastLuminance = 0.002;
 // `colour` moved away from `background` (towards white on a dark one, black on a light one) just far enough to reach
 // `ratio`; unchanged when it already does.
 std::uint32_t withContrast (std::uint32_t colour, std::uint32_t background, double ratio);
@@ -157,8 +173,13 @@ ImageFit imageFitFromId (const std::string& id);
 // "channels.colors." / "pattern.defaultcolor" / "forms.eventeditform.playlist.track.background"): Tracks = the colour
 // drawn for Playlist tracks, mixer tracks and channels that have no colour of their own (FL's grey #485156 unless set).
 // The project keeps "no colour" (0): a theme changes the look, never the project's data.
-enum class Dot : int { selection = 0, highlight, mute, option, steps, meters, waves, text, tracks };
-constexpr int dotCount = 9;
+// Round 191m (issue #422, OCTAV3R: "the theme editor could change areas separately"): LYNX's area dots after FL's, in a
+// row of their own: the colour of the top bar, the Browser, the Mixer, and the title strips of instrument and effect
+// windows (0 = the tone LYNX works out from the theme: ui/Theme.h colour::areas).
+enum class Dot : int { selection = 0, highlight, mute, option, steps, meters, waves, text, tracks, topBar, browser, mixer, instruments, effects };
+constexpr int dotCount = 14;
+constexpr int flDotCount = 9;      // the first row: FL's dots (and Tracks)
+constexpr int firstAreaDot = 9;    // Dot::topBar
 const char* dotId (Dot dot); // "selection", "highlight", ... (the .lynxtheme keys)
 
 // A theme: what a .lynxtheme file holds and what Options › Theme edits.
@@ -236,6 +257,21 @@ Palette withAdjustments (Palette palette, const Spec& spec);
 Palette withDots (Palette palette, const Spec& spec);
 // derivePalette, the Adjustments, the dots: the palette a theme draws with.
 Palette adjustedPalette (const Spec& spec);
+
+// --- Settings › Theme › Import: FL Studio's theme files (round 190yv, K-theme:4.0:361b53) ------------------------------------
+// FL's .flstheme (its Theme page's presets, Artwork/Themes): UTF-8 "Key=Value" lines (a BOM, CRLF). The Adjustments (Hue,
+// Saturation, Lightness, Contrast, Text: -256..256) and colours saved as Windows COLORREF integers (0x??BBGGRR, signed;
+// the top byte 00 or FF). Mapped onto a Spec, what maps cleanly (clean-room, read from FL's own saved files):
+//   Highlight -> the accent (FL's orange in its default theme); Lightness -> the background's brightness (LYNX's own tint);
+//   Hue / Saturation / Contrast / Text -> the Adjustments (Lightness is the background, so Brightness stays 0);
+//   Selected -> the Selection dot, Option -> Option, Meter0 -> Meters, WaveClr0 -> Waves, TextColor -> Text;
+//   OverrideClips -> clipsUseNoteColours.
+// Left out: Mute (FL's colour of muted items, not a text colour: LYNX's Mute dot is the disabled text), StepEven / StepOdd
+// (FL's empty-step greys; LYNX's Steps dot is the lit step), the 16 note colours, the grids, the backdrop picture.
+// False when the text has none of FL's theme keys. `name` becomes the Spec's name.
+bool parseFlTheme (const std::string& text, const std::string& name, Spec& out);
+// One COLORREF value of the file as opaque ARGB
+std::uint32_t flThemeColour (long long value);
 
 // --- colour maths ------------------------------------------------------------------------------------------------
 double relativeLuminance (std::uint32_t argb);              // WCAG 2 (0..1)

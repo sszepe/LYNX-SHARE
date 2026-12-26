@@ -27,13 +27,15 @@ OUT = SRC.parent
 SITE = "https://lynx-share.com"
 REPO = "https://github.com/Ka1-S/LYNX-SHARE"
 KOFI = "https://ko-fi.com/lynxshare"  # the donation page (optional; = lynx::links::donate in src/core/Links.h)
+LIBERAPAY = "https://liberapay.com/Lynx_Share"  # the second way to give (0.1.35; = lynx::links::liberapay)
+SPONSORS = "https://github.com/sponsors/Ka1-S"  # the third (0.1.35; = lynx::links::sponsors)
 # the app's version, from CMake's project() (the one place it is set): the social-preview picture's cache-buster, so a
 # release that re-shoots hero.webp is fetched again by the sites that cached the old one (it was a literal "0.1.32")
 _cmake_version = re.search(r"project\(LYNX VERSION ([0-9.]+)", (OUT.parent / "CMakeLists.txt").read_text(encoding="utf-8"))
 if not _cmake_version:
     sys.exit("build: no `project(LYNX VERSION x.y.z` in CMakeLists.txt")
 APP_V = _cmake_version.group(1)
-LOGO_V = "0.1.26-logo2"  # cache-buster of the logo pictures (logo by w3teal; its app-icon form since 2026-11-13)
+LOGO_V = "0.1.35-logo3"  # cache-buster of the logo pictures (logo by w3teal; its app-icon form since 2026-11-13, polished for 0.1.35)
 # the header/footer logo: at 1x the icon's small-size form (32 px, tools/make_logo.py), at 2x the 64 px icon, above that 256 px
 LOGO_SRCSET = (f"/assets/img/favicon-32.png?v={LOGO_V} 1x, /assets/img/favicon.png?v={LOGO_V} 2x, "
                f"/assets/img/logo.png?v={LOGO_V} 4x")
@@ -414,6 +416,18 @@ def render_whyrow(cat):
 
 
 # ---------------------------------------------------------------- wiki + FAQ
+GLYPHS = {}  # wiki slug -> Tools guide row id (front matter "glyph:"); the pictures: LYNX --toolsguideglyphs assets/img/glyphs
+
+
+def glyph_img(s):
+    """The Tools guide glyph before a wiki page's title (round 190zp-a, K-icons 987a9c), when the page names one and its
+    picture was generated (LYNX --toolsguideglyphs website/assets/img/glyphs)."""
+    row = GLYPHS.get(s)
+    if not row or not (OUT / "assets/img/glyphs" / (row + ".png")).exists():
+        return ""
+    return '<img class="tg" src="/assets/img/glyphs/%s.png" alt="" width="24" height="24">' % row
+
+
 def wiki_pages():
     index = json.loads((SRC / "wiki/index.json").read_text(encoding="utf-8"))
     pages = {}
@@ -421,6 +435,8 @@ def wiki_pages():
         for s in g["pages"] + g.get("hidden", []):
             meta, body = front(SRC / "wiki" / (s + ".md"))
             pages[s] = {"slug": s, "meta": meta, "body": body, "prose": markdown(body)}
+            if meta.get("glyph"):  # round 190zp-a (K-icons 987a9c): the Tools guide row whose glyph heads the page
+                GLYPHS[s] = meta["glyph"]
             T["wk.%s.t" % s] = meta["title"]
             T["wk.%s.s" % s] = meta["summary"]
         T[g["key"]] = g["title"]
@@ -489,7 +505,7 @@ def wiki_shell(index, cat, order, url, head, prose, toc):
 def render_wiki_page(index, cat, order, pages, s):
     p = pages[s]
     short = ' <span class="tag" data-i18n="wiki.short">%s</span>' % T["wiki.short"] if p["meta"].get("status") == "short" else ""
-    head = '<h1><span data-i18n="wk.%s.t">%s</span>%s</h1><p class="sub" data-i18n="wk.%s.s">%s</p>' % (s, esc(T["wk.%s.t" % s]), short, s, esc(T["wk.%s.s" % s]))
+    head = '<h1>%s<span data-i18n="wk.%s.t">%s</span>%s</h1><p class="sub" data-i18n="wk.%s.s">%s</p>' % (glyph_img(s), s, esc(T["wk.%s.t" % s]), short, s, esc(T["wk.%s.s" % s]))
     prose = p["prose"]
     toc = [(i, "", t) for i, t in re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', prose)]
     p["heads"] = [re.sub(r"<[^>]+>", "", t) for _, _, t in toc]
@@ -726,7 +742,7 @@ def render_learn(data, pages):
     return ('<div class="phead"><div class="wrap"><h1 data-i18n="lr.h1">Learn LYNX SHARE</h1><p data-i18n="lr.sub">Short videos with the same steps written out, and a page for each program you may be coming from.</p></div></div>'
             '<div class="wrap learnhub">'
             '<ol class="start3"><li><b data-i18n="lr.s1">Download</b><span data-i18n="lr.s1d">Free for Windows, macOS and Linux. <a href="/download/">Download page</a></span></li>'
-            '<li><b data-i18n="lr.s2">Pick how you like to work</b><span data-i18n="lr.s2d">The first start asks where you are coming from and opens the layout that fits. Later: View › Layout style.</span></li>'
+            '<li><b data-i18n="lr.s2">Pick how you like to work</b><span data-i18n="lr.s2d">The first start asks where you are coming from and opens the layout that fits. Later: View › Layout.</span></li>'
             '<li><b data-i18n="lr.s3">Watch a first video</b><span data-i18n="lr.s3d">One minute: <a href="/learn/simple-beat/">make a beat in the Simple layout</a>.</span></li></ol>'
             '<h2 data-i18n="lr.tutT">Tutorials</h2><div class="tcards">%s</div>'
             '<h2 id="coming-from" data-i18n="lr.fromT">Coming from another program?</h2><p class="lead" data-i18n="lr.fromL">What is the same, what is different, which layout to pick and where things are.</p><div class="fcards">%s</div>'
@@ -792,7 +808,7 @@ def main():
            "OS_BTNS": "".join('<a class="btn btn-ghost" data-os="%s" data-dl="%s.main" href="%s/releases/latest">%s<span>%s</span><small data-i18n="%s">%s</small><em data-yours></em><i class="sh" aria-hidden="true"></i></a>'
                               % (o, o, REPO, IC[o], name, k, T[k]) for o, name, k in (("win", "Windows", "dl.fInstaller"), ("mac", "macOS", "dl.fUniversal"), ("linux", "Linux", "dl.fAppImage"))),
            "WHYROW": render_whyrow(cat), "CAT_SUB": tr("cat.sub", len(cat), latest["version"].split("-")[0], tag="p", count=len(cat)),
-           "WHY_FL_P1": T["why.fl.p1"], "WHY_FL_X2": T["why.fl.x2"], "KOFI": KOFI}
+           "WHY_FL_P1": T["why.fl.p1"], "WHY_FL_X2": T["why.fl.x2"], "KOFI": KOFI, "LIBERAPAY": LIBERAPAY, "SPONSORS": SPONSORS}
 
     def page(name):
         body = (SRC / "pages" / (name + ".html")).read_text(encoding="utf-8")

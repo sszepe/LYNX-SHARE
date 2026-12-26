@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/PolyEditor.h"
 #include "core/KeyMap.h"
 
@@ -68,11 +70,16 @@ bool evidenceOf (const std::vector<float>& mono, double rate, polyphonic::NoteEv
     return true;
 }
 
+// (round 190zo-D: through SampleData's accessors, so a sample over 30 s, read from the memory-mapped disk cache with empty
+// vectors, is read whole; the same floats for one held in RAM)
 std::vector<float> monoOf (const SampleData& s)
 {
-    std::vector<float> m (s.left.size());
+    const auto* l = s.leftData();
+    const auto* r = s.rightData();
+    const auto stereo = s.isStereo();
+    std::vector<float> m (s.frames());
     for (std::size_t i = 0; i < m.size(); ++i)
-        m[i] = s.right.empty() ? s.left[i] : 0.5f * (s.left[i] + s.right[i]);
+        m[i] = ! stereo ? l[i] : 0.5f * (l[i] + r[i]);
     return m;
 }
 
@@ -233,7 +240,7 @@ public:
         {
             sample = buffer;
             path = "edison:" + std::to_string ((std::uintptr_t) buffer.get());
-            if (sample == nullptr || sample->left.empty())
+            if (sample == nullptr || sample->frames() == 0)
                 state = State::noSample;
             else
                 startAnalysis (analyseNow);
@@ -245,10 +252,10 @@ public:
             {
                 const auto& c = song.channels[(std::size_t) channel];
                 path = c.samplePath;
-                channelName = juce::String::fromUTF8 (c.name.c_str());
-                sample = engine.getSampleLibrary().load (juce::String::fromUTF8 (path.c_str()));
+                channelName = lynx::utf8text::toJuce (c.name);
+                sample = engine.getSampleLibrary().load (lynx::utf8text::toJuce (path));
                 if (sample != nullptr && ! c.polyEdit.empty())
-                    if (auto saved = polyedit::parse (c.polyEdit); saved && saved->frames == (std::int64_t) sample->left.size()
+                    if (auto saved = polyedit::parse (c.polyEdit); saved && saved->frames == (std::int64_t) sample->frames()
                                                                     && std::abs (saved->sampleRate - sample->sampleRate) < 0.5)
                     {
                         model = std::move (*saved);
@@ -261,7 +268,7 @@ public:
                         notesChanged();
                     }
             }
-            if (sample == nullptr || sample->left.empty())
+            if (sample == nullptr || sample->frames() == 0)
                 state = State::noSample;
             else if (state != State::ready)
                 startAnalysis (analyseNow);
@@ -469,7 +476,7 @@ public:
         {
             g.setColour (theme::colour::textSecondary);
             g.setFont (theme::font (theme::type::body));
-            g.drawText (state == State::noSample ? tr ("The sample of this clip could not be read.") : status.getText(), notesArea(), juce::Justification::centred, true);
+            g.drawText (state == State::noSample ? tr ("The sample of this clip could not be read. Check that the file still exists.") : status.getText(), notesArea(), juce::Justification::centred, true);
         }
     }
 
@@ -1228,7 +1235,7 @@ private:
 
     void fitView()
     {
-        const auto seconds = sample != nullptr && sample->sampleRate > 0.0 ? (double) sample->left.size() / sample->sampleRate : 4.0;
+        const auto seconds = sample != nullptr && sample->sampleRate > 0.0 ? (double) sample->frames() / sample->sampleRate : 4.0;
         const auto w = std::max (200, getWidth() - pal::keyboardWidth);
         pixelsPerSecond = std::max (10.0, (double) w / std::max (0.5, seconds));
         scrollSeconds = 0.0;
@@ -1727,15 +1734,15 @@ class PolyEditorWindow final : public juce::DocumentWindow
 public:
     PolyEditorWindow (AudioEngine& engine, int channel, const juce::String& title, std::shared_ptr<const SampleData> buffer = nullptr,
                       PolyEditor::Apply apply = {})
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton)
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (new PolyEditor (engine, channel, false, std::move (buffer), std::move (apply)), true);
         setResizable (true, false);
         setResizeLimits (720, 360, 4000, 2400);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this);
+        windowhints::prepare (*this); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // (PR #509: shown once, docked or not)
     }
     void closeButtonPressed() override;
 };
@@ -1785,7 +1792,7 @@ void open (AudioEngine& engine, int channel)
     const auto& song = engine.getSong();
     if (channel < 0 || channel >= (int) song.channels.size() || song.channels[(std::size_t) channel].instrument != InstrumentKind::audioClip)
         return;
-    const auto name = juce::String::fromUTF8 (song.channels[(std::size_t) channel].name.c_str());
+    const auto name = lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name);
     open[channel] = std::make_unique<PolyEditorWindow> (engine, channel, tr ("Edit notes (polyphonic)") + (name.isNotEmpty() ? " - " + name : juce::String()));
 }
 
@@ -1800,7 +1807,7 @@ juce::Rectangle<int> boundsOf (int channel)
 void openBuffer (AudioEngine& engine, std::shared_ptr<const SampleData> buffer, const juce::String& title,
                  std::function<void (std::shared_ptr<const SampleData>)> apply)
 {
-    if (buffer == nullptr || buffer->left.empty() || ! apply)
+    if (buffer == nullptr || buffer->frames() == 0 || ! apply)
         return;
     auto& open = windows();
     int key = -1;
@@ -1835,8 +1842,8 @@ int prepareEditedClips (AudioEngine& engine)
         auto m = polyedit::parse (c.polyEdit);
         if (! m || ! m->edited() || std::any_of (jobs.begin(), jobs.end(), [&c] (const Job& j) { return j.path == c.samplePath; }))
             continue;
-        auto sample = engine.getSampleLibrary().load (juce::String::fromUTF8 (c.samplePath.c_str()));
-        if (sample != nullptr && ! sample->left.empty())
+        auto sample = engine.getSampleLibrary().load (lynx::utf8text::toJuce (c.samplePath));
+        if (sample != nullptr && sample->frames() > 0)
             jobs.push_back ({ c.samplePath, std::move (sample), std::move (*m) });
     }
     if (jobs.empty())

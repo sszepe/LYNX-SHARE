@@ -3,11 +3,13 @@
 // engine's own CRT powf/sincosf algorithms where their last bits matter, and long double for FL's x87 pan law.
 
 #include "core/BassDrum.h"
+#include "core/FileMemo.h"
 #include "core/Utf8Path.h"
 #include "core/NativeData.h"
 #include "core/DrumParamRanges.h"
 #include "core/EngineParams.h"
 #include "core/HostSlide.h"
+#include "core/FxSleep.h" // round 190yp: fxsleep::enabled()
 
 #include <algorithm>
 #include <array>
@@ -172,7 +174,7 @@ std::shared_ptr<const Wave> readWave (const std::string& path)
     std::ifstream in (upath::fromUtf8 (path), std::ios::binary);
     if (in)
     {
-        const std::vector<std::uint8_t> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        const std::vector<std::uint8_t> b = filememo::readAll (in); // (round 190zy-B: at once)
         auto u32 = [&] (std::size_t o) { std::uint32_t v; std::memcpy (&v, b.data() + o, 4); return v; };
         int tag = 0, ch = 0, bits = 0;
         const std::uint8_t* data = nullptr;
@@ -882,6 +884,7 @@ public:
 
     void prepare (double sr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         delete retired.exchange (nullptr);
         rate.store (sr);
         rebuild();
@@ -919,6 +922,7 @@ public:
     // automation (round 168p): the clip's 0…1 over the knob's range
     void setParameter (int index, float value) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         const auto r = drumranges::bassDrum (index);
         if (plugin != nullptr && r.valid && std::isfinite (value))
@@ -933,6 +937,7 @@ public:
 
     void noteOn (int key, float velocity) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin == nullptr)
             return;
@@ -950,6 +955,7 @@ public:
     bool followsChannelPorta() const noexcept override { return true; } // (round 168l: HostSlide::anchor)
     void slideTo (int key, float cents, float samples) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin != nullptr)
             plugin->slideTo (100.0 * (std::clamp (key, 0, 127) - 60) + (double) pitchCents.load() + (double) cents, samples);
@@ -957,12 +963,13 @@ public:
     void setChannelPitchNow (float knob, float rest) noexcept override
     {
         live.set (knob, rest);
-        if (plugin != nullptr)
+        if (plugin != nullptr && ! (idleKnown == 1 && fxsleep::enabled())) // (round 190yp: idle, no key on)
             plugin->followPitch (live.now());
     }
 
     void noteOff (int key) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin != nullptr)
             plugin->noteOff (key);
@@ -970,6 +977,7 @@ public:
 
     void allNotesOff() noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin != nullptr)
             for (int k = 0; k < 128; ++k)
@@ -977,10 +985,22 @@ public:
                     plugin->noteOff (k);
     }
 
-    bool idle() const noexcept override { return plugin == nullptr || plugin->idle(); }
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
+    // round 190yp: with the sleep on, the plugin's answer is kept until a render, a note, a parameter or a new engine can
+    // change it (its scan of the voices and keys cost a few instructions per sample on an idle channel)
+    bool idle() const noexcept override
+    {
+        if (plugin == nullptr || ! fxsleep::enabled())
+            return plugin == nullptr || plugin->idle();
+        if (idleKnown < 0)
+            idleKnown = plugin->idle() ? 1 : 0;
+        return idleKnown != 0;
+    }
+    mutable int idleKnown = -1;
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        idleKnown = -1; // (round 190yp)
         take();
         if (plugin == nullptr || n <= 0)
             return;
@@ -1024,6 +1044,7 @@ private:
 
     void take() noexcept
     {
+        idleKnown = -1; // (round 190yp)
         if (retired.load() != nullptr)
             return;
         if (auto* s = incoming.exchange (nullptr))

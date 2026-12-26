@@ -18,6 +18,7 @@
 
 #include "core/DirectWave.h"
 #include "core/FlSynths.h"
+#include "core/DetMath.h" // round 190zq-A2
 #include "core/FlResampler.h"
 #include "core/FlSettings.h"
 #include "core/TimeStretch.h"
@@ -162,6 +163,7 @@ struct DrumVoice
     int age = 0;            // samples since the hit
     float panL = 1.0f, panR = 1.0f; // the note's own pan (issue #63)
     double pitchRatio = 1.0;        // the note's fine pitch
+    Noise noise;                    // round 190yu (ChannelDef::engineRev 18): the voice's own noise (snare / hat / clap)
 };
 
 void voicePan (float pan, float& left, float& right) noexcept;
@@ -200,6 +202,7 @@ public:
         }
         if (changed)
             version.fetch_add (1);
+        sampleExact.store (channel.engineRev >= 18, std::memory_order_relaxed); // (round 190yu, see render)
     }
 
     // automation and links (AutomationTargetKind::channelParam with the parameter's index), 0…1 over its range
@@ -231,6 +234,11 @@ public:
         }
 
         *target = {};
+        if (sampleExact.load (std::memory_order_relaxed)) // round 190yu: the voice's noise starts from a draw of the instrument's generator at the hit
+        {
+            noiseGen.next();
+            target->noise.state = noiseGen.state | 1u;
+        }
         target->active = true;
         target->level = 1.0f;
         target->velocity = velocity;
@@ -258,20 +266,53 @@ public:
             v.active = false;
     }
 
+    // Round 190yu (ChannelDef::engineRev 18): a voice ends at the sample its level falls below 0.0005 (before: at the
+    // end of the host's block, so it sounded on for up to a block and the next hit's noise started further along the
+    // shared generator), and each voice draws its noise from its own generator (before: the voices took turns on the
+    // instrument's one, a block each, so overlapping hits shared the noise by block). Every host block size then gives
+    // the same samples (Kick ESR −72.6 dB, Snare / Hat / Clap +2 … +3 dB between blocks 32 and 512 before).
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
         take();
+        exactVoices = sampleExact.load (std::memory_order_relaxed);
+        // Round 190yu (revision 18): the noise's high pass keeps its corner in Hz (the Tone coefficient is the one at
+        // 44.1 kHz: a^(44100 / rate)) and the white noise keeps its level per Hz (× √(rate / 44100)); before, both were
+        // per sample, so at 96 kHz the corner sat an octave higher and the noise 3.4 dB lower in every band
+        if (! exactVoices)
+            hpCoef = settings.highPass, noiseGain = 1.0f;
+        else if (hpFrom != settings.highPass || hpRate != sampleRate)
+        {
+            hpFrom = settings.highPass, hpRate = sampleRate;
+            hpCoef = (float) std::pow ((double) settings.highPass, 44100.0 / sampleRate);
+            noiseGain = (float) std::sqrt (sampleRate / 44100.0);
+        }
         const auto level = settings.level;
         for (auto& v : voices)
         {
             if (! v.active)
                 continue;
 
-            for (int i = 0; i < n; ++i)
+            // round 190yy: the loop is built per drum and revision (the same samples; no switch or revision test per sample)
+            switch (kind)
             {
-                const auto s = nextSample (v) * v.velocity * level; // (Level 100 % = × 1: exact)
-                left[i] += s * gl * v.panL;
-                right[i] += s * gr * v.panR;
+                case InstrumentKind::kick: exactVoices ? voiceLoop<InstrumentKind::kick, true> (v, left, right, n, gl, gr, level)
+                                                       : voiceLoop<InstrumentKind::kick, false> (v, left, right, n, gl, gr, level); break;
+                case InstrumentKind::snare: exactVoices ? voiceLoop<InstrumentKind::snare, true> (v, left, right, n, gl, gr, level)
+                                                        : voiceLoop<InstrumentKind::snare, false> (v, left, right, n, gl, gr, level); break;
+                case InstrumentKind::hat: exactVoices ? voiceLoop<InstrumentKind::hat, true> (v, left, right, n, gl, gr, level)
+                                                      : voiceLoop<InstrumentKind::hat, false> (v, left, right, n, gl, gr, level); break;
+                case InstrumentKind::clap: exactVoices ? voiceLoop<InstrumentKind::clap, true> (v, left, right, n, gl, gr, level)
+                                                       : voiceLoop<InstrumentKind::clap, false> (v, left, right, n, gl, gr, level); break;
+                default:
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const auto s = nextSample (v) * v.velocity * level; // (Level 100 % = × 1: exact)
+                        left[i] += s * gl * v.panL;
+                        right[i] += s * gr * v.panR;
+                        if (exactVoices && v.level < 0.0005f)
+                            break;
+                    }
+                    break;
             }
 
             if (v.level < 0.0005f)
@@ -279,12 +320,85 @@ public:
         }
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override
     {
         return std::none_of (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
     }
+    int voicesSounding() const noexcept override // (issue #496)
+    {
+        return (int) std::count_if (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
+    }
 
 private:
+    // one voice over a block (round 190yy): nextSample's arithmetic for drum K at revision 18 or later (Exact) or before,
+    // on copies of the voice and of the settings it reads (the output's float stores cannot alias them, so they stay in
+    // registers), written back after the block
+    template <InstrumentKind K, bool Exact>
+    void voiceLoop (DrumVoice& voice, float* left, float* right, int n, float gl, float gr, float level) noexcept
+    {
+        DrumVoice v = voice;
+        auto gen = noiseGen;
+        const auto minHz = settings.minHz;
+        const auto sweep = sweepHz;
+        const auto rate = sampleRate;
+        const auto tau = twoPi;
+        const auto body = settings.body;
+        const auto snap = settings.snap;
+        const auto spread = settings.spreadMs;
+        const auto burstEnd = burstMs;
+        const auto down = decay;
+        const auto pitchDown = pitchDecay;
+        const auto hp = hpCoef;
+        const auto gain = noiseGain;
+        const auto highPassOf = [hp] (DrumVoice& d, float x) noexcept { // (highPass)
+            const auto y = hp * (d.filterState + x - d.lastNoise);
+            d.lastNoise = x;
+            d.filterState = y;
+            return y;
+        };
+        const auto source = [&] () noexcept { return Exact ? gain * v.noise.next() : gen.next(); };
+        for (int i = 0; i < n; ++i)
+        {
+            float out;
+            if constexpr (K == InstrumentKind::kick)
+            {
+                const auto hz = (minHz + sweep * v.pitchEnv) * v.pitchRatio;
+                v.phase += tau * hz / rate;
+                out = (float) std::sin (v.phase) * v.level;
+            }
+            else if constexpr (K == InstrumentKind::snare)
+            {
+                const auto hz = (minHz + sweep * v.pitchEnv) * v.pitchRatio;
+                v.phase += tau * hz / rate;
+                const auto tone = (float) std::sin (v.phase) * (float) v.pitchEnv;
+                const auto noise = highPassOf (v, source());
+                out = (body * tone + snap * noise) * v.level;
+            }
+            else if constexpr (K == InstrumentKind::hat)
+                out = 0.8f * highPassOf (v, source()) * v.level;
+            else
+            {
+                const auto ms = v.age * 1000.0 / rate;
+                const auto burst = ms < burstEnd ? (float) std::exp (-std::fmod (ms, spread) / 2.0) : 1.0f;
+                const auto hpOut = highPassOf (v, source()); // (bandPass)
+                const auto band = 0.5f * (hpOut + v.lastHighPass);
+                v.lastHighPass = hpOut;
+                out = 0.8f * band * v.level * burst;
+            }
+            v.level *= down;
+            v.pitchEnv *= pitchDown;
+            ++v.age;
+            const auto s = out * v.velocity * level;
+            left[i] += s * gl * v.panL;
+            right[i] += s * gr * v.panR;
+            if (Exact && v.level < 0.0005f)
+                break;
+        }
+        voice = v;
+        noiseGen = gen;
+    }
+
     float nextSample (DrumVoice& v) noexcept
     {
         float out = 0.0f;
@@ -304,13 +418,13 @@ private:
                 const auto hz = (settings.minHz + sweepHz * v.pitchEnv) * v.pitchRatio; // (240 → 180 Hz)
                 v.phase += twoPi * hz / sampleRate;
                 const auto tone = (float) std::sin (v.phase) * (float) v.pitchEnv;
-                const auto noise = highPass (v, noiseGen.next());
+                const auto noise = highPass (v, exactVoices ? noiseGain * v.noise.next() : noiseGen.next());
                 out = (settings.body * tone + settings.snap * noise) * v.level; // (Body 50 %, Snap 70 %)
                 break;
             }
 
             case InstrumentKind::hat:
-                out = 0.8f * highPass (v, noiseGen.next()) * v.level;
+                out = 0.8f * highPass (v, exactVoices ? noiseGain * v.noise.next() : noiseGen.next()) * v.level;
                 break;
 
             case InstrumentKind::clap:
@@ -318,7 +432,7 @@ private:
                 // A few short snaps (Snaps, Spread ms apart; 3 × 10 ms) followed by a tail: mimics several hands.
                 const auto ms = v.age * 1000.0 / sampleRate;
                 const auto burst = ms < burstMs ? (float) std::exp (-std::fmod (ms, settings.spreadMs) / 2.0) : 1.0f;
-                out = 0.8f * bandPass (v, noiseGen.next()) * v.level * burst;
+                out = 0.8f * bandPass (v, exactVoices ? noiseGain * v.noise.next() : noiseGen.next()) * v.level * burst;
                 break;
             }
 
@@ -388,7 +502,7 @@ private:
     // Simple 1st-order high-pass (difference), good enough for cymbal noise (Tone: the coefficient, 0.85 by default).
     float highPass (DrumVoice& v, float x) const noexcept
     {
-        const auto y = settings.highPass * (v.filterState + x - v.lastNoise);
+        const auto y = hpCoef * (v.filterState + x - v.lastNoise); // (settings.highPass before revision 18)
         v.lastNoise = x;
         v.filterState = y;
         return y;
@@ -430,6 +544,10 @@ private:
     std::array<DrumVoice, 4> voices {};
     Noise noiseGen;
     float nextPan = 0.0f, nextCents = 0.0f;
+    std::atomic<bool> sampleExact { false }; // round 190yu: the channel's revision is 18 or later (configure)
+    bool exactVoices = false;                // (the audio thread's copy, taken at each render)
+    float hpCoef = 0.85f, noiseGain = 1.0f, hpFrom = -1.0f; // (round 190yu: the noise's high pass and level at the rate)
+    double hpRate = 0.0;
 };
 
 // Per-voice pan gains (constant power, 1 at center).
@@ -892,7 +1010,65 @@ LYNX_LANES_INLINE F4 polyBlep (D4 t, D4 dt) noexcept
     return select (before, low, select (after, high, f4 (0.0f)));
 }
 
+// Round 190zf (ChannelDef::engineRev 20): SynthInstrument::blep4Tail / polyBlep4 / blamp4Tail / polyBlamp4, lane by
+// lane, in the same double arithmetic and order as there (both ways give the same samples). The polynomials are only
+// evaluated when a lane is within two samples of a step or corner.
+LYNX_LANES_INLINE D4 blep4Tail (D4 y) noexcept
+{
+    const auto c = d4 (-1.0) + y * (d4 (5.0 / 3.0) + y * (d4 (-0.25) + y * (d4 (-2.0 / 3.0) + y * d4 (0.25))));
+    const auto u = d4 (2.0) - y;
+    const auto u2 = u * u;
+    return select (y < d4 (1.0), c, u2 * (d4 (1.0) - u2) * d4 (1.0 / 12.0));
+}
+LYNX_LANES_INLINE D4 polyBlep4Near (D4 t, D4 dt, L4 after, L4 before) noexcept
+{
+    if (any (mk (_mm_and_si128 (narrow (after).v, narrow (before).v)))) // (a lane within two samples of both ends: a step above fs / 4)
+        return select (after, blep4Tail (t / dt), d4 (0.0)) - select (before, blep4Tail ((d4 (1.0) - t) / dt), d4 (0.0));
+    const auto v = blep4Tail (select (after, t, d4 (1.0) - t) / dt); // (each lane's one tail)
+    return select (after, v, d4 (0.0)) - select (before, v, d4 (0.0));
+}
+LYNX_LANES_INLINE D4 polyBlep4 (D4 t, D4 dt) noexcept
+{
+    const auto w = dt + dt;
+    const auto after = t < w, before = t > d4 (1.0) - w;
+    if (! any (narrow (after) | narrow (before)))
+        return d4 (0.0);
+    return polyBlep4Near (t, dt, after, before);
+}
+LYNX_LANES_INLINE D4 blamp4Tail (D4 y) noexcept
+{
+    const auto c = d4 (8.0 / 45.0) + y * (d4 (-0.5) + y * (d4 (5.0 / 12.0) + y * (d4 (-1.0 / 24.0) + y * (d4 (-1.0 / 12.0) + y * d4 (1.0 / 40.0)))));
+    const auto u = d4 (2.0) - y;
+    return select (y < d4 (1.0), c, u * u * u * (u * u * d4 (1.0 / 120.0) - d4 (1.0 / 72.0)));
+}
+LYNX_LANES_INLINE D4 polyBlamp4Near (D4 t, D4 dt, L4 after, L4 before) noexcept
+{
+    D4 out;
+    if (any (mk (_mm_and_si128 (narrow (after).v, narrow (before).v))))
+        out = select (after, blamp4Tail (t / dt), d4 (0.0)) + select (before, blamp4Tail ((d4 (1.0) - t) / dt), d4 (0.0));
+    else
+    {
+        const auto v = blamp4Tail (select (after, t, d4 (1.0) - t) / dt);
+        out = select (after, v, d4 (0.0)) + select (before, v, d4 (0.0));
+    }
+    return out;
+}
+// (returns whether a lane is near a corner: without one the triangle needs no correction)
+LYNX_LANES_INLINE bool polyBlamp4 (D4 t, D4 dt, D4& out) noexcept
+{
+    const auto w = dt + dt;
+    const auto after = t < w, before = t > d4 (1.0) - w;
+    if (! any (narrow (after) | narrow (before)))
+    {
+        out = d4 (0.0);
+        return false;
+    }
+    out = polyBlamp4Near (t, dt, after, before);
+    return true;
+}
+
 // SynthInstrument::oscillator for the shapes without state or tables (sine, triangle, saw, square)
+template <bool law20>
 LYNX_LANES_INLINE F4 oscillator (Waveform w, D4 phase, D4 dt) noexcept
 {
     const auto firstHalf = phase < d4 (0.5);
@@ -904,10 +1080,29 @@ LYNX_LANES_INLINE F4 oscillator (Waveform w, D4 phase, D4 dt) noexcept
             const auto y = f4 (4.0f) * x * (f4 (1.0f) - abs (x));
             return f4 (0.225f) * (y * abs (y) - y) + y;
         }
-        case Waveform::triangle: return toFloat (select (firstHalf, d4 (4.0) * phase - d4 (1.0), d4 (3.0) - d4 (4.0) * phase));
-        case Waveform::saw: return toFloat (d4 (2.0) * phase - d4 (1.0)) - polyBlep (phase, dt);
+        case Waveform::triangle:
+            if constexpr (law20)
+            {
+                const auto naive = select (firstHalf, d4 (4.0) * phase - d4 (1.0), d4 (3.0) - d4 (4.0) * phase);
+                D4 a, b;
+                const auto nearA = polyBlamp4 (phase, dt, a);
+                const auto nearB = polyBlamp4 (select (firstHalf, phase + d4 (0.5), phase - d4 (0.5)), dt, b);
+                return toFloat (nearA || nearB ? naive + d4 (8.0) * dt * (a - b) : naive);
+            }
+            else
+                return toFloat (select (firstHalf, d4 (4.0) * phase - d4 (1.0), d4 (3.0) - d4 (4.0) * phase));
+        case Waveform::saw:
+            if constexpr (law20)
+                return toFloat (d4 (2.0) * phase - d4 (1.0) - polyBlep4 (phase, dt));
+            else
+                return toFloat (d4 (2.0) * phase - d4 (1.0)) - polyBlep (phase, dt);
         case Waveform::square:
         {
+            if constexpr (law20)
+            {
+                const auto s = select (firstHalf, d4 (1.0), d4 (-1.0)) + polyBlep4 (phase, dt);
+                return toFloat (s - polyBlep4 (select (firstHalf, phase + d4 (0.5), phase - d4 (0.5)), dt));
+            }
             auto s = select (narrow (firstHalf), f4 (1.0f), f4 (-1.0f));
             s += polyBlep (phase, dt);
             s -= polyBlep (select (firstHalf, phase + d4 (0.5), phase - d4 (0.5)), dt);
@@ -920,16 +1115,47 @@ LYNX_LANES_INLINE F4 oscillator (Waveform w, D4 phase, D4 dt) noexcept
 // one oscillator of the voice loop: its phase step (std::min (0.49, …)), its value × its level, the phase advanced and
 // wrapped
 // (`unit`: every lane's pitch factor and the pitch wheel are exactly 1, so × them changes no bit and is left out)
+template <bool law20>
 LYNX_LANES_INLINE F4 advance (Waveform w, float level, D4& phase, D4 phaseDelta, double ratio, D4 pitchMul, D4 bend, bool unit) noexcept
 {
     auto delta = phaseDelta * d4 (ratio);
     if (! unit)
         delta = delta * pitchMul * bend;
     delta = select (delta < d4 (0.49), delta, d4 (0.49));
-    const auto value = f4 (level) * oscillator (w, phase, delta);
+    const auto value = f4 (level) * oscillator<law20> (w, phase, delta);
     phase += delta;
     phase = select (phase >= d4 (1.0), phase - d4 (1.0), phase);
     return value;
+}
+// (round 190zf: the same with the phase step computed once for the block — nothing glides and the pitch factors are 1,
+// so every sample's step is that one, bit for bit)
+template <bool law20>
+LYNX_LANES_INLINE F4 advanceFixed (Waveform w, float level, D4& phase, D4 delta) noexcept
+{
+    const auto value = f4 (level) * oscillator<law20> (w, phase, delta);
+    phase += delta;
+    phase = select (phase >= d4 (1.0), phase - d4 (1.0), phase);
+    return value;
+}
+// one oscillator's values for `m` samples with a fixed phase step (the shape's switch taken once, not per sample): the
+// values advanceFixed gives sample by sample, bit for bit
+template <bool law20>
+inline void oscChunk (Waveform w, float level, D4& phase, D4 delta, F4* out, int m) noexcept
+{
+    switch (w)
+    {
+        case Waveform::sine: for (int q = 0; q < m; ++q) out[q] = advanceFixed<law20> (Waveform::sine, level, phase, delta); break;
+        case Waveform::triangle: for (int q = 0; q < m; ++q) out[q] = advanceFixed<law20> (Waveform::triangle, level, phase, delta); break;
+        case Waveform::saw: for (int q = 0; q < m; ++q) out[q] = advanceFixed<law20> (Waveform::saw, level, phase, delta); break;
+        case Waveform::square: for (int q = 0; q < m; ++q) out[q] = advanceFixed<law20> (Waveform::square, level, phase, delta); break;
+        default: for (int q = 0; q < m; ++q) out[q] = advanceFixed<law20> (w, level, phase, delta); break;
+    }
+}
+// the phase step advance() computes for a lane group whose pitch does not move in the block
+LYNX_LANES_INLINE D4 fixedDelta (D4 phaseDelta, double ratio) noexcept
+{
+    const auto delta = phaseDelta * d4 (ratio);
+    return select (delta < d4 (0.49), delta, d4 (0.49));
 }
 
 // SvfCoefficients::process (the four responses)
@@ -991,6 +1217,7 @@ struct SynthVoice
     int controlCountdown = 0;
     int age = 0;
     std::uint32_t noteId = 0; // the note it plays (round 190ej): only that note's end releases it
+    Noise noise;              // round 190zu-A (ChannelDef::engineRev 23): the voice's own noise oscillator
 };
 
 // Settings exchange without blocking the audio thread: the UI writes under a short flag and audio
@@ -1043,6 +1270,8 @@ public:
     {
         sampleRate = sr;
         lastPhaseDelta = 0.0;
+        if (fl.on) // (round 191v)
+            fl.S.setRate (sr);
         chorusUnit.prepare (sr);
         updateCoefficients();
         allNotesOff();
@@ -1050,6 +1279,8 @@ public:
 
     void configure (const ChannelDef& channel, double songBpm) noexcept override
     {
+        blep4Law.store (channel.engineRev >= 20, std::memory_order_relaxed); // round 190zf (see blep4Tail)
+        voiceNoise.store (channel.engineRev >= 23, std::memory_order_relaxed); // round 190zu-A (see noiseNow)
         bpm.store (std::max (1.0, songBpm)); // first: the synced LFO uses it when reading the settings
         channelPitch.store (channel.sampler.pitch * 100.0f); // the channel's PITCH knob (issue #14)
         updateFrames (channel.synth);
@@ -1063,6 +1294,25 @@ public:
                 configuredKnobs[(std::size_t) k] = now;
                 automatedKnobs[(std::size_t) k].store (std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
             }
+        }
+        {
+            FlLayer layer; // (round 191v: FL's voice processor, SynthSettings::flVoice)
+            if (channel.synth.flVoiceOn)
+            {
+                const auto& f = channel.synth.flVoice;
+                std::array<std::uint8_t, flvp::snapshotSize> snap {};
+                std::memcpy (snap.data(), f.data(), 85 * 4);
+                std::memcpy (snap.data() + 0x15c, &f[85], 4);
+                std::memcpy (snap.data() + 0x160, &f[86], 4);
+                std::memcpy (snap.data() + 0x168, &f[87], 4);
+                const auto ppq = std::clamp ((int) f[88], 24, 3840);
+                layer.on = true;
+                layer.S.build (snap.data(), ppq, std::max (1.0, songBpm));
+                layer.ticksPerSecond = (double) ppq * std::max (1.0, songBpm) / 60.0;
+            }
+            if (layer.on || flConfigured)
+                flMailbox.write (layer);
+            flConfigured = layer.on;
         }
         if (const auto& l = channel.misc.levels; l.modX != 0.0f || l.modY != 0.0f) // Levels adjustment Mod X / Y (round 190dz)
         {
@@ -1096,6 +1346,7 @@ public:
                 lfos[i].start (v.lfo[i], songTicks);
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportPosition; } // (round 190zj: only setSongPosition)
     void setSongPosition (double ticks) noexcept override { songTicks = ticks; }
 
     // an automation clip / a modulator on one of LYNX Synth's knobs (core/SynthParams.h, issue #152). Audio thread.
@@ -1113,6 +1364,8 @@ public:
     // the Song's settings (configure's mailbox) with the automated knobs on top; coefficients only when something changed
     void pullSettings() noexcept
     {
+        if (flMailbox.read (fl) && fl.on) // (round 191v)
+            fl.S.setRate (sampleRate);
         const auto fresh = mailbox.read (settings);
         const auto generation = automatedGeneration.load (std::memory_order_acquire);
         if (! fresh && generation == appliedGeneration)
@@ -1180,6 +1433,7 @@ public:
                 v.fmLevel = 1.0f;
                 voicePan (nextPan, v.panL, v.panR);
                 startModulation (v, nextPan);
+                flStart (v);
                 nextPan = nextCents = 0.0f;
         nextPorta = false;
                 return;
@@ -1201,6 +1455,11 @@ public:
         }
 
         *target = {};
+        if (voiceNoise.load (std::memory_order_relaxed)) // (round 190zu-A: its own noise, seeded from the channel's generator)
+        {
+            noise.next();
+            target->noise.state = noise.state | 1u;
+        }
         target->active = true;
         target->key = key;
         target->noteId = startingNoteId();
@@ -1212,6 +1471,7 @@ public:
         lastPhaseDelta = delta;
         voicePan (nextPan, target->panL, target->panR);
         startModulation (*target, nextPan);
+        flStart (*target);
         nextPan = nextCents = 0.0f;
         nextPorta = false;
     }
@@ -1272,9 +1532,23 @@ public:
             if (v.active && ! v.releasing && endsVoice (v.key, v.noteId, key))
             {
                 v.releasing = true;
-                v.stage = 3;
+                // round 191v: with FL's volume envelope on (the Envelope tab), its release ends the voice, as on FL's own
+                // generators (LYNX's envelope holds its level meanwhile); off, LYNX's own release does (3x Osc would
+                // start its 10 ms end fade at once: LYNX Synth's envelope is its own, as a plugin's)
+                const auto flVolume = fl.on && fl.S.recs[1].enabled != 0;
+                if (! flVolume)
+                    v.stage = 3;
                 for (std::size_t e = 0; e < 2; ++e)
                     modEnv[e].release (v.mod[e]);
+                if (fl.on)
+                {
+                    auto& pr = flProcs[(std::size_t) (&v - voices.data())];
+                    if (flVolume)
+                        pr.release (fl.S);
+                    else
+                        for (std::size_t k = 2; k < 5; ++k)
+                            pr.arts[k].release (fl.S.recs[k]);
+                }
             }
     }
 
@@ -1356,6 +1630,8 @@ public:
             v.pitchMul *= 1.0 + settings.sweep * s2 * s2;
             v.sweep *= sweepCoeff;
         }
+        if (fl.on) // (round 191v: FL's pitch articulator)
+            v.pitchMul *= flPitch[(std::size_t) (&v - voices.data())];
 
         if (filterModulated)
             v.filter.set (settings.cutoff * std::exp2 (octaves), settings.resonance, sampleRate, settings.filterType, settings.ladder);
@@ -1382,6 +1658,7 @@ public:
 
     // Up to four voices (`count`, in voice order) through the voice loop's arithmetic side by side, then added to the
     // output in voice order. The voices' state is loaded into lanes and stored back as the voice loop leaves it.
+    template <bool law20>
     void renderVoiceGroup (SynthVoice* const* group, int count, float* __restrict left, float* __restrict right, int n, float gl,
                            float gr) noexcept
     {
@@ -1439,15 +1716,30 @@ public:
         const auto& osc = settings.osc;
         const int mode = sharedFilter.mode;
         const auto summed = osc3Modulates ? 2 : 3;
+        // round 190zf (CPU, every revision): no pitch modulation, no pitch wheel, nothing gliding — each oscillator's phase
+        // step is the same at every sample of the block: computed here once (the same value advance() computes)
+        const auto fixedPitch = unitPitch && ! anyGlide;
+        D4 fixedStep[3];
+        if (fixedPitch)
+            for (std::size_t o = 0; o < 3; ++o)
+                fixedStep[o] = lanes::fixedDelta (phaseDelta, ratios[o]);
         const auto bandGain0 = f4 (settings.bandGain[0]), bandGain1 = f4 (settings.bandGain[1]), bandGain2 = f4 (settings.bandGain[2]);
         const auto toneC0 = f4 (toneCoeff[0]), toneC1 = f4 (toneCoeff[1]);
         const auto gainL = f4 (gl), gainR = f4 (gr);
 
         constexpr int chunk = 64;
         alignas (16) float outL[4 * chunk], outR[4 * chunk];
+        F4 oscValues[3][chunk]; // (round 190zf: with a fixed pitch, each oscillator's values for the chunk, see oscChunk)
         for (int base = 0; base < n; base += chunk)
         {
             const auto m = std::min (chunk, n - base);
+            if (fixedPitch)
+            {
+                D4* phases[3] { &phase0, &phase1, &phase2 };
+                for (std::size_t o = 0; o < 3; ++o)
+                    if (osc[o].level > 0.0f)
+                        lanes::oscChunk<law20> (osc[o].wave, osc[o].level, *phases[o], fixedStep[o], oscValues[o], m);
+            }
             for (int q = 0; q < m; ++q)
             {
                 const auto i = base + q;
@@ -1503,26 +1795,30 @@ public:
                 }
 
                 auto sum = f4 (0.0f), sumR = f4 (0.0f), modulator = f4 (0.0f);
+                // (round 190zf: with a fixed pitch the values come from oscValues, made for the chunk above)
+#define LYNX_SYNTH_STEP(o, phase) \
+    (fixedPitch ? oscValues[o][q] : lanes::advance<law20> (osc[o].wave, osc[o].level, phase, phaseDelta, ratios[o], pitchMul, bend, unitPitch))
                 if (osc3Modulates && osc[2].level > 0.0f) // (AM only here: FM blocks run voice by voice)
-                    modulator = lanes::advance (osc[2].wave, osc[2].level, phase2, phaseDelta, ratios[2], pitchMul, bend, unitPitch);
+                    modulator = LYNX_SYNTH_STEP (2, phase2);
                 if (osc[0].level > 0.0f)
                 {
-                    const auto value = lanes::advance (osc[0].wave, osc[0].level, phase0, phaseDelta, ratios[0], pitchMul, bend, unitPitch);
+                    const auto value = LYNX_SYNTH_STEP (0, phase0);
                     sum += value * f4 (oscPanL[0]);
                     sumR += value * f4 (oscPanR[0]);
                 }
                 if (osc[1].level > 0.0f)
                 {
-                    const auto value = lanes::advance (osc[1].wave, osc[1].level, phase1, phaseDelta, ratios[1], pitchMul, bend, unitPitch);
+                    const auto value = LYNX_SYNTH_STEP (1, phase1);
                     sum += value * f4 (oscPanL[1]);
                     sumR += value * f4 (oscPanR[1]);
                 }
                 if (summed == 3 && osc[2].level > 0.0f)
                 {
-                    const auto value = lanes::advance (osc[2].wave, osc[2].level, phase2, phaseDelta, ratios[2], pitchMul, bend, unitPitch);
+                    const auto value = LYNX_SYNTH_STEP (2, phase2);
                     sum += value * f4 (oscPanL[2]);
                     sumR += value * f4 (oscPanR[2]);
                 }
+#undef LYNX_SYNTH_STEP
 
                 if (settings.am)
                 {
@@ -1587,6 +1883,7 @@ public:
         }
     }
 
+    template <bool law20>
     void renderVoiceLanes (float* __restrict left, float* __restrict right, int n, float gl, float gr) noexcept
     {
         std::array<SynthVoice*, 4> group {};
@@ -1597,14 +1894,14 @@ public:
                 group[(std::size_t) count++] = &v;
                 if (count == 4)
                 {
-                    renderVoiceGroup (group.data(), 4, left, right, n, gl, gr);
+                    renderVoiceGroup<law20> (group.data(), 4, left, right, n, gl, gr);
                     count = 0;
                 }
             }
         if (count == 1) // (one voice: the voice loop is quicker than four lanes with three idle; two already gain)
-            renderVoice (*group[0], left, right, n, gl, gr);
+            renderVoice<law20> (*group[0], left, right, n, gl, gr);
         else if (count > 0)
-            renderVoiceGroup (group.data(), count, left, right, n, gl, gr);
+            renderVoiceGroup<law20> (group.data(), count, left, right, n, gl, gr);
         // global free-running phases (Harmless tremolo and vibrato), as renderVoices ends
         tremoloPhase += 2.5 * n / sampleRate;
         tremoloPhase -= std::floor (tremoloPhase);
@@ -1617,8 +1914,29 @@ public:
     // instead of reading them again after every store; the same arithmetic, the same samples)
     // one voice over the block, added to the output (round 190gp: on its own, for the voice loop and a lone voice of
     // the four-lane one)
+    template <bool law20>
     void renderVoice (SynthVoice& v, float* __restrict left, float* __restrict right, int n, float gl, float gr) noexcept
     {
+        noiseNow = voiceNoise.load (std::memory_order_relaxed) ? &v.noise : &noise; // (round 190zu-A)
+        // round 190zf (CPU, every revision): no modulation and nothing gliding — the oscillators' phase steps are the same
+        // at every sample of the block (the expression below, evaluated once)
+        const auto fixedPitch = ! modulated && v.glideLeft <= 0;
+        std::array<double, 3> fixedStep {};
+        if (fixedPitch)
+            for (std::size_t o = 0; o < 3; ++o)
+                fixedStep[o] = std::min (0.49, v.phaseDelta * ratios[o] * v.pitchMul * bendMul);
+        // round 191a (perf gate automation@128, CPU only): with a fixed pitch, no FM / AM and the shapes without state or
+        // tables, each oscillator's values for up to 64 samples are worked out first — the same calls with the same phase
+        // and step, in the same order per oscillator — and the sample loop then reads them: the shape's switch is taken
+        // once per oscillator and chunk instead of per sample, every value and every sum the same bits
+        const auto basicShape = [] (Waveform w) { return w == Waveform::sine || w == Waveform::triangle || w == Waveform::saw || w == Waveform::square; };
+        const auto chunked = fixedPitch && ! osc3Modulates && ! evolving
+                             && (settings.osc[0].level <= 0.0f || basicShape (settings.osc[0].wave))
+                             && (settings.osc[1].level <= 0.0f || basicShape (settings.osc[1].wave))
+                             && (settings.osc[2].level <= 0.0f || basicShape (settings.osc[2].wave));
+        constexpr int valueChunk = 64;
+        float oscValues[3][valueChunk];
+        int chunkBase = 0, chunkEnd = 0;
         for (int i = 0; i < n; ++i)
         {
             if (evolving) // evolving spectrum: the two frames around the note's age
@@ -1673,8 +1991,8 @@ public:
                 const auto& osc = settings.osc[2];
                 if (osc.level > 0.0f)
                 {
-                    const auto delta = std::min (0.49, v.phaseDelta * ratios[2] * v.pitchMul * bendMul);
-                    modulator = osc.level * oscillator (osc.wave, v.phase[2], delta);
+                    const auto delta = fixedPitch ? fixedStep[2] : std::min (0.49, v.phaseDelta * ratios[2] * v.pitchMul * bendMul);
+                    modulator = osc.level * oscillator<law20> (osc.wave, v.phase[2], delta);
                     v.phase[2] += delta;
                     if (v.phase[2] >= 1.0)
                         v.phase[2] -= 1.0;
@@ -1686,27 +2004,71 @@ public:
                 }
             }
 
-            for (std::size_t o = 0; o < (osc3Modulates ? 2u : 3u); ++o)
+            if (chunked) // (round 191a)
+            {
+                if (i == chunkEnd)
+                {
+                    chunkBase = i;
+                    const auto m = std::min (valueChunk, n - i);
+                    for (std::size_t o = 0; o < 3; ++o)
+                        if (const auto& osc = settings.osc[o]; osc.level > 0.0f)
+                            oscillatorChunk<law20> (osc.wave, osc.level, v.phase[o], fixedStep[o], oscValues[o], m);
+                    chunkEnd = i + m;
+                }
+                for (std::size_t o = 0; o < 3; ++o)
+                {
+                    if (settings.osc[o].level <= 0.0f)
+                        continue;
+                    const auto value = oscValues[o][i - chunkBase];
+                    sum += value * oscPanL[o];
+                    sumR += value * oscPanR[o];
+                }
+            }
+            else
+            {
+            // (round 191c: unrolled. With link-time optimisation GCC kept this loop's counter and bound in the registers of
+            // the sample index and the output pointers, and moved them out and back around it at every voice and sample:
+            // 99 instructions per voice-sample against the plain build's 92 (callgrind --dump-instr, perfbench
+            // automation@128: renderVoice +3.6 % under LTO). Unrolled, both builds run the very same 113-instruction
+            // body for the three oscillators (callgrind: equal counts block by block) and drop the loop's own work:
+            // renderVoice -4.5 % plain, -7.8 % LTO. Same operations in the same order: the same samples.)
+            // (round 191e: GCC 13, the Linux release's compiler, does not unroll a loop whose trip count is not a constant
+            // (2 or 3 here) for `#pragma GCC unroll`: the CI's LTO build kept the loop and its register moves, 111
+            // instructions per voice-sample against 0.1.34's 102, perfbench automation@128 over 0.1.34. For it the three
+            // iterations are written out, in the loop's order; GCC 15 unrolls the loop itself into a body 10 instructions
+            // shorter than the written-out calls give it (callgrind, automation@128), so other compilers keep the loop.)
+            const auto oscAt = [&] (std::size_t o) __attribute__ ((always_inline))
             {
                 const auto& osc = settings.osc[o];
 
                 if (osc.level <= 0.0f)
-                    continue;
+                    return;
 
-                const auto delta = std::min (0.49, v.phaseDelta * ratios[o] * v.pitchMul * bendMul);
+                const auto delta = fixedPitch ? fixedStep[o] : std::min (0.49, v.phaseDelta * ratios[o] * v.pitchMul * bendMul);
                 auto phase = v.phase[o];
                 if (fmShift != 0.0)
                 {
                     phase += fmShift;
                     phase -= std::floor (phase);
                 }
-                const auto value = osc.level * oscillator (osc.wave, phase, delta);
+                const auto value = osc.level * oscillator<law20> (osc.wave, phase, delta);
                 sum += value * oscPanL[o];
                 sumR += value * oscPanR[o];
                 v.phase[o] += delta;
                 if (v.phase[o] >= 1.0) // delta < 0.5: at most one wrap (no floor, which is a function call on CPUs without SSE4)
                     v.phase[o] -= 1.0;
-            }
+            };
+#if defined(__GNUC__) && ! defined(__clang__) && __GNUC__ < 14
+            oscAt (0);
+            oscAt (1);
+            if (! osc3Modulates)
+                oscAt (2);
+#else
+#pragma GCC unroll 3
+            for (std::size_t o = 0; o < (osc3Modulates ? 2u : 3u); ++o)
+                oscAt (o);
+#endif
+            } // (round 191f: 191a's chunked path above, the per-sample oscillators here)
 
             if (settings.am) // (o1·g1 + o2·g2)·(1 − g3·o3), REA_rodada6 §3; ring (Sytrus): 1 − g3 + g3·o3, rodada18 §2
             {
@@ -1732,17 +2094,21 @@ public:
             }
 
             const auto s = 0.3f * v.level * v.velocity * v.lfoGain;
-            auto tl = 1.0f, tr = 1.0f;
             if (settings.stereoTremolo > 0.0f) // rectified 2.5 Hz, L/R a quarter period apart; 0.1 s fade-in per voice
             {
                 const auto theta = 2.0 * 3.141592653589793 * (tremoloPhase + 2.5 * i / sampleRate);
                 const auto d = (double) settings.stereoTremolo;
                 const auto r = std::min (1.0, v.age / std::max (1.0, std::round (0.1 * sampleRate)));
-                tl = (float) (1.0 + r * d * (std::abs (1.25 * std::cos (theta)) - 1.0));
-                tr = (float) (1.0 + r * d * (std::abs (1.25 * std::sin (theta)) - 1.0));
+                const auto tl = (float) (1.0 + r * d * (std::abs (1.25 * std::cos (theta)) - 1.0));
+                const auto tr = (float) (1.0 + r * d * (std::abs (1.25 * std::sin (theta)) - 1.0));
+                left[i] += outL * s * gl * v.panL * tl;
+                right[i] += outR * s * gr * v.panR * tr;
             }
-            left[i] += outL * s * gl * v.panL * tl;
-            right[i] += outR * s * gr * v.panR * tr;
+            else // (round 190zf, CPU: × 1.0f is exact, so the product without it is the same value)
+            {
+                left[i] += outL * s * gl * v.panL;
+                right[i] += outR * s * gr * v.panR;
+            }
             ++v.age;
         }
 
@@ -1752,21 +2118,37 @@ public:
 
     void renderVoices (float* __restrict left, float* __restrict right, int n, float gl, float gr) noexcept
     {
+        // round 190zf: the channel's revision picks the band-limiting law (20 on: 4-point, see blep4Tail)
+        const auto law20 = blep4Law.load (std::memory_order_relaxed);
+        if (fl.on) // (round 191v: FL's voice processor, voice by voice; it moves the global phases piece by piece)
+            return law20 ? renderFlVoices<true> (left, right, n, gl, gr) : renderFlVoices<false> (left, right, n, gl, gr);
         if (lanesFit())
-            return renderVoiceLanes (left, right, n, gl, gr);
+            return law20 ? renderVoiceLanes<true> (left, right, n, gl, gr) : renderVoiceLanes<false> (left, right, n, gl, gr);
         for (auto& v : voices)
             if (v.active)
-                renderVoice (v, left, right, n, gl, gr);
-        // global free-running phases (Harmless tremolo and vibrato)
+            {
+                if (law20)
+                    renderVoice<true> (v, left, right, n, gl, gr);
+                else
+                    renderVoice<false> (v, left, right, n, gl, gr);
+            }
+        // global free-running phases (Harmless tremolo and vibrato; round 190zf, CPU: x − floor (x) is x itself below 1,
+        // so the floor call only runs on a wrap)
         tremoloPhase += 2.5 * n / sampleRate;
-        tremoloPhase -= std::floor (tremoloPhase);
+        if (! (tremoloPhase >= 0.0 && tremoloPhase < 1.0))
+            tremoloPhase -= std::floor (tremoloPhase);
         vibratoPhase += 6.0 * n / sampleRate;
-        vibratoPhase -= std::floor (vibratoPhase);
+        if (! (vibratoPhase >= 0.0 && vibratoPhase < 1.0))
+            vibratoPhase -= std::floor (vibratoPhase);
     }
 
     bool idle() const noexcept override
     {
         return chorusTail <= 0 && std::none_of (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
+    }
+    int voicesSounding() const noexcept override // (issue #496: the chorus tail is not a voice)
+    {
+        return (int) std::count_if (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
     }
 
 private:
@@ -1802,21 +2184,113 @@ private:
         return 0.0f;
     }
 
+    // Round 190zf (ChannelDef::engineRev 20, owner decision 9a of 190yu): a 4-point band-limited step and ramp. The
+    // kernel is the mean of the cubic B-spline and the cubic Lagrange interpolators (support ±2 samples): its step
+    // residual (×2) for y samples after the step is blep4Tail (y) and −blep4Tail (y) before it; the ramp residual
+    // (its integral, even) is blamp4Tail. Against the 2-point law: off-harmonic level of the default patch at C6 / 48 kHz
+    // −70.9 → −83 dBc, the harmonics within 0.12 dB up to 10.5 kHz (the B-spline alone: −91.5 dBc, but 1.4 dB duller at
+    // 10.5 kHz). The triangle gets the ramp correction at its two corners (naive: −62 dBc at C6). Computed in double;
+    // the four-lane path (lanes::polyBlep4 …) does the same operations in the same order.
+    static double blep4Tail (double y) noexcept
+    {
+        if (y < 1.0)
+            return -1.0 + y * (5.0 / 3.0 + y * (-0.25 + y * (-2.0 / 3.0 + y * 0.25)));
+        const auto u = 2.0 - y;
+        const auto u2 = u * u;
+        return u2 * (1.0 - u2) * (1.0 / 12.0);
+    }
+    // (integration 7, round 191b: always inlined. With link-time optimisation GCC kept it a call in renderVoice's sample
+    // loop, which the plain build inlines: perfbench automation@128 +2.4 % instructions, the cell over 0.1.34 under LTO)
+    [[gnu::always_inline]] static inline double polyBlep4 (double t, double dt) noexcept
+    {
+        const auto w = dt + dt;
+        if (t < w)
+        {
+            const auto r = blep4Tail (t / dt);
+            return t > 1.0 - w ? r - blep4Tail ((1.0 - t) / dt) : r;
+        }
+        if (t > 1.0 - w)
+            return 0.0 - blep4Tail ((1.0 - t) / dt); // (as 0 − tail: the sign of a zero as the lanes' select)
+        return 0.0;
+    }
+    [[gnu::noinline]] static double blamp4Tail (double y) noexcept
+    {
+        if (y < 1.0)
+            return 8.0 / 45.0 + y * (-0.5 + y * (5.0 / 12.0 + y * (-1.0 / 24.0 + y * (-1.0 / 12.0 + y * (1.0 / 40.0)))));
+        const auto u = 2.0 - y;
+        return u * u * u * (u * u * (1.0 / 120.0) - 1.0 / 72.0);
+    }
+    static bool polyBlamp4 (double t, double dt, double& out) noexcept
+    {
+        const auto w = dt + dt;
+        const bool after = t < w, before = t > 1.0 - w;
+        out = (after ? blamp4Tail (t / dt) : 0.0) + (before ? blamp4Tail ((1.0 - t) / dt) : 0.0);
+        return after || before;
+    }
+
+    // round 191a: one oscillator's values × its level for m samples at a fixed step (renderVoice's chunked path): the calls
+    // renderVoice's sample loop makes, in its order, with the shape known per chunk
+    template <bool law20>
+    void oscillatorChunk (Waveform w, float level, double& phase, double delta, float* out, int m) noexcept
+    {
+        const auto run = [&] (auto shape) __attribute__ ((always_inline)) {
+            for (int q = 0; q < m; ++q)
+            {
+                out[q] = level * oscillator<law20> (shape, phase, delta);
+                phase += delta;
+                if (phase >= 1.0)
+                    phase -= 1.0;
+            }
+        };
+        switch (w)
+        {
+            case Waveform::sine: run (Waveform::sine); break;
+            case Waveform::triangle: run (Waveform::triangle); break;
+            case Waveform::saw: run (Waveform::saw); break;
+            case Waveform::square: run (Waveform::square); break;
+            default: run (w); break;
+        }
+    }
+
+    template <bool law20>
     [[gnu::always_inline]] inline float oscillator (Waveform w, double phase, double dt) noexcept // (round 190ge: in the sample loop, not a call per oscillator per sample)
     {
         switch (w)
         {
             case Waveform::sine: return fastSine (phase);
-            case Waveform::triangle: return (float) (phase < 0.5 ? 4.0 * phase - 1.0 : 3.0 - 4.0 * phase);
-            case Waveform::saw: return (float) (2.0 * phase - 1.0) - polyBlep (phase, dt);
+            case Waveform::triangle:
+                if constexpr (law20)
+                {
+                    const auto naive = phase < 0.5 ? 4.0 * phase - 1.0 : 3.0 - 4.0 * phase;
+                    double a, b;
+                    const auto nearA = polyBlamp4 (phase, dt, a);
+                    const auto nearB = polyBlamp4 (phase < 0.5 ? phase + 0.5 : phase - 0.5, dt, b);
+                    return (float) (nearA || nearB ? naive + 8.0 * dt * (a - b) : naive);
+                }
+                else
+                    return (float) (phase < 0.5 ? 4.0 * phase - 1.0 : 3.0 - 4.0 * phase);
+            case Waveform::saw:
+                if constexpr (law20)
+                    return (float) (2.0 * phase - 1.0 - polyBlep4 (phase, dt));
+                else
+                    return (float) (2.0 * phase - 1.0) - polyBlep (phase, dt);
             case Waveform::square:
             {
+                if constexpr (law20)
+                {
+                    // (CPU: away from both edges, with a margin over the tests' rounding, both corrections are 0)
+                    const auto u = phase < 0.5 ? phase : phase - 0.5, w = dt + dt + 1e-9;
+                    if (u >= w && u <= 0.5 - w)
+                        return phase < 0.5 ? 1.0f : -1.0f;
+                    const auto s = (phase < 0.5 ? 1.0 : -1.0) + polyBlep4 (phase, dt);
+                    return (float) (s - polyBlep4 (phase < 0.5 ? phase + 0.5 : phase - 0.5, dt));
+                }
                 auto s = phase < 0.5 ? 1.0f : -1.0f;
                 s += polyBlep (phase, dt);
                 s -= polyBlep (phase < 0.5 ? phase + 0.5 : phase - 0.5, dt);
                 return s;
             }
-            case Waveform::noise: return noise.next();
+            case Waveform::noise: return noiseNow->next();
             case Waveform::spectral:
             {
                 // the table with harmonics up to 1024 >> j stays below Nyquist: j = lowest level that fits
@@ -2015,7 +2489,97 @@ private:
     double bendMul = 1.0; // the pitch wheel (round 162), audio thread
     bool nextPorta = false;
     Noise noise;
+    // Round 190zu-A (ChannelDef::engineRev 23): the noise oscillator draws from the voice's own generator (seeded from the
+    // channel's at its note on), as 190yu's drums do. Before, the voices rendered one after another per host block and
+    // took turns on the channel's one generator, so a noise patch's samples depended on the host's block size (and on
+    // where a piece was cut: block 128 against 256, LYNX Synth's noise presets were uncorrelated, +0.9 dB ESR). The old
+    // law stays below 23. renderVoice points noiseNow at the voice's or the channel's generator.
+    std::atomic<bool> voiceNoise { false };
+    Noise* noiseNow = &noise;
+    bool flConfigured = false; // (round 191v, message thread: the last configure had FL's voice on)
     std::array<SynthVoice, 16> voices {};
+    std::atomic<bool> blep4Law { false }; // round 190zf: the channel's revision is 20 or later (configure)
+    // Round 191v: FL's plugin voice processor on the voices (SynthSettings::flVoice, the Envelope / instrument tab): each
+    // voice renders alone, then goes through its articulators, FL's channel filter and the ramped pan-law gains
+    // (flvp::mixVoice, as 3x Osc), at LYNX's centre level; the articulators step once per FL tick of the song's tempo.
+    struct FlLayer
+    {
+        bool on = false;
+        flvp::Settings S {};
+        double ticksPerSecond = 0.0;
+    };
+    SettingsMailbox<FlLayer> flMailbox;
+    FlLayer fl;                                // audio thread
+    std::array<flvp::Proc, 16> flProcs {};     // one per voice (kept apart: the voice loop's data stays as it was)
+    std::array<double, 16> flPitch {};         // the pitch articulator's factor per voice
+    double flTickLeft = 0.0;                   // samples to the next FL tick
+    static constexpr int flSeg = 256;          // longest piece rendered at once
+    std::array<float, flSeg> flL {}, flR {};
+    std::array<float, 2 * flSeg> flX {}, flY {};
+
+    void flStart (SynthVoice& v) noexcept
+    {
+        if (! fl.on)
+            return;
+        const auto i = (std::size_t) (&v - voices.data());
+        flProcs[i].init (fl.S);
+        flPitch[i] = 1.0;
+    }
+
+    // every voice alone through FL's voice processor, mixed into left / right
+    template <bool law20>
+    void renderFlVoices (float* __restrict left, float* __restrict right, int n, float gl, float gr) noexcept
+    {
+        // the channel's volume and pan from the rack's gains (gain·√2·cos/sin of (1 + pan)·π/4), as FL's Sampler voice
+        const auto chanVol = (float) std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
+        auto chanPan = chanVol > 0.0f ? (float) (std::atan2 ((double) gr, (double) gl) * (4.0 / 3.141592653589793) - 1.0) : 0.0f;
+        if (std::fabs (chanPan) < 1.0e-6f)
+            chanPan = 0.0f;
+        const auto finalVol = chanVol * 1.41421356f; // (LYNX's centre level: √2 above FL's pan law's cos(π/4))
+        const auto spt = sampleRate / std::max (1.0e-3, fl.ticksPerSecond);
+        const flvp::X87Extended precision;
+        for (int pos = 0; pos < n;)
+        {
+            const auto tick = flTickLeft <= 0.0;
+            if (tick)
+            {
+                fl.S.advanceGlobal();
+                flTickLeft += spt;
+            }
+            const auto seg = std::max (1, std::min ({ n - pos, (int) std::ceil (flTickLeft), flSeg }));
+            for (std::size_t i = 0; i < voices.size(); ++i)
+            {
+                auto& v = voices[i];
+                if (! v.active)
+                    continue;
+                auto& pr = flProcs[i];
+                if (tick || pr.first > 0)
+                {
+                    pr.control (fl.S);
+                    flPitch[i] = pr.pitch != 0.0f ? std::exp2 ((double) pr.pitch / 1200.0) : 1.0;
+                    if (! modulated)
+                        v.pitchMul = flPitch[i];
+                }
+                std::fill (flL.begin(), flL.begin() + seg, 0.0f);
+                std::fill (flR.begin(), flR.begin() + seg, 0.0f);
+                renderVoice<law20> (v, flL.data(), flR.data(), seg, 1.0f, 1.0f);
+                for (int j = 0; j < seg; ++j)
+                {
+                    flX[(std::size_t) (2 * j)] = flL[(std::size_t) j];
+                    flX[(std::size_t) (2 * j + 1)] = flR[(std::size_t) j];
+                }
+                if (flvp::mixVoice (fl.S, pr, flX.data(), flY.data(), seg, finalVol, chanPan, left + pos, right + pos))
+                    v.active = false;
+            }
+            pos += seg;
+            flTickLeft -= seg;
+            // the global free-running phases (Harmless tremolo and vibrato), as renderVoices ends a block
+            tremoloPhase += 2.5 * seg / sampleRate;
+            tremoloPhase -= std::floor (tremoloPhase);
+            vibratoPhase += 6.0 * seg / sampleRate;
+            vibratoPhase -= std::floor (vibratoPhase);
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -2085,6 +2649,7 @@ struct SamplerVoice
     int atkFrames = 0, atkK = 0, atkShape = 0;
     float atkCurve = 0.0f, atkX0L = 0.0f, atkX0R = 0.0f;
     bool clipEndHard = false; // the clip's end is a sharp cut (FL: Disabled, a manual side, a seamless join, a fade out)
+    bool endHoldNew = false; // that hold began since the voice last rendered (a joined start on that sample ends it)
     int age = 0;
     int key = 60;
     double noteSemitones = 0.0; // its note's pitch at the start (semitones from the sample's own; round 190pi: a chord slide)
@@ -2156,6 +2721,7 @@ struct SamplerVoice
     bool cutAtEnd = false;            // Fruity Slicer: no end fade, the voice ends with its slice
     bool endByDeclicker = false;      // that fade is the declicking mode's release (modes 1–5, round 167k)
     int offFade = -1;                 // ≥ 0: a looping voice fading out after its note-off (the same table)
+    bool endHold = false;             // an audio clip's sharp end (engine revision 16): the last frame held, fading by endFade
     float holdL = 0.0f, holdR = 0.0f; // the last frame read
 };
 
@@ -2176,7 +2742,7 @@ public:
     // clipMode: Playlist audio clip (no transposition, stops on noteOff; it follows Reverse and the stretch)
     SamplerInstrument (std::shared_ptr<const SampleData> s, bool clip) : sample (std::move (s)), clipMode (clip) {}
     // FL's Sampler and audio clip channels are not plugins: "Reset plugins on transport" leaves their voices alone
-    void transportReset() noexcept override {}
+    void transportReset() noexcept override { const detmath::Scope ownMathScope (ownMath.load (std::memory_order_relaxed));;}
 
     // multi-sample: called before the instrument goes to the audio thread
     void setZones (std::vector<LoadedZone> z)
@@ -2224,11 +2790,18 @@ public:
         return &zones[(std::size_t) lastZone];
     }
 
+    // round 190zq-A2: from ChannelDef::engineRev 23 the FL resampler's maths (core/FlResampler.cpp: its sinc's seed
+    // sines, the kernel's cosines, the cents law's exp) run through core/DetMath.h (the same bits on every OS):
+    // each entry point below holds the switch for its thread (configure() sets it from the channel)
+    std::atomic<bool> ownMath { false };
+    detmath::Scope mathScope() const noexcept { return detmath::Scope (ownMath.load (std::memory_order_relaxed)); }
+
     void prepare (double sr) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         sampleRate = sr;
         preparedOffline = offlineRendering();
-        quality = preparedOffline ? flrs::renderQuality : flsettings::options().interpolation.load (std::memory_order_relaxed);
+        quality = preparedOffline ? flrs::renderQualityNow().load (std::memory_order_relaxed) : flsettings::options().interpolation.load (std::memory_order_relaxed);
         fadeStep = (float) (1.0 / (0.003 * sr)); // 3 ms
         updateModulation();
         allNotesOff();
@@ -2239,6 +2812,8 @@ public:
 
     void configure (const ChannelDef& channel, double songBpm) noexcept override
     {
+        ownMath.store (channel.engineRev >= 23, std::memory_order_relaxed); // round 190zq-A2: own maths from revision 23 (core/DetMath.h)
+        const auto math = mathScope(); // round 190zq-A2
         // a Slicer's slices, key table, PLAY TO END and voice block come from its state, not from the channel (issue
         // #160): every configure takes them from it again. Before, the rack's next edit (a kept instrument is configured
         // with the bare channel) emptied the slice table and every key played the sample from its start. A channel
@@ -2289,7 +2864,9 @@ public:
         cutSelf.store (s.cut);
         useLoops.store (s.useLoopPoints);
         flVelocityLaw.store (s.flVelocityLaw);
+        liveVelVol.store (s.liveVelVol);
         clipNoteLegacy.store (s.clipNoteLegacy);
+        endReads.store (channel.engineRev >= 16);
         declickMode.store (std::clamp (s.declickMode, 0, 5));
         // with "keep pitch" the sample arrives already stretched (RackState): play at normal speed; the keys then
         // transpose it through each voice's pitch shifter (round 162), so its length stays
@@ -2306,8 +2883,19 @@ public:
         porta.store (s.porta);
         portaBeats.store (std::max (0.0f, s.portaBeats));
         // (with the Misc tab's Levels adjustment Mod X / Mod Y offsets, round 190dz)
+        // Issue #502 (round 190yt, revision 17 on): the offsets also add to the knobs' own automation and to FL's voice
+        // (FL FUN_00fea140: Mod X / Y = (knob + offset) / 256 on sampler-type channels; LYNX's FL voice took the knob
+        // alone), and an automation clip moves them (setLevelModOffsets). The saved offsets stand until a clip says else.
+        const auto onKnobs = channel.engineRev >= 17;
+        modOffsetX.store (onKnobs ? channel.misc.levels.modX : 0.0f, std::memory_order_relaxed);
+        modOffsetY.store (onKnobs ? channel.misc.levels.modY : 0.0f, std::memory_order_relaxed);
+        modOffsetsOnKnobs.store (onKnobs, std::memory_order_relaxed);
         knob (samplerparam::cutoff, adjustedCutoff (s.cutoff, channel.misc.levels.modX));
         knob (samplerparam::resonance, adjustedResonance (s.resonance, channel.misc.levels.modY));
+        if (! automatedKnob[(std::size_t) samplerparam::cutoff].load (std::memory_order_relaxed))
+            cutoffBase.store (s.cutoff, std::memory_order_relaxed);
+        if (! automatedKnob[(std::size_t) samplerparam::resonance].load (std::memory_order_relaxed))
+            resonanceBase.store (s.resonance, std::memory_order_relaxed);
         filterType.store (std::clamp (s.filterType, 0, 3));
         outGain.store (samplerGain (s.gainDb));
         bpm.store (std::max (1.0, songBpm)); // before the mailbox: the synced LFO reads it when updating
@@ -2323,7 +2911,9 @@ public:
                 std::memcpy (snap.data() + 0x168, &s.flChannel[87], 4);
                 const auto ppq = std::clamp ((int) s.flChannel[88], 24, 3840);
                 m.flNative = true;
+                m.lynxLevels = s.flVoiceLynxLevels;
                 m.fl.build (snap.data(), ppq, std::max (1.0, songBpm));
+                m.knobModX = m.fl.modX, m.knobModY = m.fl.modY; // (issue #502: the knobs, before any offset)
                 m.ticksPerSecond = (double) ppq * std::max (1.0, songBpm) / 60.0;
             }
             else if (s.flVolumeEnvelope.size() == 18)
@@ -2362,10 +2952,11 @@ public:
         return data.sampleRate * (1.0 / sampleRate);
     }
 
-    void noteOn (int key, float velocity) noexcept override { noteOnAt (key, velocity, 0.0); }
+    void noteOn (int key, float velocity) noexcept override { const auto math = mathScope(); noteOnAt (key, velocity, 0.0); }
 
     void noteOnAt (int key, float velocity, double startSeconds) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         const auto noteGain = std::exchange (nextGain, 1.0f);
         // this note's clip fades and flags, taken now so a note that does not sound leaves none to the next one
         const auto clipFades = std::exchange (nextClip, {});
@@ -2444,7 +3035,10 @@ public:
             if (const auto cents = (double) pitch.load() * 100.0 + nextCents; cents != 0.0)
                 startFrame = first + std::max (0.0, startSeconds * sampleRate * flrs::speedFor ((float) cents, base));
         if (asClip) // FL starts an audio clip on a whole source frame (round 110 §1: ceil or round fit, floor is 1 late)
-            startFrame = std::round (startFrame);
+            // (engine revision 16, round 190yk: a tie goes to the even frame, as FL's Round — FL /R render flpgen190yk
+            // clipoffs: a 125 ms start at 44.1 kHz, frame 5512.5, plays from 5512; LYNX's std::round read 5513. Starts
+            // of 1, 3, 5, 7, 13, 241 ticks were already FL's)
+            startFrame = endReads.load (std::memory_order_relaxed) ? std::nearbyint (startFrame) : std::round (startFrame);
 
         if (startFrame >= last + 1.0)
             return;
@@ -2453,6 +3047,14 @@ public:
             for (auto& v : voices)
                 if (v.active)
                     startCut (v, true); // "cut itself": the previous note fades out quickly
+
+        // (revision 16, round 190yk) a start marked joined seamlessly (bit 10: the right piece of a cut) continues the
+        // clip whose end held its last frame on this very sample: that end is cut, as before revision 16, so the two
+        // pieces play as the uncut clip, as FL's render of its own Slice tool's cut does
+        if (asClip && (clipShape & 1024) != 0)
+            for (auto& v : voices)
+                if (v.active && v.endHold && v.endHoldNew)
+                    v.stolen = true, v.fade = 0.0f;
 
         SamplerVoice* target = nullptr;
 
@@ -2491,6 +3093,7 @@ public:
         // curve is relative to that point for clips (REA_rodada89 §4.2 [EXEC]: +5.2 dB at every volume and pan)
         target->velocity = asClip                                           ? velocity * audioClipUnity()
                            : flVelocityLaw.load (std::memory_order_relaxed) ? flInitVolume (velocity)
+                           : liveVelVol.load (std::memory_order_relaxed) >= 0.0f ? liveVelocityLevel (velocity)
                                                                             : velocity;
         target->data = data;
         target->zoneGain = (zone != nullptr ? zone->zone.gain : 1.0f) * noteGain;
@@ -2543,7 +3146,7 @@ public:
         // (an instrument prepared for an export keeps the export's quality, as before)
         if (! preparedOffline)
             quality = flsettings::options().interpolation.load (std::memory_order_relaxed);
-        target->kernel.setQuality (offlineRendering() ? flrs::renderQuality : quality);
+        target->kernel.setQuality (offlineRendering() ? flrs::renderQualityNow().load (std::memory_order_relaxed) : quality);
 
         // portamento (channel porta, inverted by the note): starts from the previous note's pitch
         // (FL's glide: porta ticks + 1 ticks at 96 PPQ, none under 1 tick; round 168l, core/ChannelPoly.h)
@@ -2612,7 +3215,8 @@ public:
             target->envStep = 0.0f;
             target->stage = 1;
             target->flProc.init (modulation.fl);
-            target->initVol = flInitVolume (velocity);
+            // (round 191v: a LYNX Sampler given FL's voice by its Envelope tab keeps LYNX's velocity law)
+            target->initVol = modulation.lynxLevels ? target->velocity : flInitVolume (velocity);
             target->notePan = nextPan;
             // FL's note → voice levels (REA_rodada76 §1): Mod X / Y byte b (128 = centre) → (b − 128) / 128
             target->flProc.noteCut = nextModX * 2.0f - 1.0f;
@@ -2894,6 +3498,7 @@ public:
 
     void setTempoRatio (double ratio, bool moves) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         tempoHooked = true; // (rollup 0.1.30: round 190hq's per-voice rate step below stands down, see render)
         tempoMoves = moves;
         const auto c = warpedTempo.load (std::memory_order_relaxed) && std::isfinite (ratio) && ratio > 0.0 ? std::clamp (ratio, 0.05, 20.0) : 1.0;
@@ -2907,8 +3512,8 @@ public:
         tempoC = c;
     }
 
-    void setNextClipPitch (float semitones) noexcept override { nextClipPitch = std::isfinite (semitones) ? semitones : 0.0f; }
-    void setNextClipStretch (float stretch) noexcept override { nextClipStretch = std::isfinite (stretch) && stretch > 0.0f ? stretch : 1.0f; }
+    void setNextClipPitch (float semitones) noexcept override { const auto math = mathScope(); nextClipPitch = std::isfinite (semitones) ? semitones : 0.0f; }
+    void setNextClipStretch (float stretch) noexcept override { const auto math = mathScope(); nextClipStretch = std::isfinite (stretch) && stretch > 0.0f ? stretch : 1.0f; }
 
     void useShifterStock (std::shared_ptr<ShifterStock> stock, int makeNow) override
     {
@@ -2919,6 +3524,11 @@ public:
     void prepareKeyShift (double sr) override
     {
         if (! keyShift.load() && ! clipShift)
+            return;
+        // round 190xe: no sample (missing, or read after the open: its channel gets another instrument with it) plays no
+        // voice (noteOnAt), so it needs no shifter; its plan counted all 8 for it (no voice length): 2,677 channels of Live's
+        // Sample Reference.als held 1.7 GB of shifters and their priming buffers for nothing
+        if (sample == nullptr && zones.empty())
             return;
         const auto method = (StretchMethod) keyShiftMethod.load();
         // round 190gn (A1): with the rack's stock (and its rate), only the shifters the song can use at once are made
@@ -2966,6 +3576,7 @@ public:
 
     void pitchBend (float semitones) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         bendMul = clipMode || ! std::isfinite (semitones) ? 1.0 : std::exp2 ((double) std::clamp (semitones, -48.0f, 48.0f) / 12.0);
     }
 
@@ -2976,6 +3587,7 @@ public:
     // Audio thread (the rack calls it before each render); voices only, no lock.
     void setChannelPitchNow (float knob, float rest) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         liveRest = rest;
         const auto now = knob + rest;
         if (! std::isfinite (now))
@@ -3022,6 +3634,7 @@ public:
     // a VFX changes a sounding note (round 164b): its fine pitch, pan or volume
     void voiceProperty (int key, int prop, float value) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (! std::isfinite (value))
             return;
         for (auto& v : voices)
@@ -3040,9 +3653,11 @@ public:
                 }
                 else if (prop == (int) vfx::Prop::velocity)
                 {
-                    v.velocity = flVelocityLaw.load (std::memory_order_relaxed) ? flInitVolume (value) : std::clamp (value, 0.0f, 1.0f);
+                    v.velocity = flVelocityLaw.load (std::memory_order_relaxed) ? flInitVolume (value)
+                                 : liveVelVol.load (std::memory_order_relaxed) >= 0.0f ? liveVelocityLevel (value)
+                                                                                     : std::clamp (value, 0.0f, 1.0f);
                     if (v.flVoice) // (issue #236: FL's native voice plays InitLevels.Vol · channel volume, the host's Final.Vol)
-                        v.initVol = flInitVolume (std::clamp (value, 0.0f, 1.0f));
+                        v.initVol = modulation.lynxLevels ? v.velocity : flInitVolume (std::clamp (value, 0.0f, 1.0f));
                 }
                 else if (prop == (int) vfx::Prop::modX || prop == (int) vfx::Prop::modY) // issue #63: the note's filter
                 {
@@ -3059,6 +3674,7 @@ public:
 
     void setNextNoteExpression (float pan, float cents, bool porta) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextPan = pan;
         nextCents = cents;
         nextPorta = porta;
@@ -3067,12 +3683,14 @@ public:
     // issue #63: the note's Mod X / Y (0..1, 0.5 = centre) reach FL's voice filter as the note's Init.FCut / FRes
     void setNextNoteModulation (float modX, float modY) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextModX = std::isfinite (modX) ? std::clamp (modX, 0.0f, 1.0f) : 0.5f;
         nextModY = std::isfinite (modY) ? std::clamp (modY, 0.0f, 1.0f) : 0.5f;
     }
 
     void setNextClipFades (float elapsed, float remaining, float in, float out, std::uint16_t shape, float inTension, float outTension) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextClip = { elapsed, remaining, in, out };
         nextClipShape = shape;
         nextClipTension = { inTension, outTension };
@@ -3080,11 +3698,13 @@ public:
 
     void setNextClipEnvelope (int index, double tick) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextClipEnvelope = index;
         nextClipEnvTick = tick;
     }
     void setClipEnvelopes (const std::vector<ClipEnvelope>* table, double ticksPerSample) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         clipEnvelopes = table;
         clipEnvTps = std::isfinite (ticksPerSample) ? std::max (0.0, ticksPerSample) : 0.0;
     }
@@ -3126,6 +3746,7 @@ public:
 
     bool setNextNoteGain (float gain) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextGain = gain;
         return true;
     }
@@ -3169,6 +3790,7 @@ public:
     bool followsSlides() const noexcept override { return true; } // (round 168l: a Mono channel's notes)
     void slideTo (int key, float cents, float samples) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (clipMode)
             return;
 
@@ -3214,8 +3836,34 @@ public:
             }
     }
 
+    int keySounding (int key) const noexcept override
+    {
+        // held (not released), or released and playing on as FL's sampler voice without a volume envelope does (FL's
+        // mono-gap render: the taken-over voice is such a one). A voice in its envelope's release counts as ended: FL's
+        // law for taking one over is not measured, so a new voice starts there as before revision 17.
+        if (clipMode)
+            return -1;
+        const auto ringsOn = modulation.fl.recs[1].enabled == 0;
+        for (const auto& v : voices)
+            if (v.active && v.key == key && ! v.stolen
+                && (v.stage < 3 || (v.flVoice && ringsOn && ! v.flEnvelope && v.offFade < 0)))
+                return 1;
+        return 0;
+    }
+    bool clipSounding (int key) const noexcept override
+    {
+        // (issue #446, round 190wc: a stolen voice is fading out, as a muted clip's does)
+        // (round 190yt: so is a voice whose sharp end holds its last frame, engine revision 16 — the note-off of a clip
+        // muted while it plays ends it so, and an unmute must start the clip again, as before revision 16)
+        for (const auto& v : voices)
+            if (v.active && v.key == key && ! v.stolen && ! v.endHold)
+                return true;
+        return false;
+    }
+
     void noteOff (int key) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (clipMode)
         {
             // the clip ended: its voice fades out quickly. A clip carries its own key (audioClipKey), so the next clip
@@ -3244,7 +3892,23 @@ public:
                 for (auto& v : voices)
                     if (v.active && v.key == key && ! v.stolen)
                     {
-                        if (v.clipEndHard)
+                        if (v.clipEndHard && endReads.load (std::memory_order_relaxed) && declickMode.load (std::memory_order_relaxed) < 2)
+                        {
+                            // Engine revision 16 (round 190yk, E-fades 12a230): FL ends the clip's region as it ends a
+                            // sample: the last frame held, fading out with the 441-entry end table in declick mode 0 and
+                            // with mode 1's follower release in mode 1 (FL /R renders flpgen190yk fades / clipend: mode 0
+                            // within 2 LSB of hold x table); before, the voice went silent on the sample (a click of the
+                            // last value's size). (Modes 2-5 cut sharply only for a Disabled end or a fade out: as before.)
+                            if (! v.endHold)
+                            {
+                                v.endHold = v.endHoldNew = true;
+                                if (declickMode.load (std::memory_order_relaxed) == 0)
+                                    v.endFade = 0;
+                                else
+                                    startCut (v, false);
+                            }
+                        }
+                        else if (v.clipEndHard)
                         {
                             v.stolen = true;
                             v.fade = 0.0f;
@@ -3325,6 +3989,7 @@ public:
 
     void allNotesOff() noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         for (auto& v : voices)
             if (v.active)
                 v.stolen = true; // fade out instead of a hard cut
@@ -3334,6 +3999,7 @@ public:
     // groups" (FLEngine FUN_00d24160, REA_rodada167h §3)
     void cut() noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (clipMode)
         {
             allNotesOff();
@@ -3344,9 +4010,9 @@ public:
                 startCut (v, true);
     }
 
-    void setFastDeclick (bool fast) noexcept override { fastDeclick.store (fast, std::memory_order_relaxed); }
-    void setPanTriangular (bool on) noexcept override { panTriangular.store (on, std::memory_order_relaxed); }
-    void setVoiceShaper (VoiceShaper* s) noexcept override { shaper = s; }
+    void setFastDeclick (bool fast) noexcept override { const auto math = mathScope(); fastDeclick.store (fast, std::memory_order_relaxed); }
+    void setPanTriangular (bool on) noexcept override { const auto math = mathScope(); panTriangular.store (on, std::memory_order_relaxed); }
+    void setVoiceShaper (VoiceShaper* s) noexcept override { const auto math = mathScope(); shaper = s; }
 
     // FL's declickers (FUN_012c6ae0: release ms of modes 0…5, and the fast one) as a raised cosine over
     // max(1, round(ms·rate/1000)) frames: g = (1 + cos(k·π/(n+1))) / 2 (FUN_00977870, shape 3)
@@ -3400,6 +4066,11 @@ public:
             return;
         static constexpr double attackMs[] = { 0.0, 4.0, 4.0, 20.0, 100.0, 200.0 };
         if (mode == 0)
+            return;
+        // Engine revision 16 (round 190yk, E-fades 12a230): a clip that starts on its sample's first frame takes no
+        // attack in modes 1 / 2 (FL /R render flpgen190yk clipstart: the same clip from frame 0 starts at full level, from
+        // 0.25 beat in with the 4 ms transient); modes 3-5 are not measured there and keep it
+        if (mode <= 2 && endReads.load (std::memory_order_relaxed) && v.position <= v.first)
             return;
         v.atkFrames = std::max (1, (int) std::nearbyint (attackMs[mode] * 0.001 * sampleRate));
         v.atkShape = mode <= 2 ? 2 : 3;
@@ -3459,6 +4130,7 @@ public:
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         const struct Advance
         {
             double& at;
@@ -3563,6 +4235,7 @@ public:
         {
             if (! v.active || v.data == nullptr || v.flVoice)
                 continue;
+            v.endHoldNew = false; // (round 190yk: only a start on the hold's own sample ends it)
             auto& voiceShift = shifts[(std::size_t) (&v - voices.data())];
             if (voiceShift.on && voiceShift.reprime && (! voiceShift.primed || primeBudget > 0)) // (round 190ud: the channel's pitch moved)
                 restartShift (v, voiceShift);
@@ -3572,6 +4245,9 @@ public:
             const auto* l = v.data->leftData();
             const auto* r = v.data->rightData();
             const auto lastFrame = std::min ((double) (v.data->frames() - 1), v.last);
+            // a held clip end (revision 16, set only by a note-off between blocks) reads as past the end: one test per
+            // sample for both (round 190yk: three per sample cost perfbench "stream" +4 % instructions)
+            const auto endAt = v.endHold ? -1.0 : lastFrame;
             // the note's own Mod X / Y: its own filter, from the channel's moved by the note (issue #63)
             const auto ownFilter = v.noteCut != 0.0f || v.noteRes != 0.0f;
             const auto voiceFc = ownFilter ? notemod::cutoff (fc, v.noteCut) : fc;
@@ -3594,7 +4270,7 @@ public:
                     ++v.loops;
                 }
 
-                const auto pastEnd = (double) flrs::wholeFrames (v.position) > lastFrame || v.position < v.first;
+                const auto pastEnd = (double) flrs::wholeFrames (v.position) > endAt || v.position < v.first;
                 // FL holds an audio clip's last value as DC to the clip's end (its note-off): the clip does not end with
                 // the sample (FL renders, REA_rodada167l §1 / round 168j); other voices end with their region.
                 // Round qafix190kq (QA-6 of 0.1.30): a NOTE of an audio clip channel (a step, a Piano roll note; keys below
@@ -3638,10 +4314,21 @@ public:
                     }
                 }
 
-                float sl, sr;
+                float sl, sr, holdGain = 1.0f;
                 auto& ks = shifts[(std::size_t) (&v - voices.data())];
-                if (pastEnd) // (clips only, above)
+                if (pastEnd) [[unlikely]] // (clips only, above; or the clip's held sharp end, revision 16: endAt)
+                {
                     sl = v.holdL, sr = v.holdR;
+                    if (v.endHold && v.endFade >= 0) [[unlikely]] // FL's 10 ms end fade of the held frame (round 190yk; mode 1: its release)
+                    {
+                        if (v.endFade >= (int) flvp::endTable().size())
+                        {
+                            v.active = false;
+                            break;
+                        }
+                        holdGain = flvp::endTable()[(std::size_t) v.endFade++];
+                    }
+                }
                 else
                 {
                     if (ks.on)
@@ -3693,7 +4380,7 @@ public:
 
                 clipAttack (v, sl, sr);
                 cutFollow (v, sl, sr);
-                auto gain = v.velocity * v.fade * v.env * v.lfoGain * v.zoneGain;
+                auto gain = v.velocity * v.fade * v.env * v.lfoGain * v.zoneGain * holdGain;
 
                 if (v.flEnvelope)
                 {
@@ -3823,7 +4510,8 @@ public:
                 if ((r.flags & 0x20) != 0)
                     r.globalPhase = (std::uint32_t) ((std::uint64_t) (v.tickIndex + 1) * (std::uint64_t) r.lfoInc);
         pr.control (S);
-        const auto finalVol = v.initVol * chanVol, finalPan = v.notePan + chanPan;
+        // (round 191v, LYNX levels: the rack's centre gain, √2 above FL's pan law's cos(π/4))
+        const auto finalVol = modulation.lynxLevels ? v.initVol * chanVol * 1.41421356f : v.initVol * chanVol, finalPan = v.notePan + chanPan;
         float tL, tR;
         if (panTriangular.load (std::memory_order_relaxed))
         {
@@ -3951,7 +4639,11 @@ public:
                         }
                         endGain = table[(std::size_t) v.endFade++];
                     }
-                    sl = v.holdL, sr = v.holdR;
+                    if (! v.endByDeclicker && ! v.reversed && v.position >= v.first && ! shifts[(std::size_t) (&v - voices.data())].on
+                        && endReads.load (std::memory_order_relaxed))
+                        readFrame<true> (v, l, r, lastFrame, false, sl, sr, v.rate * v.pitchMul * bendMul);
+                    else
+                        sl = v.holdL, sr = v.holdR;
                 }
                 else
                 {
@@ -4041,7 +4733,12 @@ public:
     // FL's sampler read (REA_rodada69 §1): the kernel's taps around the read position, frames outside the region
     // repeating its first/last frame, taps past the loop end wrapping to the loop start (and, once the voice has
     // looped, taps before the loop start wrapping to its end), a reversed voice reading the region backwards
-    void readFrame (SamplerVoice& v, const float* l, const float* r, double lastFrame, bool looping, float& outL, float& outR, double speed) noexcept
+    // (always inlined: revision 16's fourth call, the end tail's read, tipped GCC's choices in render(); with the held
+    // end folded into pastEnd above, perfbench "stream" is +1.0 % instructions instead of +4.0 %, round 190yk)
+    // (round 190yy: Tail = the end tail's read, the only call whose position may pass the last frame; the others test
+    // that before they read, so their copy needs no clamp: perfbench "stream" -0.8 % instructions, the same samples)
+    template <bool Tail = false>
+    [[gnu::always_inline]] inline void readFrame (SamplerVoice& v, const float* l, const float* r, double lastFrame, bool looping, float& outL, float& outR, double speed) noexcept
     {
         v.kernel.setSpeed (speed);
         const auto half = v.kernel.halfWidth;
@@ -4054,7 +4751,8 @@ public:
         // at the original rate on a whole frame FL copies the sample instead of interpolating
         if (speed == 1.0 && frac == 0.0)
         {
-            const auto q = v.reversed ? first + last - whole : whole;
+            const auto at = Tail ? std::min (whole, last) : whole; // (past the end only from engine revision 16: the end fade reads on)
+            const auto q = v.reversed ? first + last - at : at;
             outL = l[q];
             outR = r[q];
             return;
@@ -4085,9 +4783,38 @@ public:
         flrs::interpolate (v.kernel, tapL.data(), tapR.data(), frac, outL, outR);
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportTempo | transportPosition; } // (round 190zj)
     bool idle() const noexcept override
     {
         return std::none_of (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
+    }
+    int voicesSounding() const noexcept override // (issue #496)
+    {
+        return (int) std::count_if (voices.begin(), voices.end(), [] (const auto& v) { return v.active; });
+    }
+    void moveClipKeys (const std::int32_t* to, int count) noexcept override // (issue #493)
+    {
+        auto gone = false;
+        for (auto& v : voices)
+            if (const auto o = v.key - audioClipKeyBase; v.active && o >= 0 && o < count && o < 1000000)
+            {
+                v.key = to[o] >= 0 ? audioClipKey ((std::size_t) to[o]) : clipfollow::goneKey (o);
+                gone = gone || to[o] < 0;
+            }
+        if (gone) // (its clip's end: the clip's declick, as the end of a clip cut there)
+            for (const auto& v : voices)
+                if (v.active && ! v.stolen && v.key >= audioClipKeyBase + 1000000)
+                    noteOff (v.key);
+    }
+    int clipKeySounding (int key) const noexcept override // (issue #493)
+    {
+        return std::any_of (voices.begin(), voices.end(), [key] (const auto& v) { return v.active && ! v.stolen && v.key == key; }) ? 1 : 0;
+    }
+    void handOverClipKey (int fromKey, int toKey) noexcept override // (round 190yj: 190xx's seamless Slice)
+    {
+        for (auto& v : voices)
+            if (v.active && ! v.stolen && v.key == fromKey)
+                v.key = toKey;
     }
 
 public:
@@ -4167,14 +4894,65 @@ private:
         }
     }
 
+    // Issue #502 (round 190yt): the Levels adjustment's Mod X / Y offsets on the knobs (revision 17 on; else 0 and off)
+    std::atomic<bool> modOffsetsOnKnobs { false };
+    std::atomic<float> modOffsetX { 0.0f }, modOffsetY { 0.0f };
+    std::atomic<float> cutoffBase { 20000.0f }, resonanceBase { 0.0f }; // the knobs without the offsets (song or clip)
+
+    // FL's voice: its Mod X / Y with the offsets, as addLevelOffsets adds them to the other FL engines' (audio thread)
+    void applyFlModOffsets() noexcept
+    {
+        if (! modulation.flNative || ! modOffsetsOnKnobs.load (std::memory_order_relaxed))
+            return;
+        const auto add = [] (std::int32_t knob, float offset) {
+            return offset == 0.0f ? knob : std::clamp (knob + (std::int32_t) std::lround (offset * 256.0f), 0, 256);
+        };
+        modulation.fl.modX = add (modulation.knobModX, modOffsetX.load (std::memory_order_relaxed));
+        modulation.fl.modY = add (modulation.knobModY, modOffsetY.load (std::memory_order_relaxed));
+    }
+
 public:
     // an automation clip on one of the Sampler's knobs (samplerparam, issue #12). Audio thread.
     void setParameter (int index, float value) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (index < 0 || index >= samplerparam::count)
             return;
         automatedKnob[(std::size_t) index].store (true, std::memory_order_relaxed);
-        storeKnob (index, samplerparam::toNatural (index, value));
+        const auto natural = samplerparam::toNatural (index, value);
+        if (modOffsetsOnKnobs.load (std::memory_order_relaxed) && (index == samplerparam::cutoff || index == samplerparam::resonance))
+        {
+            // (revision 17: FL's knob + offset; the clip moves the knob, the offset stays added)
+            if (index == samplerparam::cutoff)
+            {
+                cutoffBase.store (std::clamp (natural, 20.0f, 20000.0f), std::memory_order_relaxed);
+                storeKnob (index, adjustedCutoff (std::clamp (natural, 20.0f, 20000.0f), modOffsetX.load (std::memory_order_relaxed)));
+            }
+            else
+            {
+                resonanceBase.store (std::clamp (natural, 0.0f, 1.0f), std::memory_order_relaxed);
+                storeKnob (index, adjustedResonance (std::clamp (natural, 0.0f, 1.0f), modOffsetY.load (std::memory_order_relaxed)));
+            }
+            return;
+        }
+        storeKnob (index, natural);
+    }
+
+    // Issue #502 (round 190yt): a clip on the Levels adjustment's Mod X / Y offsets (revision 17 on). Audio thread.
+    void setLevelModOffsets (float x, float y) noexcept override
+    {
+        const auto math = mathScope(); // round 190zq-A2
+        if (! modOffsetsOnKnobs.load (std::memory_order_relaxed) || ! std::isfinite (x) || ! std::isfinite (y))
+            return;
+        x = std::clamp (x, -1.0f, 1.0f);
+        y = std::clamp (y, -1.0f, 1.0f);
+        if (x == modOffsetX.load (std::memory_order_relaxed) && y == modOffsetY.load (std::memory_order_relaxed))
+            return;
+        modOffsetX.store (x, std::memory_order_relaxed);
+        modOffsetY.store (y, std::memory_order_relaxed);
+        storeKnob (samplerparam::cutoff, adjustedCutoff (cutoffBase.load (std::memory_order_relaxed), x));
+        storeKnob (samplerparam::resonance, adjustedResonance (resonanceBase.load (std::memory_order_relaxed), y));
+        applyFlModOffsets();
     }
 
 private:
@@ -4187,9 +4965,10 @@ private:
 
 public:
     // round 190hq: the tempo of the block about to render (the renderer, while the tempo can move); 0 = the project's
-    void setSongTempo (double songBpm) noexcept override { liveBpm = songBpm; }
+    void setSongTempo (double songBpm) noexcept override { const auto math = mathScope(); liveBpm = songBpm; }
     void setSongPosition (double ticks) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         songTicks = ticks;
         // the song's sample position (FL's ticks fall at round(k · samples per tick) from the song start)
         const auto tps = (double) ppq * bpm.load() / (60.0 * sampleRate);
@@ -4211,7 +4990,9 @@ private:
         flvp::Rec volume {};       // its settings (FLEngine FUN_009ce9e0 = the plugins' FUN_0071ff00, REA_rodada69 §3)
         double ticksPerSecond = 0; // FL steps it once per sequencer tick
         bool flNative = false;     // FL's whole sampler voice (SamplerSettings::flChannel)
+        bool lynxLevels = false;   // round 191v: with LYNX's note and channel levels (SamplerSettings::flVoiceLynxLevels)
         flvp::Settings fl {};
+        std::int32_t knobModX = 256, knobModY = 0; // (issue #502: fl's Mod X / Y knobs before the Levels offsets)
     };
     SettingsMailbox<Modulation> envelopeMailbox;
     Modulation modulation;
@@ -4223,6 +5004,7 @@ private:
         anyLfo = false;
         if (modulation.flNative)
             modulation.fl.setRate (sampleRate); // FLEngine FUN_006a0230: ratio 44100/fs, ramp limit ratio·0.001
+        applyFlModOffsets(); // (issue #502, revision 17 on)
 
         for (std::size_t e = 0; e < 2; ++e)
             modEnv[e] = ModCoefficients::make (modulation.envelopes[e], sampleRate);
@@ -4267,7 +5049,19 @@ private:
     std::atomic<bool> padOn { false }, padHold { false };
     std::atomic<float> padAttack { 0.0f }, padDecay { 1.0f }, padSustain { 1.0f }, padRelease { 1.0f }, padLength { 0.0f }, padStart { 0.5f };
     std::atomic<bool> flVelocityLaw { false }; // SamplerSettings::flVelocityLaw
+    std::atomic<float> liveVelVol { -1.0f };   // SamplerSettings::liveVelVol (round 190xx)
+    // Live Simpler's Vel > Vol law: (1 − a + a · velocity)^1.27
+    float liveVelocityLevel (float velocity) const noexcept
+    {
+        const auto a = std::clamp (liveVelVol.load (std::memory_order_relaxed), 0.0f, 1.0f);
+        return std::pow (1.0f - a + a * std::clamp (velocity, 0.0f, 1.0f), 1.27f);
+    }
     std::atomic<bool> clipNoteLegacy { false }; // SamplerSettings::clipNoteLegacy (round 190lq)
+    // Round 190yk (ChannelDef::engineRev 16 on, E-resampling): past the sample's end the voice keeps reading — the
+    // interpolator's taps past the last frame are that frame, as before the end — while FL's end table fades it out,
+    // as FL's render does (before: the last frame read was held, so a transposed voice faded from where the kernel
+    // stood instead of settling on the sample's last value)
+    std::atomic<bool> endReads { false };
     std::atomic<int> declickMode { 0 };
 };
 } // namespace
@@ -4296,6 +5090,8 @@ public:
         {
             data.keyboard = true;
             data.keys = *keyboard;
+            data.keyboardSmoothing = channel.engineRev >= 28; // (round 191g-C)
+            keyboardFromZero.store (data.keyboardSmoothing, std::memory_order_relaxed);
         }
         else if (auto parsed = parseEnvelopeController (channel.controllerState))
         {
@@ -4340,6 +5136,7 @@ public:
             autoModY = std::clamp (value, 0.0f, 1.0f);
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportPosition; } // (round 190zj: only setSongPosition)
     void setSongPosition (double ticks) noexcept override { songTicks = ticks; }
 
     void noteOn (int key, float velocity) noexcept override
@@ -4351,7 +5148,7 @@ public:
         {
             heldKey = key;
             if (key >= 0 && key < (int) data.keys.keys.size())
-                values[0] = data.keys.keys[(std::size_t) key];
+                setKeyboardValue (data.keys.keys[(std::size_t) key]);
             return;
         }
         ControllerNote note;
@@ -4381,7 +5178,7 @@ public:
         if (data.keyboard)
         {
             if (key == heldKey && data.keys.autoRelease)
-                values[0] = data.keys.noteOffValue;
+                setKeyboardValue (data.keys.noteOffValue);
             return;
         }
         for (auto& v : voices)
@@ -4400,7 +5197,24 @@ public:
     {
         const auto changed = mailbox.read (data);
         if (data.keyboard)
+        {
+            // Round 191g-C (ChannelDef::engineRev 28, FL 2026's renders): the output starts at 0 (FL's render: the target
+            // silent before the first note) and glides to each new value with the attack / release smoothing
+            if (data.keyboardSmoothing)
+            {
+                if (! keyStarted.load (std::memory_order_relaxed))
+                    values[0] = 0.0f;
+                else if (values[0] != keyTarget)
+                {
+                    const auto tau = keyboardSmoothingSeconds (keyTarget > values[0] ? data.keys.attack : data.keys.release);
+                    const auto step = tau <= 0.0 ? 1.0 : 1.0 - std::exp (-(double) n / (tau * sampleRate));
+                    values[0] += (float) ((keyTarget - values[0]) * step);
+                    if (std::abs (keyTarget - values[0]) < 1.0e-6f)
+                        values[0] = keyTarget;
+                }
+            }
             return;
+        }
         // the editor moved Mod X / Y: that value wins over the last automation value
         if (data.articulators.modX != seenModX)
         {
@@ -4449,6 +5263,9 @@ public:
             return lastKey.load (std::memory_order_relaxed);
         if (output == lastVelocityOutput)
             return lastVelocity.load (std::memory_order_relaxed);
+        // (round 191g-C, revision 28: a Keyboard Controller sends 0 until its first note, also before its first block)
+        if (output == 0 && keyboardFromZero.load (std::memory_order_relaxed) && ! keyStarted.load (std::memory_order_relaxed))
+            return 0.0f;
         return output >= 0 && output < (int) values.size() ? values[(std::size_t) output] : 0.0f;
     }
     static constexpr int lastKeyOutput = 8, lastVelocityOutput = 9;
@@ -4472,6 +5289,7 @@ private:
         double beat = 0.5;
         bool keyboard = false;
         KeyboardControllerData keys {};
+        bool keyboardSmoothing = false; // revision 28 (round 191g-C)
     };
     // a "global" LFO follows the song position instead of restarting on each note
     double globalPhase (std::size_t k) const noexcept
@@ -4482,6 +5300,23 @@ private:
     }
 
     int heldKey = -1;
+    // Keyboard Controller (round 191g-C, revision 28): the value the output glides to, and whether a note set one yet
+    float keyTarget = 0.0f;
+    std::atomic<bool> keyStarted { false }, keyboardFromZero { false };
+    void setKeyboardValue (float v) noexcept
+    {
+        if (! data.keyboardSmoothing)
+        {
+            values[0] = v;
+            return;
+        }
+        keyTarget = v;
+        if (! keyStarted.load (std::memory_order_relaxed))
+            values[0] = 0.0f;
+        keyStarted.store (true, std::memory_order_relaxed);
+        if (keyboardSmoothingSeconds (v > values[0] ? data.keys.attack : data.keys.release) <= 0.0)
+            values[0] = v;
+    }
     struct Voice
     {
         bool active = false;
@@ -4580,6 +5415,7 @@ public:
     void noteOff (int) noexcept override {}
     void allNotesOff() noexcept override {}
     void render (float*, float*, int, float, float) noexcept override {}
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override { return true; }
 };
 
@@ -4598,6 +5434,7 @@ public:
     void noteOff (int) noexcept override {}
     void allNotesOff() noexcept override {}
     void render (float*, float*, int, float, float) noexcept override {}
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override { return true; }
     vfx::Processor* noteProcessor() noexcept override { return processor.get(); }
     // an automation / a Patcher control cable on one of its parameters, an incoming program change (round 165c)

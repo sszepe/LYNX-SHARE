@@ -16,6 +16,9 @@ class Workspace;
 // without staying above other programs: on Windows, the main window becomes their "owner".
 void setMainWindowForOwnership (juce::Component* mainWindow);
 void keepAboveMainWindow (juce::Component& window); // call after the window is visible; sets the LYNX icon
+// Round 190zy-C (Linux / BSD): a window given the property "lynxIconLater" before keepAboveMainWindow gets the LYNX icon only
+// here (a plugin window opening with its "Loading" frame: after that frame was painted). Elsewhere it only drops the property.
+void applyWindowIconNow (juce::Component& window);
 // (it stays owned when JUCE recreates the native window later, e.g. setResizable after it is shown)
 // The main window's native handle (HWND / X11 Window id; nullptr without one): a plugin's window in a separate
 // process is kept above it (round 162d).
@@ -38,7 +41,28 @@ juce::Component* editorDockArea();
 void setEditorsDetached (bool detached);
 // Call where keepAboveMainWindow was called (after the window is visible): docks the window, or keeps it above the main
 // window when it can't be docked. True when it is docked.
-bool dockOrKeepAbove (juce::DocumentWindow& window);
+bool dockOrKeepAbove (juce::DocumentWindow& window, bool showWhenDone = false);
+// Round 191t (191q's finding: LYNX Tune docked on a 1080p notebook at 125-150 % had its bottom, the keys strip and the
+// resize corner, cut off by the main window, so it could not be made smaller either): a docked window fits the workspace
+// as fitWindowOnScreen fits a window of its own. A resizable one shrinks to the workspace, down to its own minimum size
+// (its constrainer's limits and aspect); every one is placed so that its title bar and its close button stay in the
+// workspace. Docking, a change of the workspace's size (the main window resized, the UI scale changed) and a docked LYNX
+// editor that grew (its Scaling menu) fit it.
+// A docked window that is not a juce::ResizableWindow (a hosted plugin's docked frame) says how it may be sized:
+struct DockedSizing
+{
+    virtual ~DockedSizing() = default;
+    virtual juce::ComponentBoundsConstrainer* dockedLimits() = 0; // nullptr: a fixed size
+};
+// Where `window` (now at `r`) goes inside `area` (the same coordinates); no change when it fits.
+juce::Rectangle<int> dockedFit (juce::Component& window, juce::Rectangle<int> r, juce::Rectangle<int> area);
+// A docked window (a native child of the workspace, or drawn by the main window) fitted now; false when it is not docked
+// or was already fitting.
+bool fitDockedWindow (juce::Component& window);
+// (tests: off = 0.1.35 RC-3's docking, the place clamped and the size kept, for before | after shots; and whether new
+// plugin windows open detached now, Settings' "Detach all new plugins")
+void setDockFitForTest (bool on);
+bool editorsDetachedNow();
 // Round 190jy (queue item 44; Settings › General › "Draw docked LYNX editors in the main window", off by default;
 // LYNX_EDITORS_IN_MAIN=1 / 0 overrides it): a docked LYNX editor window (not a hosted plugin's, nor one that holds a
 // native view of its own) is drawn by the main window as one of its components instead of a native child window, so a
@@ -125,6 +149,10 @@ juce::String focusedPluginViewForTest();
 // replaced the sample of the Channel Rack row under the window). Runs whenever the main window comes to the front
 // (setMainWindowForOwnership listens), so also when the drag image hides at the drop and Windows activates the main window.
 void matchWindowOrderToScreen();
+// (tests: how deep matchWindowOrderToScreen is running now; 0 outside it, never above 1)
+int windowOrderDepthForTest() noexcept;
+// (tests: how often it refused to run so far, re-entered or with a modal component up; crash a07c8bfb, round 190wp)
+int windowOrderTripsForTest() noexcept;
 
 // Makes the main window the active one (round 165q): a closing secondary window that is active calls it first, so
 // the activation does not go to another program.
@@ -180,17 +208,16 @@ void removeDialogTextFocus();
 juce::TextEditor* firstTextField (juce::Component& dialog);
 
 // The LYNX SHARE logo by w3teal as the app icon (the mark on its dark tile; 512 px, with transparency), and the icon's
-// small-size form (thicker lines, the mark larger in the tile: tools/make_logo.py) with the pepper stem for 21-32
-// physical pixels and without it for 20 px and less. All three are square with the tile filling them.
+// small-size form (thicker lines, the mark larger in the tile: tools/make_logo.py) for 32 physical pixels and less.
+// Both are square with the tile filling them.
 juce::Image logoImage();
 // The app icon decoded now, on the calling thread, outside the image cache (round 190hd: the splash's own thread)
 juce::Image decodeLogoImage();
 juce::Image logoSmallImage();
-juce::Image logoTinyImage();
-// The mark alone (w3teal's lynx in the red ring with the stem, no tile; 512 px) and its small-size form (128 px).
+// The mark alone (w3teal's lynx in the red ring, no tile; 512 px) and its small-size form (128 px).
 juce::Image logoMarkImage();
 juce::Image logoMarkSmallImage();
-// Where the mark's ring sits in the mark pictures (the ears and the stem rise above it): centre and radius as
+// Where the mark's ring sits in the mark pictures (the ears rise above it): centre and radius as
 // fractions of the picture's side.
 struct LogoDisc { float x, y, r; };
 LogoDisc logoDisc();
@@ -221,4 +248,12 @@ int setThreadPriorities (const std::vector<std::string>& nameParts, bool message
 // the same per thread.
 std::uint64_t processCpuCycles();
 double cpuCyclesPerSecond();
+
+// Issue #541 (round 191ab): whether LYNX is in front (juce::Process::isForegroundProcess, or the state the self-test
+// simulates through JUCE fix 610's juce::lynxMenuForegroundOverride), and whether LYNX has left the front: it was in front
+// and is out of front now (Linux / BSD: for 250 ms, as the X focus moves between LYNX's own windows for a moment). A LYNX
+// that was never in front (a test run on a CI runner) has not left it; LYNX_FIX610=0: never. LYNX's menus close then
+// (JUCE fix 610), and so do its own transient popups (MainComponent) and quick tips (ui::QuickTipWindow). Message thread.
+bool appInFront();
+bool appLeftFront();
 } // namespace lynx

@@ -1,7 +1,9 @@
 #include "engine/Vst2Format.h"
+#include "engine/SafeText.h"
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -13,6 +15,7 @@
 
 #if JUCE_WINDOWS
  #include <windows.h>
+ #include <float.h> // (_clearfp: round 190wc host quirk 4)
 #elif JUCE_LINUX || JUCE_BSD
  #include <dlfcn.h>
 #endif
@@ -158,7 +161,7 @@ juce::String dispatcherText (abi::Effect* e, std::int32_t opcode, std::int32_t i
     char text[512] {};
     e->dispatcher (e, opcode, index, 0, text, 0.0f);
     text[sizeof (text) - 1] = 0;
-    return juce::String::fromUTF8 (text).trim();
+    return lynx::utf8text::toJuce (text).trim();
 }
 
 // Opens one plugin of the file (the shell sub-plugin `shellId`, or the plain plugin with 0); nullptr if it isn't a VST2.
@@ -358,7 +361,7 @@ public:
             std::memcpy (e.data, message.getRawData(), (std::size_t) message.getRawDataSize());
             ++count;
         }
-        if (count > 0)
+        if (count > 0 || (vst2::hostQuirks().load (std::memory_order_relaxed) & 1) != 0)
         {
             auto* header = events.data();
             const std::int32_t numEvents = count;
@@ -387,6 +390,10 @@ public:
             juce::FloatVectorOperations::clear (outputs[(std::size_t) ch], n);
         }
 
+       #if JUCE_WINDOWS
+        if ((vst2::hostQuirks().load (std::memory_order_relaxed) & 4) != 0)
+            _clearfp();
+       #endif
         if ((effect->flags & abi::canReplacing) != 0 && effect->processReplacing != nullptr)
             effect->processReplacing (effect, inputs.data(), outputs.data(), n);
         else if (effect->process != nullptr)
@@ -439,15 +446,29 @@ public:
     {
         if (index >= 0 && index < effect->numPrograms)
         {
-            effect->dispatcher (effect, abi::setProgram, 0, index, nullptr, 0.0f);
-            refreshParameters();
+            // issue #450 (round 190wc, Synth1): never while the plugin renders. LYNX's audio thread renders a hosted plugin
+            // only while it holds this lock (a try-lock: a block it can't take plays silent, PluginHost.cpp), and a state
+            // restore holds it; a program change from the UI (the wrapper's preset arrows and list, an .fxp / .fxb bank)
+            // did not, so effSetProgram ran in the middle of processReplacing. Synth1 swaps its whole patch there and
+            // crashed on the next block; JUCE's own VST2 host takes its processing lock the same way.
+            const auto change = [this, index] {
+                effect->dispatcher (effect, abi::setProgram, 0, index, nullptr, 0.0f);
+                refreshParameters();
+            };
+            if (! vst2::lockedProgramChanges().load (std::memory_order_relaxed))
+                return change();
+            const juce::ScopedLock lock (getCallbackLock());
+            change();
         }
     }
     const juce::String getProgramName (int index) override
     {
         char text[256] {};
         if (effect->dispatcher (effect, abi::getProgramNameIndexed, index, -1, text, 0.0f) != 0)
-            return juce::String::fromUTF8 (text);
+        {
+            text[sizeof (text) - 1] = 0; // (a plugin may fill the whole buffer)
+            return lynx::utf8text::toJuce (text);
+        }
         return index == getCurrentProgram() ? dispatcherText (effect, abi::getProgramName) : juce::String();
     }
     void changeProgramName (int, const juce::String&) override {}
@@ -474,6 +495,7 @@ public:
 
     void setStateInformation (const void* data, int size) override
     {
+        const juce::ScopedLock lock (getCallbackLock()); // (issue #450: as setCurrentProgram; PluginHost's restore holds it already)
         FlVst2State state;
         if (! parseFlVst2State (std::vector<std::uint8_t> ((const std::uint8_t*) data, (const std::uint8_t*) data + size), state))
             return;
@@ -547,6 +569,8 @@ public:
             case abi::getSampleRate: return (std::intptr_t) rate;
             case abi::getBlockSize: return maxBlock;
             case abi::getCurrentProcessLevel:
+                if ((vst2::hostQuirks().load (std::memory_order_relaxed) & 2) != 0)
+                    return isNonRealtime() ? 4 : 0;
                 if (audioThread.load() == std::this_thread::get_id())
                     return isNonRealtime() ? 4 : 2;
                 return 1;
@@ -609,7 +633,7 @@ private:
         if (effect.dispatcher (&effect, input ? abi::getInputProperties : abi::getOutputProperties, channel, 0, &pin, 0.0f) != 0)
         {
             pin.label[63] = 0;
-            const auto text = juce::String::fromUTF8 (pin.label).trim();
+            const auto text = lynx::utf8text::toJuce (pin.label).trim();
             return { text.isNotEmpty() ? text : fallback, (pin.flags & 1) != 0 };
         }
         return { fallback, true };
@@ -810,7 +834,8 @@ void Vst2PluginFormat::findAllTypesForFile (juce::OwnedArray<juce::PluginDescrip
             const auto id = (std::int32_t) effect->dispatcher (effect, abi::shellGetNextPlugin, 0, 0, name, 0.0f);
             if (id == 0)
                 break;
-            ids.push_back ({ id, juce::String::fromUTF8 (name).trim() });
+            name[sizeof (name) - 1] = 0;
+            ids.push_back ({ id, lynx::utf8text::toJuce (name).trim() });
         }
         closeEffect (effect);
         for (const auto& [id, name] : ids)
@@ -916,6 +941,60 @@ void Vst2PluginFormat::createPluginInstance (const juce::PluginDescription& d, d
 }
 namespace vst2
 {
+std::atomic<bool>& lockedProgramChanges() noexcept
+{
+    static std::atomic<bool> on { true };
+    return on;
+}
+
+std::atomic<int>& hostQuirks() noexcept
+{
+    static std::atomic<int> quirks { 0 };
+    return quirks;
+}
+
+#if JUCE_WINDOWS
+namespace
+{
+std::atomic<bool> probeFaulted { false };
+char probeText[512] {};
+LONG CALLBACK faultProbe (EXCEPTION_POINTERS* ep)
+{
+    if (ep == nullptr || ep->ExceptionRecord == nullptr || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || probeFaulted.exchange (true))
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto* at = ep->ExceptionRecord->ExceptionAddress;
+    HMODULE module = nullptr;
+    wchar_t name[260] {};
+    if (GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR) at, &module))
+        GetModuleFileNameW (module, name, 259);
+    char narrow[260] {};
+    WideCharToMultiByte (CP_UTF8, 0, name, -1, narrow, 259, nullptr, nullptr);
+    const auto* info = ep->ExceptionRecord->ExceptionInformation;
+    const auto offset = (unsigned long long) ((const char*) at - (const char*) module);
+    const auto* kind = info[0] == 1 ? "write" : info[0] == 8 ? "execute" : "read";
+   #if defined (_M_X64) || defined (__x86_64__)
+    const auto* c = ep->ContextRecord;
+    std::snprintf (probeText, sizeof (probeText) - 1,
+                   "%s+0x%llx %s 0x%llx rip=%p rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx r8=%llx r9=%llx rsp=%llx thread=%lu",
+                   narrow, offset, kind, (unsigned long long) info[1], at,
+                   (unsigned long long) c->Rax, (unsigned long long) c->Rbx, (unsigned long long) c->Rcx, (unsigned long long) c->Rdx,
+                   (unsigned long long) c->Rsi, (unsigned long long) c->Rdi, (unsigned long long) c->R8, (unsigned long long) c->R9,
+                   (unsigned long long) c->Rsp, (unsigned long) GetCurrentThreadId());
+   #else // (the 32-bit bridge: no x64 registers)
+    std::snprintf (probeText, sizeof (probeText) - 1, "%s+0x%llx %s 0x%llx at=%p thread=%lu", narrow, offset, kind,
+                   (unsigned long long) info[1], at, (unsigned long) GetCurrentThreadId());
+   #endif
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+} // namespace
+void installFaultProbe() { AddVectoredExceptionHandler (1, faultProbe); }
+juce::String faultProbeText() { return probeFaulted.load() ? lynx::utf8text::toJuce (probeText) : juce::String ("none"); }
+#else
+void installFaultProbe() {}
+juce::String faultProbeText() { return "n/a"; }
+#endif
+
 // (round 162d: the wrapper's .fxp / .fxb presets)
 std::optional<Info> info (juce::AudioPluginInstance& plugin)
 {
@@ -945,6 +1024,7 @@ bool setChunk (juce::AudioPluginInstance& plugin, const std::vector<std::uint8_t
     if (vst == nullptr || (vst->effect->flags & abi::programChunks) == 0 || data.empty())
         return false;
     auto copy = data; // (plugins may keep the pointer until the call returns, never const)
+    const juce::ScopedLock lock (vst->getCallbackLock()); // (issue #450: never while it renders, as setCurrentProgram)
     vst->effect->dispatcher (vst->effect, abi::setChunk, program ? 1 : 0, (std::intptr_t) copy.size(), copy.data(), 0.0f);
     vst->refreshParameters();
     vst->updateHostDisplay();

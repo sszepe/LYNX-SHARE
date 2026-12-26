@@ -6,6 +6,7 @@
 // undo history list. Also: a spectrogram, zero-crossing snap, onset detection (auto-slice) and WAV encoding and
 // decoding with the markers (cue/labl/ltxt) and the loop (smpl). JUCE-free; tests in tests/AudioEditTests.inc.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -191,7 +192,11 @@ void sortMarkers (Document& doc);
 // The zero crossing (sign change of the channels' sum) nearest to `frame` within `radius` frames (or `frame`).
 std::int64_t nearestZeroCrossing (const Audio& audio, std::int64_t frame, std::int64_t radius);
 // Onsets (attacks) for auto-slicing: sensitivity 0 (dull, only big hits) .. 1 (sharp, many). Frames, sorted.
+// Since round 190xh: core/OnsetDetect (the slicers' detector).
 std::vector<std::int64_t> detectOnsets (const Audio& audio, float sensitivity = 0.5f);
+// The energy-rise detector before round 190xh (5.8 ms energy hops, a jump over the recent average): the drum loop
+// stretcher keeps it (its slices are part of its sound).
+std::vector<std::int64_t> detectOnsetsEnergy (const Audio& audio, float sensitivity = 0.5f);
 
 // --- history -----------------------------------------------------------------------------------------------------
 // A list of states, the first being the opened audio. Each edit commits the new state with a label; undo/redo
@@ -211,6 +216,8 @@ public:
     const Document& redo();
     const Document& jumpTo (int index);
     const Document& current() const { return *states[(std::size_t) position].doc; }
+    // the state at `index` (0 = the oldest kept); for Edison's "Undo mix" (round 190zb_c)
+    const Document& state (int index) const { return *states[(std::size_t) std::clamp (index, 0, (int) states.size() - 1)].doc; }
 
     int size() const noexcept { return (int) states.size(); }
     int getPosition() const noexcept { return position; }
@@ -227,6 +234,13 @@ private:
     int position = -1;
     std::size_t maxBytes;
 };
+
+// FL Edison's "Enable undo for large samples" (Edit menu, AudioUndoMenu; round 190zb_c, J-undo 3715bf). Edison's save-
+// undo (Edison_x64.dll 0x87b640) skips the undo copy of an audio edit when the option is off and the sample's data is
+// over 16 MiB (frames << sample-size shift > 0x1000000); it then resets the history to one step, "Last reset"
+// (0x87c010). Here the size is LYNX's own audio memory (32-bit float per channel and frame).
+inline constexpr std::size_t largeUndoBytes = std::size_t (1) << 24;
+bool tooLargeForUndo (const Document& doc) noexcept;
 
 // --- spectrogram ------------------------------------------------------------------------------------------------
 struct Spectrogram
@@ -323,4 +337,13 @@ struct WavExtras
     int sliceMarkers = 0; // round 190ey: the entries of FL's "strc" slice list after its first (0 = no list)
 };
 WavExtras decodeWavExtras (const std::uint8_t* data, std::size_t size, std::int64_t frames);
+// Round 190xp (audit 0.1.35 G-fileMarkers): the markers of other sample files, as WAV cue points. `data` holds the
+// file's header and its marker chunks / blocks (the audio may be left out: sizes are only checked against `size`).
+//   AIFF / AIFC: the MARK chunk's markers (frame, name); the INST chunk's sustain and release loops (their begin and end
+//                markers) become regions named "Sustain loop" / "Release loop".
+//   FLAC: the CUESHEET block's tracks (each track's offset plus its index 01, or its first index), "Track N" unless
+//         lead-out.
+// Everything clamped to `frames`; anything malformed ends the read with what was read so far.
+WavExtras decodeAiffMarkers (const std::uint8_t* data, std::size_t size, std::int64_t frames);
+WavExtras decodeFlacCues (const std::uint8_t* data, std::size_t size, std::int64_t frames);
 } // namespace lynx::audioedit

@@ -1,4 +1,5 @@
 #include "ui/VideoPlayerView.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <array>
@@ -554,10 +555,22 @@ private:
         settings = video::readOrDefault (d->pluginState);
         const auto file = resolveVideo (settings.path);
         const auto path = file.getFullPathName();
+        media::Probe probed;
+        if (path != loadedPath && path.isNotEmpty() && ! media::probeCached (path, probed))
+        {
+            // round 190zc-W (C-videoTracks 4a5a54): a project open no longer waits for ffmpeg here: the probe runs on a
+            // thread, then this reload runs again
+            media::probeInBackground (path, [self = juce::Component::SafePointer<juce::Component> (this)] {
+                if (auto* me = dynamic_cast<VideoPlayerEditor*> (self.getComponent()))
+                    me->reload();
+            });
+            refreshControls();
+            return;
+        }
         if (path != loadedPath)
         {
             loadedPath = path;
-            info = path.isNotEmpty() ? probe (path).info : video::Info {};
+            info = path.isNotEmpty() ? probed.info : video::Info {};
             decoder.setSource (info.hasVideo ? path : juce::String(), info);
             if (window == nullptr)
                 sizeDecoder (surface.getLocalBounds());
@@ -580,7 +593,7 @@ private:
         else if (settings.path.empty())
             surface.message = tr ("No video") + "\n" + tr ("Load a video file (or drop one here)");
         else if (! resolveVideo (settings.path).existsAsFile())
-            surface.message = tr ("The video was not found:") + "\n" + juce::String::fromUTF8 (settings.path.c_str());
+            surface.message = tr ("The video was not found:") + "\n" + lynx::utf8text::toJuce (settings.path);
         else if (unreadable)
             surface.message = media::cannotReadMessage (resolveVideo (settings.path).getFullPathName());
         else
@@ -835,7 +848,11 @@ private:
         }), true);
     }
 
-    void showOptions()
+    void showOptions() { optionsMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&optionsButton)); }
+
+public:
+    // round 190zp-c (C-videoTracks 2da502): the options menu as built (the checks read it)
+    juce::PopupMenu optionsMenu()
     {
         juce::PopupMenu m;
         m.addItem (tr ("Enable audio"), true, settings.enableAudio, [this] { edit ([] (video::Settings& s) { s.enableAudio = ! s.enableAudio; }); });
@@ -872,8 +889,10 @@ private:
         m.addSubMenu (tr ("Delay playback"), delay);
         m.addSeparator();
         m.addItem (tr ("Locate ffmpeg..."), [this] { chooseFfmpeg(); });
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&optionsButton));
+        return m;
     }
+
+private:
 
     void chooseFile()
     {
@@ -1023,7 +1042,7 @@ private:
         if (! info.hasVideo)
             return;
         window = std::make_unique<DetachedWindow> (*this);
-        window->setName (juce::File (juce::String::fromUTF8 (settings.path.c_str())).getFileName());
+        window->setName (juce::File (lynx::utf8text::toJuce (settings.path)).getFileName());
         detachedSurface = window->surface;
         detachButton.setToggleState (true, juce::dontSendNotification);
         frames = -1;
@@ -1106,6 +1125,13 @@ void showVideoStill (juce::Component& root, const juce::Image& still)
     }
     for (auto* child : root.getChildren())
         showVideoStill (*child, still);
+}
+
+juce::PopupMenu videoPlayerOptionsMenuForCheck (juce::Component& editor)
+{
+    if (auto* e = dynamic_cast<VideoPlayerEditor*> (&editor))
+        return e->optionsMenu();
+    return {};
 }
 
 std::unique_ptr<juce::Component> makeVideoPlayerEditor (AudioEngine& engine, int channel)

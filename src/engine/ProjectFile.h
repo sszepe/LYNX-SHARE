@@ -23,6 +23,8 @@ std::optional<Song> fromJson (const juce::String& json, juce::String& error, juc
 // Same native JSON fields, retaining live model float precision for remote snapshots/transactions.
 juce::String toJsonExact (const Song& song);
 
+// Round 190xd: whether `file` holds exactly the UTF-8 bytes of `text` (the save's read-back check)
+bool readsBackAs (const juce::File& file, const juce::String& text);
 // Atomic (temporary file + rename), then read back: false, with `error`, unless the file on disk is what was written.
 bool save (const Song& song, const juce::File& file, juce::String& error);
 // `file` named as a project: "beat.v2" -> "beat.v2.lynx" (File::withFileExtension would make it "beat.lynx").
@@ -37,6 +39,10 @@ struct WindowLayout
     juce::String text;
     // round 190oa (DF-130): the places of the project's channel / plugin windows (ui/WindowPlaces.h toVar; void = none)
     juce::var places;
+    // round 190xw (B8, C-clipGrid A05 / A06 / C03): the Clip-launch layout's view, kept with the project as a Live set keeps
+    // its Session / Arrangement view (ui/PlaylistComponent.h PlaylistArea::GridView: 0 both, 1 session, 2 arrangement;
+    // -1 = none: every project before this round). JSON "clipLaunchView": "both" / "session" / "arrangement".
+    int clipLaunchView = -1;
 };
 bool save (const Song& song, const juce::File& file, juce::String& error, const WindowLayout& layout);
 std::optional<Song> load (const juce::File& file, juce::String& error, juce::String* savedBy, WindowLayout* layout);

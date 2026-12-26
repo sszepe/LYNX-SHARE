@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/SlotWatch.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "ui/HintBar.h"
@@ -27,7 +29,7 @@ using ctlui::Knob;
 using ctlui::unitSpec;
 juce::String nameOf (const std::string& s)
 {
-    return juce::String::fromUTF8 (s.c_str());
+    return lynx::utf8text::toJuce (s);
 }
 
 // The history of a control output, drawn as FL's controller monitors do.
@@ -36,6 +38,18 @@ class Monitor final : public juce::Component
 public:
     void push (float v)
     {
+        // round 190zp (audit C-nativeEditorKit 59e176): the first value fills the whole trace, so a window that opens on a
+        // steady output shows a flat line at once instead of scrolling its empty history out at 30 frames a second
+        // (8 s of frames for nothing on every opening: the idle Formula Controller window measured 28-30 fps)
+        if (! filled)
+        {
+            history.fill (v);
+            filled = true;
+            flatRun = (int) history.size();
+            if (isShowing())
+                repaint();
+            return;
+        }
         // round 190ih (DP-67): a constant value repaints only until the trace has scrolled flat, and never while hidden
         flatRun = v == history[(std::size_t) ((head + (int) history.size() - 1) % (int) history.size())] ? flatRun + 1 : 0;
         history[(std::size_t) head] = v;
@@ -78,6 +92,7 @@ public:
 private:
     std::array<float, 240> history {};
     int head = 0, flatRun = 0;
+    bool filled = false;
 };
 
 // ===================================================================================================
@@ -293,15 +308,15 @@ class FormulaWindow final : public juce::DocumentWindow
 {
 public:
     FormulaWindow (AudioEngine& engine, int track, int slot, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton),
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
         setUsingNativeTitleBar (true);
         setContentOwned (new FormulaEditor (engine, track, slot), true);
         setResizable (true, false);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
     }
 
     void closeButtonPressed() override;
@@ -1036,7 +1051,7 @@ public:
             const auto on = enabled.getToggleState();
             edit ([this, on] (ControllerArticulator& a) { (shownPart == 1 ? a.lfoOn : a.envOn) = on; });
         };
-        bipolar.setButtonText (tr ("Bipolar (centred on base)"));
+        bipolar.setButtonText (tr ("Bipolar (centered on base)"));
         bipolar.onClick = [this] {
             const auto on = bipolar.getToggleState();
             edit ([on] (ControllerArticulator& a) { a.bipolar = on; }); // (empty maps stay neutral in either mode)

@@ -1,4 +1,5 @@
 #include "ui/LyricsPanel.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include "engine/AudioEngine.h"
@@ -162,7 +163,7 @@ LyricsPanel::LyricsPanel (AudioEngine& e, Hooks h) : engine (e), hooks (std::mov
     editor.setMultiLine (true, true);
     editor.setReturnKeyStartsNewLine (true);
     editor.setScrollbarsShown (true);
-    editor.setFont (theme::font (14.0f));
+    editor.setFont (theme::font (theme::px (14.0f)));
     editor.setLineSpacing (1.3f);
     editor.setIndents (8, 6);
     editor.setTitle (tr ("Lyrics"));
@@ -174,7 +175,7 @@ LyricsPanel::LyricsPanel (AudioEngine& e, Hooks h) : engine (e), hooks (std::mov
     // is the text Notes › Project and Project info's Comments show)
     emptyHint.setText (tr ("Write lyrics here.\n[Chorus] on its own line is a heading.") + "\n\n" + tr ("The same text as Notes › Project and Project info › Comments."),
                        juce::dontSendNotification);
-    emptyHint.setFont (theme::font (14.0f));
+    emptyHint.setFont (theme::font (theme::px (14.0f)));
     emptyHint.setColour (juce::Label::textColourId, theme::colour::textDisabled);
     emptyHint.setJustificationType (juce::Justification::topLeft);
     emptyHint.setBorderSize ({ 0, 0, 0, 0 });
@@ -214,7 +215,7 @@ void LyricsPanel::refresh()
 {
     if (dirty)
         return; // (what is being typed wins; it reaches the project at the next pause)
-    const auto want = juce::String::fromUTF8 (engine.getSong().info.comments.c_str());
+    const auto want = lynx::utf8text::toJuce (engine.getSong().info.comments);
     if (want != editorText())
     {
         const juce::ScopedValueSetter<bool> guard (updating, true);
@@ -267,7 +268,7 @@ void LyricsPanel::commit()
     dirty = false;
     const auto text = editorText().trimEnd().toStdString();
     if (text != engine.getSong().info.comments)
-        engine.editSong ([&text] (Song& s) { s.info.comments = text; });
+        engine.editSong (undonames::Action::lyricsEdit, [&text] (Song& s) { s.info.comments = text; });
 }
 
 int LyricsPanel::caretLine() const
@@ -298,7 +299,7 @@ void LyricsPanel::markAtPlayhead (double ticks)
     const auto line = caretLine();
     const auto tick = (std::int64_t) std::llround (juce::jmax (0.0, ticks));
     bool ok = false;
-    engine.editSong ([&ok, line, tick] (Song& s) { ok = lyrics::markAtPlayhead (s, line, tick); });
+    engine.editSong (undonames::Action::lyricsPosition, [&ok, line, tick] (Song& s) { ok = lyrics::markAtPlayhead (s, line, tick); });
     if (! ok)
         return;
     refresh();
@@ -353,7 +354,9 @@ void LyricsPanel::showSectionMenu()
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (sectionButton));
 }
 
-void LyricsPanel::showExportMenu()
+void LyricsPanel::showExportMenu() { exportMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (exportButton)); }
+
+juce::PopupMenu LyricsPanel::exportMenu()
 {
     juce::PopupMenu menu;
     menu.addItem (tr ("Text file, positions as written..."), [this] { exportAs (lyrics::Stamps::keep); });
@@ -363,21 +366,22 @@ void LyricsPanel::showExportMenu()
     menu.addItem (tr ("Remove this line's position"), [this] {
         commit();
         const auto line = caretLine();
-        engine.editSong ([line] (Song& s) { s.info.comments = lyrics::withoutStamp (s.info.comments, line); });
+        engine.editSong (undonames::Action::lyricsPosition, [line] (Song& s) { s.info.comments = lyrics::withoutStamp (s.info.comments, line); });
         refresh();
     });
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (exportButton));
+    return menu;
 }
 
 void LyricsPanel::exportAs (lyrics::Stamps stamps)
 {
     commit();
     const auto& song = engine.getSong();
-    auto name = juce::String::fromUTF8 (song.info.title.c_str()).trim();
+    auto name = lynx::utf8text::toJuce (song.info.title).trim();
     if (name.isEmpty())
         name = tr ("Lyrics");
     const auto start = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (juce::File::createLegalFileName (name) + ".txt");
-    chooser = ui::makeFileChooser (tr ("Export the notes"), start, "*.txt");
+    // (round 190zc-W, C-lyrics 6c6cf2 / UX-lyrics-D03: titled for what it exports; the cause and next step on failure)
+    chooser = ui::makeFileChooser (tr ("Export the lyrics"), start, "*.txt");
     ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
                        [this, stamps] (const juce::FileChooser& fc) {
                            auto file = fc.getResult();
@@ -386,9 +390,10 @@ void LyricsPanel::exportAs (lyrics::Stamps stamps)
                            if (! file.hasFileExtension ("txt"))
                                file = file.withFileExtension ("txt");
                            const auto text = lyrics::exportText (engine.getSong(), stamps);
-                           if (! safewrite::replaceWithText (file, juce::String::fromUTF8 (text.c_str()), false, false, "\n"))
-                               juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Export the notes"),
-                                                                       tr ("Could not write {0}", { file.getFileName() }));
+                           if (! safewrite::replaceWithText (file, lynx::utf8text::toJuce (text), false, false, "\n"))
+                               juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Export the lyrics"),
+                                                                       tr ("Could not write {0}", { file.getFileName() }) + "\n"
+                                                                           + tr ("Check that the folder exists and is not read-only (or choose another place), then export again."));
                        });
 }
 

@@ -14,6 +14,8 @@
 #include "core/FlmFormat.h"
 #include "core/FlmSlicer.h"
 #include "core/GmsMobile.h"
+#include "core/MiniSynth.h"
+#include "core/MidiControls.h"
 #include "core/ModelParams.h"
 #include "core/ProjectKey.h"
 #include "core/ScaleKeys.h"
@@ -266,7 +268,7 @@ std::vector<float> miniSynthValues (const std::vector<std::uint8_t>& state)
     return {};
 }
 
-bool flmBuild (const ChannelDef& c) noexcept { return c.modelParams.size() == 1 && c.modelParams[0] == 1.0f; }
+bool flmBuild (const ChannelDef& c) noexcept { return c.modelParams.size() == 1 && (c.modelParams[0] == 1.0f || (c.instrument == InstrumentKind::minisynth && c.modelParams[0] == 2.0f)); }
 
 // The channel's instrument as an FLM module; false = FLM has none (the caller writes the stand-in and lists it)
 bool instrumentModule (Ctx& ctx, const ChannelDef& c, flm::Module& m)
@@ -284,8 +286,8 @@ bool instrumentModule (Ctx& ctx, const ChannelDef& c, flm::Module& m)
             for (std::size_t k = 0; k < 43; ++k)
             {
                 auto x = std::isfinite (v[k]) ? std::clamp (v[k], 0.0f, 1.0f) : 0.0f;
-                if (k == 3) // MW Dest: desktop 1 = LFO amount = FLM's middle step; 0 = the filter
-                    x = x >= 1.0f ? 0.5f : 0.0f;
+                if (k == 3 && ! miniSynthFlmMwLaw (c)) // MW Dest: desktop 1 = LFO amount = FLM's middle step; 0 = the filter
+                    x = x >= 1.0f ? 0.5f : 0.0f;  // (round 190yo: FLM's own law, modelParams { 2 }, is FLM's value already)
                 m.params.push_back (x);
             }
             if (! flmBuild (c))
@@ -351,7 +353,7 @@ bool instrumentModule (Ctx& ctx, const ChannelDef& c, flm::Module& m)
             std::int32_t version = 0;
             if (st.size() >= 460)
                 std::memcpy (&version, st.data(), 4);
-            if (version != 14)
+            if (version != 14 && ! (version == 15 && st.size() >= 464)) // (round 191k-A: 15 = 14 + Free Run)
                 return false;
             const auto raw = [&st] (std::size_t at) { std::int32_t x; std::memcpy (&x, st.data() + at, 4); return (double) x; };
             std::vector<float> v (149, 0.5f);
@@ -472,6 +474,9 @@ bool instrumentModule (Ctx& ctx, const ChannelDef& c, flm::Module& m)
                 set (145, (! c.arp.chordSustain ? 0.0 : c.arp.chord == std::vector<int> { 0 } ? 2.0 : 1.0) / 90.0);
             }
             v[146] = v[147] = v[148] = 0.0f;
+            if (version == 15) // (round 191k-A: LYNX's version-15 state, FLM's Free Run per oscillator)
+                for (std::size_t k = 0; k < 3; ++k)
+                    v[146 + k] = (std::int32_t) raw (460) >> k & 1 ? 1.0f : 0.0f;
             if (! c.samplePath.empty())
                 ctx.losses.add ("{0}: 3x Osc custom shape (the sample stays on this computer)", c.name);
             m.type = flm::module::threeOsc;
@@ -762,6 +767,7 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
         int instrument = -1;         // note channel: the LYNX channel (a Layer: its children are the rack's instruments)
         std::vector<int> children;
         int audioTrack = -1;         // audio channel: the Playlist track
+        bool emptyTrack = false;     // (round 190yw) an insert nothing plays into: an audio track without clips
         bool bus = false;
         int busInsert = 0;
     };
@@ -869,6 +875,25 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
             outs.push_back (std::move (o));
             busOutOfInsert[t] = (int) outs.size() - 1;
         }
+    }
+
+    // round 190yw (audit G-flm f7b2b9: Knock Me Out went 41 → 32 tracks on the round trip): an insert nothing plays into
+    // and that receives nothing — an empty FLM track as the .flm import makes it (an Audio track without clips, an Effect
+    // track nothing sends to), or an empty insert of LYNX's — goes out as an FLM audio track without clips, its level,
+    // pan and effects kept, so each source track stays a track. The inserts the .flm import adds for a rack's stages
+    // ("<name> (rack part N)", routed into the next part, not to the Master) are not tracks of their own.
+    for (int t = 1; t < inserts; ++t)
+    {
+        const auto& m = song.mixer[(std::size_t) t];
+        const auto rackPart = ! m.toMaster && m.name.find (" (rack part ") != std::string::npos;
+        const auto empty = m.effects.empty() && m.name.empty();
+        if (users[(std::size_t) t] != 0 || receives[(std::size_t) t] || busOutOfInsert.count (t) != 0 || rackPart || empty)
+            continue;
+        Out o;
+        o.emptyTrack = true;
+        o.insert = t;
+        outs.push_back (std::move (o));
+        ++users[(std::size_t) t];
     }
 
     // ids: the master 0, then the others in order
@@ -1004,10 +1029,12 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
             lane.name = ch.name;
             ch.lanes.push_back (lane);
         }
-        else if (o.audioTrack >= 0)
+        else if (o.audioTrack >= 0 || o.emptyTrack)
         {
-            const auto& tr = o.audioTrack < (int) song.playlistTracks.size() ? song.playlistTracks[(std::size_t) o.audioTrack] : PlaylistTrack {};
+            const auto& tr = o.audioTrack >= 0 && o.audioTrack < (int) song.playlistTracks.size() ? song.playlistTracks[(std::size_t) o.audioTrack] : PlaylistTrack {};
             ch.name = ! tr.name.empty() ? tr.name : "Audio " + std::to_string (ch.channelId);
+            if (o.emptyTrack && ! song.mixer[(std::size_t) o.insert].name.empty()) // (round 190yw: the insert's name)
+                ch.name = song.mixer[(std::size_t) o.insert].name;
             ch.typeName = "Audio " + std::to_string (ch.channelId);
             if (colour == 0)
                 colour = tr.colour;
@@ -1350,7 +1377,18 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
                         const auto* ep = (c.instrument == InstrumentKind::minisynth || c.instrument == InstrumentKind::pocketSuperSaw)
                                              ? modelparams::find (c.instrument, t.param)
                                              : nullptr;
-                        if (o != outOfChannel.end() && outs[(std::size_t) o->second].children.empty() && ep != nullptr
+                        // (round 190yh, audit G-flm "FLM automation not written back, Elvira 158 -> 44": 114 of the lost clips
+                        // were the rack's Pitch Bend lane) LYNX's pitch-bend automation on a channel is the rack's Pitch Bend
+                        // lane, value as it is (the import's addBendLane turned around); a Layer's children share the rack's
+                        if (t.param == midictl::pitchBendBase && o != outOfChannel.end())
+                        {
+                            l.out = o->second;
+                            l.module = 0;
+                            l.param = flm::rackparam::pitchBend;
+                            l.name = "Pitch Bend";
+                            l.value = [] (float v) { return std::clamp (v, 0.0f, 1.0f); };
+                        }
+                        else if (o != outOfChannel.end() && outs[(std::size_t) o->second].children.empty() && ep != nullptr
                             && ! (c.instrument == InstrumentKind::minisynth && t.param == 3) && t.param >= 0)
                         {
                             l.out = o->second;
@@ -1374,6 +1412,7 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
             return l;
         };
         std::map<std::tuple<int, int, int>, std::size_t> laneIndex;
+        std::set<std::tuple<int, int, int, std::int64_t, std::int64_t, std::int64_t>> written; // (round 190yh) a rack lane's clip once
         for (const auto& clip : song.playlist)
         {
             if (clip.kind != ClipKind::automation || clip.automation < 0 || clip.automation >= (int) song.automations.size() || clip.muted
@@ -1386,6 +1425,9 @@ FlmExportResult exportFlm (const Song& song, const FlmExportOptions& options)
                 ++unsupported;
                 continue;
             }
+            // (round 190yh) the import gives a rack lane to each channel the rack plays (a Layer's children): one clip back
+            if (! written.emplace (l.out, l.module, l.param, (std::int64_t) clip.start, (std::int64_t) clip.offset, (std::int64_t) clip.length).second)
+                continue;
             auto& ch = l.out < 0 ? master : outs[(std::size_t) l.out].channel;
             const auto key = std::make_tuple (l.out, l.module, l.param);
             auto it = laneIndex.find (key);

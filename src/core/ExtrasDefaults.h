@@ -110,11 +110,78 @@ inline constexpr std::string_view onSince0134[] = {
     // round 190vq (issue #407, the owner's brief): Clone leaves the other patterns' names; "FL-exact" turns it off
     "patterns.cloneKeepsNames",
 };
+// On by default since 0.1.35 (round 190wx, the 0.1.35 robustness brief): crash-prone plugins in a separate process
+inline constexpr std::string_view onSince0135Hosting[] = { "plugins.crashProneSeparate" };
+// Round 190y1 (pro audit C34, the owner's decision): the Master's loudness panel in the Simple layout (visual only; Simple is
+// not FL, and the Pattern layout's own switch stays off)
+inline constexpr std::string_view onSince0135Simple[] = { "mixer.loudnessSimple",
+                                                          "simple.pastePreview" }; // (round 190yv, owner decision B-Q2: Simple only)
+// On by default since 0.1.35 (round 190xm): visual only, drawn only in the case they name (a channel at -inf dB, a solo the
+// Playlist doesn't show), the areas' tones; and the Simple layout's wheel scrolls a track a notch (issues #488 / #489; no
+// FL gesture: the Pattern layout keeps FL's wheel)
+inline constexpr std::string_view onSince0135[] = {
+    "playlist.tempoBeatPreview", // round 190zk-C: visual only, a picture in the Tempo detection dialog
+    "playlist.channelVolumeCue", // issue #376
+    "playlist.insertSoloCue",    // issue #377
+    "appearance.areaTones",      // issue #422: the areas' own tones (Theme.h colour::areas)
+    "simple.wheelByTrack",       // issues #488 / #489
+    "playlist.shortToolSets",    // round 190xw (B8): the Simple / Clip-launch layouts only; every tool key works
+    "rack.stepLengths",          // issue #451 (round 190y6): a column and a menu; FL's 1/16 rows stay until one is changed
+    // round 190wm (issue #468, the owner's decision): the output guard mutes only a signal that blew up (NaN / inf, +60 dBFS,
+    // or over +24 dBFS for 0.3 s); a sane signal passes bit-exact. "FL-exact" turns it off
+    "audio.outputGuard",
+    "audio.loopGuard", // issue #468 (round 191m): holds the monitoring only when the output comes back on a monitored input
+    "files.explainBlockedWrites", // round 191s (Discord): a refused recording / save / export says why; a dialog, no gesture or file change
+    "appearance.panelFade",      // round 190yl (K-animation): LYNX's docked-panel fade, listed so FL-exact turns it off
+    "playlist.trackSpacers",     // issue #503 (round 190yr): shows nothing until a spacer is inserted; FL-exact turns it off
+    "mixer.trackSpacers",        // issue #503 (round 190yv): the Mixer's, the same
+    // round 190yw (audit J-undo, the coordinator's decision): Undo / Undo backwards on top of the Piano roll's Edit menu
+    // (FL has them only in its main Edit menu); two menu items, no gesture: "FL-exact" turns it off
+    "pianoRoll.undoItems",
+    "menus.shortcutsClose", // issue #533 (round 191j): shortcuts close an open menu and run (FL keeps them in the menu); FL-exact turns it off
+    "record.captureReady", // round 190zb (F-captureMidi): a dot on Record, visual only; "FL-exact" turns it off
+    // round 190zk (round 190zh's owner decision 1): a slot an automation clip switches (new in 0.1.35) crossfades as the
+    // slot's own switch always did; "FL-exact" turns it off (FL's step)
+    "mixer.automatedSlotFade",
+    "mixer.sleepingSlots", // round 190zk (E-smartDisable a24bfd): a dim LED on a sleeping slot, visual only
+    // round 190zg (owner decision D6 of round 190zb, option a): the audio editor's undo keys follow Alternate undo mode, and
+    // undo for large samples starts on; "FL-exact" gives FL Edison's (Ctrl+Z toggles, the box starts unticked)
+    "audioEditor.alternateUndo", "audioEditor.largeUndo",
+    "plugins.formatInTitle", // issue #522 (round 190zs): "[VST3]" in plugin windows' titles, visual only; "FL-exact" turns it off
+    "rack.stepPreview", // issue #536 (round 191k-B): a step turned on plays its channel once; "FL-exact" turns it off
+    "plugins.popOutButton", // round 191u (d2): a button on docked plugin windows, visual only; "FL-exact" turns it off
+    "toolbar.searchField",  // round 191u (a1): the palette's field, visual only
+    "menus.lynxCategory",   // round 191u (b1): one more group at the top of the plugin menus, visual only
+    "startPage.suggestions", // round 191u (b1): the start page's "Did you know" strip, visual only
+    "toolbar.layoutSwitch",  // round 191u (c3, owner decision O1): a button by the menus, visual only
+    "tips.layoutSuggest",    // round 191u (c4): a notice, at most twice ever
+    "tips.didYouKnow",       // round 191u (f1): a notice, at most one a session
+};
 // On by default before 0.1.32 too: FL Studio's own behaviour (Esc, the start page), the Simple layout's loops (BandLab),
 // and the stretched clips' loop (issue #25, the owner's choice)
-inline constexpr std::string_view onBefore0132[] = { "general.escCloses", "general.startPage", "simple.loopDetect", "general.stretchedClipsLoop" };
+// issue #501 (round 190yr): appearance.smoothView, the wheel's glide every version had (FL's own too), now with a switch
+inline constexpr std::string_view onBefore0132[] = { "general.escCloses", "general.startPage", "simple.loopDetect", "general.stretchedClipsLoop",
+                                                     "appearance.smoothView" };
 // What FL Studio does: on for the two that are FL's own; every other extra off
-inline constexpr std::string_view onInFlExact[] = { "general.escCloses", "general.startPage" };
+inline constexpr std::string_view onInFlExact[] = { "general.escCloses", "general.startPage",
+                                                    "appearance.smoothView", // (issue #501: FL's Playlist and Piano roll glide too)
+                                                    "menus.flExact" }; // (round 191u: off by default; FL-exact puts the menus back)
+
+// Round 190yl (audit K-lynxExtras d81b3a / 427811 / b44a9d): what the page says about the defaults. On by default and
+// acting on a key, a click, a drag or the wheel (their lines say so; most use one FL Studio leaves unused, Esc clearing the
+// selection is the owner's choice D1):
+inline constexpr std::string_view gestureOn[] = {
+    "general.emptyDoubleClick", "toolbar.keyboardMiddleClick", "toolbar.pinnedActions", "playlist.sliceEscape",
+    "general.escClearsSelection", "playlist.dragMovesTracks", "editing.pasteOsFiles", "mixer.slotDragCopy",
+    "rack.shiftDragSelection", "simple.wheelByTrack", "playlist.midiDrop", "browser.tabCompletes",
+    "simple.pastePreview", // (round 190yv: Ctrl+V in the Simple layout)
+    "audioEditor.alternateUndo", // (round 190zg: Ctrl+Z in the audio editor)
+    "rack.stepPreview", // (issue #536, round 191k-B: a step click plays the channel)
+};
+// On by default and changing the sound or its timing (the page's intro names each one, from this list)
+inline constexpr std::string_view soundOn[] = {
+    "general.stretchedClipsLoop", "simple.loopDetect", "audio.autoWarpDropClipLaunch", "plugins.latencyTransportOther",
+};
 
 constexpr bool listed (std::string_view id, const std::string_view* first, const std::string_view* last) noexcept
 {
@@ -127,10 +194,15 @@ constexpr bool listed (std::string_view id, const std::string_view* first, const
 constexpr bool defaultOn (std::string_view id) noexcept
 {
     return listed (id, std::begin (onSince0132), std::end (onSince0132)) || listed (id, std::begin (onSince0133), std::end (onSince0133))
-           || listed (id, std::begin (onSince0134), std::end (onSince0134)) || listed (id, std::begin (onBefore0132), std::end (onBefore0132));
+           || listed (id, std::begin (onSince0134), std::end (onSince0134)) || listed (id, std::begin (onSince0135), std::end (onSince0135))
+           || listed (id, std::begin (onSince0135Hosting), std::end (onSince0135Hosting))
+           || listed (id, std::begin (onSince0135Simple), std::end (onSince0135Simple))
+           || listed (id, std::begin (onBefore0132), std::end (onBefore0132));
 }
 // the default through 0.1.31 (files without the user-set list)
 constexpr bool defaultOnBefore0132 (std::string_view id) noexcept { return listed (id, std::begin (onBefore0132), std::end (onBefore0132)); }
+constexpr bool gestureDefault (std::string_view id) noexcept { return listed (id, std::begin (gestureOn), std::end (gestureOn)); }
+constexpr bool soundDefault (std::string_view id) noexcept { return listed (id, std::begin (soundOn), std::end (soundOn)); }
 // the page's "FL-exact" button
 constexpr bool flExactOn (std::string_view id) noexcept { return listed (id, std::begin (onInFlExact), std::end (onInFlExact)); }
 

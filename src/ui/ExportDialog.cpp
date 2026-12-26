@@ -1,7 +1,11 @@
+#include "ui/WindowHints.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
 #include "ui/ExportDialog.h"
 #include "engine/SafeWrite.h"
 
 #include "core/ExportDone.h"
+#include "platform/CrashGuard.h" // round 190zn (issue #517: the export in the crash / freeze report's steps)
 #include "core/PatternBlocks.h"
 #include "core/ExportNaming.h"
 #include "core/ProjectKey.h"
@@ -17,6 +21,7 @@
 #include "ui/PluginWindow.h"
 #include "ui/SlotWatch.h"
 #include "core/Mastering.h"
+#include "core/FlSettings.h" // round 190zb_c: interpolationPoints
 #include "core/EffectPresets.h"
 #include "core/PluginPresets.h"
 #include "engine/MidiFileIo.h"
@@ -38,7 +43,9 @@
 #include "ui/Theme.h"
 #include "ui/TextCache.h" // round 190td (#355)
 #include "ui/VideoTracks.h"
+#include "ui/WriteBlockedDialog.h"
 
+#include <array>
 #include <thread>
 
 #include "core/LayoutStyle.h" // round 190vt
@@ -77,7 +84,7 @@ void writeVideoWithMix (const Song& song, const exportopts::Options& o, const ju
             if (error.isEmpty())
                 ui::postHint ({ tr ("Video written") + ": " + out.getFullPathName(), {} }, 8000);
             else
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not write the video"), error);
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not write the video: see the reason below, then try again"), error);
         });
     }).detach();
 }
@@ -105,6 +112,48 @@ void playExportDoneSoundLater()
         });
 }
 
+namespace exportstatus
+{
+juce::String clock (double seconds)
+{
+    const auto s = juce::jmax (0, (int) std::lround (seconds));
+    return juce::String (s / 60) + ":" + juce::String (s % 60).paddedLeft ('0', 2);
+}
+
+// "Song position 0:42 of 3:20, about 1:05 left" (no estimate in the first second or before 2 % is done)
+juce::String text (double progress, double songSeconds, double elapsed)
+{
+    progress = juce::jlimit (0.0, 1.0, progress);
+    if (songSeconds <= 0.0)
+        return {};
+    const auto where = tr ("Song position {0} of {1}", { clock (progress * songSeconds), clock (songSeconds) });
+    if (progress < 0.02 || elapsed < 1.0)
+        return where;
+    return where + ", " + tr ("about {0} left", { clock (elapsed * (1.0 - progress) / progress) });
+}
+} // namespace exportstatus
+
+// Round 190zp-a (FL's "Render minimized"): the main window minimized for a render, and back once it is done. Returns
+// whether it was minimized (so only that render brings it back).
+bool minimizeMainWindow (bool wanted)
+{
+    if (! wanted)
+        return false;
+    auto* main = mainWindowComponent();
+    auto* window = main != nullptr ? dynamic_cast<juce::DocumentWindow*> (main->getTopLevelComponent()) : nullptr;
+    if (window == nullptr || window->isMinimised())
+        return false;
+    window->setMinimised (true);
+    return true;
+}
+
+void restoreMainWindow()
+{
+    if (auto* main = mainWindowComponent())
+        if (auto* window = dynamic_cast<juce::DocumentWindow*> (main->getTopLevelComponent()); window != nullptr && window->isMinimised())
+            window->setMinimised (false);
+}
+
 class ExportThread final : public juce::ThreadWithProgressWindow
 {
 public:
@@ -120,18 +169,33 @@ public:
 
     void run() override
     {
-        ok = job->run ([this] (double p) {
+        // round 190zn (issue #517: a freeze during an export left no trace in the report's steps)
+        crashguard::note ("export started: " + juce::String (job->getMusicSeconds(), 1).toStdString() + " s of music, "
+                          + std::to_string (job->livePlugins()) + " playing plugin(s) lent");
+        // round 190zc (C-exportDialog a849c6, FL's render window shows where the song is): the position in the song, its
+        // length and an estimate of the time left under the bar, four times a second
+        const auto started = juce::Time::getMillisecondCounterHiRes();
+        auto shown = 0.0;
+        ok = job->run ([this, started, &shown] (double p) {
             setProgress (p);
+            if (const auto now = juce::Time::getMillisecondCounterHiRes(); now - shown >= 250.0)
+            {
+                shown = now;
+                setStatusMessage (exportstatus::text (p, job->getMusicSeconds(), (now - started) / 1000.0));
+            }
             return ! threadShouldExit();
         }, error);
+        crashguard::note (ok ? "export finished" : "export ended without a file");
     }
 
     void threadComplete (bool userPressedCancel) override
     {
+        if (restoreMain)
+            restoreMainWindow();
         if (onDone)
         {
-            if (! ok && ! userPressedCancel)
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not render"), error);
+            if (! ok && ! userPressedCancel && ! writeblocked::explainExport (file, error)) // (round 191s)
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not render: see the reason below, then try again"), error);
 
             onDone (ok);
         }
@@ -161,8 +225,8 @@ public:
                                                         + tr ("Peak: {0} dBFS", { juce::String (juce::Decibels::gainToDecibels (job->getPeak()), 1) })
                                                         + (job->getInfo().isEmpty() ? juce::String() : "\n" + job->getInfo())
                                                         + (job->getNotice().isEmpty() ? juce::String() : "\n\n" + job->getNotice()));
-        else if (! userPressedCancel)
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export"), error);
+        else if (! userPressedCancel && ! writeblocked::explainExport (file, error)) // (round 191s: a refused folder says why)
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export: see the reason below, then try again"), error);
 
         if (ok && then)
             then();
@@ -178,6 +242,7 @@ private:
     std::function<void (bool)> onDone;
 public:
     bool reveal = false;
+    bool restoreMain = false; // (round 190zp-a: "Render minimized": the main window comes back when it is done)
     std::function<void()> then; // after a successful export (round 174d: the video with the mix)
     // round 190jb: the live engine's plugins render this export (FL); given back when the thread is deleted
     std::shared_ptr<LiveExportHold> liveHold;
@@ -245,6 +310,8 @@ public:
 
     void threadComplete (bool cancelled) override
     {
+        if (restoreMain)
+            restoreMainWindow();
         const auto sectioned = plan.sectioned;
         if (! cancelled && written > 0 && afterRender)
             afterRender (files, options);
@@ -254,15 +321,18 @@ public:
                                   tr ("{0} file(s) in {1}", { juce::String (written), baseFile.getParentDirectory().getFullPathName() }),
                                   files.empty() ? baseFile : files.front());
             if (options.showWhenDone)
-                baseFile.getParentDirectory().startAsProcess();
+                lynx::openWithSystem (baseFile.getParentDirectory());
         }
         else if (! cancelled && options.showWhenDone && written > 0)
-            baseFile.getParentDirectory().startAsProcess();
+            lynx::openWithSystem (baseFile.getParentDirectory());
         else if (! cancelled && written > 0)
             ui::postHint ({ (sectioned ? tr ("Sections exported") : tr ("Stems exported")) + ": "
                                 + tr ("{0} file(s) in {1}", { juce::String (written), baseFile.getParentDirectory().getFullPathName() }),
                             {} },
                           8000);
+        else if (! cancelled && written == 0 && writeblocked::explainExport (baseFile, {})) // (round 191s: no file could be written)
+        {
+        }
         else if (! cancelled)
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, sectioned ? tr ("Sections exported") : tr ("Stems exported"),
                                                     tr ("{0} file(s) in {1}", { juce::String (written), baseFile.getParentDirectory().getFullPathName() }));
@@ -275,6 +345,7 @@ public:
 public:
     // round 190jb: the live engine's plugins render these files (FL); given back when the thread is deleted
     std::shared_ptr<LiveExportHold> liveHold;
+    bool restoreMain = false; // (round 190zp-a: "Render minimized")
 
 private:
     TrackRenderDone afterRender;
@@ -310,6 +381,20 @@ juce::StringArray offeredFormatNames()
     return names;
 }
 
+// Round 190zz-b (G-audioExport e3c13c): FL 2026's render form has a MID box right after FLAC (live190gu
+// fl-export-midi-file-render-form.png: WAV MP3 OGG FLAC MID M4A). The format row and the "Also save" row put it there too:
+// WAV MP3 OGG FLAC MID AIFF [M4A] (AIFF is LYNX's own). A slot is a place in those rows; midSlot is MID's.
+constexpr int midSlot = 4;
+int formatSlots() { return offeredFormats() + 1; }
+int formatOfSlot (int slot) { return slot < midSlot ? slot : slot == midSlot ? -1 : slot - 1; } // −1 = MID
+int slotOfFormat (exportopts::Format f) { return (int) f < midSlot ? (int) f : (int) f + 1; }
+juce::StringArray formatRowNames()
+{
+    auto names = offeredFormatNames();
+    names.insert (midSlot, "MID");
+    return names;
+}
+
 // `o` without the formats this system cannot write (M4A without an AAC encoder: WAV instead, and no M4A "also")
 exportopts::Options withOfferedFormats (exportopts::Options o)
 {
@@ -317,6 +402,34 @@ exportopts::Options withOfferedFormats (exportopts::Options o)
         o.format = exportopts::Format::wav;
     o.moreFormats &= (1u << offeredFormats()) - 1u;
     return exportopts::clamped (o);
+}
+
+// Round 190zz-b (G-audioExport e3c13c): the MID box's file — File › Export › "MIDI file..."'s writer (engine/MidiFileIo):
+// the arrangement's notes for the Song and Playlist-selection ranges, the current pattern's for the Pattern range. Empty =
+// written, else why not.
+juce::String writeExportMidi (const Song& song, const exportopts::Options& o, const juce::File& file)
+{
+    juce::String error;
+    file.getParentDirectory().createDirectory();
+    if (o.range == exportopts::Range::pattern)
+        return MidiFileIo::savePattern (song, song.currentPattern, file, error) ? juce::String() : error.isNotEmpty() ? error : juce::String ("The MIDI file could not be written");
+    if (song.mode == PlayMode::song)
+        return MidiFileIo::saveSong (song, file, error) ? juce::String() : error.isNotEmpty() ? error : juce::String ("The MIDI file could not be written");
+    auto copy = song; // (the Song range of a project left in pattern mode: the arrangement, as the audio render)
+    copy.mode = PlayMode::song;
+    return MidiFileIo::saveSong (copy, file, error) ? juce::String() : error.isNotEmpty() ? error : juce::String ("The MIDI file could not be written");
+}
+
+// What a written MIDI file left out (File › Export › MIDI file's list, round 190yh), or nothing when it holds everything.
+juce::String midiExportLossText (const Song& song, const juce::File& file)
+{
+    const auto losses = exportopts::midiExportLosses (song);
+    if (losses.empty())
+        return {};
+    auto text = tr ("{0} saved.", { file.getFileName() }) + "\n\n" + tr ("Not carried over or approximated:");
+    for (const auto& loss : losses)
+        text << "\n- " << lynx::utf8text::toJuce (loss.text).replace ("{0}", juce::String (loss.count));
+    return text;
 }
 
 // A row of buttons where exactly one is on (the output format).
@@ -345,6 +458,7 @@ public:
     }
 
     void setSelected (int index) { if (auto* b = buttons[index]) b->setToggleState (true, juce::dontSendNotification); }
+    void setItemEnabled (int index, bool on) { if (auto* b = buttons[index]) b->setEnabled (on); } // (round 190zz-b)
     // round 190pl: component IDs for --demo ("<prefix><id>" per button, in order)
     void setIds (const juce::String& prefix, const juce::StringArray& ids)
     {
@@ -461,6 +575,8 @@ public:
         }
         if (initialFormat >= 0 && initialFormat < offeredFormats())
             options = withSingleFormat (options, (Format) initialFormat);
+        else if (initialFormat == exportFormatMidi && clip == nullptr && onlyTracks.empty()) // (round 190zz-b: FL's MID box alone)
+            options = withMidiOnly (options);
         const auto& song = engine.getSong();
         // the range follows what is playing unless a selection was the last choice and still exists
         if (clip == nullptr && (options.range != Range::selection || ! hasSelection (song)))
@@ -491,6 +607,9 @@ public:
         combo (tailLabel, tr ("Tail"), tailBox, { tr ("Cut remainder"), tr ("Leave remainder"), tr ("Wrap remainder") },
                tr ("Cut: stop exactly at the end (loops). Leave: let reverbs and releases ring out (songs). Wrap: mix the tail into the start (seamless loops)"));
         combo (tailLengthLabel, tr ("Longest tail"), tailLengthBox, { "3 s", "6 s", "12 s", "30 s" }, tr ("The tail stops earlier when the sound has faded out"));
+        // Issue #508 (round 190yr, LYNX's own; REAPER's negative render start): silence written before the music
+        combo (leadLabel, tr ("Silence at start"), leadBox, { tr ("None"), "0.5 s", "1 s", "2 s", "3 s", "5 s", "8 s" },
+               tr ("Digital silence before the music in every file, without moving the song in the Playlist"));
         combo (stemsLabel, tr ("Files"), stemsBox, { tr ("One file (the mix)"), tr ("One per mixer insert (stems)"), tr ("One per channel (stems)"), tr ("One per channel, instruments only (no sends or buses)") },
                tr ("Stems: a file for each mixer insert that gets sound, or for each channel that plays"));
         // round 190vt (QW-F10): FL 2026 26.1.6's two boxes in the Pattern layout (TRENDERFORM SplitMasterBox "Master",
@@ -555,7 +674,7 @@ public:
             addAndMakeVisible (tracksLabel);
             juce::StringArray names;
             for (auto t : stemTracks (song, onlyTracks))
-                names.add (juce::String (t) + " " + juce::String::fromUTF8 (song.mixer[(std::size_t) t].name.c_str()));
+                names.add (juce::String (t) + " " + lynx::utf8text::toJuce (song.mixer[(std::size_t) t].name));
             tracksText.setText (names.joinIntoString (", "), juce::dontSendNotification);
             tracksText.setTooltip (names.joinIntoString ("\n"));
             tracksText.setMinimumHorizontalScale (1.0f);
@@ -568,7 +687,7 @@ public:
         addAndMakeVisible (formatButtons);
         // round 190pl: the window's controls by component ID (--demo, docs/DEMO_MODE.md)
         setComponentID ("export.window");
-        formatButtons.setIds ("export.format.", { "wav", "mp3", "ogg", "flac", "aiff", "m4a" });
+        formatButtons.setIds ("export.format.", { "wav", "mp3", "ogg", "flac", "mid", "aiff", "m4a" });
         exportButton.setComponentID ("export.start");
         cancelButton.setComponentID ("export.cancel");
         rangeBox.setComponentID ("export.range");
@@ -585,15 +704,30 @@ public:
             addChildComponent (alsoToggles[(std::size_t) i]);
             alsoToggles[(std::size_t) i].setVisible (i < offeredFormats()); // (M4A: where the system can encode it)
         }
+        // round 190zz-b: FL's MID box (the notes as a Standard MIDI File, File › Export › MIDI file's writer)
+        alsoMidi.setButtonText ("MID");
+        alsoMidi.setTooltip (tr ("Also write the song's notes as a MIDI file (same name, .mid)"));
+        alsoMidi.setComponentID ("export.alsoMidi");
+        alsoMidi.onClick = [this] { readControls(); };
+        addAndMakeVisible (alsoMidi);
+        // (a render to an audio clip, a list of mixer tracks: audio only, as FL locks its format boxes there)
+        midiOffered = clip == nullptr && onlyTracks.empty();
+        formatButtons.setItemEnabled (midSlot, midiOffered);
+        if (! midiOffered)
+            options.midiFile = 0;
         combo (depthLabel, tr ("Bit depth"), depthBox, { tr ("16 bits (integer)"), tr ("24 bits (integer)"), tr ("32 bits (float)") });
         juce::StringArray mp3Items, oggItems, aacItems;
         for (auto k : mp3Bitrates())
             mp3Items.add (juce::String (k) + " kbps");
+        // round 190yw (G-audioExport:3.0): LAME's variable bitrate after the constant ones, quality 0 (best) .. 9 (smallest)
+        for (int q = 0; q <= 9; ++q)
+            mp3Items.add (tr ("VBR (quality {0})", { juce::String (q) }));
         for (auto k : oggBitrates())
             oggItems.add (juce::String (k) + " kbps");
         for (auto k : aacBitrates())
             aacItems.add (juce::String (k) + " kbps");
-        combo (bitrateLabel, tr ("Bitrate"), mp3Box, mp3Items, tr ("Constant bitrate (higher: better sound, bigger file)"));
+        combo (bitrateLabel, tr ("Bitrate"), mp3Box, mp3Items, tr ("Constant bitrate (higher: better sound, bigger file)") + "\n"
+                                                                + tr ("VBR: variable bitrate, quality 0 (best, bigger file) to 9 (smallest)"));
         addAndMakeVisible (oggBox);
         oggBox.addItemList (oggItems, 1);
         oggBox.onChange = [this] { readControls(); };
@@ -611,10 +745,28 @@ public:
         combo (rateLabel, tr ("Sample rate"), rateBox, rateItems);
         // issue #289 (round 190sw, a LYNX extra): the hardware outputs as one file with a channel per output
         combo (channelsLabel, tr ("Channels"), channelsBox, { tr ("Stereo"), tr ("Mono (both sides mixed)"), tr ("Mono (left only)"), tr ("Mono (right only)"),
-                                                            tr ("Hardware outputs, one channel each (LYNX)") },
-               tr ("Hardware outputs: one file with a channel for each audio device output, as the Mixer's output boxes send the inserts there (5.1 / 7.1 beds, stems for a live rig). WAV or AIFF; the Master goes to its own outputs"));
-        combo (ditherLabel, tr ("Dither"), ditherBox, { tr ("Off"), tr ("TPDF"), tr ("TPDF + noise shaping") },
+                                                            tr ("Hardware outputs, one channel each (LYNX)"), tr ("Master channels, 5.1 / 7.1 / 7.1.4 (LYNX)") },
+               tr ("Hardware outputs: one file with a channel for each audio device output, as the Mixer's output boxes send the inserts there (5.1 / 7.1 beds, stems for a live rig). WAV or AIFF; the Master goes to its own outputs")
+                   + "\n" + tr ("Master channels: one file with the Master's channels (its output menu's Master channels); a WAV carries the speaker layout. A stereo export folds them down to stereo"));
+        // (round 190zu-C, E-dither ce698a: + Live's Rectangular and a psychoacoustic shaper, after FL's TPDF + noise shaping)
+        combo (ditherLabel, tr ("Dither"), ditherBox, { tr ("Off"), tr ("TPDF"), tr ("TPDF + noise shaping"), tr ("Rectangular"), tr ("Psychoacoustic (F-weighted)") },
                tr ("Hides the rounding noise of 16 and 24 bit files (noise shaping moves it where the ear is least sensitive)"));
+        // round 190zb_c (G-audioExport e3c13c): FL's Quality › "Resampling" (TRenderForm QualityInterpolationCombo), its
+        // items and section headings in FL's order; the id is FL's interpolation index (core/FlResampler.h)
+        settingsui::styleLabel (resamplingLabel, tr ("Resampling"));
+        addAndMakeVisible (resamplingLabel);
+        resamplingBox.addSectionHeading (tr ("Low quality / fastest"));
+        resamplingBox.addItem (tr ("2-point linear"), 1);
+        resamplingBox.addItem (tr ("6-point Hermite"), 2);
+        resamplingBox.addSectionHeading (tr ("Average quality"));
+        for (int i = 3; i <= 5; ++i)
+            resamplingBox.addItem (tr ("{0}-point sinc", { juce::String (flsettings::interpolationPoints (i)) }), i);
+        resamplingBox.addSectionHeading (tr ("High quality / slowest"));
+        for (int i = 6; i <= 9; ++i)
+            resamplingBox.addItem (tr ("{0}-point sinc", { juce::String (flsettings::interpolationPoints (i)) }), i);
+        resamplingBox.setTooltip (tr ("Interpolation method for sampler channels"));
+        resamplingBox.onChange = [this] { readControls(); };
+        addAndMakeVisible (resamplingBox);
 
         for (auto* t : { &normalizeToggle, &masterFxToggle, &insertFxToggle, &trimToggle, &hqToggle, &showToggle, &polyToggle, &warmUpToggle, &realtimeToggle,
                          &tempoToggle, &loopMarkersToggle, &playlistMarkersToggle })
@@ -665,6 +817,7 @@ public:
                                  "Off: the export uses the playback quality, so it sounds exactly like what you heard"));
 
         infoLabel.setFont (theme::font (theme::type::small));
+        infoLabel.setComponentID ("export.summary"); // (round 190zg-c: checks find it)
         infoLabel.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         addAndMakeVisible (infoLabel);
         warningLabel.setFont (theme::font (theme::type::small));
@@ -706,7 +859,20 @@ public:
         exportButton.setColour (juce::TextButton::textColourOffId, theme::colour::onAccent);
         addAndMakeVisible (exportButton);
         addAndMakeVisible (cancelButton);
-        exportButton.onClick = [this] { chooseFile(); };
+        exportButton.onClick = [this] {
+            renderMinimized = false;
+            chooseFile();
+        };
+        // round 190zp-a (audit C-exportDialog a849c6, FL 2026's render window capture ux4035_190zp/raw/fl-export-window.png):
+        // FL's "Render minimized" beside Start: the same render, the main window minimized until it is done
+        minimizedButton.setTooltip (tr ("Start rendering with the main window minimized; it comes back when the render is done"));
+        minimizedButton.onClick = [this] {
+            renderMinimized = true;
+            chooseFile();
+        };
+        addAndMakeVisible (minimizedButton);
+        // round 190xt (audit C-exportDialog A24): Enter presses Export... / Start, as FL's render window's Start button
+        exportButton.addShortcut (juce::KeyPress (juce::KeyPress::returnKey));
         cancelButton.onClick = [this] { close(); };
 
         if (clip != nullptr)
@@ -722,14 +888,57 @@ public:
             // round 190gk)
             exportButton.setButtonText (clip->button);
             exportButton.setTooltip (tr ("Start rendering"));
-            exportButton.addShortcut (juce::KeyPress (juce::KeyPress::returnKey));
             exportButton.onClick = [this] { renderClip(); };
+            minimizedButton.setVisible (false); // (a render to an audio clip is quick and lands in the Playlist)
         }
 
         writeControls();
         // round 167l: the height the content needs (a fixed 486 left an empty band above "Mix"): the taller column (the
-        // right one with FLAC's two rows and, in some languages, "Also save" on its own line) plus the switches
-        setSize (620, wantedHeight());
+        // right one with FLAC's two rows and, in some languages, "Also save" on its own line) plus the switches.
+        // Round 190yn (text-fit gate): 620 px, or wider when the presets row's buttons leave its box less than
+        // minPresetBox (190wt's wider buttons left "Stems for..." in 58 px)
+        // Round 190zp-a: and wider when the Text size (or a translation) needs it: naturalWidth()
+        setSize (naturalWidth(), wantedHeight());
+    }
+
+    static constexpr int minPresetBox = 150;
+
+    // ---- round 190zp-a (190zg's note on the Export window at 150 % Text size: the Mix switches' names shrank to two tiny
+    // lines, ru cut "Тишина в нача..." in the label column): the widths the window's parts need at the Text size and in
+    // the language in use. In English at 100 % they are the old fixed widths (620 px window, Mix columns 200 / 196 px).
+    static float textScale() noexcept { return (float) juce::jmax (100, theme::textSize()) / 100.0f; }
+    // the width a Mix switch needs for its name on one line (the tick box, its gap; theme's drawToggleButton)
+    static int switchWidth (const juce::ToggleButton& t)
+    {
+        constexpr int rowHeight = 24;
+        const auto fontSize = juce::jmin ((float) theme::type::body, (float) rowHeight * 0.75f);
+        const auto tick = juce::jmin (16.0f, (float) rowHeight - 4.0f);
+        return (int) std::ceil (textcache::stringWidth (theme::font (fontSize), t.getButtonText()) + tick + 8.0f + 2.0f + 6.0f);
+    }
+    int mixColumnA() const { return std::max ({ 200, switchWidth (normalizeToggle), switchWidth (hqToggle), switchWidth (warmUpToggle), switchWidth (tempoToggle) }); }
+    int mixColumnB() const { return std::max ({ 196, switchWidth (masterFxToggle), switchWidth (polyToggle), switchWidth (insertFxToggle), switchWidth (loopMarkersToggle) }); }
+    int mixColumnC() const { return std::max ({ switchWidth (trimToggle), switchWidth (showToggle), switchWidth (videoToggle), switchWidth (playlistMarkersToggle) }); }
+    // the label column of the two upper columns: its 150 px limit grows with the Text size
+    int labelColumnLimit() const { return juce::roundToInt (150.0f * textScale()); }
+    int naturalWidth()
+    {
+        auto width = 620;
+        if (additions)
+            width = juce::jmax (width, 32 + presetRowFixedWidth() + juce::roundToInt ((float) minPresetBox * textScale()));
+        // the third Mix column takes what is left: it may stay a little narrower than its longest name (en "Trim the delay
+        // compensation's silence" always did at 620 px) only at 100 %
+        if (textScale() > 1.0f || mixColumnA() > 200 || mixColumnB() > 196)
+            width = juce::jmax (width, 32 + mixColumnA() + mixColumnB() + mixColumnC());
+        // each upper column: its labels and a box at least as wide as at 100 % (150 px)
+        const auto labels = theme::labelColumnWidth ({ &rangeLabel, &loopsLabel, &tailLabel, &tailLengthLabel, &leadLabel, &stemsLabel, &depthLabel,
+                                                       &bitrateLabel, &compressionLabel, &rateLabel, &channelsLabel, &ditherLabel, &resamplingLabel },
+                                                     92, labelColumnLimit());
+        width = juce::jmax (width, 32 + 24 + 2 * (labels + juce::roundToInt (150.0f * textScale())));
+        // the switches under the left column's boxes ("One file per marker section"; ru, pt-BR at 150 % squeezed them)
+        for (auto* t : { &sectionsToggle, &songSectionsToggle })
+            if (t->isVisible() || t == &sectionsToggle)
+                width = juce::jmax (width, 32 + 24 + 2 * (labels + switchWidth (*t)));
+        return juce::jmin (width, 1180);
     }
 
     // --versionsshot (round 190ap): the window's additions in use — two presets, one chosen, sections on, a last export
@@ -752,7 +961,9 @@ public:
     // --snapshot: the window with this format chosen (0 WAV, 1 MP3, 2 OGG, 3 FLAC) and a few options set
     void setFormatForSnapshot (int format)
     {
-        options.format = (exportopts::Format) juce::jlimit (0, offeredFormats() - 1, format);
+        options.midiFile = format == exportFormatMidi ? 1 : 0; // (round 190zz-b)
+        if (format != exportFormatMidi)
+            options.format = (exportopts::Format) juce::jlimit (0, offeredFormats() - 1, format);
         if (format == 3)
         {
             options.tail = exportopts::TailMode::wrap;
@@ -780,6 +991,9 @@ public:
         options.master = true;
         options.stems = exportopts::Stems::none;
         options.stemsIncludeMaster = false;
+        midiOffered = false; // (round 190zz-b: a mastered render is audio)
+        options.midiFile = 0;
+        formatButtons.setItemEnabled (midSlot, false);
         settingsui::styleLabel (masterLabel, tr ("Loudness"));
         addAndMakeVisible (masterLabel);
         for (auto t : mastering::targets())
@@ -801,7 +1015,37 @@ public:
                                                                  &updatePresetButton, &renamePresetButton, &deletePresetButton, &sameAsLastButton })
             c->setVisible (false);
         writeControls();
-        setSize (620, wantedHeight());
+        setSize (naturalWidth(), wantedHeight());
+    }
+
+    // --- the presets row's parts (round 190yn: shared by resized() and the width the constructor asks for)
+    int presetLabelWidth() { return theme::labelColumnWidth ({ &presetLabel }, 50, 110); }
+    int sameAsLastWidth() { return juce::jlimit (130, 200, sameAsLastButton.getBestWidthForHeight (26)); }
+    std::array<juce::Button*, 4> presetButtons() { return { &deletePresetButton, &renamePresetButton, &updatePresetButton, &savePresetButton }; }
+    int presetButtonWidth (juce::Button& b)
+    {
+        // (round 190oo WG-13: the buttons grow by what their translation needs, ru "Сохранить..." was "Сохранит..."
+        // in 72 px; English keeps 72)
+        // (issue #355, round 190td: Save as... | Update | Rename... | Delete, the toolbar presets' row; a little narrower)
+        const auto buttonFont = theme::font (theme::type::body);
+        const auto [english, base] = &b == &deletePresetButton ? std::pair<const char*, int> { "Delete", 56 }
+                                     : &b == &renamePresetButton ? std::pair<const char*, int> { "Rename...", 66 }
+                                     : &b == &updatePresetButton ? std::pair<const char*, int> { "Update", 58 }
+                                                                 : std::pair<const char*, int> { "Save as...", 66 };
+        // (round 190wt, audit W3 C-exportDialog: "Renam..." at 100 %: at least the width its text needs)
+        auto width = base + juce::jmin (48, theme::translationExtra (buttonFont, { english }));
+        // (round 190zp-a: at a larger Text size the limit grows with it: ru's buttons had squeezed texts at 150 %)
+        const auto limit = juce::roundToInt ((float) (base + 48) * textScale());
+        if (auto* text = dynamic_cast<juce::TextButton*> (&b))
+            width = juce::jmax (width, juce::jmin (limit, text->getBestWidthForHeight (26)));
+        return width;
+    }
+    int presetRowFixedWidth()
+    {
+        auto w = presetLabelWidth() + sameAsLastWidth() + 14 + 4;
+        for (auto* b : presetButtons())
+            w += presetButtonWidth (*b) + 4;
+        return w;
     }
 
     void resized() override
@@ -810,21 +1054,14 @@ public:
         if (additions) // round 190ap: the presets row above the two columns
         {
             auto row = area.removeFromTop (26);
-            presetLabel.setBounds (row.removeFromLeft (theme::labelColumnWidth ({ &presetLabel }, 50, 110)));
-            sameAsLastButton.setBounds (row.removeFromRight (juce::jlimit (130, 200, sameAsLastButton.getBestWidthForHeight (26))));
+            presetLabel.setBounds (row.removeFromLeft (presetLabelWidth()));
+            sameAsLastButton.setBounds (row.removeFromRight (sameAsLastWidth()));
             row.removeFromRight (14);
-            // (round 190oo WG-13: the buttons grow by what their translation needs, ru "Сохранить..." was "Сохранит..."
-            // in 72 px; English keeps 72)
-            const auto buttonFont = theme::font (theme::type::body);
-            // (issue #355, round 190td: Save as... | Update | Rename... | Delete, the toolbar presets' row; a little narrower)
-            const auto button = [&] (juce::Button& b, const char* english, int base) {
-                b.setBounds (row.removeFromRight (base + juce::jmin (48, theme::translationExtra (buttonFont, { english }))));
+            for (auto* b : presetButtons())
+            {
+                b->setBounds (row.removeFromRight (presetButtonWidth (*b)));
                 row.removeFromRight (4);
-            };
-            button (deletePresetButton, "Delete", 56);
-            button (renamePresetButton, "Rename...", 66);
-            button (updatePresetButton, "Update", 58);
-            button (savePresetButton, "Save as...", 66);
+            }
             row.removeFromRight (4);
             presetBox.setBounds (row);
             // the mark sits under the box, in the row's gap, so the preset's name stays whole
@@ -836,7 +1073,14 @@ public:
         cancelButton.setBounds (buttons.removeFromRight (96));
         buttons.removeFromRight (8);
         exportButton.setBounds (buttons.removeFromRight (128));
-        infoLabel.setBounds (buttons.removeFromTop (16));
+        if (minimizedButton.isVisible()) // (round 190zp-a: FL's "Render minimized", left of Start)
+        {
+            buttons.removeFromRight (8);
+            minimizedButton.setBounds (buttons.removeFromRight (juce::jlimit (120, 220, minimizedButton.getBestWidthForHeight (32))));
+        }
+        // (round 190wt, audit W3 C-exportDialog C04: the summary on a line of its own, the whole width: "Disk space: 477.1 ..."
+        // was cut beside the buttons; the warning keeps the buttons' row)
+        infoLabel.setBounds (area.removeFromBottom (infoHeight()));
         warningLabel.setBounds (buttons);
         area.removeFromBottom (8);
 
@@ -845,7 +1089,7 @@ public:
         auto mix = area.removeFromBottom (mixHeight());
         optionsTitle.setBounds (mix.removeFromTop (26));
         mix.removeFromTop (4);
-        const int colA = 200, colB = 196;
+        const int colA = mixColumnA(), colB = mixColumnB(); // (round 190zp-a: wider for a larger Text size / a translation)
         auto mixRow = mix.removeFromTop (24);
         normalizeToggle.setBounds (mixRow.removeFromLeft (colA));
         masterFxToggle.setBounds (mixRow.removeFromLeft (colB));
@@ -896,9 +1140,9 @@ public:
         auto left = area.removeFromLeft ((area.getWidth() - 24) / 2);
         area.removeFromLeft (24);
         auto right = area;
-        const int labelWidth = theme::labelColumnWidth ({ &rangeLabel, &loopsLabel, &tailLabel, &tailLengthLabel, &stemsLabel, &depthLabel,
-                                                          &bitrateLabel, &compressionLabel, &rateLabel, &channelsLabel, &ditherLabel },
-                                                        92, 150);
+        const int labelWidth = theme::labelColumnWidth ({ &rangeLabel, &loopsLabel, &tailLabel, &tailLengthLabel, &leadLabel, &stemsLabel, &depthLabel,
+                                                          &bitrateLabel, &compressionLabel, &rateLabel, &channelsLabel, &ditherLabel, &resamplingLabel },
+                                                        92, labelColumnLimit()); // (round 190zp-a: was 150 at every Text size)
         constexpr int rowHeight = 26, gap = 7;
 
         auto row = [&] (juce::Rectangle<int>& column, juce::Label& label, juce::Component& control) {
@@ -914,6 +1158,7 @@ public:
         row (left, loopsLabel, loopsBox);
         row (left, tailLabel, tailBox);
         row (left, tailLengthLabel, tailLengthBox);
+        row (left, leadLabel, leadBox); // (issue #508)
         if (masterMode)
             row (left, masterLabel, masterBox);
         else
@@ -960,7 +1205,7 @@ public:
             if (! layout.ownLine) // as before round 165o
                 alsoLabel.setBounds (also.removeFromLeft (juce::jmax (juce::jmin (70, also.getWidth() - layout.ticks),
                                                                       juce::jmin (theme::labelColumnWidth ({ &alsoLabel }, 70, 130), also.getWidth() - layout.ticks))));
-            const auto count = offeredFormats();
+            const auto count = formatSlots(); // (round 190zz-b: MID after FLAC, as the format row)
             const auto perRow = (count + layout.rows - 1) / layout.rows;
             const auto w = also.getWidth() / perRow;
             for (int i = 0; i < count; ++i)
@@ -970,7 +1215,8 @@ public:
                     right.removeFromTop (2);
                     also = right.removeFromTop (22);
                 }
-                alsoToggles[(std::size_t) i].setBounds (also.removeFromLeft (w));
+                const auto f = formatOfSlot (i);
+                (f < 0 ? alsoMidi : alsoToggles[(std::size_t) f]).setBounds (also.removeFromLeft (w));
             }
         }
         right.removeFromTop (gap);
@@ -990,6 +1236,7 @@ public:
         row (right, rateLabel, rateBox);
         row (right, channelsLabel, channelsBox);
         row (right, ditherLabel, ditherBox);
+        row (right, resamplingLabel, resamplingBox); // (round 190zb_c)
     }
 
     void paint (juce::Graphics& g) override
@@ -1023,10 +1270,10 @@ private:
     {
         constexpr int rowHeight = 26, gap = 7;
         const auto leftHeight = 26 + 8 + 5 * (rowHeight + gap) + 22 + (sectionsToggle.isVisible() ? 24 : 0) + (songSectionsToggle.isVisible() ? 24 : 0) + (onlyTracks.empty() ? 0 : gap + rowHeight + gap);
-        const auto columnWidth = (620 - 32 - 24) / 2;
+        const auto columnWidth = ((getWidth() > 0 ? getWidth() : naturalWidth()) - 32 - 24) / 2; // (round 190zp-a: was the fixed 620 px)
         const auto layout = alsoLayout (columnWidth);
-        // the most rows a format has: FLAC (bit depth, compression) + rate, channels, dither
-        const auto rightHeight = 26 + 8 + 28 + 4 + (layout.ownLine ? 18 : 0) + layout.rows * 22 + (layout.rows - 1) * 2 + gap + 5 * (rowHeight + gap);
+        // the most rows a format has: FLAC (bit depth, compression) + rate, channels, dither, resampling (round 190zb_c)
+        const auto rightHeight = 26 + 8 + 28 + 4 + (layout.ownLine ? 18 : 0) + layout.rows * 22 + (layout.rows - 1) * 2 + gap + 6 * (rowHeight + gap);
         return juce::jmax (leftHeight, rightHeight);
     }
 
@@ -1041,18 +1288,18 @@ private:
     AlsoLayout alsoLayout (int width) const
     {
         AlsoLayout l;
-        const auto count = offeredFormats();
-        if (count <= 4) // (as before: four ticks of 54 px)
-        {
-            l.ticks = count * 54;
+        const auto count = formatSlots(); // (round 190zz-b: and MID)
+        int widest = juce::GlyphArrangement::getStringWidthInt (theme::font (theme::type::body), "MID");
+        for (int i = 0; i < offeredFormats(); ++i)
+            widest = juce::jmax (widest, juce::GlyphArrangement::getStringWidthInt (theme::font (theme::type::body), formatName ((exportopts::Format) i)));
+        if (count <= 4) // (as before: four ticks of 54 px; round 190zp: wider when the font needs it, e.g. Windows' "FLAC" at 100 %:
+        {               // the tick box, its gap and the name, as the Export window's check measures it)
+            l.ticks = count * juce::jmax (54, widest + 28);
             l.ownLine = theme::labelColumnWidth ({ &alsoLabel }, 0, 400) > (width - l.ticks) * 11 / 10; // a slight squeeze is fine
             return l;
         }
         l.ownLine = true;
-        int widest = 0;
-        for (int i = 0; i < count; ++i)
-            widest = juce::jmax (widest, juce::GlyphArrangement::getStringWidthInt (theme::font (theme::type::body), formatName ((exportopts::Format) i)));
-        const auto each = widest + 24; // the tick box and its gap (the 54 px a tick always had for "FLAC")
+        const auto each = widest + 28; // the tick box, its gap and 2 px to spare (round 190zp: +24 left Windows' "FLAC" 2 px short)
         l.rows = each * count <= width ? 1 : 2;
         l.ticks = width;
         return l;
@@ -1060,7 +1307,37 @@ private:
     int columnsBottom = 0;
     static constexpr int presetRowHeight = 26 + 14;
     static constexpr int namingHeight = 6 + 26 + 2 + 18 + 4; // (round 190ng: the file name row)
-    int wantedHeight() { return 12 + (additions ? presetRowHeight : 0) + columnsHeight() + 6 + (naming ? namingHeight : 0) + mixHeight() + 8 + 32 + 12; }
+    static constexpr int infoRowHeight = 18; // (round 190wt: the summary's own line)
+    // Round 190zg-c (audit K-scaling d811da): the summary reflows: a text longer than the dialog's width (a translation,
+    // a larger Text size, the real-time and sections parts) takes a second or third line, and the dialog grows by it,
+    // instead of being cut at the fixed 620 px
+    int infoLines = 1;
+    // (round 190zg-c: the row grows with Text size too: at 150 % the 18 px row cut the summary's own 18 px line)
+    int infoHeight() const
+    {
+        const auto line = juce::roundToInt (std::ceil (infoLabel.getFont().getHeight()));
+        return juce::jmax (infoRowHeight, infoLines * line + infoLabel.getBorderSize().getTopAndBottom() + 2);
+    }
+    void reflowInfo()
+    {
+        const auto width = (float) ((getWidth() > 0 ? getWidth() : naturalWidth()) - 32 - 2 * infoLabel.getBorderSize().getLeftAndRight());
+        juce::GlyphArrangement glyphs;
+        glyphs.addJustifiedText (infoLabel.getFont(), infoLabel.getText(), 0.0f, 0.0f, juce::jmax (100.0f, width), juce::Justification::left);
+        auto lines = 1;
+        for (int i = 1; i < glyphs.getNumGlyphs(); ++i)
+            if (glyphs.getGlyph (i).getBaselineY() > glyphs.getGlyph (i - 1).getBaselineY() + 0.5f)
+                ++lines;
+        lines = juce::jlimit (1, 3, lines);
+        // one line stays centred in its row as before; more read from the top
+        infoLabel.setJustificationType (lines > 1 ? juce::Justification::topLeft : juce::Justification::centredLeft);
+        if (lines == infoLines)
+            return;
+        infoLines = lines;
+        if (getHeight() > 0)
+            setSize (getWidth(), wantedHeight());
+    }
+    int infoLinesForChecks() const noexcept { return infoLines; }
+    int wantedHeight() { return 12 + (additions ? presetRowHeight : 0) + columnsHeight() + 6 + (naming ? namingHeight : 0) + mixHeight() + 8 + infoHeight() + 32 + 12; }
 
     // ---- round 190ap: presets and "same as last time" ------------------------------------------------------------
     void fillPresets (const juce::String& select)
@@ -1069,7 +1346,7 @@ private:
         int id = 1, chosen = 0;
         for (const auto& p : presets)
         {
-            const auto name = juce::String::fromUTF8 (p.name.c_str());
+            const auto name = lynx::utf8text::toJuce (p.name);
             presetBox.addItem (name, id);
             if (name == select)
                 chosen = id;
@@ -1116,6 +1393,9 @@ private:
     {
         deletePresetButton.setEnabled (chosenPreset() != nullptr);
         renamePresetButton.setEnabled (chosenPreset() != nullptr); // (issue #355)
+        // (round 190wt: a long preset name is shortened in the box; its tooltip names it whole)
+        const auto what = tr ("Sets every choice of this window as it was when the preset was saved");
+        presetBox.setTooltip (presetBox.getText().isNotEmpty() ? presetBox.getText() + "\n" + what : what);
         updatePresetButton.setEnabled (presetModified());
         if (const auto shown = additions && presetModified(); shown != modifiedMark.isVisible())
         {
@@ -1132,7 +1412,7 @@ private:
     void storePresets()
     {
         if (persistent)
-            safewrite::replaceWithText (exportPresetsFile(), juce::String::fromUTF8 (exportopts::presetsToText (presets).c_str()));
+            safewrite::replaceWithText (exportPresetsFile(), lynx::utf8text::toJuce (exportopts::presetsToText (presets)));
     }
 
     void savePreset()
@@ -1140,7 +1420,7 @@ private:
         readControls();
         const auto* chosen = chosenPreset();
         auto* w = new juce::AlertWindow (tr ("Save export preset"), tr ("A name for these export choices (an existing name is replaced)"), juce::MessageBoxIconType::NoIcon);
-        w->addTextEditor ("name", chosen != nullptr ? juce::String::fromUTF8 (chosen->name.c_str()) : juce::String());
+        w->addTextEditor ("name", chosen != nullptr ? lynx::utf8text::toJuce (chosen->name) : juce::String());
         w->addButton (tr ("Save"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         w->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         w->enterModalState (true, juce::ModalCallbackFunction::create ([w, safe = juce::Component::SafePointer<ExportPanel> (this)] (int result) {
@@ -1151,7 +1431,7 @@ private:
                                     return;
                                 safe->presets = exportopts::withPreset (std::move (safe->presets), { name, safe->options });
                                 safe->storePresets();
-                                safe->fillPresets (juce::String::fromUTF8 (name.c_str()));
+                                safe->fillPresets (lynx::utf8text::toJuce (name));
                             }),
                             true);
     }
@@ -1165,7 +1445,7 @@ private:
             const auto name = p->name;
             presets = exportopts::withPreset (std::move (presets), { name, options });
             storePresets();
-            fillPresets (juce::String::fromUTF8 (name.c_str()));
+            fillPresets (lynx::utf8text::toJuce (name));
         }
     }
 
@@ -1177,7 +1457,7 @@ private:
             return;
         const auto old = chosen->name;
         auto* w = new juce::AlertWindow (tr ("Rename the preset"), {}, juce::MessageBoxIconType::NoIcon);
-        w->addTextEditor ("name", juce::String::fromUTF8 (old.c_str()));
+        w->addTextEditor ("name", lynx::utf8text::toJuce (old));
         w->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         w->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         w->enterModalState (true, juce::ModalCallbackFunction::create ([w, old, safe = juce::Component::SafePointer<ExportPanel> (this)] (int result) {
@@ -1196,7 +1476,7 @@ public:
             return;
         presets = exportopts::withPresetRenamed (std::move (presets), old, name);
         storePresets();
-        fillPresets (juce::String::fromUTF8 (name.c_str()));
+        fillPresets (lynx::utf8text::toJuce (name));
         options = keptOptions;
         updatePresetButtons();
     }
@@ -1237,7 +1517,7 @@ private:
         const auto path = exportopts::sameAsLastFile (lastExport, suggestedName.toStdString());
         if (path.empty())
             return {};
-        const juce::File file (juce::String::fromUTF8 (path.c_str()));
+        const juce::File file (lynx::utf8text::toJuce (path));
         return snapshotLast || file.getParentDirectory().isDirectory() ? file : juce::File();
     }
 
@@ -1297,6 +1577,13 @@ private:
             if (std::abs (tails[i] - options.maxTailSeconds) < std::abs (tails[tailIndex] - options.maxTailSeconds))
                 tailIndex = i;
         tailLengthBox.setSelectedItemIndex (tailIndex, n);
+        {
+            int leadIndex = 0; // (issue #508: the nearest choice)
+            for (int i = 0; i < (int) std::size (leadChoices); ++i)
+                if (std::abs (leadChoices[i] - options.leadSeconds) < std::abs (leadChoices[leadIndex] - options.leadSeconds))
+                    leadIndex = i;
+            leadBox.setSelectedItemIndex (leadIndex, n);
+        }
         stemsBox.setSelectedItemIndex ((int) options.stems, n);
         if (masterMode)
         {
@@ -1310,12 +1597,12 @@ private:
         stemsCurrent.setToggleState (options.stemsIncludeCurrent, n);
         sectionsToggle.setToggleState (options.sections, n);
         songSectionsToggle.setToggleState (options.songSections, n);
-        formatButtons.setSelected ((int) options.format);
+        formatButtons.setSelected (options.midiFile == 1 ? midSlot : slotOfFormat (options.format)); // (round 190zz-b)
         depthBox.setSelectedItemIndex (options.format == Format::flac   ? (options.flacBits == 16 ? 0 : 1)
                                        : options.format == Format::aiff ? (options.aiffBits == 16 ? 0 : 1)
                                                                         : (options.wavBits == 16 ? 0 : options.wavBits == 24 ? 1 : 2),
                                        n);
-        mp3Box.setSelectedItemIndex (indexOf (mp3Bitrates(), options.mp3Kbps), n);
+        mp3Box.setSelectedItemIndex (options.mp3Vbr >= 0 ? (int) mp3Bitrates().size() + options.mp3Vbr : indexOf (mp3Bitrates(), options.mp3Kbps), n); // (VBR: round 190yw)
         oggBox.setSelectedItemIndex (indexOf (oggBitrates(), options.oggKbps), n);
         aacBox.setSelectedItemIndex (indexOf (aacBitrates(), options.aacKbps), n);
         flacLevelBox.setSelectedItemIndex (options.flacLevel, n);
@@ -1326,6 +1613,7 @@ private:
         rateBox.setSelectedItemIndex (rate, n);
         channelsBox.setSelectedItemIndex ((int) options.channels, n);
         ditherBox.setSelectedItemIndex ((int) options.dither, n);
+        resamplingBox.setSelectedId (options.resampling, n);
         normalizeToggle.setToggleState (options.normalize, n);
         masterFxToggle.setToggleState (options.masterEffects, n);
         insertFxToggle.setToggleState (options.insertEffects, n);
@@ -1339,8 +1627,9 @@ private:
         loopMarkersToggle.setToggleState (options.loopMarkers, n);
         playlistMarkersToggle.setToggleState (options.playlistMarkers, n);
         for (int i = 0; i < exportopts::formatCount; ++i)
-            alsoToggles[(std::size_t) i].setToggleState (i == (int) options.format || (options.moreFormats & (1u << i)) != 0, n);
-        nameEditor.setText (juce::String::fromUTF8 (options.nameTemplate.c_str()), n);
+            alsoToggles[(std::size_t) i].setToggleState ((i == (int) options.format && options.midiFile != 1) || (options.moreFormats & (1u << i)) != 0, n);
+        alsoMidi.setToggleState (options.midiFile != 0, n); // (round 190zz-b)
+        nameEditor.setText (lynx::utf8text::toJuce (options.nameTemplate), n);
         refresh();
         refreshName();
     }
@@ -1356,9 +1645,12 @@ private:
                                                : juce::File::getSpecialLocation (juce::File::userMusicDirectory);
     }
 
-    exportnaming::Context namingContext() const
+    // `format`: whose values the wildcards that depend on the format get ($bitdepth, $format; issue #483, round 191m:
+    // each ticked format its own); −1 = the format the window shows
+    exportnaming::Context namingContext (int format = -1) const
     {
         using namespace exportopts;
+        const auto fmt = format >= 0 && format < formatCount ? (Format) format : options.format;
         const auto& song = engine.getSong();
         exportnaming::Context c;
         c.project = suggestedName.toStdString();
@@ -1378,30 +1670,51 @@ private:
             c.key = projectkey::rootName (key->root) + (scale.empty() ? std::string() : " " + scale);
         }
         c.sampleRate = (int) options.sampleRate;
-        switch (options.format)
+        switch (fmt)
         {
             case Format::wav: c.bitDepth = std::to_string (options.wavBits) + "bit"; break;
             case Format::flac: c.bitDepth = std::to_string (options.flacBits) + "bit"; break;
             case Format::aiff: c.bitDepth = std::to_string (options.aiffBits) + "bit"; break;
-            case Format::mp3: c.bitDepth = std::to_string (options.mp3Kbps) + "kbps"; break;
+            case Format::mp3: c.bitDepth = options.mp3Vbr >= 0 ? "V" + std::to_string (options.mp3Vbr) : std::to_string (options.mp3Kbps) + "kbps"; break; // (round 190yw: VBR "V2")
             case Format::ogg: c.bitDepth = std::to_string (options.oggKbps) + "kbps"; break;
             case Format::aac: c.bitDepth = std::to_string (options.aacKbps) + "kbps"; break;
             default: break;
         }
-        c.format = formatName (options.format);
+        c.format = formatName (fmt);
         if (song.currentPattern >= 0 && song.currentPattern < (int) song.patterns.size())
             c.pattern = song.patterns[(std::size_t) song.currentPattern].name;
         const auto folder = exportFolder();
-        const auto ext = juce::String (extension (options.format));
-        c.exists = [folder, ext] (const std::string& name) { return folder.getChildFile (juce::String::fromUTF8 (name.c_str()) + ext).exists(); };
+        const auto ext = juce::String (fileExtension (options)); // (round 190zz-b: .mid for MID alone)
+        c.exists = [folder, ext] (const std::string& name) { return folder.getChildFile (lynx::utf8text::toJuce (name) + ext).exists(); };
         return c;
+    }
+
+    // Issue #483 (round 191m, yannikthegenius: WAV and MP3 rendered together both had "24bit" in their names): with
+    // several formats ticked, each fills the wildcards that depend on the format with its own values; `o` gets what
+    // changes from the main file's name to each other format's (Options::formatRenames; the Exporter applies it)
+    void addFormatRenames (exportopts::Options& o) const
+    {
+        o.formatRenames.clear();
+        if (o.moreFormats == 0 || ! exportnaming::hasFormatWildcard (o.nameTemplate))
+            return;
+        const auto stems = o.stems != exportopts::Stems::none;
+        const auto main = namingContext();
+        const auto take = exportnaming::takeOf (o.nameTemplate, main, stems);
+        const auto mainName = exportnaming::resolveAt (o.nameTemplate, main, stems, take);
+        o.formatRenames.resize ((std::size_t) exportopts::formatCount);
+        for (const auto f : exportopts::formatsOf (o))
+            if (f != o.format)
+            {
+                const auto r = exportnaming::formatRename (mainName, exportnaming::resolveAt (o.nameTemplate, namingContext ((int) f), stems, take));
+                o.formatRenames[(std::size_t) f] = { r.from, r.to };
+            }
     }
 
     // the name the template gives (without extension); with stems, "$track" stays for each stem's file
     juce::String resolvedName() const
     {
         const auto stems = options.stems != exportopts::Stems::none;
-        return juce::String::fromUTF8 (exportnaming::resolve (options.nameTemplate, namingContext(), stems).c_str());
+        return lynx::utf8text::toJuce (exportnaming::resolve (options.nameTemplate, namingContext(), stems));
     }
 
     // Round 190qp (#215 follow-up: "/BOUNCE/..." still opened the file manager): a file name with a folder part names the
@@ -1416,7 +1729,7 @@ private:
             return true;
         return naming && (exportnaming::hasFolders (options.nameTemplate) || (saveextras::exportNoDialog() && exportFolder().isDirectory()));
     }
-    juce::File directTarget() const { return exportFolder().getChildFile (resolvedName() + juce::String (exportopts::extension (options.format))); }
+    juce::File directTarget() const { return exportFolder().getChildFile (resolvedName() + juce::String (exportopts::fileExtension (options))); }
 
     void chooseExportFolder()
     {
@@ -1440,6 +1753,20 @@ public:
     void clickExportForCheck() { chooseFile(); }
     juce::File directTargetForCheck() const { return directTarget(); }
     juce::File exportFolderForCheck() const { return exportFolder(); }
+    // round 190zz-b: the MID box
+    void clickFormatSlotForCheck (int slot)
+    {
+        formatButtons.setSelected (slot);
+        readControls();
+    }
+    void setAlsoMidiForCheck (bool on)
+    {
+        alsoMidi.setToggleState (on, juce::dontSendNotification);
+        readControls();
+    }
+    bool audioSettingsEnabledForCheck() const { return depthBox.isEnabled() || ditherBox.isEnabled() || rateBox.isEnabled(); }
+    bool alsoMidiEnabledForCheck() const { return alsoMidi.isEnabled(); }
+    juce::String summaryForCheck() const { return infoLabel.getText(); }
     // the Export button's path without the system dialog: true when it wrote / would write without asking (the file is
     // `*started`); false when it would open the file dialog
     std::function<void (const juce::File&)> startExportForCheck;
@@ -1450,13 +1777,13 @@ private:
     {
         if (! naming)
             return;
-        const auto ext = juce::String (exportopts::extension (options.format));
+        const auto ext = juce::String (exportopts::fileExtension (options)); // (round 190zz-b)
         // round 190qp: with folders in the name Export... writes straight there, so the line shows the whole path
         auto text = tr ("File:") + " " + (writesWithoutDialog() ? directTarget().getFullPathName() : resolvedName() + ext);
         if (options.stems != exportopts::Stems::none)
         {
             const auto base = resolvedName().toStdString();
-            const auto example = juce::String::fromUTF8 (exportopts::stemFileName (base, 1, "Kick", exportopts::extension (options.format)).c_str());
+            const auto example = lynx::utf8text::toJuce (exportopts::stemFileName (base, 1, "Kick", exportopts::extension (options.format)));
             text = tr ("Stems:") + " " + example + ", ...";
             if (writesWithoutDialog())
                 text = tr ("Stems:") + " " + exportFolder().getChildFile (example).getFullPathName() + ", ...";
@@ -1515,11 +1842,13 @@ private:
     {
         using namespace exportopts;
         const auto previousFormat = options.format;
+        const auto previousMidi = options.midiFile; // (round 190zz-b)
         options.range = (Range) juce::jmax (0, rangeBox.getSelectedItemIndex());
         options.loops = loopsBox.getSelectedItemIndex() + 1;
         options.tail = (TailMode) juce::jmax (0, tailBox.getSelectedItemIndex());
         const double tails[] = { 3.0, 6.0, 12.0, 30.0 };
         options.maxTailSeconds = tails[juce::jlimit (0, 3, tailLengthBox.getSelectedItemIndex())];
+        options.leadSeconds = leadChoices[juce::jlimit (0, (int) std::size (leadChoices) - 1, leadBox.getSelectedItemIndex())]; // (issue #508)
         options.stems = (Stems) juce::jmax (0, stemsBox.getSelectedItemIndex());
         options.stemsIncludeMaster = stemsMaster.getToggleState();
         options.stemsIncludeCurrent = stemsCurrent.isVisible() && stemsCurrent.getToggleState(); // (round 190vt)
@@ -1527,7 +1856,15 @@ private:
         options.songSections = songSectionsShown && songSectionsToggle.getToggleState(); // (round 190ol)
         if (naming) // (round 190ng)
             options.nameTemplate = nameEditor.getText().toStdString();
-        options.format = (Format) formatButtons.getSelected();
+        // round 190zz-b: the MID button = the notes alone (the audio format stays for next time); the MID tick beside an
+        // audio format = a .mid as well (the main MID's tick was only shown ticked)
+        if (const auto slot = formatButtons.getSelected(); slot == midSlot && midiOffered)
+            options.midiFile = 1;
+        else
+        {
+            options.format = (Format) juce::jmax (0, formatOfSlot (slot));
+            options.midiFile = midiOffered && previousMidi != 1 && alsoMidi.getToggleState() ? 2 : 0;
+        }
         if (options.format == previousFormat)
         {
             const auto depth = depthBox.getSelectedItemIndex();
@@ -1538,7 +1875,13 @@ private:
             else if (options.format == Format::wav)
                 options.wavBits = depth == 0 ? 16 : depth == 1 ? 24 : 32;
         }
-        options.mp3Kbps = mp3Bitrates()[(std::size_t) juce::jlimit (0, (int) mp3Bitrates().size() - 1, mp3Box.getSelectedItemIndex())];
+        {
+            // round 190yw: the items after the constant bitrates are VBR quality 0..9 (the constant bitrate stays as it was)
+            const auto item = mp3Box.getSelectedItemIndex(), cbrCount = (int) mp3Bitrates().size();
+            options.mp3Vbr = item >= cbrCount ? juce::jlimit (0, 9, item - cbrCount) : -1;
+            if (item < cbrCount)
+                options.mp3Kbps = mp3Bitrates()[(std::size_t) juce::jlimit (0, cbrCount - 1, item)];
+        }
         options.oggKbps = oggBitrates()[(std::size_t) juce::jlimit (0, (int) oggBitrates().size() - 1, oggBox.getSelectedItemIndex())];
         options.aacKbps = aacBitrates()[(std::size_t) juce::jlimit (0, (int) aacBitrates().size() - 1, aacBox.getSelectedItemIndex())];
         options.flacLevel = juce::jlimit (0, 8, flacLevelBox.getSelectedItemIndex());
@@ -1564,18 +1907,20 @@ private:
             options.hqAllPlugins = hqToggle.getToggleState();
             options.pluginWarmUp = warmUpToggle.getToggleState();
             options.disableMaxPolyphony = polyToggle.getToggleState();
+            if (resamplingBox.getSelectedId() > 0)
+                options.resampling = resamplingBox.getSelectedId();
         }
         realtime = realtimeToggle.isVisible() && realtimeToggle.getToggleState();
         options.moreFormats = 0;
         for (int i = 0; i < offeredFormats(); ++i) // (the previous main format's box was only shown ticked)
-            if (i != (int) previousFormat && alsoToggles[(std::size_t) i].getToggleState())
+            if ((i != (int) previousFormat || previousMidi == 1) && alsoToggles[(std::size_t) i].getToggleState() && options.midiFile != 1)
                 options.moreFormats |= 1u << i;
         options = clamped (options); // (the main format is not "more")
         // (round 190ap: the preset's name stayed only while the choices were still the preset's; issue #355, round 190td:
         // it stays, with the "modified" mark, so Update can keep the change)
         updatePresetButtons();
 
-        if (options.format != previousFormat)
+        if (options.format != previousFormat || (options.midiFile == 1) != (previousMidi == 1))
             writeControls(); // the bit depth list changes with the format
         else
             refresh();
@@ -1597,7 +1942,7 @@ private:
         {
             juce::StringArray names;
             for (const auto& section : sectionList)
-                names.add (juce::String::fromUTF8 (section.name.c_str()));
+                names.add (lynx::utf8text::toJuce (section.name));
             sectionsToggle.setTooltip (sectionList.empty() ? tr ("The song is cut at its Playlist markers and each section becomes a file named after its marker. This song has no markers yet")
                                                            : tr ("The song is cut at its Playlist markers and each section becomes a file named after its marker; with stems, each section gets its stems. Sections: {0}",
                                                                  { names.joinIntoString (", ") }));
@@ -1608,7 +1953,7 @@ private:
             songSectionsToggle.setEnabled (! realtime && options.range == Range::song && ! lane.empty());
             juce::StringArray names;
             for (const auto& section : lane)
-                names.add (juce::String::fromUTF8 (section.name.c_str()));
+                names.add (lynx::utf8text::toJuce (section.name));
             songSectionsToggle.setTooltip (tr ("The song is cut at the sections of its Sections lane and each section becomes a file named after it; with stems, each section gets its stems. Sections: {0}",
                                                { names.joinIntoString (", ") }));
         }
@@ -1616,7 +1961,8 @@ private:
         loopsBox.setEnabled (! realtime && clip == nullptr && ! sectioned);
         // a real-time bounce (round 165c): the device's rate, the song or the selection once, the Master's effects, the
         // playback quality, no stems — the controls it doesn't use are off
-        for (auto* c : std::initializer_list<juce::Component*> { &rateBox, &stemsBox, &masterFxToggle, &insertFxToggle, &hqToggle, &polyToggle, &warmUpToggle })
+        for (auto* c : std::initializer_list<juce::Component*> { &rateBox, &stemsBox, &masterFxToggle, &insertFxToggle, &hqToggle, &polyToggle, &warmUpToggle,
+                                                                 &resamplingBox, &resamplingLabel })
             c->setEnabled (! realtime);
         stemsBox.setEnabled (! realtime && onlyTracks.empty() && clip == nullptr); // a list of tracks locks the stem choice
         rangeBox.setItemEnabled (2, ! realtime);
@@ -1636,14 +1982,20 @@ private:
         // (round 190vt: FL's Current box splits mixer tracks only; greyed without a Current track in the Mixer)
         stemsCurrent.setEnabled (! realtime && options.stems == Stems::mixerTracks && clip == nullptr && mixerops::currentTrack (engine.getSong()) > 0);
         normalizeToggle.setEnabled (! masterMode); // (the mastering sets the level)
-        const auto ditherable = (options.format == Format::wav && options.wavBits != 32) || options.format == Format::flac || options.format == Format::aiff;
+        const auto midiAlone = options.midiFile == 1; // (round 190zz-b: FL greys the audio formats' settings and Dithering)
+        const auto ditherable = ! midiAlone && ((options.format == Format::wav && options.wavBits != 32) || options.format == Format::flac || options.format == Format::aiff);
         ditherBox.setEnabled (ditherable);
         ditherLabel.setEnabled (ditherable);
         const auto f = options.format;
         for (int i = 0; i < offeredFormats(); ++i)
-            alsoToggles[(std::size_t) i].setEnabled (i != (int) f && clip == nullptr);
+            alsoToggles[(std::size_t) i].setEnabled (i != (int) f && clip == nullptr && ! midiAlone);
+        alsoMidi.setEnabled (midiOffered && ! midiAlone);
+        for (auto* c : std::initializer_list<juce::Component*> { &depthLabel, &depthBox, &bitrateLabel, &mp3Box, &oggBox, &aacBox, &compressionLabel, &flacLevelBox })
+            c->setEnabled (! midiAlone);
+        if (midiAlone)
+            rateBox.setEnabled (false);
         // (WAV only: FL writes them into WAV files)
-        const auto wav = f == Format::wav || (options.moreFormats & (1u << (int) Format::wav)) != 0;
+        const auto wav = ! midiAlone && (f == Format::wav || (options.moreFormats & (1u << (int) Format::wav)) != 0);
         for (auto* t : { &tempoToggle, &loopMarkersToggle, &playlistMarkersToggle })
             t->setEnabled (wav);
         depthLabel.setVisible (f == Format::wav || f == Format::flac || f == Format::aiff);
@@ -1664,6 +2016,8 @@ private:
                     + tr ("Total time: {0}", { juce::String (formatDuration (seconds)) });
         if (options.tail == TailMode::leave)
             info << " " << tr ("(+ tail up to {0} s)", { juce::String ((int) options.maxTailSeconds) });
+        if (options.leadSeconds > 0.0) // (issue #508)
+            info << " " << tr ("(+ {0} s of silence at the start)", { juce::String (options.leadSeconds, options.leadSeconds < 1.0 ? 1 : 0) });
         if (options.format == Format::mp3 && mp3SampleRate (options.sampleRate) != options.sampleRate)
             info << "  ·  " << tr ("MP3 at {0} Hz", { juce::String ((int) mp3SampleRate (options.sampleRate)) });
         if (options.format == Format::aac && aacSampleRate (options.sampleRate) != options.sampleRate && aacSampleRate (options.sampleRate) > 0.0)
@@ -1680,6 +2034,7 @@ private:
         if (realtime)
             info << "  ·  " << tr ("{0} Hz (device)", { juce::String ((int) shown.sampleRate) });
         infoLabel.setText (info, juce::dontSendNotification);
+        reflowInfo(); // (round 190zg-c)
 
         juce::String warning;
         if (! song.mixer.empty() && song.mixer[0].muted)
@@ -1691,6 +2046,12 @@ private:
         else if (realtime)
             warning = tr ("Real time ({0}): leave the transport alone while it records",
                           { juce::String (formatDuration (seconds)) });
+        else if (const auto folder = exportFolder(); (options.stems == Stems::none || realtime) && folder.isDirectory()
+                 && folder.getBytesFreeOnVolume() > 0 && estimatedBytes (shown, seconds) > folder.getBytesFreeOnVolume())
+            // round 190ye (ledger C-exportDialog ac0d0c): the estimate is checked against the free space where it goes
+            warning = tr ("Not enough free disk space: the file needs about {0}, the drive has {1} free",
+                          { juce::File::descriptionOfSizeInBytes (estimatedBytes (shown, seconds)),
+                            juce::File::descriptionOfSizeInBytes (folder.getBytesFreeOnVolume()) });
         else if (hwinsert::countActive (song) > 0) // round 164d: outboard gear can't run faster than real time
             warning = tr ("Hardware inserts pass their dry signal in an export (tick \"Render through the hardware in real time\" to keep their return)");
         warningLabel.setText (warning, juce::dontSendNotification);
@@ -1730,6 +2091,7 @@ private:
                 kept.stems = beforeMaster.stems;
                 kept.stemsIncludeMaster = beforeMaster.stemsIncludeMaster;
                 kept.normalize = beforeMaster.normalize;
+                kept.midiFile = beforeMaster.midiFile; // (round 190zz-b)
             }
             safewrite::replaceWithText (exportSettingsFile(), juce::String (exportopts::toText (kept)));
         }
@@ -1741,7 +2103,7 @@ private:
         rememberChoices();
 
         const auto o = options;
-        const auto extension = juce::String (exportopts::extension (o.format));
+        const auto extension = juce::String (exportopts::fileExtension (o)); // (round 190zz-b: .mid for MID alone)
 
         // FL renders the armed tracks straight to their "Record to" files, without a file dialog (round 167a [SHOT s33])
         if (! onlyTracks.empty() && ! realtime && o.stems != exportopts::Stems::none && ! o.stemsIncludeMaster)
@@ -1749,12 +2111,12 @@ private:
             const auto& song = engine.getSong();
             const auto list = exportopts::stemTracks (song, onlyTracks);
             const auto all = ! list.empty() && std::all_of (list.begin(), list.end(), [&song] (int t) {
-                return t > 0 && t < (int) song.mixer.size() && juce::File::isAbsolutePath (juce::String::fromUTF8 (song.mixer[(std::size_t) t].recordTo.c_str()));
+                return t > 0 && t < (int) song.mixer.size() && juce::File::isAbsolutePath (lynx::utf8text::toJuce (song.mixer[(std::size_t) t].recordTo));
             });
             if (all)
             {
                 engine.capturePluginStates();
-                const auto base = juce::File (juce::String::fromUTF8 (song.mixer[(std::size_t) list.front()].recordTo.c_str())).withFileExtension (extension);
+                const auto base = juce::File (lynx::utf8text::toJuce (song.mixer[(std::size_t) list.front()].recordTo)).withFileExtension (extension);
                 base.getParentDirectory().createDirectory();
                 auto& engineRef = engine;
                 const auto tracks = onlyTracks;
@@ -1856,16 +2218,51 @@ private:
             startExportForCheck (file);
             return;
         }
-        const auto o = options;
+        auto o = options;
+        addFormatRenames (o); // (issue #483, round 191m)
+        // round 190zz-b (G-audioExport e3c13c): FL's MID box — the notes as a Standard MIDI File, written at once (no
+        // render); alone, that is the whole export
+        if (o.midiFile != 0)
+        {
+            const auto midiTarget = o.midiFile == 1 ? file : file.withFileExtension (".mid");
+            const auto error = writeExportMidi (engine.getSong(), o, midiTarget);
+            if (o.midiFile == 1)
+            {
+                if (onlyTracks.empty())
+                    lastFolder = base != juce::File() ? base : file.getParentDirectory();
+                if (persistent && additions)
+                    safewrite::replaceWithText (exportLastFile(), lynx::utf8text::toJuce (exportopts::lastExportToText ({ o, file.getFullPathName().toStdString() })));
+                const auto lossText = error.isEmpty() ? midiExportLossText (engine.getSong(), file) : juce::String();
+                close(); // deletes this panel: no `this` after this point
+                if (error.isNotEmpty())
+                {
+                    if (! writeblocked::explainExport (midiTarget, error)) // (round 191s)
+                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export: see the reason below, then try again"), error);
+                }
+                else
+                {
+                    if (o.showWhenDone)
+                        file.revealToUser();
+                    if (lossText.isNotEmpty())
+                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Export MIDI file"), lossText);
+                }
+                return;
+            }
+            if (error.isNotEmpty()) // (the audio export goes on; the MIDI file's failure is told)
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export: see the reason below, then try again"), error);
+        }
         auto& engineRef = engine;
         const auto tracks = onlyTracks;
         const auto after = afterRender;
         const auto inRealTime = realtime;
+        const auto minimized = renderMinimized; // (round 190zp-a: FL's "Render minimized")
         if (onlyTracks.empty())
             lastFolder = base != juce::File() ? base : file.getParentDirectory();
         // round 190ap: what "Same as last time" repeats (the plain Export window only)
         if (persistent && additions)
-            safewrite::replaceWithText (exportLastFile(), juce::String::fromUTF8 (exportopts::lastExportToText ({ o, file.getFullPathName().toStdString() }).c_str()));
+            safewrite::replaceWithText (exportLastFile(), lynx::utf8text::toJuce (exportopts::lastExportToText ({ o, file.getFullPathName().toStdString() })));
+        if (exportdone::beforeExport) // (round 190zn, issue #517: a backup copy first, when there are changes)
+            exportdone::beforeExport();
         engineRef.capturePluginStates(); // the copy carries the current plugin state
 
         if (inRealTime) // round 165c: through the device, in real time
@@ -1875,6 +2272,7 @@ private:
             close(); // deletes this panel: no `this` after this point
             auto* thread = new ExportThread (std::move (job), file, {}, tr ("Exporting in real time..."));
             thread->reveal = o.showWhenDone;
+            thread->restoreMain = minimizeMainWindow (minimized);
             thread->launchThread();
             return;
         }
@@ -1884,6 +2282,7 @@ private:
             close();
             auto* stems = new StemsThread (engineRef, o, file, tracks, after);
             stems->liveHold = LiveExportHold::open (engineRef); // (round 190jb: FL renders with the plugins that play)
+            stems->restoreMain = minimizeMainWindow (minimized);
             stems->launchThread();
             return;
         }
@@ -1899,6 +2298,7 @@ private:
         thread->reveal = o.showWhenDone;
         if (withVideo)
             thread->then = [song = engineRef.getSong(), o, file] { writeVideoWithMix (song, o, file); };
+        thread->restoreMain = minimizeMainWindow (minimized);
         thread->launchThread();
     }
 
@@ -1922,10 +2322,15 @@ private:
     juce::File trackFolder;         // "Folder..." of a track render (this window only; none = the recordings folder)
     exportopts::Options options;
     juce::Label tracksLabel, tracksText;
+    juce::TextButton minimizedButton { tr ("Render minimized") }; // (round 190zp-a: FL's button)
+    bool renderMinimized = false;
 
     settingsui::SectionTitle whatTitle, formatTitle, optionsTitle;
     juce::Label rangeLabel, loopsLabel, tailLabel, tailLengthLabel, stemsLabel;
     juce::ComboBox rangeBox, loopsBox, tailBox, tailLengthBox, stemsBox;
+    juce::Label leadLabel;   // issue #508 (round 190yr): "Silence at start"
+    juce::ComboBox leadBox;
+    static constexpr double leadChoices[] = { 0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0 };
     juce::ToggleButton stemsMaster;
     juce::ToggleButton stemsCurrent; // round 190vt (QW-F10): FL's "Current" box
     // round 190ap: "One file per marker section", the presets row and "Same as last time"
@@ -1941,9 +2346,11 @@ private:
     std::vector<exportopts::Preset> presets;
     exportopts::LastExport lastExport;
     bool snapshotLast = false; // --versionsshot: the last export's folder need not exist
-    Segmented formatButtons { offeredFormatNames() };
-    juce::Label depthLabel, bitrateLabel, compressionLabel, rateLabel, channelsLabel, ditherLabel;
-    juce::ComboBox depthBox, mp3Box, oggBox, aacBox, flacLevelBox, rateBox, channelsBox, ditherBox;
+    Segmented formatButtons { formatRowNames() }; // (round 190zz-b: with MID)
+    juce::ToggleButton alsoMidi;                   // round 190zz-b: FL's MID box in the "Also save" row
+    bool midiOffered = true;                       // (not for a render to an audio clip or a list of mixer tracks)
+    juce::Label depthLabel, bitrateLabel, compressionLabel, rateLabel, channelsLabel, ditherLabel, resamplingLabel;
+    juce::ComboBox depthBox, mp3Box, oggBox, aacBox, flacLevelBox, rateBox, channelsBox, ditherBox, resamplingBox;
     juce::ToggleButton normalizeToggle, masterFxToggle, insertFxToggle, trimToggle, hqToggle, showToggle, polyToggle, warmUpToggle, realtimeToggle;
     juce::ToggleButton tempoToggle, loopMarkersToggle, playlistMarkersToggle;
     juce::ToggleButton videoToggle; // round 174d: also a video with the mix (shown when the project has a video clip)
@@ -1982,7 +2389,7 @@ InsertRender makeInsertRender (AudioEngine& engine, int track, const juce::File&
 {
     const auto& song = engine.getSong();
     engine.capturePluginStates();
-    const auto name = juce::String::fromUTF8 (song.mixer[(std::size_t) track].name.c_str());
+    const auto name = lynx::utf8text::toJuce (song.mixer[(std::size_t) track].name);
     folder.createDirectory();
     InsertRender r;
     r.file = folder.getNonexistentChildFile (juce::File::createLegalFileName (name), ".wav");
@@ -2063,7 +2470,7 @@ juce::String whyNoFreeze (AudioEngine& engine, int channel, bool track = false)
         standins::pluginsOf (song.mixer[(std::size_t) insert], refs);
     for (const auto* r : refs)
         if (! engine.getPluginHost().isInstalled (*r))
-            return tr ("The plugin {0} is not installed on this PC: there is nothing to render.", { juce::String::fromUTF8 (r->name.c_str()) });
+            return tr ("The plugin {0} is not installed on this PC: there is nothing to render.", { lynx::utf8text::toJuce (r->name) });
     return {};
 }
 
@@ -2082,7 +2489,7 @@ FreezePlan planFreeze (AudioEngine& engine, int channel, bool track = false)
     plan.uid = plan.song.channels[(std::size_t) channel].uid;
     plan.rate = engine.getTransport().sampleRate.load();
     plan.folder = engine.getFreezeFolder();
-    plan.name = juce::String::fromUTF8 (plan.song.channels[(std::size_t) channel].name.c_str());
+    plan.name = lynx::utf8text::toJuce (plan.song.channels[(std::size_t) channel].name);
     // a track freeze (round 190ff) unloads the insert's effects too: their windows go as well
     plan.insert = track ? freeze::trackInsert (plan.song, channel) : 0;
     if (plan.insert > 0)
@@ -2098,7 +2505,7 @@ FreezePlan planFreeze (AudioEngine& engine, int channel, bool track = false)
 void deleteStems (const std::vector<StandIn>& stems)
 {
     for (const auto& s : stems)
-        juce::File (juce::String::fromUTF8 (s.path.c_str())).deleteFile();
+        juce::File (lynx::utf8text::toJuce (s.path)).deleteFile();
 }
 
 // the rendered stems onto the channel (found by its uid); the audio of an earlier freeze goes
@@ -2128,7 +2535,7 @@ void finishFreeze (AudioEngine& engine, const FreezePlan& plan, std::vector<Stan
     });
     for (const auto& o : old)
         if (std::none_of (stems.begin(), stems.end(), [&o] (const StandIn& n) { return n.path == o.path; }))
-            juce::File (juce::String::fromUTF8 (o.path.c_str())).deleteFile();
+            juce::File (lynx::utf8text::toJuce (o.path)).deleteFile();
 }
 
 class FreezeThread final : public juce::ThreadWithProgressWindow
@@ -2161,7 +2568,7 @@ public:
                 ui::postHint ({ tr ("{0} is frozen: its audio plays and its instrument is unloaded. Right-click the channel to unfreeze it.", { plan.name }), {} }, 8000);
         }
         else if (! userPressedCancel)
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not freeze"), error);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not freeze: see the reason below, then try again"), error);
         if (onDone)
             onDone (ok);
         juce::MessageManager::callAsync ([this] { delete this; });
@@ -2204,7 +2611,7 @@ void startFreeze (AudioEngine& engine, FreezePlan plan, std::function<void (bool
 
 juce::String trackName (const Song& song, int channel)
 {
-    return channel >= 0 && channel < (int) song.channels.size() ? juce::String::fromUTF8 (song.channels[(std::size_t) channel].name.c_str()) : juce::String();
+    return channel >= 0 && channel < (int) song.channels.size() ? lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name) : juce::String();
 }
 
 // a frozen channel whose audio matches what it was rendered from (its track freeze holding), so Flatten can use it
@@ -2223,7 +2630,7 @@ void freezeTrack (AudioEngine& engine, int channel, std::function<void (bool)> d
     if (const auto refusal = whyNoFreeze (engine, channel, true); refusal.isNotEmpty())
     {
         const auto name = trackName (engine.getSong(), channel);
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, name.isNotEmpty() ? tr ("Can't freeze {0}", { name }) : tr ("Can't freeze this track"), refusal);
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, name.isNotEmpty() ? tr ("Can't freeze {0}", { name }) : tr ("Can't freeze this track: see why below"), refusal);
         if (done)
             done (false);
         return;
@@ -2322,7 +2729,7 @@ public:
         {
             file.deleteFile();
             if (! userPressedCancel)
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not render"), error);
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not render: see the reason below, then try again"), error);
         }
         juce::MessageManager::callAsync ([this] { delete this; });
     }
@@ -2341,7 +2748,7 @@ juce::File liveRenderFile (AudioEngine& engine, const char* folder, const std::s
     // next to the project's recordings and frozen audio, as Live keeps them in Samples/Processed/<folder>
     const auto dir = engine.getFreezeFolder().getSiblingFile (folder);
     dir.createDirectory();
-    return dir.getNonexistentChildFile (juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())), ".wav", false);
+    return dir.getNonexistentChildFile (juce::File::createLegalFileName (lynx::utf8text::toJuce (name)), ".wav", false);
 }
 
 void bounceApply (AudioEngine& engine, const freeze::BouncePlan& plan, const juce::File& file)
@@ -2363,7 +2770,7 @@ juce::String bounceToNewTrack (AudioEngine& engine, const std::vector<int>& clip
     if (const auto* why = freeze::planBounceToNewTrack (engine.getSong(), clips, plan))
     {
         if (! now)
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Can't bounce"), tr (why));
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Can't bounce: see why below"), tr (why));
         return tr (why);
     }
     engine.capturePluginStates();
@@ -2421,9 +2828,9 @@ void freezeChannel (AudioEngine& engine, int channel, std::function<void (bool)>
     {
         // (round 190bj: the title names the channel)
         const auto& song = engine.getSong();
-        const auto name = channel >= 0 && channel < (int) song.channels.size() ? juce::String::fromUTF8 (song.channels[(std::size_t) channel].name.c_str()) : juce::String();
+        const auto name = channel >= 0 && channel < (int) song.channels.size() ? lynx::utf8text::toJuce (song.channels[(std::size_t) channel].name) : juce::String();
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
-                                                name.isNotEmpty() ? tr ("Can't freeze {0}", { name }) : tr ("Can't freeze this channel"), refusal);
+                                                name.isNotEmpty() ? tr ("Can't freeze {0}", { name }) : tr ("Can't freeze this channel: see why below"), refusal);
         if (done)
             done (false);
         return;
@@ -2474,7 +2881,7 @@ juce::File renderFolder()
 
 juce::File uniqueWav (const juce::File& folder, const std::string& name)
 {
-    return folder.getNonexistentChildFile (juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())), ".wav", false);
+    return folder.getNonexistentChildFile (juce::File::createLegalFileName (lynx::utf8text::toJuce (name)), ".wav", false);
 }
 
 double fileSeconds (const juce::File& file)
@@ -2512,7 +2919,7 @@ void showClipRenderWindow (AudioEngine& engine, const juce::String& title, std::
     options.useNativeTitleBar = true;
     options.resizable = false;
     options.escapeKeyTriggersCloseButton = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 
@@ -2603,7 +3010,7 @@ public:
         else if (! cancelled && written > 0 && skipped > 0)
             warn (tr ("Tracks skipped"), tr ("Some tracks were skipped because they didn't have audio or were completely muted."));
         if (! cancelled && written > 0 && options.showWhenDone)
-            where.startAsProcess();
+            lynx::openWithSystem (where);
         juce::MessageManager::callAsync ([this] { delete this; });
     }
 
@@ -2822,7 +3229,7 @@ void exportAllPlaylistTracks (AudioEngine& engine, const juce::String& projectNa
             for (int k = 2; taken.contains (file); ++k)
                 file = uniqueWav (folder, fileName + " (" + std::to_string (k) + ")");
             taken.add (file);
-            items.push_back ({ juce::String::fromUTF8 (fileName.c_str()), file, quickrender::makePlanRenderSong (song, plan) });
+            items.push_back ({ lynx::utf8text::toJuce (fileName), file, quickrender::makePlanRenderSong (song, plan) });
         }
         if (items.empty())
         {
@@ -2846,7 +3253,7 @@ int writeProjectBones (const Song& song, const juce::File& dir, juce::StringArra
     {
         const auto folder = dir.getChildFile (bone.folder);
         folder.createDirectory();
-        const auto name = juce::String::fromUTF8 (bone.name.c_str());
+        const auto name = lynx::utf8text::toJuce (bone.name);
         bool ok = false;
         juce::File file;
         if (bone.kind == quickrender::Bone::Kind::mixer)
@@ -2867,10 +3274,10 @@ int writeProjectBones (const Song& song, const juce::File& dir, juce::StringArra
                 juce::MemoryBlock state;
                 if (state.fromBase64Encoding (juce::String (slot.plugin.state)))
                     preset.state.assign ((const std::uint8_t*) state.getData(), (const std::uint8_t*) state.getData() + state.getSize());
-                ok = ! preset.state.empty() && safewrite::replaceWithText (file, juce::String::fromUTF8 (pluginpresets::toText (preset).c_str()));
+                ok = ! preset.state.empty() && safewrite::replaceWithText (file, lynx::utf8text::toJuce (pluginpresets::toText (preset)));
             }
             else
-                ok = safewrite::replaceWithText (file, juce::String::fromUTF8 (presets::toText (slot.kind, bone.name, slot.params).c_str()));
+                ok = safewrite::replaceWithText (file, lynx::utf8text::toJuce (presets::toText (slot.kind, bone.name, slot.params)));
         }
         else
         {
@@ -2884,7 +3291,7 @@ int writeProjectBones (const Song& song, const juce::File& dir, juce::StringArra
         if (ok)
             ++written;
         else
-            failed.add (juce::String::fromUTF8 (bone.folder.c_str()) + "/" + name);
+            failed.add (lynx::utf8text::toJuce (bone.folder) + "/" + name);
     }
     return written;
 }
@@ -2902,7 +3309,7 @@ void exportProjectBones (AudioEngine& engine, const juce::File& suggestedFolder,
             return;
         engineRef->capturePluginStates();
         const auto& song = engineRef->getSong();
-        const auto base = juce::String::fromUTF8 (quickrender::safeFileName (projectName.toStdString(), "LYNX SHARE").c_str());
+        const auto base = lynx::utf8text::toJuce (quickrender::safeFileName (projectName.toStdString(), "LYNX SHARE"));
         auto dir = folder.getChildFile (base);
         if (! dir.createDirectory())
         {
@@ -2918,7 +3325,7 @@ void exportProjectBones (AudioEngine& engine, const juce::File& suggestedFolder,
         }
         if (! failed.isEmpty())
             warn (tr ("Export project bones"), tr ("Some files could not be written:") + "\n" + failed.joinIntoString ("\n"));
-        dir.startAsProcess(); // (the folder, like FL's other exports to a folder)
+        lynx::openWithSystem (dir); // (the folder, like FL's other exports to a folder)
     });
 }
 
@@ -3021,6 +3428,80 @@ juce::String exportFolderTemplateCheck (AudioEngine& engine, const juce::File& f
     return failed.isEmpty() ? juce::String ("OK") : "ERROR " + failed.joinIntoString ("; ");
 }
 
+juce::String exportMidiCheck (AudioEngine& engine, const juce::File& folder, const juce::String& shotPrefix)
+{
+    juce::StringArray failed;
+    const auto expect = [&failed] (const char* what, bool ok, const juce::String& detail = {}) {
+        if (! ok)
+            failed.add (juce::String (what) + (detail.isEmpty() ? juce::String() : " (" + detail + ")"));
+    };
+    folder.createDirectory();
+    const auto before = ExportPanel::baseFolderAfterForCheck();
+    const auto& song = engine.getSong();
+    {
+        ExportPanel panel (engine, folder, "Song", false, 0);
+        panel.setSize (panel.getWidth(), panel.getHeight());
+        panel.setExportFolder (folder);
+        // the MID button: the notes alone, a .mid, the audio settings greyed (FL's form), "Disk space: 0 B"
+        panel.clickFormatSlotForCheck (midSlot);
+        auto o = panel.optionsForCheck();
+        expect ("MID alone", o.midiFile == 1, juce::String (o.midiFile));
+        expect ("the format stays WAV for next time", o.format == exportopts::Format::wav);
+        expect ("a .mid target", panel.directTargetForCheck().hasFileExtension ("mid"), panel.directTargetForCheck().getFileName());
+        expect ("audio settings greyed", ! panel.audioSettingsEnabledForCheck());
+        expect ("FL's Disk space: 0 B", exportopts::estimatedBytes (o, 60.0) == 0);
+        expect ("FL's LastExportedFormats bit 7", exportopts::flLastExportedMask (o) == exportopts::flMidiBit);
+        if (shotPrefix.isNotEmpty())
+            for (const auto scale : { 1.0f, 1.5f })
+            {
+                const juce::File png (shotPrefix + (scale > 1.0f ? "-export-mid@150.png" : "-export-mid.png"));
+                png.deleteFile();
+                juce::FileOutputStream out (png);
+                juce::PNGImageFormat().writeImageToStream (panel.createComponentSnapshot (panel.getLocalBounds(), true, scale), out);
+            }
+        // Export... with a folder in the name (no file dialog): the file is written at once, File › Export › MIDI file's notes
+        const auto when = juce::Time (2026, 11, 17, 15, 0, 0, 0, true);
+        panel.setNameTemplateForSnapshot ("/MIDI/$project", when);
+        const auto target = folder.getChildFile ("MIDI").getChildFile ("Song.mid");
+        target.deleteFile();
+        expect ("writes without the dialog", panel.writesWithoutDialogForCheck());
+        panel.clickExportForCheck();
+        expect ("the .mid is written", target.existsAsFile(), target.getFullPathName());
+        juce::String error;
+        const auto notes = MidiFileIo::loadNotes (target, 0, error);
+        auto songMode = song;
+        songMode.mode = PlayMode::song;
+        const auto wanted = exportopts::midiExportNotes (songMode).size();
+        expect ("its notes are the MIDI export's", notes.has_value() && notes->size() == wanted,
+                juce::String (notes.has_value() ? (int) notes->size() : -1) + " of " + juce::String ((int) wanted) + " " + error);
+        // back on WAV: the MID tick = a .mid as well (bit 7 beside WAV's bit 3), the audio settings back
+        panel.clickFormatSlotForCheck (0);
+        expect ("WAV again, no MIDI", panel.optionsForCheck().midiFile == 0 && panel.optionsForCheck().format == exportopts::Format::wav);
+        expect ("audio settings back", panel.audioSettingsEnabledForCheck());
+        expect ("the MID tick is offered", panel.alsoMidiEnabledForCheck());
+        panel.setAlsoMidiForCheck (true);
+        o = panel.optionsForCheck();
+        expect ("WAV + MID", o.midiFile == 2 && o.format == exportopts::Format::wav, juce::String (o.midiFile));
+        expect ("FL mask WAV + MID", exportopts::flLastExportedMask (o) == (0x8u | exportopts::flMidiBit));
+        expect ("the main file stays .wav", juce::String (exportopts::fileExtension (o)) == ".wav");
+        if (shotPrefix.isNotEmpty())
+        {
+            const juce::File png (shotPrefix + "-export-wav-also-mid.png");
+            png.deleteFile();
+            juce::FileOutputStream out (png);
+            juce::PNGImageFormat().writeImageToStream (panel.createComponentSnapshot (panel.getLocalBounds(), true, 1.0f), out);
+        }
+        panel.setExportFolder (before);
+    }
+    {
+        // a list of mixer tracks (FL's "Render mixer tracks" form): audio only, the MID button off
+        ExportPanel panel (engine, juce::File(), "Song", false, -1, { 1 });
+        expect ("no MID for mixer track renders", ! panel.alsoMidiEnabledForCheck());
+    }
+    folder.getChildFile ("MIDI").deleteRecursively();
+    return failed.isEmpty() ? juce::String ("OK") : "ERROR " + failed.joinIntoString ("; ");
+}
+
 juce::String exportTracksWindowCheck (AudioEngine& engine, const juce::File& recordings, const juce::String& shotPrefix)
 {
     juce::StringArray failed;
@@ -3092,7 +3573,7 @@ void showExportDialogForTracks (AudioEngine& engine, const juce::File& suggested
     options.useNativeTitleBar = true;
     options.resizable = false;
     options.escapeKeyTriggersCloseButton = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 
@@ -3113,7 +3594,7 @@ void showMasterDialog (AudioEngine& engine, const juce::File& suggestedFolder, c
     options.useNativeTitleBar = true;
     options.resizable = false;
     options.escapeKeyTriggersCloseButton = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 
@@ -3140,6 +3621,75 @@ juce::String exportAudioNow (AudioEngine& engine, int format, const juce::File& 
     return {};
 }
 
+namespace
+{
+// the song (or the pattern, as the Export window picks the range) in one format, with the window's remembered choices
+exportopts::Options quickOptions (const AudioEngine& engine, int format)
+{
+    using namespace exportopts;
+    auto o = withSingleFormat (withOfferedFormats (fromText (exportSettingsFile().loadFileAsString().toStdString())), (Format) format);
+    const auto& song = engine.getSong();
+    o.stems = Stems::none;
+    o.sections = o.songSections = false;
+    o.range = song.mode == PlayMode::song && (! song.playlist.empty() || patternblocks::active (song)) ? Range::song : Range::pattern;
+    o.showWhenDone = false;
+    return o;
+}
+} // namespace
+
+void exportAudioQuick (AudioEngine& engine, const juce::File& suggestedFolder, const juce::String& suggestedName, int format)
+{
+    if (format < 0 || format >= offeredFormats())
+    {
+        showExportDialog (engine, suggestedFolder, suggestedName, format);
+        return;
+    }
+    static juce::File lastQuickFolder; // (this session's last folder for the quick saves)
+    static std::unique_ptr<juce::FileChooser> chooser;
+    const auto folder = lastQuickFolder.isDirectory() ? lastQuickFolder
+                        : suggestedFolder.isDirectory() ? suggestedFolder
+                                                        : juce::File::getSpecialLocation (juce::File::userMusicDirectory);
+    const auto extension = juce::String (exportopts::extension ((exportopts::Format) format));
+    const auto name = suggestedName.isNotEmpty() ? suggestedName : juce::String ("LYNX SHARE");
+    chooser = lynx::ui::makeFileChooser (tr ("Save the song as a file"), folder.getChildFile (name + extension), "*" + extension);
+    auto* enginePtr = &engine;
+    lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                             [enginePtr, format, extension] (const juce::FileChooser& fc) {
+                                 auto file = fc.getResult();
+                                 if (file == juce::File())
+                                     return;
+                                 if (! file.hasFileExtension (extension))
+                                     file = file.withFileExtension (extension);
+                                 lastQuickFolder = file.getParentDirectory();
+                                 auto& e = *enginePtr;
+                                 const auto o = quickOptions (e, format);
+                                 if (exportdone::beforeExport) // (round 190zn, issue #517)
+                                     exportdone::beforeExport();
+                                 e.capturePluginStates(); // the copy carries the current plugin state
+                                 auto liveHold = LiveExportHold::open (e); // (round 190jb: FL renders with the plugins that play)
+                                 auto job = std::make_unique<ExportJob> (e.getSong(), o, file);
+                                 job->setExtraData (true);
+                                 auto* thread = new ExportThread (std::move (job), file);
+                                 thread->liveHold = std::move (liveHold);
+                                 thread->launchThread();
+                             });
+}
+
+void startWindowExportForCheck (AudioEngine& engine, const exportopts::Options& options, const juce::File& file, std::function<void (bool)> done,
+                                bool hold)
+{
+    // (ExportPanel::startExport's plain export, with a `done` instead of the result's hint)
+    if (exportdone::beforeExport)
+        exportdone::beforeExport();
+    engine.capturePluginStates();
+    auto liveHold = hold ? LiveExportHold::open (engine) : nullptr;
+    auto job = std::make_unique<ExportJob> (engine.getSong(), options, file);
+    job->setExtraData (true);
+    auto* thread = new ExportThread (std::move (job), file, std::move (done));
+    thread->liveHold = std::move (liveHold);
+    thread->launchThread();
+}
+
 void showExportDialog (AudioEngine& engine, const juce::File& suggestedFolder, const juce::String& suggestedName, int format)
 {
     juce::DialogWindow::LaunchOptions options;
@@ -3149,7 +3699,7 @@ void showExportDialog (AudioEngine& engine, const juce::File& suggestedFolder, c
     options.useNativeTitleBar = true;
     options.resizable = false;
     options.escapeKeyTriggersCloseButton = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 } // namespace lynx

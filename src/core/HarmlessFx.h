@@ -32,7 +32,14 @@ std::vector<std::uint8_t> maximusStateAsV3 (const std::vector<std::uint8_t>& sta
 // Which build of the engine runs the state: Shared/SG_x64.dll (= Maximus_x64.dll, bit-identical on the demo states)
 // or the older copy inside Soundgoodizer_x64.dll (16-bit saturation tables, another curve end; REA_rodada40 §3)
 enum class MaximusBuild { shared, soundgoodizer };
-std::shared_ptr<const MaximusPreset> makeMaximusPreset (const std::vector<std::uint8_t>& state, MaximusBuild build);
+// allCurveTypes (round 190wp, EffectSlot::engineRev 4): drawn curves with FL's other segment shapes (Double curve, Hold…)
+// are accepted; false (old slots, the Harmless / Harmor / Ogun / Vocodex compressors): such a state is refused, as before.
+// midModeOk (round 190ym): accept "Master mid mode" (state byte 0x1FC, v6+: the mid band's gain on the whole input; only the
+// shared build's, REA 190ym rea-maximus/NOTES.md); false = such states are not supported (nullptr), as before
+std::shared_ptr<const MaximusPreset> makeMaximusPreset (const std::vector<std::uint8_t>& state, MaximusBuild build, bool allCurveTypes = false,
+                                                       bool midModeOk = false);
+// round 190ym: true when the preset runs "Master mid mode"
+bool maximusMidMode (const MaximusPreset& preset) noexcept;
 
 class Maximus;
 
@@ -57,6 +64,9 @@ public:
     // takeMeters; nothing is measured while off (the sound is never touched). Audio thread.
     void setMetering (bool on) noexcept { metering = on; }
     float bandPeak (int band, bool out) const noexcept;
+    // round 190y3: true while the engine rests (its silent-block counter ran out: silent blocks change nothing and leave
+    // the samples as they are), so a caller may leave out a block it knows is silent
+    bool resting() const noexcept;
 
 private:
     std::unique_ptr<Maximus> engine;
@@ -72,6 +82,10 @@ int maximusMixParameter (const MaximusPreset& preset) noexcept;
 // Round 190kr test hook: Maximus's sample-by-sample kernels (biquad and smoother cascades, the two-lane half-band
 // stages) render exactly what the plain loops they replaced render (random filters, states and blocks)
 bool kernelsMatchReference (std::uint32_t seed) noexcept;
+// Round 190y3 test hook: the AVX2 kernels of Maximus::process (the paired crossover cascades, the gain-table and saturation
+// reads) render exactly what the plain loops render (random filters, states, tables, levels incl. edge values, blocks);
+// true where there is no AVX2 (nothing to compare)
+bool kernels190y3MatchReference (std::uint32_t seed) noexcept;
 
 // The whole rack of one Harmless instance (state lives here; the presets are shared)
 class Rack
@@ -95,6 +109,9 @@ public:
 
     // true once the rack's output has stayed below −140 dB for longer than its longest internal delay
     bool quiet() const noexcept { return ! on || quietFor >= quietNeeded; }
+
+    // the latency the rack's compressor reports to the host (0 without one), known after prepare() (round 190xs)
+    int latency() const noexcept;
 
     static constexpr int maxBlock = 512;
 
@@ -146,6 +163,7 @@ public:
     // no records and the rack is quiet: only the free-running phases, ramps and counters advance
     void advance (int n) noexcept;
     bool quiet() const noexcept;
+    int latency() const noexcept; // (round 190xs: the compressor's reported latency, 0 without one)
 
     static constexpr int maxBlock = 512;
 

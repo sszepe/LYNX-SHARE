@@ -1,4 +1,5 @@
 #include "ui/RemoteControl.h"
+#include "engine/SafeText.h"
 
 #include "core/ClipLinks.h"
 #include "core/FlControlMenus.h"
@@ -613,7 +614,7 @@ private:
         omni.setToggleState (l.omni && omni.isEnabled(), juce::dontSendNotification);
         modeSelect.setSelectedId (juce::jlimit (0, linkformula::linkModeCount - 1, l.mode) + 1, juce::dontSendNotification);
         modeChanged();
-        formulaEdit.setText (l.formula.empty() ? juce::String ("Input") : juce::String::fromUTF8 (l.formula.c_str()), juce::dontSendNotification);
+        formulaEdit.setText (l.formula.empty() ? juce::String ("Input") : lynx::utf8text::toJuce (l.formula), juce::dontSendNotification);
         smoothTime.setValue (l.smoothing, juce::dontSendNotification);
         smoothOn.setToggleState (l.smooth, juce::dontSendNotification);
         formulaChanged();
@@ -624,6 +625,16 @@ private:
     MidiLink current() const
     {
         MidiLink l;
+        // round 190zb: what this window does not show stays as the link had it (the Mapping Browser's Min / Max; the
+        // 14-bit / endless coding while the controller is the same one)
+        if (entry >= 0 && entry < (int) entries.size())
+        {
+            const auto& before = entries[(std::size_t) entry];
+            l.min = before.min;
+            l.max = before.max;
+            if (before.cc == cc && before.channel == channel - 1 && before.port == port)
+                l.encoding = before.encoding;
+        }
         l.target = target();
         l.port = port;
         l.channel = channel - 1;
@@ -677,7 +688,7 @@ private:
         }
         else
         {
-            message.set (juce::String::fromUTF8 (error.c_str()), red);
+            message.set (lynx::utf8text::toJuce (error), red);
             graph.state = MappingGraph::State::error;
         }
         const auto bad = at >= 0;
@@ -1044,8 +1055,10 @@ juce::PopupMenu multilinkButtonMenu (AudioEngine& engine, const std::function<vo
     if (mlmenu::showsLynxOneStepItems (on))
     {
         menu.addSeparator();
-        menu.addItem (tr ("Link to controller"), [&engine] { engine.multilinkToControllers (false); });
-        menu.addItem (tr ("Override global links"), [&engine] { engine.multilinkToControllers (true); });
+        // (round 190zg, row b7ea35: named apart from FL's "Link to controller..." / "Override global link...", which they
+        // read as near-twins of, like the knob menu's pair renamed by round 190zc)
+        menu.addItem (tr ("Quick link the queued controls (LYNX)"), [&engine] { engine.multilinkToControllers (false); });
+        menu.addItem (tr ("Quick global link the queued controls (LYNX)"), [&engine] { engine.multilinkToControllers (true); });
     }
     return menu;
 }

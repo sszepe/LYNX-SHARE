@@ -3,13 +3,18 @@
 // live preview, and the result as one undo step.
 
 #include "ui/PianoRollComponent.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
 
+#include <atomic>
 #include <thread>
 
 #include "core/KeyMap.h"
 #include "core/PianoRollScript.h"
+#include "core/Python.h"
 #include "engine/AudioEngine.h"
 #include "platform/Paths.h"
+#include "ui/HintBar.h"
 #include "ui/I18n.h"
 #include "ui/ScriptPanel.h"
 #include "ui/ToolWindow.h"
@@ -78,6 +83,7 @@ struct PianoRollComponent::ScriptJob
     bool previewShown = false;
     prscript::Form previewForm;
     bool previewValid = false;     // previewForm's result is in the pattern
+    std::atomic<bool> stopped { false }; // round 190xt: Stop was chosen while it ran
 };
 
 struct PianoRollComponent::ScriptResult
@@ -100,6 +106,9 @@ void PianoRollComponent::addScriptItems (juce::PopupMenu& menu)
 {
     const bool free = ! scriptBusy;
     auto keyText = [] (const std::string& id) { return shortcutText ? shortcutText (id) : juce::String(); };
+    // round 190xt (audit UX-scriptPanel-D01): a running script can be stopped (it ran on to its 20 s limit)
+    if (scriptBusy)
+        menu.addItem (tr ("Stop the running script"), true, false, [this] { stopRunningScript(); });
     // FL's order (live capture, shots/pyscript-fl-tools-menu.png): Run last script again, Open script folder..., the scripts
     menu.addItem (tr ("Run last script again") + keyText ("pianoRoll.runLastScript"), free && lastScript.key.isNotEmpty(), false, [this] { runLastScript(); });
     menu.addItem (tr ("Open script folder..."), true, false, [] {
@@ -108,14 +117,14 @@ void PianoRollComponent::addScriptItems (juce::PopupMenu& menu)
         if (platform::testMode())
             platform::testModeLog ("open folder " + dir.getFullPathName());
         else
-            dir.startAsProcess();
+            lynx::openWithSystem (dir);
     });
     menu.addSeparator();
     menu.addSectionHeader ("LYNX SHARE");
     for (const auto& b : prscript::builtins())
     {
         ScriptRef r;
-        r.name = juce::String::fromUTF8 (b.name);
+        r.name = lynx::utf8text::toJuce (b.name);
         r.key = "lynx:" + r.name;
         r.source = b.source;
         menu.addItem (r.name, free, false, [this, r] { runScript (r); });
@@ -153,9 +162,18 @@ void PianoRollComponent::addScriptItems (juce::PopupMenu& menu)
             }
             return any;
         };
+        // (round 190xt, audit UX-scriptPanel-D02: where scripts go)
         if (! dir.isDirectory() || ! addFolder (dir, menu, addFolder, 0))
-            menu.addItem (tr ("(no scripts)"), false, false, nullptr);
+            menu.addItem (dir == mine ? tr ("(no scripts yet: put .pyscript files in the script folder)") : tr ("(no scripts)"), false, false, nullptr);
     }
+}
+
+void PianoRollComponent::stopRunningScript()
+{
+    if (! scriptBusy || runningScript == nullptr)
+        return;
+    runningScript->stopped = true;
+    python::interrupt();
 }
 
 void PianoRollComponent::runLastScript()
@@ -172,6 +190,41 @@ void PianoRollComponent::showScriptText (const juce::String& title, const juce::
         return;
     }
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon, title, text, tr ("OK"), this);
+}
+
+// Round 190xt (audit UX-scriptPanel-D02): FL's heading, the error itself and the script's line first, the traceback
+// under it; a script file can be opened from the box. "Python is busy" in the user's language.
+void PianoRollComponent::showScriptError (const ScriptJob& job, const juce::String& error)
+{
+    if (error.startsWith ("Python is busy"))
+    {
+        showScriptText (tr ("Script error"), tr ("Python is busy (too many scripts are running).") + "\n" + tr ("Try again when the other scripts have finished."));
+        return;
+    }
+    auto lines = juce::StringArray::fromLines (error.trimEnd());
+    lines.removeEmptyStrings();
+    const auto what = lines.isEmpty() ? error : lines[lines.size() - 1];
+    // the last frame of the script itself ('File "<script>", line 12')
+    juce::String line;
+    for (const auto& l : lines)
+        if (l.contains ("\"<script>\"") && l.contains ("line "))
+            line = l.fromLastOccurrenceOf ("line ", false, false).upToFirstOccurrenceOf (",", false, false).trim();
+    auto text = tr ("There was an error in the Python script:") + "\n" + what;
+    if (line.isNotEmpty())
+        text << "\n" << tr ("Line {0} of {1}.", { line, job.ref.name });
+    if (lines.size() > 1)
+        text << "\n\n" << error.trimEnd();
+    if (platform::testMode() || job.ref.file == juce::File())
+    {
+        showScriptText (tr ("Script error"), text);
+        return;
+    }
+    const auto file = job.ref.file;
+    juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, tr ("Script error"), text, tr ("Open the script"), tr ("OK"), this,
+                                        juce::ModalCallbackFunction::create ([file] (int result) {
+                                            if (result == 1)
+                                                lynx::openWithSystem (file);
+                                        }));
 }
 
 void PianoRollComponent::runScriptForSnapshot (const juce::String& name)
@@ -242,7 +295,12 @@ void PianoRollComponent::runScript (const ScriptRef& ref)
 void PianoRollComponent::scriptStep (std::shared_ptr<ScriptJob> job, std::vector<scriptform::Form> answers, bool preview)
 {
     if (! preview)
+    {
         scriptBusy = true;
+        runningScript = job;
+        // round 190xt (audit UX-scriptPanel-D01): a busy sign while it runs, and where Stop is
+        ui::postHint ({ tr ("Running the script {0}...", { job->ref.name }), tr ("Piano roll › Tools › Stop the running script") }, 20000);
+    }
     const auto ticket = ++scriptTicket;
     juce::Component::SafePointer<PianoRollComponent> self (this);
     std::thread ([self, job, answers = std::move (answers), preview, ticket] {
@@ -296,10 +354,18 @@ void PianoRollComponent::scriptFinished (std::shared_ptr<ScriptJob> job, ScriptR
     }
 
     scriptBusy = false;
+    runningScript = nullptr;
+    ui::clearPostedHint();
+    if (job->stopped) // (round 190xt: Stop; the notes stay as they were)
+    {
+        ui::postHint ({ tr ("Script stopped: {0}", { job->ref.name }), {} }, 3000);
+        if (platform::testMode())
+            platform::testModeLog ("piano roll script " + job->ref.name + " stopped");
+        return;
+    }
     if (out.status == S::failed)
     {
-        // FL's wording (its script form: "Error|There was an error in the Python script:")
-        showScriptText (tr ("Script error"), juce::String::fromUTF8 (out.error.c_str()));
+        showScriptError (*job, lynx::utf8text::toJuce (out.error));
         return;
     }
     juce::Component::SafePointer<PianoRollComponent> self (this);
@@ -351,13 +417,16 @@ void PianoRollComponent::scriptFinished (std::shared_ptr<ScriptJob> job, ScriptR
             },
             nullptr, options);
         // (FL's window carries the form's title)
-        openToolWindow (std::move (panel), form.title.empty() ? job->ref.name : juce::String::fromUTF8 (form.title.c_str()), scriptWindowKey);
+        openToolWindow (std::move (panel), form.title.empty() ? job->ref.name : lynx::utf8text::toJuce (form.title), scriptWindowKey);
         return;
     }
 
-    // done
+    // done; round 190xt (audit C-scriptPanel): the script's messages in one box (each had its own)
+    juce::StringArray messages;
     for (const auto& m : out.messages)
-        showScriptText (tr ("Script message"), juce::String::fromUTF8 (m.c_str()));
+        messages.add (lynx::utf8text::toJuce (m));
+    if (! messages.isEmpty())
+        showScriptText (tr ("Script message"), messages.joinIntoString ("\n\n"));
     if (! scriptTargetStill (*job) || ! (engine.getSong().patterns[(std::size_t) job->patternIndex] == job->start))
         return; // (the notes changed while the script ran: its result is dropped)
     commitScript (*job, r.pattern, r.selection, r.timeFrom, r.timeTo, true);

@@ -26,10 +26,34 @@ struct Notice
     std::function<void()> action;
     int holdMs = 0;          // 0: 6 s, a problem 10 s
     juce::String id;         // the same id replaces the notice shown (e.g. "plugin.missing")
+    // Round 190zg-c (audit K-errors 992535): the wiki page that explains it ("audio-setup"), shown as a "Help" link on the
+    // card; empty: the page helpPageFor (id) names, if any
+    juce::String help;
+    // round 191u (c4, f1): a second, quieter button after the action ("Don't suggest again", "No more tips"); optional (last,
+    // so the notices written as { kind, text, detail, ... } keep their fields)
+    juce::String secondText;
+    std::function<void()> second;
 };
+
+// Round 190zg-c: the wiki page (website/_src/wiki/<page>.md) for a notice id ("audio.deviceLost" -> "audio-setup"), or
+// empty when there is none; and its address (https://lynx-share.com/wiki/<page>/, the site shows the user's language)
+juce::String helpPageFor (const juce::String& noticeId);
+juce::String wikiUrl (const juce::String& page);
+// Round 190zg-c: the wiki page for a message box by its title (the English text or its translation): the export,
+// render, freeze, save and copy failures; empty for any other box
+juce::String helpPageForBox (const juce::String& title);
+juce::String helpPageTableForChecks();
+// Round 190zg-c (K-scaling 599de9): the one-time Interface size hint (MainComponent::offerInterfaceSize): `percent`
+// offered, `use` applies it
+Notice interfaceSizeNotice (int percent, std::function<void()> use); // (checks) every page the table names, space-separated
 
 // Shows the notice in the window set by setNoticeHost (the main window), and its text in the hint bar. Message thread.
 void notify (Notice notice);
+// Closes the notice shown with this id, if any (round 190zo: the "Loading <plugin>..." note once the plugin is made)
+void dismiss (const juce::String& id);
+// Round 191p: the notices on the screen now, for a message thread about to wait. With docking on each card is a native child
+// window of its own: painting the main window's pending parts (as the "Loading ..." note did) did not show it
+void paintNoticesNow();
 // The window notices show in (the main window sets itself, and nullptr when it goes); several windows: the one in front.
 void addNoticeHost (juce::Component* window);
 void removeNoticeHost (juce::Component* window);

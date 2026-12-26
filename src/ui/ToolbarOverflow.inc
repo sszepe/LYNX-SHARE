@@ -330,7 +330,7 @@ void MainComponent::addOverflowItem (juce::PopupMenu& menu, Item item)
             juce::PopupMenu patterns;
             const auto& song = engine.getSong();
             for (int p = 0; p < (int) song.patterns.size() && p < 200; ++p)
-                patterns.addItem (juce::String::fromUTF8 (song.patterns[(std::size_t) p].name.c_str()), true, song.currentPattern == p, [this, p] { selectPattern (p); });
+                patterns.addItem (lynx::utf8text::toJuce (song.patterns[(std::size_t) p].name), true, song.currentPattern == p, [this, p] { selectPattern (p); });
             patterns.addSeparator();
             patterns.addItem (tr ("New pattern"), [this] { newPatternButton.triggerClick(); });
             patterns.addSubMenu (tr ("Pattern"), makePatternMenu());
@@ -576,9 +576,10 @@ void MainComponent::layoutOneRowToolbar (juce::Rectangle<int> bar, int menuWidth
         const auto menu = rowAt (toolbar.getX(), juce::jmin (menuColumn, toolbar.getWidth()), h);
         put (menuBar, menu);
         titleArea = {};
+        layoutSwitchButton.setVisible (false); // (round 191u c3: the one-row toolbar keeps the hint's room)
         laidOutHint = hintWidth; // (round 190ss: the edit mode's grip starts from it)
         auto hintRow = rowAt (menu.getRight() + 6, juce::jmax (0, hintWidth), h).reduced (0, 1);
-        placePaletteButton (hintRow, true);
+        placePaletteButton (hintRow, true, 240, 150); // (round 191u: the hint keeps FL's 240 px beside the field)
         placeHintBar (hintRow);
         fixedToolbarArea = juce::Rectangle<int> (toolbar.getX() - 4, 0, menuColumn + 6 + hintWidth + 8, toolbarHeight - pinRowHeight);
         toolbar.removeFromLeft (menuColumn + 6 + hintWidth);
@@ -713,7 +714,7 @@ juce::String liveItemText (toolbarlayout::livebar::Item i)
         case I::metronome: return tr ("Metronome");
         case I::quantisation: return tr ("Launch quantization");
         case I::key: return tr ("Project key");
-        case I::backToArrangement: return tr ("Back to Playlist");
+        case I::backToArrangement: return tr ("Back to Arrangement"); // (round 190zp-a: Live's name; FL's look keeps "Back to Playlist")
         case I::overdub: return tr ("Blend recorded notes");
         case I::automationArm: return tr ("Automation Arm");
         case I::reEnableAutomation: return tr ("Re-Enable Automation");
@@ -722,6 +723,8 @@ juce::String liveItemText (toolbarlayout::livebar::Item i)
         case I::punch: return tr ("Punch-In");
         case I::loopSwitch: return tr ("Loop");
         case I::punchOut: return tr ("Punch-Out");
+        case I::loopStart: return tr ("Loop Start");   // (round 190yl)
+        case I::loopLength: return tr ("Loop Length");
         case I::draw: return tr ("Draw Mode");
         case I::computerKeys: return tr ("Typing keyboard to piano");
         case I::keyMap: return tr ("Key Map Mode: map computer keys to clips, scenes, buttons and controls (Ctrl+K)");
@@ -812,6 +815,8 @@ void MainComponent::addLookDroppedItems (juce::PopupMenu& menu)
                 case I::punch: menu.addItem (text, true, punchButton.getToggleState(), [this] { runAction ("record.punchIn"); }); break;
                 case I::loopSwitch: menu.addItem (text, true, liveLoopButton.getToggleState(), [this] { toggleLiveLoop(); }); break;
                 case I::punchOut: menu.addItem (text, true, punchOutButton.getToggleState(), [this] { runAction ("record.punchOut"); }); break;
+                case I::loopStart: menu.addItem (text + ": " + liveLoopStartField.textForSnapshot() + "...", [this] { liveLoopStartField.typeIn(); }); break;
+                case I::loopLength: menu.addItem (text + ": " + liveLoopLengthField.textForSnapshot() + "...", [this] { liveLoopLengthField.typeIn(); }); break;
                 case I::computerKeys: menu.addItem (text, true, typingPianoButton.getToggleState(), [this] { runAction ("view.typingPiano"); }); break;
                 case I::draw: menu.addItem (text, true, drawmode::isOn(), [] { drawmode::toggle(); }); break;
                 case I::keyMap: menu.addItem (text, true, getMapMode() == remotemap::Mode::key, [this] { keyMapButton.triggerClick(); }); break;

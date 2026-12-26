@@ -43,11 +43,16 @@ inline constexpr Wildcard wildcards[] = {
     { "$hour", TR_NOOP ("Hour (00-23)"), "21" },
     { "$minute", TR_NOOP ("Minute"), "35" },
     { "$second", TR_NOOP ("Second"), "07" },
+    // Issue #483 (round 190xm): the numbers alone, each with a twin that adds the unit
     { "$bpm", TR_NOOP ("Tempo (BPM)"), "128" },
+    { "$bpmunit", TR_NOOP ("Tempo with its unit"), "128BPM" },
     { "$key", TR_NOOP ("Project key"), "A minor" },
-    { "$samplerate", TR_NOOP ("Sample rate (Hz)"), "48000" },
+    { "$samplerateunit", TR_NOOP ("Sample rate with its unit (Hz)"), "48000Hz" }, // (#483: the twins sit next to their numbers,
+    { "$samplerate", TR_NOOP ("Sample rate (Hz)"), "48000" },                         //  and #392's kHz right after the Hz one)
     { "$sampleratekhz", TR_NOOP ("Sample rate (kHz)"), "48" }, // (issue #392: 44.1, 48, 88.2, 96)
-    { "$bitdepth", TR_NOOP ("Bit depth or bitrate"), "24bit" },
+    { "$sampleratekhzunit", TR_NOOP ("Sample rate with its unit (kHz)"), "48kHz" },
+    { "$bitdepth", TR_NOOP ("Bit depth or bitrate"), "24" },
+    { "$bitdepthunit", TR_NOOP ("Bit depth or bitrate with its unit"), "24bit" },
     { "$format", TR_NOOP ("Format"), "WAV" },
     { "$track", TR_NOOP ("Stem name (mixer track or channel; Master for one file)"), "Master" },
     { "$insert", TR_NOOP ("Mixer track of the stem (same as $track)"), "Master" },
@@ -63,7 +68,7 @@ struct Context
     double bpm = 120.0;
     std::string key;            // "A minor" (empty: no key set)
     int sampleRate = 44100;
-    std::string bitDepth;       // "24bit", "320kbps"...
+    std::string bitDepth;       // "24bit", "320kbps"... (with its unit; $bitdepth gives the number alone, issue #483)
     std::string format = "WAV";
     std::string track = "Master";
     std::string pattern;
@@ -112,6 +117,15 @@ inline std::string khzText (int hz)
     return s;
 }
 
+// Issue #483: the leading number of "24bit" / "320kbps" ("24", "320"); the text itself when it has no number
+inline std::string numberPart (const std::string& withUnit)
+{
+    std::size_t n = 0;
+    while (n < withUnit.size() && ((withUnit[n] >= '0' && withUnit[n] <= '9') || withUnit[n] == '.'))
+        ++n;
+    return n > 0 ? withUnit.substr (0, n) : withUnit;
+}
+
 inline bool valueOf (std::string_view token, const Context& c, int take, std::string& out)
 {
     if (token == "project") out = c.project;
@@ -126,10 +140,14 @@ inline bool valueOf (std::string_view token, const Context& c, int take, std::st
     else if (token == "minute") out = twoDigits (c.minute);
     else if (token == "second") out = twoDigits (c.second);
     else if (token == "bpm") out = bpmText (c.bpm);
+    else if (token == "bpmunit") out = bpmText (c.bpm) + "BPM";
     else if (token == "key") out = c.key;
     else if (token == "samplerate") out = std::to_string (c.sampleRate);
+    else if (token == "samplerateunit") out = std::to_string (c.sampleRate) + "Hz";
     else if (token == "sampleratekhz") out = khzText (c.sampleRate);
-    else if (token == "bitdepth") out = c.bitDepth;
+    else if (token == "sampleratekhzunit") out = khzText (c.sampleRate) + "kHz";
+    else if (token == "bitdepth") out = numberPart (c.bitDepth);
+    else if (token == "bitdepthunit") out = c.bitDepth;
     else if (token == "format") out = c.format;
     else if (token == "track" || token == "insert") out = c.track;
     else if (token == "pattern") out = c.pattern;
@@ -220,6 +238,39 @@ inline std::string sanitise (std::string name)
     return clean;
 }
 
+// Issue #483 (round 190xm): "$bitdepth" used to give "24bit" / "320kbps"; it now gives the number and "$bitdepthunit" the
+// old text. A template saved before (export settings and presets without "nameTemplateV=2") gets every "$bitdepth" turned
+// into "$bitdepthunit", so the names it gives stay the same ("$bitdepthX" -> "$bitdepthunitX": the longest wildcard still
+// wins; "$$bitdepth" is a literal "$" and stays).
+inline std::string migrateBitDepth483 (std::string_view text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '$')
+        {
+            out += "$$";
+            i += 2;
+            continue;
+        }
+        if (text[i] == '$' && i + 9 <= text.size())
+        {
+            std::string lower;
+            for (auto k = i + 1; k < i + 9; ++k)
+                lower += (char) ((text[k] >= 'A' && text[k] <= 'Z') ? text[k] - 'A' + 'a' : text[k]);
+            if (lower == "bitdepth")
+            {
+                out += text.substr (i, 9);
+                out += "unit";
+                i += 9;
+                continue;
+            }
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
 inline bool hasStemWildcard (std::string_view text)
 {
     for (std::size_t i = 0; i + 1 < text.size(); ++i)
@@ -260,49 +311,139 @@ inline bool hasFolders (std::string_view templ)
     return templ.find_first_of ("/\\") != std::string_view::npos;
 }
 
+// Issue #483 follow-up (round 191m, yannikthegenius: "LYNX doesn't adapt the variables in correspondence to the file
+// format"): the wildcards whose value depends on the format ($bitdepth, $bitdepthunit, $format). With several formats
+// ticked, each file fills them with its own format's values (resolveAt with that format's Context and the main file's take).
+inline bool hasFormatWildcard (std::string_view text)
+{
+    for (std::size_t i = 0; i + 1 < text.size(); ++i)
+        if (text[i] == '$' && (i == 0 || text[i - 1] != '$'))
+        {
+            auto end = i + 1;
+            while (end < text.size() && isTokenChar (text[end]))
+                ++end;
+            std::string lower;
+            for (auto k = i + 1; k < end; ++k)
+                lower += (char) ((text[k] >= 'A' && text[k] <= 'Z') ? text[k] - 'A' + 'a' : text[k]);
+            if (lower.rfind ("bitdepth", 0) == 0 || lower.rfind ("format", 0) == 0)
+                return true;
+        }
+    return false;
+}
+
+namespace detail
+{
+inline bool blankTemplate (std::string_view t) { return t.find_first_not_of (' ') == std::string_view::npos; }
+inline bool anyTake (std::string_view t)
+{
+    std::string lower;
+    for (const auto ch : t)
+        lower += (char) ((ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch);
+    return lower.find ("$take") != std::string::npos;
+}
+// the template's folders and its file part ("BOUNCE/" alone: the project's name in that folder)
+inline std::pair<std::vector<std::string_view>, std::string_view> templateParts (std::string_view templ)
+{
+    auto parts = splitFolders (blankTemplate (templ) ? std::string_view (defaultTemplate) : templ);
+    auto fileTemplate = parts.back();
+    parts.pop_back();
+    if (blankTemplate (fileTemplate))
+        fileTemplate = defaultTemplate;
+    return { parts, fileTemplate };
+}
+} // namespace detail
+
+// The file name (without extension) a template gives with take number `take`, its folders before it ("BOUNCE/Mixes/MySong",
+// always "/" between them). `stems`: "$track" / "$insert" stay in the file's own name for the per-stem files.
+inline std::string resolveAt (std::string_view templ, const Context& c, bool stems, int take)
+{
+    const auto [parts, fileTemplate] = detail::templateParts (templ);
+    const std::vector<std::string_view> keep = stems ? std::vector<std::string_view> { "$track", "$insert" } : std::vector<std::string_view> {};
+    std::string path;
+    for (const auto part : parts)
+    {
+        if (detail::blankTemplate (part))
+            continue;
+        const auto folder = sanitise (substitute (part, c, take));
+        if (folder == "Untitled" && (part.find_first_not_of (". ") == std::string_view::npos))
+            continue; // ("." / ".." / dots only: never a step out of the export folder)
+        path += folder + "/";
+    }
+    return path + sanitise (substitute (fileTemplate, c, take, keep));
+}
+
+// The take resolve() uses: 1 without "$take", else the first number from 1 whose name (folders included) `c.exists`
+// doesn't report (at most 9999).
+inline int takeOf (std::string_view templ, const Context& c, bool stems = false)
+{
+    const auto [parts, fileTemplate] = detail::templateParts (templ);
+    bool takes = detail::anyTake (fileTemplate);
+    for (const auto part : parts)
+        takes = takes || detail::anyTake (part);
+    if (! takes)
+        return 1;
+    int take = 1;
+    for (; take < 10000; ++take)
+        if (c.exists == nullptr || ! c.exists (resolveAt (templ, c, stems, take)))
+            break;
+    return take < 10000 ? take : 9999;
+}
+
 // The file name (without extension) a template gives, with its folders before it ("BOUNCE/Mixes/MySong", always "/"
 // between them). `stems`: "$track" / "$insert" stay in the file's own name for the per-stem files. The take is the first
 // number from 1 whose name (folders included) `c.exists` doesn't report (at most 9999).
 inline std::string resolve (std::string_view templ, const Context& c, bool stems = false)
 {
-    const auto blank = [] (std::string_view t) { return t.find_first_not_of (' ') == std::string_view::npos; };
-    auto parts = splitFolders (blank (templ) ? std::string_view (defaultTemplate) : templ);
-    auto fileTemplate = parts.back();
-    parts.pop_back();
-    if (blank (fileTemplate))
-        fileTemplate = defaultTemplate; // ("BOUNCE/": the project's name in that folder)
-    const std::vector<std::string_view> keep = stems ? std::vector<std::string_view> { "$track", "$insert" } : std::vector<std::string_view> {};
-    const auto anyTake = [] (std::string_view t) {
-        std::string lower;
-        for (const auto ch : t)
-            lower += (char) ((ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch);
-        return lower.find ("$take") != std::string::npos;
-    };
-    const auto build = [&] (int take) {
-        std::string path;
-        for (const auto part : parts)
-        {
-            if (blank (part))
-                continue;
-            const auto folder = sanitise (substitute (part, c, take));
-            if (folder == "Untitled" && (part.find_first_not_of (". ") == std::string_view::npos))
-                continue; // ("." / ".." / dots only: never a step out of the export folder)
-            path += folder + "/";
-        }
-        return path + sanitise (substitute (fileTemplate, c, take, keep));
-    };
-    auto name = build (1);
-    bool takes = anyTake (fileTemplate);
-    for (const auto part : parts)
-        takes = takes || anyTake (part);
-    if (! takes)
-        return name;
-    for (int take = 1; take < 10000; ++take)
+    return resolveAt (templ, c, stems, takeOf (templ, c, stems));
+}
+
+// Issue #483 (round 191m): the other format's name from the main format's. `main` and `other` are the template's names for
+// the two formats (resolveAt with the same take); every file of the export is named from `main` (a stem fills "$track" in
+// it, a section adds its name), so the part where they differ, `from` -> `to`, is the change: once, its last place in the
+// file's path (the folders the user chose before it stay). Empty `from`: the names are the same.
+struct FormatRename
+{
+    std::string from, to;
+};
+
+inline FormatRename formatRename (const std::string& main, const std::string& other)
+{
+    if (main == other)
+        return {};
+    std::size_t a = 0;
+    while (a < main.size() && a < other.size() && main[a] == other[a])
+        ++a;
+    std::size_t b = 0;
+    while (b < main.size() - a && b < other.size() - a && main[main.size() - 1 - b] == other[other.size() - 1 - b])
+        ++b;
+    // (whole UTF-8 characters, whole "$track" wildcards: the change starts at a character's first byte)
+    while (a > 0 && ((unsigned char) main[a] & 0xC0) == 0x80)
+        --a;
+    while (b > 0 && main.size() - b < main.size() && ((unsigned char) main[main.size() - b] & 0xC0) == 0x80)
+        --b;
+    auto from = main.substr (a, main.size() - a - b);
+    auto to = other.substr (a, other.size() - a - b);
+    if (from.empty()) // (only added text: take the character before it, so there is a place to find)
     {
-        name = build (take);
-        if (c.exists == nullptr || ! c.exists (name))
-            break;
+        if (a == 0)
+            return { main, other };
+        auto start = a - 1;
+        while (start > 0 && ((unsigned char) main[start] & 0xC0) == 0x80)
+            --start;
+        from = main.substr (start, main.size() - start - b);
+        to = other.substr (start, other.size() - start - b);
     }
-    return name;
+    return { from, to };
+}
+
+// `path` ("/" between folders) with the rename applied at the last place `from` is found; unchanged when it is not there
+inline std::string applyRename (const std::string& path, const FormatRename& r)
+{
+    if (r.from.empty())
+        return path;
+    const auto at = path.rfind (r.from);
+    if (at == std::string::npos)
+        return path;
+    return path.substr (0, at) + r.to + path.substr (at + r.from.size());
 }
 } // namespace lynx::exportnaming

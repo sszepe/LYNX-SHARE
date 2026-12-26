@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/AccessibilityLynx.h" // (round 190zp-c, K-a11yScreenReader d5a8e4)
+
 #include "core/NoLength.h"
 #include "core/ChordLane.h"
 #include "core/EditorFeel.h" // round 190qe (R1)
@@ -28,6 +30,7 @@
 #include "ui/FrameTicker.h"
 #include "ui/MotionOverlay.h"
 #include "ui/FlMods.h"
+#include "ui/MenuKey.h" // (round 190yv, K-a11yKeyboard 4d044a)
 #include "ui/NoteToolDialogs.h"
 #include "ui/ValueControl.h"
 #include "core/NoteEdit.h"
@@ -66,6 +69,7 @@ constexpr int compactChordBoxWidth = 46; // (the scale box too, round 190ri)
 class PianoRollComponent final : public juce::Component,
                                  public SharesTitleBar,
                                  public ui::HintSource,
+                                 public ui::ContextMenuTarget,
                                  public juce::FileDragAndDropTarget,
                                  public juce::DragAndDropTarget,
                                  private juce::ChangeListener,
@@ -75,6 +79,19 @@ class PianoRollComponent final : public juce::Component,
 public:
     explicit PianoRollComponent (AudioEngine& engine);
     ~PianoRollComponent() override;
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key open the editor's menu (the "More" menu: its Note
+    // operations act on the selection) at the selected notes, else in the middle of the grid. FL's right-click erases
+    // notes, so no right-click is ever synthesised here (menukey::refuseSyntheticClick)
+    bool openContextMenuFromKeyboard() override;
+    // round 190zg-b (K-a11yKeyboard 8571de): the More menu the keys open (at the selected notes), for the command palette
+    juce::PopupMenu contextMenuForPalette (juce::String& title) override { title = juce::String(); return customisedMoreMenu(); }
+    // round 190zp-c (K-a11yScreenReader d5a8e4; ui/PianoRollAccessibility190zp.inc): the notes' stand-ins for a screen reader,
+    // made only once one asks for the Piano roll
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    bool a11yOn = false;
+    std::vector<std::unique_ptr<a11y::Proxy>> a11yNotes;
+    void syncA11yNotes();
+    int a11yNoteCountForCheck() const noexcept { return (int) a11yNotes.size(); }
 
     void paint (juce::Graphics& g) override;
     void paintOverChildren (juce::Graphics& g) override; // (round 190oq, issue #250: deleted notes fading)
@@ -111,6 +128,8 @@ public:
     bool editKeyAction (const std::string& id); // issue #327: the F1 sheet's editing keys (key-map actions)
     // The tool buttons' tooltips show the keys the key map gives them (`keyOf`: action id -> key text, "" = none).
     void refreshToolKeys (const std::function<juce::String (const std::string&)>& keyOf);
+    void refreshGhostKeys (const std::function<juce::String (const std::string&)>& keyOf); // (round 190zp-c)
+    juce::String ghostTipForCheck() { return ghostButton.getTooltip(); }
 
     // The key map's pianoRoll.* actions (tool dialogs, zoom presets). Returns false for unknown ids.
     bool runAction (const std::string& id);
@@ -120,6 +139,16 @@ public:
     void fireHoldForSnapshot() { holdReadsMouse = false; holdFired (holdSerial); holdReadsMouse = true; }
     void releaseForSnapshot (juce::Point<int> at);
     void dragForSnapshot (juce::Point<int> at, juce::ModifierKeys mods = juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier)); // (round 190mv)
+    // round 190zs-B (issue #523): the new-note toggles and colour as the toolbar shows them; the toolbar row's empty strip
+    bool slideToggleForTests() const { return slideButton.getToggleState(); }
+    bool portaToggleForTests() const { return portaButton.getToggleState(); }
+    int noteColourForTests() const noexcept { return noteColour; }
+    juce::Component& portaButtonForTests() noexcept { return portaButton; }
+    juce::Component& slideButtonForTests() noexcept { return slideButton; }
+    // the toolbar row past its last shown control, up to the window's buttons (titleInsetRight): the frame drags the
+    // window from there, so nothing of the editor may take the press (issue #523 d)
+    juce::Rectangle<int> emptyTitleStripForTests() const;
+    juce::Rectangle<int> noteBoundsForTests (int index) const; // (where pattern note `index` is drawn)
     bool holdPendingForSnapshot() const noexcept { return hold != Hold::none; }
     std::int64_t gridTicksForSnapshot() const { return gridTicks(); }
     juce::PopupMenu moreMenuForSnapshot() { return moreMenu(); } // --userfixshot190ib (issue #183's item)
@@ -128,6 +157,8 @@ public:
     static inline std::function<juce::String (const std::string& id)> shortcutText;
     // The Piano roll's main menu (its window's ▾ items), for FL's middle + right click tool menu (round 190mp, DE-62).
     std::function<juce::PopupMenu()> mainMenu;
+    // Runs one of the main window's key map actions (round 190yw, J-undo: Edit › Undo / Undo backwards / Redo here).
+    std::function<bool (const std::string& id)> runAppAction;
 
     // Note tool dialogs on the selection (or all of the channel's notes).
     void openNoteTool (NoteTool tool);
@@ -180,6 +211,18 @@ public:
     static inline pianokeys::Style keyStyle = pianokeys::defaultStyle; // (round 190oo O-2: FL's keys)
     void setKeyStyle (pianokeys::Style style);
     static inline bool songBarsRuler = false; // round 177d: the ruler numbers song bars (off = FL: pattern bars)
+    // round 190zx (FL 2026 capture raw/fl-pr-*.png, FL's View › Grid): Grid contrast (0 Low, 1 Medium = FL's default and
+    // LYNX's look until now, 2 High: the lines half / twice as far from the row), Invert grid (on = FL's default: dark
+    // lines, round 190zz; off: light lines, LYNX's look before 0.1.35) and Time segments (0 None, 1 Beats, 2 Bars, 3 4 bars
+    // = FL's default, 4 Markers: every other segment darker). Per user (ui settings), as FL keeps them. Time segments start
+    // at 4 bars, FL 2026's default (owner decision G2 B, round 190zy-C: drawn in the grid's own fills it adds <= 0.71 % to a
+    // piano roll frame; it was +32 % as a translucent fill over the whole grid height per segment); a saved choice stays.
+    // round 190zx: FL's "Time signature change" window (Numerator / Denominator, Accept); the shots make it too
+    static std::unique_ptr<juce::AlertWindow> makeSignatureWindow (int numerator, int denominator, juce::Component* associated);
+    static inline int gridContrast = 1;
+    static inline bool invertGrid = true;
+    static int initialTimeSegments(); // (round 190zy-C: the start value; LYNX_PR_TIME_SEGMENTS=0..4 for measurements)
+    static inline int timeSegments = initialTimeSegments();
     // Round 190on (research190oe P10, core/StackedLanes.h): stacked controller lanes. The LYNX extra's switch (Pattern and
     // Simple layouts; the Clip-launch layout always offers them) and the lane set, both kept in ui-options.txt
     // (prStackedLanesExtra, prStackedLanes). The "+" beside the bottom lane's chooser adds a lane above it.
@@ -224,11 +267,26 @@ public:
     std::function<void()> onBrowseScores;
     // "Note names on every key" was switched in the menu (the main window saves its settings)
     std::function<void()> onNoteNamesChanged;
+    // Issue #481 (round 190xm): a right-click on the channel box opens the channel's instrument window (FL's Target
+    // channel: "Right-Click to open the target Channel instrument's interface"); the main window opens it as the Channel
+    // rack's button does
+    std::function<void (int channel)> onOpenChannelInstrument;
+    juce::Component& channelBoxForSnapshot() noexcept { return channelBox; } // (--round190xmtest ui, issue #481)
+    void openTargetChannelInstrument();
     // round 190im (R13): set by the Clip View while this editor is docked for a clip of the grid: the clip's pattern
     // position while it is launched (−1: not playing); the playhead shows it
     std::function<double()> launchedPlayhead;
 
 private:
+    // round 190zy-C: the Time segments in view at this paint (their rectangle and the columns they cover wholly, [c0, c1)),
+    // and the rows' vertical runs: kept here so a paint allocates nothing once they have grown
+    struct ShadeSpan
+    {
+        juce::Rectangle<float> rect;
+        int c0 = 0, c1 = 0;
+    };
+    std::vector<ShadeSpan> shadeSpans;
+    std::vector<std::pair<int, int>> shadeRowRuns;
     // round 190im (R15): what the frame step saw of the view (a change it did not make = a scroll by hand), and the
     // song's publish count at the last mouse press (a gesture that changed it = an edit)
     double followSeenScroll = 0.0, followSeenZoom = 0.0;
@@ -369,7 +427,7 @@ public:
     void setScrollTicksForTests (double t) { scrollTicks = juce::jmax (0.0, t); updateScrollBars(); repaint(); } // (round 190uo)
     OverviewBar& overviewForSnapshot() noexcept { return overview; }                                          // (round 190uo)
     static constexpr int rulerTopForSnapshot() noexcept { return rulerTop; }                                  // (round 190uo)
-    void settleViewForSnapshot() { settleViewGlide(); }                                                       // (round 190uo)
+    void settleViewForSnapshot() { settleViewGlide(); for (int i = 0; i < 200 && zoomGlide.active; ++i) zoomGlideFrame(); }                                                       // (round 190uo; 190wv: the zoom glide too)
     double pixelsPerTickForTests() const noexcept { return pixelsPerTick; }
     int scrollYForTests() const noexcept { return scrollY; } // (round 190tb: FL's plain arrows scroll)
     void setViewForTests (double firstTick, int rowPixels, int centreKey)
@@ -457,6 +515,16 @@ private:
     {
     public:
         std::function<void (int direction, bool all)> onStep;
+        std::function<void()> onRightClick; // (issue #481)
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (flmods::popup (e.mods) && onRightClick) // (rollup 190yj: FL's roles, as test sel168t asks)
+            {
+                onRightClick();
+                return;
+            }
+            juce::ComboBox::mouseDown (e);
+        }
         void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
         {
             if (onStep && wheel.deltaY != 0.0f)
@@ -682,6 +750,12 @@ private:
     // its menu), with the Scale degree chord and its options on top
     ScaleBox chordBox { Icon::chord };
     IconButton slideButton { "slide", Icon::slide }; // new notes slide (like FL's slide tool)
+    // issue #523 (round 190zs-B): FL's Porta toggle beside Slide (FL 2026's TEventEditForm.PortaBtn, hint "Portamento", key O):
+    // new notes are porta notes. Clicking a note with the Draw / Paint tools sets both toggles and the note colour from it
+    // (FL's PianoPanelMouseUp 0xe67110, REA in B/NOTES.md)
+    IconButton portaButton { "porta", Icon::porta };
+    bool adoptOnRelease = false; // the press grabbed (or made) a note whose slide / porta / colour the release takes
+    void adoptNoteProperties (const Note& n); // the toggles and the note colour from a clicked note (FL)
     // scale highlighted on the keyboard rows. Issue #203 (round 190ll): its list held every scale on each of the 12
     // roots (C Major, C# Major, ... B Locrian). In the FL layout a click opens FL's View › Scale highlighting menu
     // instead (its "Root note" and "Scale" sections: one root, one scale); docked in the Clip-launch and Simple layouts
@@ -714,6 +788,16 @@ private:
     void showKeyMenu (int key); // right-click on the keyboard: key labels of the channel
     std::vector<int> chordIntervals() const;
     bool chordTopDown = false; // the chord stamp puts the clicked key on top (FL 2026's top-down mode)
+    // FL's Stamp › "Only one" (EEChordTempMenu, AutoCheck, off in FL's DFM; round 190zp-c): the chosen stamp is used for one
+    // click, then the stamp goes back to (none)
+    bool stampOnlyOne = false;
+    void stampUsed();
+public:
+    juce::PopupMenu stampMenuForCheck() { return stampMenu(); }
+    void stampUsedForCheck() { stampUsed(); }
+    int stampIdForCheck() const { return chordBox.getSelectedId(); }
+    void setStampIdForCheck (int id) { chordBox.setSelectedId (id, juce::sendNotificationSync); }
+private:
     // --- round 190nu (discussion #105; core/KeyRegions.h): key regions and the Scale degree chord ----------------------
     static constexpr int degreeStampId = 1000; // the chord box's "Scale degree chord" item
 public:
@@ -852,11 +936,18 @@ private:
     void scriptStep (std::shared_ptr<ScriptJob> job, std::vector<scriptform::Form> answers, bool preview);
     void scriptFinished (std::shared_ptr<ScriptJob> job, ScriptResult& result, bool preview, std::uint64_t ticket);
     bool scriptTargetStill (const ScriptJob& job) const;
+    void showScriptError (const ScriptJob& job, const juce::String& error); // (round 190xt)
     void showScriptPattern (const Pattern& pattern, const std::vector<int>& select, bool undoable);
     void commitScript (const ScriptJob& job, const Pattern& result, const std::vector<int>& select, std::int64_t from, std::int64_t to, bool takeTimeSelection);
     void showScriptText (const juce::String& title, const juce::String& text);
     ScriptRef lastScript;
     bool scriptBusy = false;
+    std::shared_ptr<ScriptJob> runningScript; // (round 190xt: the run Stop ends)
+public:
+    // round 190xt (audit UX-scriptPanel-D01): Tools › "Stop the running script" (also --selftest)
+    void stopRunningScript();
+    bool isScriptRunning() const noexcept { return scriptBusy; }
+private:
     std::uint64_t scriptTicket = 0;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::PopupMenu midiMenu();
@@ -965,7 +1056,9 @@ private:
     // `immediate`: a trackpad's smooth scroll moves the view at once (the fingers carry it; round 170e)
     void glideBy (double ticks, double pixels, bool immediate = false);
     void glideFrame();
-    ui::OnDemandVBlank vblank { *this, [this] { glideFrame(); return gliding; } }; // (attached only while gliding)
+    gesture::ZoomGlide zoomGlide; // round 190wv (W4 P1): Ctrl+wheel zoom on the display's frames
+    void zoomGlideFrame();
+    ui::OnDemandVBlank vblank { *this, [this] { glideFrame(); zoomGlideFrame(); return gliding || zoomGlide.active; } }; // (attached only while gliding)
     ui::FrameTicker frames { *this, [this] (double ms) { return playheadFrame (ms); } };
     // round 190ip: while playing, the GPU moves the playhead over the view (ui/MotionOverlay.h) instead of repainting its
     // column every frame; stopped (or when the overlay cannot) it is painted as before

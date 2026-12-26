@@ -1,7 +1,9 @@
 #include "ui/SetupWizard.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <array>
+#include <utility> // round 190yv: std::exchange
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
@@ -20,8 +22,16 @@
 
 namespace lynx
 {
+namespace mixerinput
+{
+extern std::function<void()> openAudioSettings; // (ui/MixerComponent.h: Settings › Audio, set by the main window)
+}
+
 namespace
 {
+bool afterWelcomeCard = false; // round 190yv (ac1f8a): setupWizardAfterWelcomeCard, used by the next wizard made
+std::optional<PluginHost::ScanState> shotScanState; // issue #529 (round 191c): setupWizardScanStateForShots
+
 juce::File setupFile()
 {
     return PluginHost::settingsFolder().getChildFile ("setup-done.txt");
@@ -54,7 +64,7 @@ public:
     {
         const auto tick = juce::jmin (16.0f, (float) getHeight() - 4.0f);
         getLookAndFeel().drawTickBox (g, *this, 2.0f, ((float) getHeight() - tick) * 0.5f, tick, tick, getToggleState(), isEnabled(), over, down);
-        g.setColour (theme::colour::textPrimary.withMultipliedAlpha (isEnabled() ? 1.0f : 0.5f));
+        g.setColour (theme::colour::textPrimary.withMultipliedAlpha (isEnabled() ? 1.0f : theme::colour::disabledAlpha));
         g.setFont (theme::font (theme::type::body, true));
         g.drawFittedText (getButtonText(), getLocalBounds().withTrimmedLeft (juce::roundToInt (tick) + 8), juce::Justification::centredLeft, 1, 1.0f);
     }
@@ -77,6 +87,7 @@ public:
           devices (e.getDeviceManager(), 0, 0, 2, 2, false, false, true, true)
     {
         auto& host = engine.getPluginHost();
+        cardAsked = std::exchange (afterWelcomeCard, false); // round 190yv (ac1f8a)
 
         title.setText (tr ("Welcome to LYNX SHARE"), juce::dontSendNotification);
         title.setFont (theme::font (theme::type::display, true));
@@ -94,7 +105,7 @@ public:
                                                                  &scanNow, &progressBar, &scanStatus, &scanAtStart, &workflowLabel, &workflowIntro })
             body.addAndMakeVisible (c);
         // round 190hw: one line on what the three styles are for, above the choices
-        workflowIntro.setText (tr ("Three workflows in one program. Switch any time in View › Layout style: the project stays the same, only the windows change."), juce::dontSendNotification);
+        workflowIntro.setText (tr ("Three layouts in one program. Switch any time in View › Layout: the project stays the same, only the windows change."), juce::dontSendNotification);
         workflowIntro.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         workflowIntro.setJustificationType (juce::Justification::topLeft);
         workflowIntro.setMinimumHorizontalScale (1.0f);
@@ -111,9 +122,9 @@ public:
             // name is the button just above it, so the line keeps only what follows the colon
             auto text = note.getText();
             for (const auto* colon : { ":", "\xef\xbc\x9a" }) // (an ASCII or a full-width colon, as the translations use)
-                if (const auto at = text.indexOf (juce::String::fromUTF8 (colon)); at > 0 && at < 40)
+                if (const auto at = text.indexOf (lynx::utf8text::toJuce (colon)); at > 0 && at < 40)
                 {
-                    text = text.substring (at + juce::String::fromUTF8 (colon).length()).trim();
+                    text = text.substring (at + lynx::utf8text::toJuce (colon).length()).trim();
                     text = text.substring (0, 1).toUpperCase() + text.substring (1);
                     break;
                 }
@@ -139,6 +150,36 @@ public:
         updatesNote.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         updatesNote.setJustificationType (juce::Justification::topLeft);
         updatesNote.setMinimumHorizontalScale (1.0f);
+        // round 190yv (ac1f8a): after the welcome card ("More setup"), its questions (language, layout) are not asked again
+        if (cardAsked)
+        {
+            title.setText (tr ("More setup"), juce::dontSendNotification);
+            intro.setText (tr ("The audio driver, plugin folders and updates. Change the language and the layout in Settings › General."),
+                           juce::dontSendNotification);
+            for (auto* c : std::initializer_list<juce::Component*> { &languageLabel, &languageBox, &workflowLabel, &workflowIntro })
+                c->setVisible (false);
+            for (int i = 0; i < layoutstyle::count; ++i)
+            {
+                styleChoices[(std::size_t) i].setVisible (false);
+                styleNotes[(std::size_t) i].setVisible (false);
+            }
+        }
+        // round 190yv (ac1f8a): no audio device opened: a next step instead of a dead end (shown by updateNoDevice)
+        for (auto* c : std::initializer_list<juce::Component*> { &noDeviceNote, &audioSettings, &withoutAudio })
+            body.addChildComponent (c);
+        noDeviceNote.setColour (juce::Label::textColourId, theme::colour::warning);
+        noDeviceNote.setJustificationType (juce::Justification::topLeft);
+        noDeviceNote.setMinimumHorizontalScale (1.0f);
+        audioSettings.setComponentID ("setup.audioSettings");
+        withoutAudio.setComponentID ("setup.withoutAudio");
+        audioSettings.onClick = [] {
+            if (mixerinput::openAudioSettings)
+                mixerinput::openAudioSettings();
+        };
+        audioSettings.setTooltip (tr ("Opens Settings › Audio: the driver, the device and its buffer"));
+        withoutAudio.setTooltip (tr ("Finishes the setup now. Choose a device later in Settings › Audio."));
+        withoutAudio.onClick = [this] { finishSetup(); };
+        updateNoDevice (false);
         viewport.setViewedComponent (&body, false);
         viewport.setScrollBarsShown (true, false);
         viewport.setScrollBarThickness (10);
@@ -153,7 +194,7 @@ public:
         int id = 1;
         for (const auto& l : i18n::languages())
         {
-            languageBox.addItem (juce::String::fromUTF8 (l.nativeName), id);
+            languageBox.addItem (lynx::utf8text::toJuce (l.nativeName), id);
             if (i18n::current() == l.id)
                 languageBox.setSelectedId (id, juce::dontSendNotification);
             ++id;
@@ -175,7 +216,7 @@ public:
                                   juce::dontSendNotification);
         }
         else
-            flStatus.setText (tr ("FL Studio was not found on this PC. .flp projects still open; their plugins are found by scanning."),
+            flStatus.setText (tr ("FL Studio isn't on this PC: .flp projects still open, and a plugin scan finds their plugins."),
                               juce::dontSendNotification);
         flStatus.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         flStatus.setMinimumHorizontalScale (1.0f);
@@ -314,28 +355,43 @@ private:
 
         // round 190jp (design190ia SG-24): the Language row on the audio device selector's grid (JUCE's selector puts
         // its labels right-aligned in the left 35 % and its boxes from there, 60 % wide)
-        auto row = r.removeFromTop (26);
-        const auto gridX = juce::roundToInt ((float) w * 0.35f);
-        languageLabel.setBounds (row.removeFromLeft (gridX).withTrimmedRight (5));
-        languageBox.setBounds (row.removeFromLeft (juce::jmin (juce::roundToInt ((float) w * 0.6f), row.getWidth())));
-        r.removeFromTop (20);
-
-        workflowLabel.setBounds (r.removeFromTop (24));
-        r.removeFromTop (8);
-        workflowIntro.setBounds (r.removeFromTop (textHeight (workflowIntro, w, 18)));
-        r.removeFromTop (4);
-        for (int i = 0; i < layoutstyle::count; ++i)
+        auto row = r.removeFromTop (0);
+        if (! cardAsked) // (round 190yv, ac1f8a: the welcome card asked for both)
         {
-            styleChoices[(std::size_t) i].setBounds (r.removeFromTop (22));
-            styleNotes[(std::size_t) i].setBounds (r.removeFromTop (textHeight (styleNotes[(std::size_t) i], w, 18)));
-            r.removeFromTop (2);
+            row = r.removeFromTop (26);
+            const auto gridX = juce::roundToInt ((float) w * 0.35f);
+            languageLabel.setBounds (row.removeFromLeft (gridX).withTrimmedRight (5));
+            languageBox.setBounds (row.removeFromLeft (juce::jmin (juce::roundToInt ((float) w * 0.6f), row.getWidth())));
+            r.removeFromTop (20);
+
+            workflowLabel.setBounds (r.removeFromTop (24));
+            r.removeFromTop (8);
+            workflowIntro.setBounds (r.removeFromTop (textHeight (workflowIntro, w, 18)));
+            r.removeFromTop (4);
+            for (int i = 0; i < layoutstyle::count; ++i)
+            {
+                styleChoices[(std::size_t) i].setBounds (r.removeFromTop (22));
+                styleNotes[(std::size_t) i].setBounds (r.removeFromTop (textHeight (styleNotes[(std::size_t) i], w, 18)));
+                r.removeFromTop (2);
+            }
+            r.removeFromTop (20);
         }
-        r.removeFromTop (20);
+        else
+            r.removeFromTop (6);
 
         audioLabel.setBounds (r.removeFromTop (24));
         devices.setBounds (r.getX(), r.getY(), w, 200); // its resized() sets its own height
         r.removeFromTop (juce::jmax (0, devices.getHeight() - 18)); // it ends with an empty row of its own
         r.removeFromTop (6);
+        if (noDeviceNote.isVisible()) // round 190yv (ac1f8a): no device opened: what to do next
+        {
+            noDeviceNote.setBounds (r.removeFromTop (textHeight (noDeviceNote, w, 22)));
+            auto buttons = r.removeFromTop (26);
+            audioSettings.setBounds (buttons.removeFromLeft (theme::buttonWidth (audioSettings, 140, 260)));
+            buttons.removeFromLeft (10);
+            withoutAudio.setBounds (buttons.removeFromLeft (theme::buttonWidth (withoutAudio, 160, 300)));
+            r.removeFromTop (10);
+        }
         if (audioCheck != nullptr) // (round 190gh)
         {
             const auto h = audioCheckHeight (*audioCheck, w);
@@ -464,14 +520,14 @@ private:
         auto close = onClose;
         if (close)
             close(); // deletes this
-        if (language != i18n::saved() && languageCallback)
+        if (! cardAsked && language != i18n::saved() && languageCallback) // (round 190yv: the card's own choice stands)
             languageCallback (language);
     }
 
     void updateScanStatus()
     {
-        const auto s = engine.getPluginHost().backgroundScan();
-        progress = s.running ? s.progress : (s.finished > 0 ? 1.0 : 0.0);
+        const auto s = shotScanState ? *shotScanState : engine.getPluginHost().backgroundScan();
+        progress = s.running ? s.progress : 0.0;
         const auto count = engine.getPluginHost().getKnownPlugins().getNumTypes();
         if (s.running)
             scanStatus.setText (tr ("Scanning in the background: {0}", { s.file }), juce::dontSendNotification);
@@ -481,10 +537,47 @@ private:
             scanStatus.setText (tr ("{0} plugins known. Scanning runs in the background; you can close this window.", { juce::String (count) }),
                                 juce::dontSendNotification);
         scanNow.setEnabled (! s.running);
-        progressBar.setVisible (s.running || s.finished > 0);
+        // issue #529: the bar shows only while a scan runs, and says what it is; a finished scan is the line below's (the
+        // bar stayed full, a red pill with no text)
+        if (s.running)
+        {
+            barText = s.progress >= 0.0f && s.progress <= 1.0f ? tr ("Scanning plugins… {0} %", { juce::String (juce::roundToInt (s.progress * 100.0f)) })
+                                                               : tr ("Scanning plugins…");
+            progressBar.setTextToDisplay (barText);
+        }
+        progressBar.setVisible (s.running);
     }
 
-    void timerCallback() override { updateScanStatus(); }
+    void timerCallback() override
+    {
+        updateScanStatus();
+        updateNoDevice (true);
+    }
+
+    // round 190yv (ac1f8a): the "no audio device" row while no output device is open (a device chosen above, or in
+    // Settings › Audio, hides it again). Only in the live wizard: the --snapshot content has no `onClose` and no device.
+    void updateNoDevice (bool relayout)
+    {
+        const auto none = onClose != nullptr && persistentDevices && engine.getDeviceManager().getCurrentAudioDevice() == nullptr;
+        if (none == noDeviceNote.isVisible())
+            return;
+        noDeviceNote.setVisible (none);
+        audioSettings.setVisible (none);
+        withoutAudio.setVisible (none);
+        if (relayout)
+            triggerAsyncUpdate(); // (the owner gives the panel its new height)
+    }
+
+public:
+    bool asksLanguage() const { return ! cardAsked; } // round 190yv (ac1f8a, tests)
+    bool scanBar (juce::String& text) const
+    {
+        text = progressBar.isVisible() ? barText : juce::String();
+        return progressBar.isVisible();
+    }
+    bool showsNoDevice() const { return noDeviceNote.isVisible(); }
+
+private:
 
     AudioEngine& engine;
     std::function<void (const juce::String&)> onLanguage;
@@ -517,6 +610,7 @@ private:
     juce::TextButton scanNow { tr ("Scan now") }, skip { tr ("Skip") }, finish { tr ("Finish") };
     double progress = 0.0;
     juce::ProgressBar progressBar { progress };
+    juce::String barText; // (issue #529: what the bar says while a scan runs)
     juce::ToggleButton scanAtStart { tr ("Look for new plugins in the background at every start") };
     juce::ToggleButton menuEntry { tr ("Show LYNX SHARE in the applications menu and open .lynx files with it") };
     // round 190ns (issue #233): the automatic update check, the only connection LYNX SHARE makes by itself
@@ -526,6 +620,10 @@ private:
                                       "It is the only connection LYNX SHARE makes by itself: plugin scans and everything else stay on this computer.") };
     std::unique_ptr<juce::FileChooser> chooser;
     bool scanStarted = false;
+    // round 190yv (K-onboarding ac1f8a)
+    bool cardAsked = false; // made from the welcome card's "More setup": no Language / Workflow rows
+    juce::Label noDeviceNote { {}, tr ("No audio device could be opened. Choose one above, open the audio settings, or go on without sound for now.") };
+    juce::TextButton audioSettings { tr ("Audio settings...") }, withoutAudio { tr ("Continue without audio") };
 };
 
 // The wizard on top of the main window (round 140; it was a separate window before, so the first start showed
@@ -621,5 +719,30 @@ bool backgroundScanAtStart()
 void setBackgroundScanAtStart (bool on)
 {
     safewrite::replaceWithText (scanAtStartFile(), on ? "1" : "0");
+}
+// --- round 190yv (K-onboarding ac1f8a) ---------------------------------------------------------------------------------------
+void setupWizardAfterWelcomeCard() { afterWelcomeCard = true; }
+
+bool setupWizardAsksLanguageForTests (juce::Component& content)
+{
+    auto* w = dynamic_cast<SetupWizard*> (&content);
+    return w != nullptr && w->asksLanguage();
+}
+
+void setupWizardScanStateForShots (std::optional<PluginHost::ScanState> state)
+{
+    shotScanState = std::move (state);
+}
+
+bool setupWizardScanBarForTests (juce::Component& content, juce::String& text)
+{
+    auto* w = dynamic_cast<SetupWizard*> (&content);
+    return w != nullptr && w->scanBar (text);
+}
+
+bool setupWizardShowsNoDeviceForTests (juce::Component& content)
+{
+    auto* w = dynamic_cast<SetupWizard*> (&content);
+    return w != nullptr && w->showsNoDevice();
 }
 } // namespace lynx

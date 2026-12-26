@@ -42,6 +42,9 @@ struct WelcomeHost
     bool updatesShown = false;
     bool updatesOn = true;
     std::function<void (bool)> updates;
+    // Round 191u (round 3, item c5; owner decision O3): the card asked once more of a profile set up before it existed:
+    // Skip reads "Keep my setup" and it, × and Esc call `keep` (nothing changes) instead of choosing Skip
+    std::function<void()> keep;
 };
 
 // The card over a dimmed window (the caller adds it over its whole area); Esc = Skip
@@ -72,6 +75,7 @@ public:
     onboarding::Choice getChoice() const noexcept { return choice; }
     static constexpr int width = 460;
     int idealHeight() const;
+    int noteHeight() const;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -131,8 +135,13 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     bool hitTest (int x, int y) override; // only the buttons take the mouse
+    // round 190ws: the view listener registrations all cards hold now; a card holds one exactly while getView() is set
+    // (--round190wstest: never more than the cards that watch a view)
+    static int listeningForChecks() noexcept { return listening; }
 
 private:
+    void watch (juce::Component* view); // the one view the card listens to (nullptr: none)
+    static inline int listening = 0;
     void componentMovedOrResized (juce::Component&, bool, bool) override { place(); }
     void componentVisibilityChanged (juce::Component&) override { place(); }
     void componentParentHierarchyChanged (juce::Component& view) override { attachTo (&view); } // (a view docked elsewhere)

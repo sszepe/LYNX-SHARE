@@ -855,11 +855,12 @@ std::vector<EffectSlot> soundgoodizerApproximation (int preset, int amount)
     return chain;
 }
 
-std::optional<VocodexConversion> vocodexEffect (const std::vector<std::uint8_t>& d, const FlDataReader& data)
+std::optional<VocodexConversion> vocodexEffect (const std::vector<std::uint8_t>& flState, const FlDataReader& data)
 {
-    auto out = vocodexEffect (d);
+    auto out = vocodexEffect (flState);
     if (! out || ! data)
         return out;
+    const auto d = vocodex::upgradeState (flState); // (round 190wp: versions 2 / 3 in the version-5 layout)
     const auto state = vocodex::parseState (d);
     vocodex::InstallData files;
     const std::string folder = "Plugins\\Fruity\\Effects\\Vocodex\\";
@@ -887,9 +888,11 @@ std::optional<VocodexConversion> vocodexEffect (const std::vector<std::uint8_t>&
     return out;
 }
 
-std::optional<VocodexConversion> vocodexEffect (const std::vector<std::uint8_t>& d)
+std::optional<VocodexConversion> vocodexEffect (const std::vector<std::uint8_t>& flState)
 {
-    // the exact engine keeps FL's raw state (REA_rodada35); ModIn/CarIn index the track's inputs list
+    // the exact engine keeps FL's raw state (REA_rodada35); ModIn/CarIn index the track's inputs list. Round 190wp: a
+    // state of version 2 / 3 (most factory presets) is kept in the version-5 layout FL's loader gives it (it was dropped)
+    const auto d = vocodex::upgradeState (flState);
     const auto state = vocodex::parseState (d);
     if (! state)
         return std::nullopt;
@@ -1259,7 +1262,11 @@ std::optional<EffectSlot> effectFromFl (const std::string& pluginName, const std
         return slot;
     }
     if (pluginName == "Fruity Big Clock")
-        return makeEffectSlot (EffectKind::bigClock);
+    {
+        auto slot = makeEffectSlot (EffectKind::bigClock);
+        flextra::bigclock::fromFl (state, slot); // round 191g-C: the upper clock's mode and the colour scheme
+        return slot;
+    }
     if (pluginName == "Tuner")
     {
         auto slot = makeEffectSlot (EffectKind::tuner);
@@ -1735,6 +1742,19 @@ std::vector<std::string> flPluginsForEffect (EffectKind kind)
         default: return {};
     }
 }
+std::optional<FlParamMap> effectParamFromFl (const std::string& pluginName, int k, const EffectSlot& slot)
+{
+    auto map = effectParamFromFl (pluginName, k);
+    if (map && pluginName == "Distructor" && slot.kind == EffectKind::distructor && map->param < 3 * distructor::maxModules)
+        if (const auto s = distructor::parseBlob (slot.state.vec()))
+        {
+            map->param = distructor::slotParamOfFlParam (*s, k);
+            if (map->param < 0)
+                return std::nullopt;
+        }
+    return map;
+}
+
 std::optional<FlParamMap> effectParamFromFl (const std::string& pluginName, int k)
 {
     auto is = [&] (const char* n) { return pluginName == n; };
@@ -1823,6 +1843,16 @@ std::optional<FlParamMap> effectParamFromFl (const std::string& pluginName, int 
     // Transmitter: its 42 controls over their ranges (the switches and selectors on their steps)
     if (is ("Transmitter") && k >= 0 && k < transmitter::count)
         return FlParamMap { k, [k] (float v) { return transmitter::paramFromRaw (k, transmitter::rawFromParam (k, v)); } };
+    // round 190y9: the exact Squeeze takes FL's 12 controls as raw / maximum (REA_rodada29 §2.1); FL's value runs over the
+    // control's range, which starts at 0 except Steps (1…32768)
+    if (is ("Fruity Squeeze") && k >= 0 && k < (int) squeezeMax.size())
+        return FlParamMap { k, [k] (float v) {
+                               const auto x = std::clamp (v, 0.0f, 1.0f);
+                               return k == 2 ? (float) ((1.0 + (double) x * (squeezeMax[2] - 1.0)) / squeezeMax[2]) : x; } };
+    // round 190y9: the exact Vintage Phaser's 36 controls (FL's value = (raw − min) / range, REA_rodada29 §3.1), VST indices
+    // 22 and 23 on the core's slots the other way round
+    if (is ("Vintage Phaser") && k >= 0 && k < vintagePhaserParamCount)
+        return FlParamMap { vintagePhaserCoreIndex (k), [] (float v) { return std::clamp (v, 0.0f, 1.0f); } };
     // the exact Fruity Phaser likewise (its nine controls; FL normalises them over their ranges)
     if (is ("Fruity Phaser") && k >= 0 && k < phaserfx::params)
         return FlParamMap { k, [] (float v) { return std::clamp (v, 0.0f, 1.0f); } };

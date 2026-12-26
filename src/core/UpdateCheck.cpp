@@ -1,5 +1,7 @@
 #include "core/UpdateCheck.h"
 
+#include "core/Minisign.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -445,6 +447,7 @@ Release toRelease (const Json& j)
                 asset.name = a.str ("name");
                 asset.url = a.str ("browser_download_url");
                 asset.size = (std::int64_t) a.num ("size");
+                asset.digest = a.str ("digest");
                 if (! asset.name.empty() && ! asset.url.empty())
                     r.assets.push_back (std::move (asset));
             }
@@ -499,6 +502,145 @@ int newestIndex (const std::vector<Release>& releases, const Version& running)
             best = i;
     }
     return best;
+}
+
+// ================================================================================================================
+// update channel (round 190zb_b)
+// ================================================================================================================
+const char* channelId (Channel c) noexcept
+{
+    return c == Channel::stable ? "stable" : "beta";
+}
+
+Channel channelFromId (const std::string& id, Channel fallback)
+{
+    std::string lower;
+    for (const auto ch : id)
+        lower += (char) std::tolower ((unsigned char) ch);
+    lower = trim (lower);
+    return lower == "stable" ? Channel::stable : lower == "beta" ? Channel::beta : fallback;
+}
+
+Channel defaultChannel (const std::string& runningStage)
+{
+    return trim (runningStage).empty() ? Channel::stable : Channel::beta;
+}
+
+Channel effectiveChannel (const Settings& settings, const std::string& runningStage)
+{
+    return channelFromId (settings.channel, defaultChannel (runningStage));
+}
+
+bool onChannel (const Release& release, Channel channel)
+{
+    if (release.draft)
+        return false;
+    return channel == Channel::beta || ! release.prerelease;
+}
+
+std::vector<Release> releasesOnChannel (std::vector<Release> releases, Channel channel)
+{
+    releases.erase (std::remove_if (releases.begin(), releases.end(), [channel] (const Release& r) { return ! onChannel (r, channel); }), releases.end());
+    return releases;
+}
+
+Settings withChannel (Settings settings, Channel chosen, const std::string& runningStage)
+{
+    if (effectiveChannel (settings, runningStage) != chosen)
+        settings.channel = channelId (chosen);
+    return settings;
+}
+
+// ================================================================================================================
+// crash fixes a release names (round 190xd)
+// ================================================================================================================
+namespace
+{
+std::string lowerAscii (std::string s)
+{
+    for (auto& ch : s)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = (char) (ch - 'A' + 'a');
+    return s;
+}
+
+bool isFrameChar (char ch) noexcept
+{
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == '_' || ch == '-' || ch == '+';
+}
+
+// `frame` ("lynx.exe+0xe6563", lower case) as a whole token of `text` (lower case)
+bool containsFrame (const std::string& text, const std::string& frame)
+{
+    if (frame.size() < 4 || frame.find ("+0x") == std::string::npos)
+        return false;
+    for (auto at = text.find (frame); at != std::string::npos; at = text.find (frame, at + 1))
+    {
+        const auto before = at == 0 ? ' ' : text[at - 1];
+        const auto end = at + frame.size();
+        const auto after = end < text.size() ? text[end] : ' ';
+        if (! isFrameChar (before) && ! isFrameChar (after))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
+bool fixesCrash (const Release& release, const Version& crashed, const std::string& crashText)
+{
+    if (! crashed.valid || crashText.empty())
+        return false;
+    const auto text = lowerAscii (crashText);
+    const auto body = lowerAscii (release.body);
+    static const std::string key = "fixes-crash:";
+    for (auto at = body.find (key); at != std::string::npos; at = body.find (key, at + 1))
+    {
+        auto end = body.find_first_of ("\r\n", at);
+        const auto line = body.substr (at + key.size(), end == std::string::npos ? std::string::npos : end - at - key.size());
+        std::vector<std::string> words;
+        std::string word;
+        for (const auto ch : line + " ")
+        {
+            if (ch == ' ' || ch == '\t' || ch == ',' || ch == ';')
+            {
+                if (! word.empty())
+                    words.push_back (word);
+                word.clear();
+            }
+            else
+                word += ch;
+        }
+        // (a line may end the HTML comment: "-->" is not a frame)
+        if (words.size() < 2)
+            continue;
+        const auto version = parseVersion (words[0]);
+        if (! version.valid || compare (version, crashed) != 0)
+            continue;
+        for (std::size_t i = 1; i < words.size(); ++i)
+            if (containsFrame (text, lowerAscii (words[i])))
+                return true;
+    }
+    return false;
+}
+
+int releaseForCrash (const std::vector<Release>& releases, const Version& running, const std::string& crashText, bool& named)
+{
+    named = false;
+    int bestNamed = -1;
+    for (int i = 0; i < (int) releases.size(); ++i)
+    {
+        const auto& r = releases[(std::size_t) i];
+        if (r.draft || ! r.version.valid || compare (r.version, running) <= 0 || ! fixesCrash (r, running, crashText))
+            continue;
+        if (bestNamed < 0 || compare (r.version, releases[(std::size_t) bestNamed].version) > 0)
+            bestNamed = i;
+    }
+    if (bestNamed >= 0)
+    {
+        named = true;
+        return bestNamed;
+    }
+    return newestIndex (releases, running);
 }
 
 // ================================================================================================================
@@ -702,6 +844,85 @@ std::string Sha256Stream::finish()
 bool checksumMatches (const std::string& expected, const std::string& actual)
 {
     return isHex64 (expected) && isHex64 (actual) && lower (expected) == lower (actual);
+}
+
+// ================================================================================================================
+// signed checksums (round 190zt)
+// ================================================================================================================
+int signatureAsset (const std::vector<Asset>& assets)
+{
+    for (const char* name : { "sha256sums.txt.minisig", "sha256sums.minisig" })
+        for (int i = 0; i < (int) assets.size(); ++i)
+            if (lower (assets[(std::size_t) i].name) == name)
+                return i;
+    return -1;
+}
+
+std::string signedTag (const std::string& trustedComment)
+{
+    std::size_t start = 0;
+    while (start <= trustedComment.size())
+    {
+        auto end = trustedComment.find ('\t', start);
+        if (end == std::string::npos)
+            end = trustedComment.size();
+        const auto field = trustedComment.substr (start, end - start);
+        if (field.rfind ("tag:", 0) == 0)
+            return field.substr (4);
+        start = end + 1;
+    }
+    return {};
+}
+
+const char* sumsCheckId (SumsCheck s) noexcept
+{
+    switch (s)
+    {
+        case SumsCheck::ok: return "ok";
+        case SumsCheck::noSignature: return "no-signature";
+        case SumsCheck::badSignatureFile: return "bad-signature-file";
+        case SumsCheck::wrongKey: return "wrong-key";
+        case SumsCheck::badSignature: return "bad-signature";
+        case SumsCheck::otherRelease: return "other-release";
+        case SumsCheck::noLine: return "no-line";
+    }
+    return "bad-signature-file";
+}
+
+SignedChecksum signedChecksumFor (const std::string& sumsBytes, const std::string* minisigText, const std::string& fileName,
+                                  const std::string& tag, const std::string& publicKey)
+{
+    SignedChecksum result;
+    if (minisigText == nullptr)
+    {
+        result.status = SumsCheck::noSignature;
+        return result;
+    }
+    minisign::PublicKey key;
+    if (! minisign::parsePublicKey (publicKey, key))
+    {
+        result.status = SumsCheck::wrongKey; // (only a test passes another key; a broken one trusts nothing)
+        return result;
+    }
+    std::string comment;
+    switch (minisign::verify (key, *minisigText, sumsBytes.data(), sumsBytes.size(), &comment))
+    {
+        case minisign::Status::ok: break;
+        case minisign::Status::malformed:
+        case minisign::Status::unsupported: result.status = SumsCheck::badSignatureFile; return result;
+        case minisign::Status::wrongKey: result.status = SumsCheck::wrongKey; return result;
+        case minisign::Status::badSignature:
+        case minisign::Status::badComment: result.status = SumsCheck::badSignature; return result;
+    }
+    result.trustedComment = comment;
+    if (tag.empty() || signedTag (comment) != tag)
+    {
+        result.status = SumsCheck::otherRelease;
+        return result;
+    }
+    result.expected = checksumFor (sumsBytes, fileName);
+    result.status = result.expected.empty() ? SumsCheck::noLine : SumsCheck::ok;
+    return result;
 }
 
 // ================================================================================================================
@@ -939,7 +1160,15 @@ Settings parseSettings (const std::string& text)
             s.lastCheckMs = allDigits (value) ? std::strtoll (value.c_str(), nullptr, 10) : 0;
         else if (key == "previous")
             s.previous = parseVersion (value).valid ? value : std::string();
+        else if (key == "lastFail")
+            s.lastFailMs = allDigits (value) ? std::strtoll (value.c_str(), nullptr, 10) : 0;
+        else if (key == "lastFailure")
+            s.lastFailure = value.substr (0, 300);
+        else if (key == "channel") // (round 190zb_b)
+            s.channel = value == "stable" || value == "beta" ? value : std::string();
     }
+    if (s.lastFailMs <= 0)
+        s.lastFailure.clear();
     return s;
 }
 
@@ -952,6 +1181,16 @@ std::string formatSettings (const Settings& s)
         out += "lastCheck=" + std::to_string (s.lastCheckMs) + "\n";
     if (! s.previous.empty())
         out += "previous=" + s.previous + "\n";
+    if (s.lastFailMs > 0)
+    {
+        auto why = s.lastFailure.substr (0, 300); // (one line: the reader splits on line ends)
+        for (auto& c : why)
+            if (c == '\n' || c == '\r')
+                c = ' ';
+        out += "lastFail=" + std::to_string (s.lastFailMs) + "\nlastFailure=" + why + "\n";
+    }
+    if (s.channel == "stable" || s.channel == "beta") // (round 190zb_b: only once chosen)
+        out += "channel=" + s.channel + "\n";
     return out;
 }
 
@@ -1028,6 +1267,27 @@ std::vector<std::string> entriesNewerThan (const Version& installed)
     for (const auto& e : installEntries())
         if (compare (installed, parseVersion (e.since)) < 0)
             out.emplace_back (e.name);
+    return out;
+}
+
+std::vector<std::string> ownedInstallNames (const std::string& installedFilesText)
+{
+    std::vector<std::string> out;
+    std::istringstream in (installedFilesText);
+    std::string line;
+    while (std::getline (in, line))
+    {
+        const auto name = trim (line);
+        // (Windows drops a name's trailing dots and spaces: "..." or "a." would name something else)
+        if (name.empty() || name.back() == '.' || name.back() == ' ' || name.find_first_of ("/\\:*?\"<>|") != std::string::npos)
+            continue;
+        if (std::find (out.begin(), out.end(), name) == out.end())
+            out.push_back (name);
+    }
+    if (out.empty()) // (no list, or nothing usable in it: what every installer since 0.1.31 owns)
+        out = { "LYNX.exe", "LYNX.pdb", "onnxruntime.dll", "LICENSE", "THIRD_PARTY.md", "PRIVACY.md", "licenses", "Demo.lynx",
+                "LYNX-bridge32.exe", "lynx-asio.dll", "lynx-asio32.dll", "Register LYNX ASIO.bat", "Unregister LYNX ASIO.bat",
+                "Uninstall.exe", "installed-files.txt" };
     return out;
 }
 

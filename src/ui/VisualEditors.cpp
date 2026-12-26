@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/VisualEditors.h"
 #include "engine/SafeWrite.h"
 #include "ui/WindowPlaces.h"
@@ -1494,7 +1496,7 @@ void SceneRenderer::drawLayer (juce::Graphics& g, juce::Rectangle<float> area, c
         {
             if (L.text.empty())
                 break;
-            const auto text = juce::String::fromUTF8 (L.text.c_str());
+            const auto text = lynx::utf8text::toJuce (L.text);
             const auto lines = juce::StringArray::fromLines (text);
             const auto pulse = 1.0f + band * L.react * 0.25f;
             const auto size = juce::jmax (6.0f, L.size * H * 0.35f * pulse);
@@ -2354,7 +2356,7 @@ public:
             job.result.revealToUser();
         }
         else if (! cancelled && job.error.isNotEmpty())
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export the video"), job.error);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export the video: see the reason below, then try again"), job.error);
         juce::MessageManager::callAsync ([this] { delete this; });
     }
 
@@ -2467,7 +2469,7 @@ private:
     void chooseOutput()
     {
         const auto& song = target.engine->getSong();
-        const auto title = song.info.title.empty() ? juce::String ("LYNX SHARE video") : juce::String::fromUTF8 (song.info.title.c_str());
+        const auto title = song.info.title.empty() ? juce::String ("LYNX SHARE video") : lynx::utf8text::toJuce (song.info.title);
         const auto start = juce::File::getSpecialLocation (juce::File::userMoviesDirectory).getChildFile (juce::File::createLegalFileName (title)
                                                                                                          + (ffmpeg.existsAsFile() ? ".mp4" : ""));
         chooser = lynx::ui::makeFileChooser (tr ("Export video"), start, ffmpeg.existsAsFile() ? "*.mp4" : "*");
@@ -2557,7 +2559,7 @@ public:
             if (scene::isShaderType (l.type)) // (round 165e: the effect's name, its kind in brackets)
                 label = tr (scene::effectName (l.type, l.effect)) + " (" + tr (scene::typeName (l.type)).upToFirstOccurrenceOf (" (", false, false) + ")";
             if (l.type == scene::LayerType::text && ! l.text.empty())
-                label << ": " << juce::String::fromUTF8 (l.text.c_str()).upToFirstOccurrenceOf ("\n", false, false);
+                label << ": " << lynx::utf8text::toJuce (l.text).upToFirstOccurrenceOf ("\n", false, false);
             g.drawText (label, r, juce::Justification::centredLeft, true);
         }
     }
@@ -2729,7 +2731,7 @@ public:
         {
             auto& b = k == 0 ? colourA : colourB;
             b.onClick = [this, k] { pickColour (k); };
-            ui::setHint (b, k == 0 ? tr ("Main colour") : tr ("Second colour (gradient, glow)"));
+            ui::setHint (b, k == 0 ? tr ("Main color") : tr ("Second color (gradient, glow)"));
             addAndMakeVisible (b);
         }
         text.setMultiLine (true, false);
@@ -2779,7 +2781,7 @@ public:
                          (juce::Component*) &blendBox })
             if (c->isVisible())
                 g.drawText (c == &bandBox ? tr ("Reacts to") : c == &count ? tr ("Count") : c == &effectBox ? tr ("Effect") : c == &blendBox ? tr ("Blend")
-                                                                                                                                  : tr ("Colours"),
+                                                                                                                                  : tr ("Colors"),
                             c->getBounds().withX (propsX).withWidth (70), juce::Justification::centredLeft);
         if (gpuNote.isNotEmpty())
         {
@@ -2948,7 +2950,7 @@ private:
         mirror.setToggleState (l.mirror, juce::dontSendNotification);
         additive.setToggleState (l.additive, juce::dontSendNotification);
         if (text.getText().toStdString() != l.text)
-            text.setText (juce::String::fromUTF8 (l.text.c_str()), false);
+            text.setText (lynx::utf8text::toJuce (l.text), false);
         colourA.setColour (juce::TextButton::buttonColourId, argb (l.colourA));
         colourB.setColour (juce::TextButton::buttonColourId, argb (l.colourB));
         // what this type uses
@@ -2981,7 +2983,7 @@ private:
                 on = t == T::bars || t == T::waveform || t == T::particles || t == T::rings || t == T::text || t == T::image;
             s.slider->setVisible (on);
         }
-        chooseImage.setButtonText (l.path.empty() ? tr ("Image...") : juce::File (juce::String::fromUTF8 (l.path.c_str())).getFileName());
+        chooseImage.setButtonText (l.path.empty() ? tr ("Image...") : juce::File (lynx::utf8text::toJuce (l.path)).getFileName());
         resized();
         repaint();
     }
@@ -3120,7 +3122,7 @@ private:
         o.useNativeTitleBar = true;
         o.resizable = false;
         o.componentToCentreAround = this;
-        o.launchAsync();
+        windowhints::launchAsync (o);
     }
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override
@@ -3185,17 +3187,17 @@ class VisualWindow final : public juce::DocumentWindow
 {
 public:
     VisualWindow (const VisualTarget& target, EffectKind kind, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton)
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (makeEditorFor (target, kind, false).release(), true);
         setResizable (true, false);
         setResizeLimits (kind == EffectKind::waveCandy ? 300 : 900, kind == EffectKind::waveCandy ? 260 : 620, 4000, 3000);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
+        windowhints::prepare (*this); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
         // (round 190jy: its GPU preview is a native OpenGL window of its own: never drawn by the main window)
         getProperties().set ("lynxKeepOwnWindow", true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev); PR #509: shown once, docked or not
         if (target.track >= 0 && target.engine != nullptr)
             gone = std::make_unique<ui::SlotGoneWatcher> (*target.engine, target.track, target.slot, [this] { closeButtonPressed(); });
     }
@@ -3257,7 +3259,7 @@ void open (AudioEngine& engine, int track, int slot)
     const auto kind = mixer[(std::size_t) track].effects[(std::size_t) slot].kind;
     if (! isVisualKind (kind))
         return;
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     const auto title = juce::String (effectInfo (kind).name) + " - " + (name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) })) + " ("
                        + tr ("slot {0}", { juce::String (slot + 1) }) + ")";
     const auto windowKey = "mixer-" + juce::String (track) + "-" + juce::String (slot) + "-" + juce::String ((int) kind);
@@ -3652,7 +3654,7 @@ private:
         if (! file.existsAsFile())
         {
             const auto roots = findFlStudioRoots();
-            const auto dir = juce::File (juce::String::fromUTF8 (roots.data.c_str())).getChildFile ("Demo projects/Visual/ZGameEditor Visualizer");
+            const auto dir = juce::File (lynx::utf8text::toJuce (roots.data)).getChildFile ("Demo projects/Visual/ZGameEditor Visualizer");
             auto found = dir.findChildFiles (juce::File::findFiles, false, "*.flp");
             found.sort();
             if (! found.isEmpty())
@@ -3688,7 +3690,7 @@ private:
         auto sc = scene::fromState (fx->state).value_or (scene::defaultScene());
         report << "scene: " << (int) sc.layers.size() << " layers, " << sc.width << "x" << sc.height << " @ " << sc.fps << "\n";
         for (const auto& l : sc.layers)
-            report << "  layer " << scene::typeName (l.type) << (l.text.empty() ? "" : " \"" + juce::String::fromUTF8 (l.text.c_str()) + "\"") << "\n";
+            report << "  layer " << scene::typeName (l.type) << (l.text.empty() ? "" : " \"" + lynx::utf8text::toJuce (l.text) + "\"") << "\n";
         videoTarget = target;
         videoScene = sc;
         // (as a person would: the project has been open a moment before the export)

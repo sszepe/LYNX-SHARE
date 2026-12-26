@@ -1,5 +1,6 @@
 ---
-source: cbd205f138
+source: a5e400b4e0
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![La pagina MIDI delle impostazioni: dispositivi di ingresso, dispositivi di uscita con sincronia master e sincronia esterna](/assets/img/wiki/settings-midi.webp)
 
@@ -29,7 +30,7 @@ LYNX SHARE riceve note e movimenti dei controller da qualsiasi dispositivo di in
 ## Collegare una manopola a un controllo
 
 1. Clicca con il tasto destro sulla manopola o sul fader in LYNX SHARE.
-2. Scegli `Collega a un controller MIDI (muovi una manopola sul controller)`.
+2. Scegli `Collegamento rapido: muovi una manopola sul controller (LYNX)`.
 3. Muovi la manopola o il fader sul tuo hardware. Il collegamento è fatto.
 
 Il collegamento viene salvato con il progetto. Per rimuoverlo, clicca di nuovo con il tasto destro sul controllo e scegli `Scollega controller`. La voce di menu mostra il numero CC in uso.
@@ -38,7 +39,7 @@ Il collegamento viene salvato con il progetto. Per rimuoverlo, clicca di nuovo c
 |---|---|---|
 | `Collega a controller...` | nessuno | Apre la finestra `Impostazioni di controllo remoto` per il controllo, dove vedi e imposti a mano il suo collegamento (sotto) |
 | `Sostituisci collegamento globale...` | nessuno | Crea un collegamento che vale in ogni progetto. Viene mantenuto nelle impostazioni, non nel progetto |
-| `Sostituisci collegamento globale... (per tutti i progetti: muovi una manopola sul controller)` | nessuno | Crea un collegamento globale in un solo passo: muovi subito dopo il controllo hardware. La voce senza le parentesi apre invece la finestra `Impostazioni del collegamento globale` |
+| `Collegamento globale rapido, per tutti i progetti: muovi una manopola sul controller (LYNX)` | nessuno | Crea un collegamento globale in un solo passo: muovi subito dopo il controllo hardware. `Sostituisci collegamento globale...` apre invece la finestra `Impostazioni del collegamento globale` |
 | `Rimuovi collegamento globale` | nessuno | Lo rimuove di nuovo |
 | `Multilink ai controller` | `Ctrl+J` | Finché è attivo, i controlli che muovi vengono collegati, in ordine, ai controlli hardware che muovi subito dopo. Si trova nel menu `Opzioni` |
 | `Pickup (modalità takeover)` | nessuno | Nella pagina MIDI. Un controller muove un parametro solo dopo aver raggiunto il suo valore attuale, così niente salta |
@@ -47,9 +48,9 @@ La pagina MIDI elenca i collegamenti sotto `Collegamenti (progetto, globali)`. U
 
 I parametri di un plugin di terze parti si raggiungono con `Automatizza parametro del plugin` nel menu del canale o nel menu dello slot effetto. Ogni parametro lì ha le stesse voci di collegamento. Vedi [Automazione](/wiki/automation/).
 
-## Impostazioni di controllo remoto
+## Remote control settings
 
-`Collega a controller...` apre questa finestra, come in FL Studio. `Impostazioni del collegamento globale` (da `Sostituisci collegamento globale...`) ha gli stessi campi tranne l'elenco dei collegamenti, `Omni`, il controller interno e `Rimuovi conflitti`. Anche un doppio clic su un collegamento nell'elenco della pagina MIDI la apre.
+`Collega a controller...` apre questa finestra, come in FL Studio. `Impostazioni del collegamento globale` (da `Sostituisci collegamento globale...`) ha gli stessi campi tranne l'elenco dei collegamenti, `Omni`, il controller interno e `Rimuovi conflitti`. Anche un doppio clic su un collegamento nell'elenco della pagina MIDI la apre. Nonostante il nome, che viene da FL Studio, questa finestra non ha nulla a che fare con la sezione `Controllo remoto` di `Opzioni › Impostazioni generali...`: quella attiva l'[API remota](/wiki/remote-api/).
 
 | Impostazione | Cosa fa |
 |---|---|
@@ -95,12 +96,12 @@ L'MPE è a un primo stadio. Un controller MPE suona ogni nota con il proprio pit
 
 - Una nota registrata conserva un solo valore di ciascuno: il suo bend come intonazione fine, il suo timbro come Mod X e la sua pressione più forte come Mod Y. Non è una curva.
 - Tra gli strumenti integrati, il Sampler e il synth integrato seguono questi valori.
-- Un plugin di terze parti riceve l'MPE quando `MPE` è attivo sotto `MIDI` in `Impostazioni del wrapper` della finestra del plugin. Ogni nota esce allora sul proprio canale MIDI, da 2 a 16.
+- Un plugin di terze parti riceve l'MPE quando `MPE` è attivo sotto `MIDI` in `Opzioni del plugin` della finestra del plugin. Ogni nota esce allora sul proprio canale MIDI, da 2 a 16.
 - Non è ancora stato provato con un vero controller MPE.
 
 ## MIDI Map Mode e Key Map Mode
 
-Nel [flusso Clip-launch](/wiki/layouts/), clip, scene e pulsanti si possono mappare come in Ableton Live. I pulsanti `MIDI` e `Tonalità` accanto all'interruttore `Entrambi`, `Griglia`, `Brano` attivano le modalità, così come `Ctrl+M` e `Ctrl+K`.
+Nel [Clip-launch layout](/wiki/layouts/), clip, scene e pulsanti si possono mappare come in Ableton Live. I pulsanti `MIDI` e `Tonalità` accanto all'interruttore `Entrambi`, `Griglia`, `Brano` attivano le modalità, così come `Ctrl+M` e `Ctrl+K`.
 
 1. Premi `Ctrl+M` per MIDI Map Mode, o `Ctrl+K` per Key Map Mode. Ogni elemento mappabile si tinge, di blu per il MIDI e di arancione per i tasti.
 2. Fai clic su un elemento: uno slot di clip, una scena, il pulsante stop di una traccia, `Ferma tutte le clip`, play, stop, record, `Registrazione di sessione`, il metronomo, o una manopola del Session mixer o della Device View.
@@ -145,7 +146,7 @@ Nel [flusso Clip-launch](/wiki/layouts/), clip, scene e pulsanti si possono mapp
 - Una nota trattenuta da un pedale viene registrata fino al momento in cui il pedale si alza.
 - Una clip di automazione non riprende un controllo mentre lo muovi da un controller. Il controllo segue di nuovo la sua automazione alla successiva partenza della riproduzione.
 - I collegamenti a note creati in `Impostazioni di controllo remoto` non vengono scritti in un'esportazione .flp.
-- `Ctrl+M` e `Ctrl+K` avviano le modalità di mappatura solo nel flusso Clip-launch. Map Mode non ha ancora la mappatura delle macro né gli intervalli di note.
+- `Ctrl+M` e `Ctrl+K` avviano le modalità di mappatura solo nel Clip-launch layout. Map Mode non ha ancora la mappatura delle macro né gli intervalli di note.
 
 ## Correlati
 
@@ -154,3 +155,7 @@ Nel [flusso Clip-launch](/wiki/layouts/), clip, scene e pulsanti si possono mapp
 - [Channel Rack](/wiki/channel-rack/)
 - [Impostazioni](/wiki/settings/)
 - [Scorciatoie](/wiki/shortcuts/)
+- [MPE: espressione per nota](/wiki/mpe/)
+- [Sincronizzazione con l'hardware](/wiki/sync-with-hardware/)
+- [Touch e gamepad](/wiki/touch-and-gamepad/)
+- [Suonare un synth hardware](/wiki/hardware-synth/)

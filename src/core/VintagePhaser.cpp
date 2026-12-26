@@ -1,5 +1,7 @@
 #include "core/VintagePhaser.h"
 
+#include "core/FxSleep.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -367,13 +369,67 @@ public:
         last.fill (-1.0f);
         delay.setup (fs);
         rebuild();
+        restGuard.prepare (sr); // round 190zk
     }
 
     void reset() noexcept override { prepare (fs); }
 
+    // Round 190ym (EffectSlot::engineRev 10) and round 190yk (E-pdc 7bf33e, revision 16; the same finding, merged at round
+    // 190yt so the report starts at 10): FL reports the up-sampler's delay, 44 samples ((88·OS + 1 taps − 1) / 2 at the
+    // oversampled rate = 44 at the rate whatever the oversampling), and its PDC delays the other paths by as much — FL's
+    // /R renders of the factory presets sit 44 samples ahead of LYNX's (Default nulls at −34.7 dB once shifted, −4 dB
+    // before); a burst through Vintage Phaser (insert 1) and dry (insert 2) puts the wet one 4 samples after the dry one.
+    // A slot of an earlier revision reports 0, as before.
+    int latencySamples() const noexcept override { return engineRev >= 10 ? 44 : 0; }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
+
     void setSongPosition (double ticks) noexcept override { songBeats = ticks / 960.0; }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): a Vintage Phaser that has heard nothing holds exact +0 in every filter,
+    // phaser core, up-sampler ring, decimator and delay line, whatever its LFO does: with +0 in and +0 state each stage's
+    // sums end in a +0 term (x + +0, y - +0), so the coefficients the LFO sets each sample (g[] / a[]) cannot reach the
+    // audio. The drive smoother and the delay's time glide and cross-fade settle within the guard's hold, the gate (with
+    // Noise at 0 its threshold is 0) stays open with the same count. What still moves with time alone is carried on in
+    // rest(): the LFO phase (block start: tempo sync from the song position; then the per-sample step), the up-samplers'
+    // ring positions and the delay's write index. Noise > 0 is sound of its own (it moves the RNG, the noise shelves, the
+    // gate and the delay line): from the first block with it the guard is no longer asked. reset() keeps some state
+    // (filters, phase, gate, smoothers), so only a new effect is clean (FreshOnly).
     void process (float* l, float* r, int n, const EffectParams& params, double bpm) noexcept override
+    {
+        if (restBlind)
+        {
+            run (l, r, n, params, bpm);
+            return;
+        }
+        fxsleep::Pass restPass (restGuard, l, r, n, params, bpm);
+        if (restPass.skip())
+        {
+            rest (n, bpm);
+            return;
+        }
+        run (l, r, n, params, bpm);
+        restBlind = noise > 0.0f;
+    }
+
+private:
+    // round 190zk: a skipped block (the settings and tempo of the last block that ran, zeros in and out): what tick()
+    // moves with time alone, with the same operations
+    void rest (int n, double bpm) noexcept
+    {
+        blockStart (songBeats, (float) bpm);
+        if (lfoOn)
+            for (int i = 0; i < n; ++i)
+            {
+                phase += inc;
+                phase -= std::floor (phase);
+            }
+        for (auto& u : ups) // (pos = (pos + os) % size once per sample)
+            u.pos = (int) (((long long) u.pos + (long long) n * u.os) % u.size);
+        if (delayOn)
+            delay.w = (delay.w + n) & 65535;
+    }
+
+    void run (float* l, float* r, int n, const EffectParams& params, double bpm) noexcept
     {
         for (int i = 0; i < vintagePhaserParamCount; ++i)
             if (params[(std::size_t) i] != last[(std::size_t) i])
@@ -676,8 +732,10 @@ private:
     }
 
     double fs = 44100.0, phase = 0.0, inc = 0.0, syncLength = 1.0, songBeats = 0.0, prevPpq = -1.0;
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190zk
+    bool restBlind = false;                                     // round 190zk: Noise has been on (sound of its own)
     std::array<float, vintagePhaserParamCount> p {}, last {};
-    int oversampling = 8, wave = 0;
+    int oversampling = 8, wave = 0, engineRev = 0;
     bool v2 = true, lfoOn = true, mono = false, gate = false, delayOn = false, sync = false, armed = false;
     float fmin = 1.25f, fmax = 20480.0f, range = 14.0f, fbv = 0.0f, manual = 1.25f, k = 0.0f;
     std::array<float, 3> tens {};
@@ -753,9 +811,24 @@ std::optional<EffectSlot> vintagePhaserFromFl (const std::vector<std::uint8_t>& 
     {
         const auto [lo, hi] = frontRanges[(std::size_t) i];
         const auto x = std::clamp ((double) (raw[(std::size_t) i] - lo) / (double) (hi - lo), 0.0, 1.0);
-        const auto core = i == 22 ? 23 : i == 23 ? 22 : i; // the engine swaps VST indices 22 and 23
+        const auto core = vintagePhaserCoreIndex (i); // the engine swaps VST indices 22 and 23
         slot.params[(std::size_t) core] = (float) x;
     }
     return slot;
+}
+
+std::vector<std::uint8_t> vintagePhaserToFl (const EffectParams& params)
+{
+    std::vector<std::uint8_t> d (4 + 36 * 4 + 1, 0);
+    const std::int32_t version = 3;
+    std::memcpy (d.data(), &version, 4);
+    for (int i = 0; i < 36; ++i)
+    {
+        const auto [lo, hi] = frontRanges[(std::size_t) i];
+        const auto x = std::clamp ((double) params[(std::size_t) vintagePhaserCoreIndex (i)], 0.0, 1.0);
+        const auto raw = (std::int32_t) (lo + std::llround (x * (double) (hi - lo)));
+        std::memcpy (d.data() + 4 + 4 * i, &raw, 4);
+    }
+    return d; // (the last byte: the editor toggle, 0 in every FL 2026 state)
 }
 } // namespace lynx

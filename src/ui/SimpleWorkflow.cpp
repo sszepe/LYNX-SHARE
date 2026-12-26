@@ -1,4 +1,6 @@
 #include "ui/SimpleWorkflow.h"
+#include "engine/SafeText.h"
+#include "ui/TrackIcons.h" // (issue #443)
 #include "ui/DemoMode.h"
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include "ui/FinishDock.h"
 #include "ui/SimpleTuner.h"
 #include "ui/FirstSongTour.h"
+#include "ui/HintBar.h" // (round 190yv: postNotice)
 #include "ui/I18n.h"
 #include "ui/LoopStarterWindow.h"
 #include "ui/QuickPick.h"
@@ -24,6 +27,7 @@
 #include "ui/StartFromPanel.h"
 #include "ui/SimpleLook.h"
 #include "ui/Theme.h"
+#include "ui/SmartJob.h" // round 190wr
 
 namespace lynx
 {
@@ -81,13 +85,27 @@ juce::Path glyphPath (Glyph glyph)
             p.addRectangle (0.14f, 0.7f, 0.72f, 0.16f);
             break;
         }
-        case Glyph::guitar: // a body and a neck
-            p.addEllipse (0.1f, 0.5f, 0.34f, 0.34f);
-            p.addEllipse (0.22f, 0.36f, 0.26f, 0.26f);
-            p.startNewSubPath (0.38f, 0.56f);
-            p.lineTo (0.84f, 0.1f);
-            p.addEllipse (0.24f, 0.62f, 0.08f, 0.08f);
+        case Glyph::guitar: // issue #443 (round 190xm): one guitar outline (two bouts and a waist), sound hole, bridge, neck
+        {                   // and head, drawn upright and turned 45 degrees (the Rename menu's Acoustic guitar, as one shape)
+            const auto pi = juce::MathConstants<float>::pi;
+            // bouts: the lower (0, 0.17) r 0.2 and the upper (0, -0.12) r 0.15 meet at (+-0.0964, -0.0052)
+            const auto lowerFrom = std::atan2 (0.0964f, 0.1752f), upperFrom = 2.0f * pi - (pi - std::atan2 (0.0964f, 0.1148f));
+            juce::Path g;
+            g.addCentredArc (0.0f, 0.17f, 0.2f, 0.2f, 0.0f, lowerFrom, 2.0f * pi - lowerFrom, true);
+            g.addCentredArc (0.0f, -0.12f, 0.15f, 0.15f, 0.0f, upperFrom, 4.0f * pi - upperFrom, false); // (over the top)
+            g.closeSubPath();
+            g.addEllipse (-0.055f, 0.02f, 0.11f, 0.11f); // the sound hole
+            g.startNewSubPath (-0.07f, 0.25f);           // the bridge
+            g.lineTo (0.07f, 0.25f);
+            g.startNewSubPath (0.0f, -0.27f);            // the neck
+            g.lineTo (0.0f, -0.6f);
+            g.startNewSubPath (-0.05f, -0.66f);          // the head
+            g.lineTo (0.05f, -0.56f);
+            g.applyTransform (juce::AffineTransform::rotation (pi / 4.0f));
+            g.applyTransform (g.getTransformToScaleToFit (0.1f, 0.06f, 0.8f, 0.88f, true));
+            p = g;
             break;
+        }
         case Glyph::import: // an arrow into a tray
             p.startNewSubPath (0.5f, 0.1f);
             p.lineTo (0.5f, 0.6f);
@@ -99,12 +117,18 @@ juce::Path glyphPath (Glyph glyph)
             p.lineTo (0.86f, 0.86f);
             p.lineTo (0.86f, 0.62f);
             break;
-        case Glyph::loops: // a circle of arrows
-            p.addCentredArc (0.5f, 0.5f, 0.32f, 0.32f, 0.0f, 0.4f, 5.6f, true);
-            p.startNewSubPath (0.62f, 0.12f);
-            p.lineTo (0.7f, 0.22f);
-            p.lineTo (0.56f, 0.28f);
+        case Glyph::loops: // issue #443 (round 190xm): a circular arrow whose head sits at the arc's end and points the way
+        {                  // the arc runs (it pointed back into the arc)
+            const auto from = 0.75f, to = 5.75f, r = 0.32f;
+            p.addCentredArc (0.5f, 0.5f, r, r, 0.0f, from, to, true);
+            const juce::Point<float> tip { 0.5f + r * std::sin (to), 0.5f - r * std::cos (to) };
+            const juce::Point<float> along { std::cos (to), std::sin (to) }, across { -along.y, along.x };
+            const auto back = tip - along * 0.13f;
+            p.startNewSubPath (back + across * 0.11f);
+            p.lineTo (tip + along * 0.02f);
+            p.lineTo (back - across * 0.11f);
             break;
+        }
     }
     return p;
 }
@@ -117,11 +141,22 @@ void drawGlyph (juce::Graphics& g, Glyph glyph, juce::Rectangle<float> box, juce
     g.setColour (tint);
     g.fillRoundedRectangle (box, box.getWidth() * 0.19f);
     const auto inner = box.reduced (box.getWidth() * 0.22f);
+    const auto white = ui::simplelook::contrast (juce::Colours::white, tint) >= 3.0f;
+    const auto ink = white ? juce::Colours::white : juce::Colour (0xff0e0f12);
+    // issue #443 (round 190xm, the reporter's suggestion): Guitar / bass and Loops draw the track icons of the same name
+    // (Rename track's "Acoustic guitar" and "Loop"), so the two pictures match the ones the new track then shows.
+    // Issue #443 follow-up (round 191m, stabbing-emoji: "a disproportionately thinner stroke"): drawn with the tiles' own
+    // line, not the small icon family's (1.6 px at most: 2.3 px on a 64 px tile for Voice / audio, Instrument, Sampler)
+    const auto stroke = juce::jmax (1.6f, box.getWidth() / 28.0f);
+    if (glyph == Glyph::guitar || glyph == Glyph::loops)
+    {
+        ui::drawTrackIcon (g, glyph == Glyph::guitar ? trackicons::Icon::acousticGuitar : trackicons::Icon::loop, box.reduced (box.getWidth() * 0.16f), ink, stroke);
+        return;
+    }
     auto path = glyphPath (glyph);
     path.applyTransform (juce::AffineTransform::scale (inner.getWidth(), inner.getHeight()).translated (inner.getX(), inner.getY()));
-    const auto white = ui::simplelook::contrast (juce::Colours::white, tint) >= 3.0f;
-    g.setColour (white ? juce::Colours::white : juce::Colour (0xff0e0f12));
-    g.strokePath (path, juce::PathStrokeType (juce::jmax (1.6f, box.getWidth() / 28.0f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (ink);
+    g.strokePath (path, juce::PathStrokeType (stroke, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
 // A tile: picture, name, one line of help. Clicking anywhere on it runs `onClick`.
@@ -264,7 +299,7 @@ public:
         getProperties().set ("lynxKeepsKeys", true); // (round 190fc: its tiles' keys while it is up)
         title.setText (tr ("New track"), juce::dontSendNotification);
         ui::dialog::styleTitle (title); // (round 190jp: the one dialog title, design190ia SG-20)
-        footer.setText (tr ("Each track gets its own channel and mixer track."), juce::dontSendNotification);
+        footer.setText (tr ("Each track gets its own instrument, effects and volume."), juce::dontSendNotification); // (round 190zp-B: no FL words)
         footer.setFont (theme::font (theme::type::small));
         footer.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         footer.setJustificationType (juce::Justification::centred);
@@ -310,9 +345,10 @@ public:
             if (owner.host.showLoops)
                 owner.host.showLoops();
         };
-        guitar.rightReserve = 168;
         guitarButton.setButtonText (tr ("Guitar"));
         bassButton.setButtonText (trc ("@instrument: Bass"));
+        // (#513, round 190yv: room for both buttons at their text width and the gap between them)
+        guitar.rightReserve = juce::jmax (168, 16 + 2 * (juce::jmax (Tile::reserveFor (guitarButton), Tile::reserveFor (bassButton)) - 16) + buttonGap);
         for (auto* b : { &guitarButton, &bassButton })
         {
             // (round 190jc, SG-14: a secondary choice, not the accent: the chosen one lifted in bg6)
@@ -353,7 +389,7 @@ public:
                 for (const auto* genre : config->listed())
                 {
                     genreIds.push_back (genre->id);
-                    genreButtons.push_back (std::make_unique<StarterRow> (juce::String::fromUTF8 (genre->label.c_str()),
+                    genreButtons.push_back (std::make_unique<StarterRow> (lynx::utf8text::toJuce (genre->label),
                                                                           tr ("{0} BPM", { juce::String (loopstarter::suggestedTempo (*genre)) })));
                 }
             // one click on a starter adds it (round 190t): nothing to pick first, nothing to confirm
@@ -401,7 +437,7 @@ public:
             const auto both = juce::jmin (340 + 8 + 170, row.getWidth());
             row = row.withSizeKeepingCentre (both, 28);
             tourButton.setBounds (row.removeFromRight (both * 170 / 518));
-            row.removeFromRight (8);
+            row.removeFromRight (buttonGap);
             startFrom.setBounds (row);
         }
         c.removeFromBottom (8);
@@ -426,7 +462,9 @@ public:
         pair (import, loops);
         importFolder.setBounds (import.getLocalBounds().removeFromRight (import.rightReserve).reduced (8, 0).withSizeKeepingCentre (import.rightReserve - 16, 28));
         auto sw = guitar.getLocalBounds().removeFromRight (guitar.rightReserve).reduced (8, 0).withSizeKeepingCentre (guitar.rightReserve - 16, 28);
-        guitarButton.setBounds (sw.removeFromLeft (sw.getWidth() / 2));
+        // (#513, round 190yv: the Guitar | Bass pair keeps the gap of the chooser's other button rows; they touched)
+        guitarButton.setBounds (sw.removeFromLeft ((sw.getWidth() - buttonGap) / 2));
+        sw.removeFromLeft (buttonGap);
         bassButton.setBounds (sw);
 
         // the starter-beat page: the tempo switch, then the starters in three columns (a click adds one)
@@ -493,6 +531,7 @@ private:
     SimpleWorkflow& owner;
     juce::Label title, footer, starterTitle;
     juce::TextButton close, back, guitarButton, bassButton, moreInstruments, samplerKeys, importFolder, startFrom, tourButton;
+    static constexpr int buttonGap = 8; // (between the buttons of a row: Start from | tour, Guitar | Bass)
     juce::ToggleButton useTempo;
     Tile voice, instrument, drums, sampler, guitar, import, loops;
     // A starter beat (round 190jc, SG-15, BandLab's Beat Starters): the genre on the first line, its tempo on the second,
@@ -540,30 +579,17 @@ private:
 };
 
 // --- the workflow ------------------------------------------------------------------------------------------------------
-namespace
-{
-// "+ Add track" in the Playlist's title bar
-class AddTrackButton final : public juce::TextButton
-{
-public:
-    AddTrackButton() : juce::TextButton ("+ " + tr ("Add track"))
-    {
-        setComponentID ("simple.addTrack");
-        setTooltip (tr ("Add a track: voice, instrument, drums, sampler, guitar or bass, or import files"));
-    }
-};
-} // namespace
-
-// the Playlist title bar's tools: "+ Add track" and "Lyrics" side by side. Round 190iv: Finish and the save status moved to
-// the Simple top bar (design190ia SG-A: BandLab's "Last saved" and its Mastering / Publish at the top right; the main
-// window places SimpleWorkflow::finishComponent() there and draws the status as a pill)
+// the Playlist title bar's tools: Automation, Lyrics, Sections and Loops side by side. Round 190iv: Finish and the save status
+// moved to the Simple top bar (design190ia SG-A: BandLab's "Last saved" and its Mastering / Publish at the top right; the main
+// window places SimpleWorkflow::finishComponent() there and draws the status as a pill). Issue #455 (round 190wc): "+ Add
+// track" left the title bar: the Playlist's round + at the top of its track headers (where the other layouts have their +)
+// and the round + under the last track open the New-track chooser.
 class SimpleTitleTools final : public juce::Component
 {
 public:
-    SimpleTitleTools (juce::Component& a, juce::Component& c, juce::Component& d, juce::Component& e, juce::Component& f)
-        : add (a), lyrics (c), automation (d), loops (e), sections (f)
+    SimpleTitleTools (juce::Component& c, juce::Component& d, juce::Component& e, juce::Component& f)
+        : lyrics (c), automation (d), loops (e), sections (f)
     {
-        addAndMakeVisible (add);
         addAndMakeVisible (automation);
         addAndMakeVisible (lyrics);
         addAndMakeVisible (sections);
@@ -571,23 +597,38 @@ public:
     }
     static constexpr int automationWidth = 96, sectionsWidth = 86;
     // (round 190jr: + Automation; round 190lx: + Loops; round 190ol: + Sections)
-    static constexpr int width = 110 + 6 + automationWidth + 6 + 80 + 6 + sectionsWidth + 6 + 80 + 10;
+    // round 190wt (audit W3: ru "Автоматизац...", es "Automatizaci..."): each button is as wide as its text needs, at least
+    // the width it had
+    int widthOf (juce::Component& c, int least) const
+    {
+        if (auto* b = dynamic_cast<juce::TextButton*> (&c))
+            return juce::jlimit (least, least + 64, b->getBestWidthForHeight (getHeight() > 0 ? getHeight() : 26));
+        return least;
+    }
+    int wantedWidth() const
+    {
+        // (round 190wc #455: no "+ Add track" here any more)
+        return widthOf (automation, automationWidth) + 6 + widthOf (lyrics, 80) + 6 + widthOf (sections, sectionsWidth) + 6 + widthOf (loops, 80) + 10;
+    }
     void resized() override
     {
-        auto r = getLocalBounds();
-        add.setBounds (r.removeFromLeft (110));
+        // issue #461 (round 190xm): as tall as the Playlist bar's Arrangement box and level with it (they filled the bar
+        // from its top). Round 191m (stabbing-emoji: "Loops" 2 px shorter than "Arrangement 1", the bottom edges apart):
+        // the box's own place, 3 px down and toolbarHeight − 6 = 26 px tall (PlaylistComponent::resized; this row and the
+        // Playlist both start 1 px below the panel's top), not 24 px centred
+        constexpr int boxTop = 3, boxHeight = 26;
+        auto r = getHeight() >= boxTop + boxHeight ? getLocalBounds().withTrimmedTop (boxTop).withHeight (boxHeight)
+                                                   : getLocalBounds().withSizeKeepingCentre (getWidth(), juce::jmin (getHeight(), boxHeight));
+        automation.setBounds (r.removeFromLeft (widthOf (automation, automationWidth)));
         r.removeFromLeft (6);
-        automation.setBounds (r.removeFromLeft (automationWidth)); // (BandLab: the automation switch beside Add Track)
+        lyrics.setBounds (r.removeFromLeft (widthOf (lyrics, 80)));
         r.removeFromLeft (6);
-        lyrics.setBounds (r.removeFromLeft (80));
+        sections.setBounds (r.removeFromLeft (widthOf (sections, sectionsWidth))); // (round 190ol: GarageBand's Arrangement track, research190oe P1)
         r.removeFromLeft (6);
-        sections.setBounds (r.removeFromLeft (sectionsWidth)); // (round 190ol: GarageBand's Arrangement track, research190oe P1)
-        r.removeFromLeft (6);
-        loops.setBounds (r.removeFromLeft (80)); // (round 190lx, DS-42: BandLab's Sounds button beside Lyrics / Notes)
+        loops.setBounds (r.removeFromLeft (widthOf (loops, 80))); // (round 190lx, DS-42: BandLab's Sounds button beside Lyrics / Notes)
     }
 
 private:
-    juce::Component& add;
     juce::Component& lyrics;
     juce::Component& automation;
     juce::Component& loops;
@@ -598,9 +639,6 @@ SimpleWorkflow::SimpleWorkflow (AudioEngine& e, Host h) : engine (e), host (std:
 {
     instances.fetch_add (1, std::memory_order_relaxed);
     alive.fetch_add (1, std::memory_order_relaxed);
-    auto button = std::make_unique<AddTrackButton>();
-    button->onClick = [this] { showChooser(); };
-    addButton = std::move (button);
     auto finish = std::make_unique<juce::TextButton> (tr ("Finish"));
     finish->setComponentID ("simple.finish");
     finish->setTooltip (tr ("Master looks: give the whole song a finished sound"));
@@ -654,7 +692,7 @@ SimpleWorkflow::SimpleWorkflow (AudioEngine& e, Host h) : engine (e), host (std:
             host.toggleSections();
     };
     sectionsButton = std::move (sectionsTool);
-    titleTools = std::make_unique<SimpleTitleTools> (*addButton, *lyricsButton, *automationButton, *loopsButton, *sectionsButton);
+    titleTools = std::make_unique<SimpleTitleTools> (*lyricsButton, *automationButton, *loopsButton, *sectionsButton);
 
     // round 190dv: the Welcome screen and the first-song tour
     FirstSongTour::Host t;
@@ -672,7 +710,9 @@ SimpleWorkflow::SimpleWorkflow (AudioEngine& e, Host h) : engine (e), host (std:
             showChooser(); // (the first step's control: the Drums tile)
     };
     t.saveSong = [this] {
-        if (host.exportAudio)
+        if (host.exportQuick) // (round 190xt: as the Finish dock's WAV row, no settings window)
+            host.exportQuick (0);
+        else if (host.exportAudio)
             host.exportAudio (0);
     };
     t.songIsEmpty = [this] { return simpletracks::isEmptySong (engine.getSong()); };
@@ -764,7 +804,7 @@ juce::Component* SimpleWorkflow::startFromForSnapshot()
 void SimpleWorkflow::showFinish()
 {
     if (finishDock == nullptr)
-        finishDock = std::make_unique<FinishDock> (engine, [this] { hideFinish(); }, FinishDock::Saving { host.exportAudio, host.exportOtherApps, host.showReferenceMatch });
+        finishDock = std::make_unique<FinishDock> (engine, [this] { hideFinish(); }, FinishDock::Saving { host.exportAudio, host.exportOtherApps, host.showReferenceMatch, host.exportQuick, host.showMaster, host.showReferenceMatchWith });
     static_cast<FinishDock&> (*finishDock).refresh();
     if (host.setSideDock)
         host.setSideDock (finishDock.get(), FinishDock::width);
@@ -880,7 +920,7 @@ void SimpleWorkflow::entered()
 {
     active = true;
     if (host.setTitleAccessory)
-        host.setTitleAccessory (titleTools.get(), SimpleTitleTools::width);
+        host.setTitleAccessory (titleTools.get(), static_cast<SimpleTitleTools&> (*titleTools).wantedWidth());
     songChanged();
 }
 
@@ -1068,6 +1108,7 @@ void SimpleWorkflow::songChanged()
         static_cast<FinishDock&> (*finishDock).refresh();
     if (host.saveStatusChanged) // (round 190iv: the top bar's "Last saved")
         host.saveStatusChanged();
+    selectFirstTrackOnOpen();
     updateDock();
     if (tour != nullptr)
         tour->songChanged(); // (round 190dv: a step the song shows done moves the tour on)
@@ -1087,6 +1128,25 @@ void SimpleWorkflow::songChanged()
         if (tour != nullptr && tour->isWelcomeShowing())
             tour->hideWelcome();
     }
+}
+
+// Round 190xw (B8, UX-simpleDock B01 / A22 / C02, K-layoutSimple: BandLab-exact): a song opened (or the layout entered)
+// with no track selected gets its first track selected, so the dock shows that track's controls instead of a quarter of
+// the window of dimmed ones; once per project, and never over the user's own pick
+void SimpleWorkflow::selectFirstTrackOnOpen()
+{
+    const auto& song = engine.getSong();
+    if (! active || song.projectId == firstTrackFor || host.selectedTrack == nullptr || host.trackAdded == nullptr)
+        return;
+    firstTrackFor = song.projectId;
+    if (host.selectedTrack() >= 0)
+        return;
+    for (int t = 0; t < (int) song.playlistTracks.size(); ++t)
+        if (simpletracks::kindOf (song, t).has_value())
+        {
+            host.trackAdded (t); // (the Playlist selects it, as after "+ Add track")
+            return;
+        }
 }
 
 void SimpleWorkflow::showChooser()
@@ -1146,10 +1206,12 @@ bool SimpleWorkflow::add (simpletracks::Request request)
     auto trial = engine.getSong();
     if (const auto r = simpletracks::addTrack (trial, request); ! r.ok())
     {
-        const auto text = r.error == simpletracks::Error::mixerFull ? tr ("There are no available mixer tracks.")
-                        : r.error == simpletracks::Error::noFreeTrack ? tr ("No free Playlist track is left.")
-                                                                       : tr ("This sound can't be played as an instrument.");
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("New track"), text);
+        // round 190yv (audit C-simpleTimeline 6b0b29, UX-simpleTimeline-B05): the refusal in plain words with a next step, in
+        // the hint box instead of a modal warning in FL's terms (mixer tracks, Playlist tracks)
+        const auto text = r.error == simpletracks::Error::mixerFull || r.error == simpletracks::Error::noFreeTrack
+                              ? tr ("No room for another track: the song uses every track it can have. Delete a track you don't need, then add it again.")
+                              : tr ("This sound can't be played as an instrument. Choose another sound.");
+        ui::postNotice ({ text, {} }, 6000);
         return false;
     }
     simpletracks::Result r;
@@ -1216,6 +1278,14 @@ bool SimpleWorkflow::addPads()
     return true;
 }
 
+bool SimpleWorkflow::addStarterKit (const std::string& genreId)
+{
+    if (! addPads())
+        return false;
+    auto* d = dockForSnapshot();
+    return d != nullptr && d->fillStarterKitForCheck (lynx::utf8text::toJuce (genreId)) > 0;
+}
+
 int SimpleWorkflow::padChannelForKey (int keyCode)
 {
     if (! active || dock == nullptr || dock->getParentComponent() == nullptr || ! dock->isVisible())
@@ -1264,6 +1334,19 @@ void SimpleWorkflow::chooseInstrument (juce::Component& tile)
     quickpick::showMenu (menu, juce::PopupMenu::Options().withTargetComponent (&tile), {});
 }
 
+bool SimpleWorkflow::addInstrumentTrack (ChannelDef c)
+{
+    simpletracks::Request q;
+    q.kind = c.instrument == InstrumentKind::sampler ? Kind::sampler : Kind::instrument;
+    q.name = trackNameFor (q.kind);
+    q.channel = std::move (c);
+    q.emptyBars = 4; // (the chooser's: a pattern to write into, round 190ds)
+    if (! add (std::move (q)))
+        return false;
+    showKeysForNewTrack();
+    return true;
+}
+
 void SimpleWorkflow::addTrackMenuItems (juce::PopupMenu& menu)
 {
     menu.addItem (tr ("Add track..."), [this] { showChooser(); });
@@ -1296,7 +1379,7 @@ void SimpleWorkflow::chooseSample()
                            sampleFolder = file.getParentDirectory();
                            if (engine.getSampleLibrary().load (file.getFullPathName()) == nullptr)
                            {
-                               juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import"),
+                               juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import: see the reason below, then try another file"),
                                                                        tr ("Could not read {0}", { file.getFileName() }));
                                return;
                            }
@@ -1362,6 +1445,7 @@ void SimpleWorkflow::addFiles (const juce::Array<juce::File>& files, std::int64_
 {
     juce::StringArray failed;
     std::optional<keyfollow::LoopKey> firstKey; // the first keyed loop (a project without a key is offered its key)
+    bool keyOffered = false; // (round 190wr: a key found after the drop, on a worker, offered once)
     // round 190fo: a folder of stems and MIDI files (BandLab's "Download Stems", LYNX's own export for other apps): its
     // files, one track each, all from `start`, named without their numbers; stems play at their own speed and key
     struct One
@@ -1393,7 +1477,7 @@ void SimpleWorkflow::addFiles (const juce::Array<juce::File>& files, std::int64_
             relative.push_back (f.getRelativePathFrom (file).replaceCharacter ('\\', '/').toStdString());
         }
         for (const auto& item : simpletracks::folderPlan (relative))
-            list.push_back ({ file.getChildFile (juce::String::fromUTF8 (item.path.c_str())), item.name, true, item.muted });
+            list.push_back ({ file.getChildFile (lynx::utf8text::toJuce (item.path)), item.name, true, item.muted });
     }
     const auto muteLast = [this] (int firstTrack) {
         const auto last = lastAddedTrack;
@@ -1490,15 +1574,17 @@ void SimpleWorkflow::addFiles (const juce::Array<juce::File>& files, std::int64_
         }
         // round 190ds: a loop follows the project key — its key from its name, else detected from a loop's audio (a
         // file made for a tempo); voice takes and songs (over 70 s) are left alone
+        bool keyAfter = false;
         if (seconds <= 70.0)
         {
             auto key = keyfollow::keyInName (file.getFileName().toStdString());
             int source = key ? 1 : 0;
             if (! key && found && found->key && (q.audioBeats > 0.0f || found->isLoop()))
                 key = found->key, source = 2; // (round 190kx: the analysis' key)
+            // (round 190wr, audit W2 D-keyDetect: the key of the audio on a worker after the loop is placed, as
+            // applyLoopAnalysis does; it ran here, on the message thread, for every such drop)
             if (! key && q.audioBeats > 0.0f && ! detects)
-                if (key = keyfollow::detectKey (*data).key; key)
-                    source = 2;
+                keyAfter = true;
             if (key)
             {
                 q.audioKeyRoot = key->root;
@@ -1510,11 +1596,19 @@ void SimpleWorkflow::addFiles (const juce::Array<juce::File>& files, std::int64_
             }
         }
         const auto fitLater = analyseLater && q.audioBeats <= 0.0f, keyLater = analyseLater && ! q.followKey;
-        if (add (std::move (q)) && (fitLater || keyLater))
-            applyLoopAnalysis (file, data, fitLater, keyLater);
+        if (add (std::move (q)))
+        {
+            if (fitLater || keyLater)
+                applyLoopAnalysis (file, data, fitLater, keyLater);
+            else if (keyAfter)
+            {
+                applyLoopKey (file, data, ! firstKey && ! keyOffered); // (one offer per drop, as before)
+                keyOffered = true;
+            }
+        }
     }
     if (! failed.isEmpty())
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import"),
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not import: see the reason below, then try another file"),
                                                 tr ("Could not read {0}", { failed.joinIntoString (", ") }));
     if (firstKey && keyfollow::asksToSetKey (engine.getSong()))
         offerProjectKey (firstKey->root, firstKey->minor);
@@ -1576,6 +1670,48 @@ void SimpleWorkflow::addDrums (const std::string& genre, bool steps, bool useTem
 // already loaded); the answer then fits the loop's channel to the project's tempo (a loop of whole beats, pitch kept)
 // and / or gives it the key it found (its clips follow the project key) — one more undo step, and only where the user
 // hasn't changed the channel meanwhile (its stretch, its loop key).
+// Round 190wr (audit W2 D-keyDetect): a placed loop's key from its audio (keyfollow::detectKey, the detector this drop
+// always used) on a worker; it follows the key as a loop whose key was found at the drop did
+void SimpleWorkflow::applyLoopKey (const juce::File& file, std::shared_ptr<const SampleData> data, bool offer)
+{
+    const auto inlineJob = ui::smartJobsInline(); // (the command-line checks: at once, as before)
+    auto job = [this, alive = std::weak_ptr<int> (lifetime), data, path = file.getFullPathName().toStdString(), inlineJob, offer] {
+        const auto key = keyfollow::detectKey (*data).key;
+        if (! key)
+            return;
+        auto place = [this, alive, path, key, offer] {
+            if (alive.expired())
+                return;
+            bool keyed = false;
+            engine.editSong ([&] (Song& s) {
+                for (int c = 0; c < (int) s.channels.size(); ++c)
+                {
+                    auto& ch = s.channels[(std::size_t) c];
+                    if (ch.instrument != InstrumentKind::audioClip || ch.samplePath != path || ch.sampler.loopKeyRoot >= 0)
+                        continue;
+                    std::vector<int> clips;
+                    for (int i = 0; i < (int) s.playlist.size(); ++i)
+                        if (s.playlist[(std::size_t) i].kind == ClipKind::audio && s.playlist[(std::size_t) i].channel == c)
+                            clips.push_back (i);
+                    keyfollow::setLoopKey (s, c, key, 2);
+                    keyfollow::setFollow (s, clips, true);
+                    keyed = true;
+                }
+            });
+            if (keyed && offer && keyfollow::asksToSetKey (engine.getSong()))
+                offerProjectKey (key->root, key->minor);
+        };
+        if (inlineJob)
+            place();
+        else
+            juce::MessageManager::callAsync (std::move (place));
+    };
+    if (inlineJob)
+        job();
+    else
+        juce::Thread::launch (std::move (job));
+}
+
 void SimpleWorkflow::applyLoopAnalysis (const juce::File& file, std::shared_ptr<const SampleData> data, bool fit, bool key)
 {
     const loopanalysis::Stamp stamp { file.getFullPathName().toStdString(), file.getSize(), file.getLastModificationTime().toMilliseconds() };

@@ -74,6 +74,11 @@ DEFAULT_THRESHOLDS = {
     "opentime_load_norm": [0.30, 40.0],
     "opentime_rss_mb": [0.12, 32.0],
     "idle_cpu_pct": [0.50, 1.5],
+    # (round 191h-C, L-perfGates 4e22ae) Windows has no instruction counter without a driver: perfbench reports the calling
+    # thread's CPU cycles there (QueryThreadCycleTime), per sample and per edit; exact counts of time, not of work, so they
+    # move with the runner's clock and memory like a time (wider limits than the instruction cells)
+    "cycles_per_sample": [0.15, 100.0],
+    "edit_cycles": [0.20, 200000.0],
 }
 
 NUM = r"(-?[0-9.]+)"
@@ -122,6 +127,8 @@ def collect(d, pick=min):
                 add(base + "cpu_norm", float(g["cpu_pct"]) / calib)
                 if float(g["instr_per_sample"]) > 0:
                     add(base + "instr_per_sample", float(g["instr_per_sample"]))
+                if float(g.get("cycles_per_sample", -1)) > 0:  # (round 191h-C: Windows)
+                    add(base + "cycles_per_sample", float(g["cycles_per_sample"]))
                 if cell.endswith("@256"):  # (the project's load: once per scenario is enough)
                     add(base + "build_norm", float(g["build_ms"]) / calib)
                     add(base + "rebuild_norm", float(g["rebuild_ms"]) / calib)
@@ -129,6 +136,8 @@ def collect(d, pick=min):
                         add(base + "edit_norm", float(g["edit_ms"]) / calib)
                     if float(g.get("edit_instr", -1)) > 0:
                         add(base + "edit_instr", float(g["edit_instr"]))
+                    if float(g.get("edit_cycles", -1)) > 0:
+                        add(base + "edit_cycles", float(g["edit_cycles"]))
                     add(base + "import_norm", float(g["import_ms"]) / calib)
                     add(base + "rss_mb", float(g["rss_mb"]))
                 info["hash/" + cell] = g["hash"]
@@ -349,6 +358,11 @@ def ab(d, show=False):
     threshold, every wall-clock cell included (this comparison is the A/B that confirms a time failure)."""
     b, n = collect(os.path.join(d, "base"), pick=median), collect(os.path.join(d, "new"), pick=median)
     thresholds = dict(DEFAULT_THRESHOLDS)
+    # Round 191c (perf-gate.sh lto: the release gate against 0.1.34, LTO on both sides): PERF_GATE_AB_STRICT=1 holds the
+    # instruction cells to "lower than the base" (no threshold: the counts are exact), and the margin is shown; the time
+    # cells keep their thresholds. PERF_GATE_AB_BASE / PERF_GATE_AB_NEW name the two sides in the table.
+    strict = os.environ.get("PERF_GATE_AB_STRICT") == "1"
+    base_name, new_name = os.environ.get("PERF_GATE_AB_BASE", "main"), os.environ.get("PERF_GATE_AB_NEW", "new")
     rows, failed = [], []
     for key in sorted(set(b["metrics"]) | set(n["metrics"])):
         if key not in b["metrics"] or key not in n["metrics"]:
@@ -356,20 +370,36 @@ def ab(d, show=False):
             continue
         bv, nv = b["metrics"][key], n["metrics"][key]
         rel, floor = threshold_for(key, thresholds)
-        worse = nv > bv * (1.0 + rel) and nv - bv > floor
         runs = "%d / %d" % (len(b["runs"].get(key, [])), len(n["runs"].get(key, [])))
+        exact = key.rsplit("/", 1)[-1] in ("instr_per_sample", "edit_instr")
+        if strict and exact:
+            worse = nv >= bv
+            verdict = "FAIL (not lower)" if worse else "lower by %s" % fmt(bv - nv)
+            rows.append((key, fmt(bv), fmt(nv), "%+.2f%%" % (100.0 * (nv - bv) / bv if bv > 0 else 0.0), "%s (runs %s)" % (verdict, runs)))
+        else:
+            worse = nv > bv * (1.0 + rel) and nv - bv > floor
+            verdict = "FAIL" if worse else ("better" if nv < bv * (1.0 - rel) and bv - nv > floor else "ok")
+            rows.append((key, fmt(bv), fmt(nv), "%+.1f%%" % (100.0 * (nv - bv) / bv if bv > 0 else 0.0), "%s (limit +%.0f%%, runs %s)" % (verdict, 100 * rel, runs)))
         if worse:
             failed.append(key)
-        verdict = "FAIL" if worse else ("better" if nv < bv * (1.0 - rel) and bv - nv > floor else "ok")
-        rows.append((key, fmt(bv), fmt(nv), "%+.1f%%" % (100.0 * (nv - bv) / bv if bv > 0 else 0.0), "%s (limit +%.0f%%, runs %s)" % (verdict, 100 * rel, runs)))
     out = ["# Performance A/B (interleaved): %s" % ("FAILED" if failed else "passed"), "",
-           "main: %s, calibration median %.2f ms (runs %s)" % (b["machine"], b["calib_ms"], ", ".join("%.2f" % x for x in b["calib_runs"])),
-           "new: %s, calibration median %.2f ms (runs %s)" % (n["machine"], n["calib_ms"], ", ".join("%.2f" % x for x in n["calib_runs"])), "",
-           "Median of each side's runs; times divided by the side's median calibration; lower is better.", "",
-           "| metric | main | new | change | verdict |", "|---|---|---|---|---|"]
+           "%s: %s, calibration median %.2f ms (runs %s)" % (base_name, b["machine"], b["calib_ms"], ", ".join("%.2f" % x for x in b["calib_runs"])),
+           "%s: %s, calibration median %.2f ms (runs %s)" % (new_name, n["machine"], n["calib_ms"], ", ".join("%.2f" % x for x in n["calib_runs"])), "",
+           "Median of each side's runs; times divided by the side's median calibration; lower is better."
+           + (" Instruction cells (instr_per_sample, edit_instr) must be lower than %s's." % base_name if strict else ""), "",
+           "| metric | %s | %s | change | verdict |" % (base_name, new_name), "|---|---|---|---|---|"]
     out += ["| %s |" % " | ".join(r) for r in rows]
     if failed:
         out += ["", "**Regressed (A/B):** " + ", ".join(failed)]
+    # Round 191e: a machine without a readable instruction counter (perf_event; some CI VMs: the GitHub runner of
+    # 0f248fbe6e's run was an AMD EPYC VM that read none, 191c's an Intel Xeon that did) measures no instruction cell, and
+    # the strict gate then checked the time cells only: said in the summary and, on GitHub, as a warning on the run.
+    counted = [k for k in set(b["metrics"]) & set(n["metrics"]) if k.rsplit("/", 1)[-1] in ("instr_per_sample", "edit_instr")]
+    if strict and not counted:
+        note = "No instruction counter on this machine: the instruction cells were not measured; this run checked the time cells only."
+        out += ["", "**%s**" % note]
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning title=Perf A/B without instruction counts::%s" % note)
     text = "\n".join(out) + "\n"
     open(os.path.join(d, "summary-ab.md"), "w").write(text)
     if show:

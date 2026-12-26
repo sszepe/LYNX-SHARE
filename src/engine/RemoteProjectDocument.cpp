@@ -1,4 +1,6 @@
 #include "engine/RemoteProjectControl.h"
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "engine/ProjectFile.h"
 #include "engine/RemoteJsonPatch.h"
 #include "engine/RemoteError.h"
@@ -7,6 +9,7 @@
 #include "core/Sha256.h"
 #include "core/BassDrum.h"
 #include "core/FlExtraFx.h"
+#include "core/FlpExport.h"
 #include "core/Gms.h"
 #include "core/Morphine.h"
 #include "core/Scratcher.h"
@@ -61,12 +64,16 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
              "playlistTracksFolded loopOff tempoView");
         add (S::root, "playlistTracksHidden"); // (round 190op, P4: hidden Playlist tracks)
         add (S::root, "playlistTracksPinned"); // (round 190so, issue #293: pinned Playlist tracks)
+        add (S::root, "playlistTrackSpacers"); // (round 190yr, issue #503: visual spacers between Playlist tracks)
+        add (S::root, "playlistTrackLinks"); // (round 190zp-B, audit 611380: Live's linked tracks)
         add (S::root, "trackRange automationWriteMode"); // (round 190pa: P14 range on chosen tracks, P21 automation write mode)
+        add (S::root, "moreRanges"); // (round 190y2, issue #426: the range set's other ranges)
         // rollup 0.1.28: the fields merged after round 190ha's base — 190gw's default row height, 190gz's link switch
         // (editable), 190gx's Beats-law mark (what the file was saved by) and 190gw's automation target links (read-only:
         // formulas and targets, as remoteMappings)
         add (S::root, "playlistRowHeight linkTracksToMixer");
         add (S::root, "slideNoteProps"); // (issue #236, round 190od: slide notes move the note properties)
+        add (S::root, "swingEighths"); // (issue #479, round 190yt: the swing on eighths, a LYNX extra)
         // Round 190rj: fields of 0.1.30 / 0.1.31 that were never reviewed here. exportMarkers is in every new project
         // (round 190pr), so each of these made every edit of its object — the root: of the whole project — refused.
         // Plain musical / view data is editable; rows that hold effect chains or other objects pass through unchanged.
@@ -78,8 +85,11 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
         // round 190tj (issue #358): the Notes window's texts, plain text by index (core/ItemNotes.h)
         add (S::root, "playlistTrackNotes playlistClipNotes");
         add (S::mixer, "notes");
+        add (S::mixer, "splitPan"); // (round 190zp-B, audit 287434: Live's Split Stereo Pan Mode)
         add (S::arrangement, "markerNotes playlistClipNotes");
         add (S::channel, "followChords");
+        add (S::channel, "stepTicks"); // (round 190y6, issue #451: the row's step length)
+        add (S::channel, "mp3Gapless"); // (round 190yw: the channel's MP3 sample plays gapless)
         add (S::channel, "ara polyEdit", S::readOnly);
         add (S::effect, "displayView");
         add (S::effect, "ara", S::readOnly);
@@ -120,6 +130,7 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
         add (S::channel, "freeze trackFreeze", S::readOnly); // (rendered stems: files LYNX wrote, and the live channel)
         add (S::channel, "plugin", S::plugin);
         add (S::channel, "flOrigin", S::origin);
+        add (S::channel, "liveOrigin", S::readOnly); // (round 190xe: the Live instrument an .als import translated)
         add (S::channel, "keyLabels", S::keyLabels);
         add (S::channel, "arpFl", S::arp);
         add (S::channel, "misc", S::misc);
@@ -140,10 +151,10 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
              "levels");
         add (S::layer, "children random crossfade sequential fade");
         add (S::synth, "osc spectrum spectrumPhase spectrumDecay spectrumTarget adsr filter ladder chorus stereoTremolo vibratoCents "
-             "mono porta portaTime am ring keyTrack bands sweep sweepTime fm filterEnv pitchEnv lfo");
+             "mono porta portaTime am ring keyTrack bands sweep sweepTime fm filterEnv pitchEnv lfo flVoice");
         add (S::sampler, "pitch attack decay sustain release stretchBeats keepPitch stretchMethod flStretchMode flStretchPitch stretchPitch "
              "warp region startOffset slices reverse cut porta portaTime filter gainDb useLoopPoints flVelocityLaw clipNoteLegacy declickMode "
-             "flVolumeEnvelope flChannel filterEnv pitchEnv lfo loopKey warpModes stretchMul loopStart loopEnd keepOnDisk resample "
+             "flVolumeEnvelope flChannel flVoiceLynxLevels filterEnv pitchEnv lfo loopKey warpModes stretchMul loopStart loopEnd keepOnDisk resample "
              "loadRegions loadSliceMarkers flmPad");
         add (S::sampler, "precomputed", S::precomputed);
         add (S::precomputed, "removeDc normalize reversePolarity fadeStereo swapStereo pingPong fadeIn fadeOut crossfade trim "
@@ -153,6 +164,7 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
              "compensateMaster icon output outputMode eq eqBypassed sends lostSends preSends chainBlend chainPreset slotRows "
              "liveReturn returnPre returnSendsOn crossfade smartControls"); // (smartControls: 190ke, rollup step 6)
         add (S::mixer, "deactivated"); // (round 190op, P4)
+        add (S::mixer, "spacerAfter"); // (round 190yv, issue #503: a visual spacer right of a Mixer strip)
         add (S::mixer, "effectsOn"); // (round 190to: FL's per-insert effects switch)
         add (S::mixer, "effects", S::effect, true);
         add (S::mixer, "standIns", S::standIn, true);
@@ -160,6 +172,7 @@ const DocumentFields& editableDocumentFields (DocumentShape shape)
              "look goal goalAmount lockState engineRev"); // (engineRev: round 190kz)
         add (S::effect, "plugin substituteFor", S::plugin);
         add (S::effect, "flOrigin", S::origin);
+        add (S::effect, "liveOrigin", S::readOnly); // (round 190xe: the Live device an .als import translated)
         add (S::effect, "patcher", S::patcher);
         add (S::effect, "branches", S::branch, true);
         add (S::effect, "links", S::link, true);
@@ -338,7 +351,8 @@ void references (Song& song)
                 remote_json::invalid ("Project contains invalid Playlist clip bounds");
     });
     song.forEachTarget ([&] (AutomationTarget& target) {
-        if (target.kind == AutomationTargetKind::effectParam || target.kind == AutomationTargetKind::effectMix)
+        if (target.kind == AutomationTargetKind::effectParam || target.kind == AutomationTargetKind::effectMix
+            || target.kind == AutomationTargetKind::effectEnabled) // (round 190zh)
             if (! in (target.index, song.mixer.size(), false)
                 || ! in (target.slot, song.mixer[(std::size_t) target.index].effects.size(), false))
                 remote_json::invalid ("Project contains a dangling effect target");
@@ -506,6 +520,26 @@ void ioPolicy (const Song& before, const Song& after)
         if (oldPath != newPath) remote_json::invalid ("Mixer recording output paths are read-only through document edits");
     }
 }
+// A 3x Osc without a state (issue #544). One that an edit adds is a new one: it gets the state of a new channel. The loader
+// would give it an old project's state, and stage would refuse the edit for the difference. fill false: is there one?
+bool newThreeOscStates (const juce::var& v, bool fill)
+{
+    bool found = false;
+    if (auto* object = v.getDynamicObject())
+    {
+        const auto state = object->getProperty ("pluginState");
+        if (object->getProperty ("instrument").toString() == "threeosc" && (state.isVoid() || (state.isString() && state.toString().isEmpty())))
+        {
+            found = true;
+            const auto fresh = flpexport::newThreeOscState();
+            if (fill) object->setProperty ("pluginState", juce::Base64::toBase64 (fresh.data(), fresh.size()));
+        }
+        for (const auto& property : object->getProperties()) found = newThreeOscStates (property.value, fill) || found;
+    }
+    else if (auto* array = v.getArray())
+        for (const auto& item : *array) found = newThreeOscStates (item, fill) || found;
+    return found;
+}
 } // namespace
 
 namespace remote_document
@@ -525,10 +559,15 @@ std::string hash (const std::string& document)
 Song stage (const Song& source, const juce::var& patch)
 {
     juce::var before;
-    if (juce::JSON::parse (juce::String::fromUTF8 (bytes (source).c_str()), before).failed())
+    if (lynx::safejson::parse (lynx::utf8text::toJuce (bytes (source)), before).failed())
         remote_json::invalid ("Cannot decode the native project document");
+    juce::String error;
+    if (newThreeOscStates (before, false)) // (one that is already in the project keeps its sound: as the loader fills it)
+        if (const auto filled = ProjectFile::fromJson (juce::JSON::toString (before, true, 17), error))
+            before = lynx::safejson::parse (ProjectFile::toJsonExact (*filled));
     const auto candidate = remote_json::apply (before, patch);
     if (candidate.getDynamicObject() == nullptr) remote_json::invalid ("Project root must remain an object");
+    newThreeOscStates (candidate, true);
     hostedStatePolicy (before, candidate);
     for (const auto* key : { "format", "version", "projectId", "nextUid", "session" })
         if (before.hasProperty (key) != candidate.hasProperty (key) || ! remote_json::equal (before[key], candidate[key]))
@@ -536,11 +575,10 @@ Song stage (const Song& source, const juce::var& patch)
     editableDocument (before, candidate);
     const auto json = juce::JSON::toString (candidate, true, 17);
     if (json.getNumBytesAsUTF8() > maxBytes) remote_json::invalid ("Edited project exceeds the 64 MiB remote API limit");
-    juce::String error;
     auto loaded = ProjectFile::fromJson (json, error);
     if (! loaded) remote_json::invalid ("Edited document is not a supported native project");
     juce::var roundtrip;
-    if (juce::JSON::parse (ProjectFile::toJsonExact (*loaded), roundtrip).failed() || ! remote_json::equal (candidate, roundtrip, true))
+    if (lynx::safejson::parse (ProjectFile::toJsonExact (*loaded), roundtrip).failed() || ! remote_json::equal (candidate, roundtrip, true))
         remote_json::invalid ("Edited document has unsupported fields, invalid types or values the native format would discard or clamp");
     references (*loaded);
     identityAndLocks (source, *loaded);

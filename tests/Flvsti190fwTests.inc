@@ -79,12 +79,12 @@ TEST (flvsti190fw_scan_child_that_works_gets_more_time_up_to_the_cap)
         spin.report (t, act (cpu += 400));
     CHECK (! spin.expired (busyCapMs - 1));
     CHECK (spin.expired (busyCapMs));
-    // a window waiting for the user: kept up to the cap
+    // a window waiting for the user: kept up to the cap; since round 190wx (C13) as long as it shows, as in FL Studio
     ChildWatch dialog;
     for (int t = 0; t <= 120000; t += 500)
         dialog.report (t, act (10, 0, 0, 1));
     CHECK (! dialog.expired (120000));
-    CHECK (dialog.expired (busyCapMs));
+    CHECK (! dialog.expired (busyCapMs));
     // work only early on: no extension past the old limit plus the stall time
     ChildWatch early;
     early.report (0, act (0));
@@ -144,7 +144,8 @@ TEST (flvsti190fw_scan_child_reports_and_the_parent_watches)
     CHECK (host.find ("activityFile (result).deleteFile();") != std::string::npos);
     // the one-time retry of files blacklisted by older scans runs once more
     CHECK (host.find ("retried.loadFileAsString().getIntValue() < 3") != std::string::npos);
-    CHECK (host.find ("safewrite::replaceWithText (retried, \"3\\n\");") != std::string::npos); // (round 190rm: the checked writer)
+    // (round 190rm: the checked writer; round 190zs-B: on its writer thread, off the message thread)
+    CHECK (host.find ("safewrite::replaceWithTextLater (retried, \"3\\n\");") != std::string::npos);
     // and a VST2 module can be added by hand
     const auto manager = readFile ("src/ui/PluginManager.cpp");
     CHECK (manager.find ("\"*.vst3;*.clap;*.dll\"") != std::string::npos);

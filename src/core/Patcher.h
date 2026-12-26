@@ -90,6 +90,10 @@ public:
     void prepare (double sampleRate) noexcept;
     void reset() noexcept;
     void setSongPosition (double ticks) noexcept;
+    // Round 190yg: what the rack tells a channel's instrument before each block (Instrument::setSongPlaying /
+    // setSongTempo), passed on to the generator nodes, so a native inside a generator Patcher renders FL's calls too
+    void setSongPlaying (bool playing, int ppqOfSong) noexcept;
+    void setSongTempo (double bpm) noexcept;
     void setPlaying (bool playing) noexcept;
     void setHeldNotes (const NoteMask* channels, int count) noexcept;
     bool followsHeldNotes() const noexcept; // (round 190kz: a node's effect reads them)
@@ -117,6 +121,10 @@ public:
     void voicePropertyPort (int port, int key, int prop, float value, int midiChannel) noexcept;
     void voiceProperty (int key, int prop, float value) noexcept; // issue #271: on the channel's own notes (pin 0)
     std::atomic<bool> voiceProps { true }; // (the channel's ChannelDef::engineRev >= 5)
+    // Round 190zj (the channel's ChannelDef::engineRev 21): the channel's gains (its volume and pan) that the generator
+    // nodes render with, as FL hands the hosted generators the Patcher channel's Final.Vol / Final.Pan (audio thread;
+    // 1 / 1 before, the channel's gains then applied to the Patcher's output)
+    float generatorGainLeft = 1.0f, generatorGainRight = 1.0f;
     // what the VFX nodes sent to "To LYNX SHARE" MIDI ports since the last call (round 165c); the rest wait
     int takeHostEvents (Instrument::PortEvent* out, int max) noexcept;
     // a controller's mod wheel, other CCs, channel pressure and pitch wheel played into the Patcher's channel (round

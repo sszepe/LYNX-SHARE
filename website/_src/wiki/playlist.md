@@ -2,6 +2,7 @@
 title: Playlist
 summary: Arrange pattern, audio and automation clips on tracks to build the song.
 status: full
+glyph: win.playlist
 ---
 ![The Playlist with clips on tracks](/assets/img/playlist.webp)
 
@@ -54,6 +55,17 @@ The letters work while the typing keyboard piano (`Ctrl+T`) is off.
 - `Make unique as sample` in an audio clip's menu gives the clip a new file that holds what it played, with its pitch, stretch and reverse already in the audio.
 - An audio clip with warp markers shows them as small flags on its top edge. Drag a flag sideways to move the marker.
 
+### When Auto-warp picks the wrong tempo
+
+Auto-warp reads the tempo from the file name first (`loop_140bpm.wav`), else from the audio. From the audio alone it can land on a related tempo instead of the right one: half or double (70 instead of 140 BPM), or two thirds or three halves (a shuffle read as straight). The clip then plays twice as fast, half as fast or out of step. To fix it, open the clip in the Audio editor (`Edit sample` in the clip's menu), turn on `Warp markers › Show warp markers` in its menu, and right-click the warp lane above the wave at the first downbeat. The same commands are in `Warp markers`:
+
+- `Warp from here (start at … BPM)` warps again, starting from the project's tempo. Set the project's tempo to the loop's real tempo first when you know it.
+- `Warp … BPM from here` sets the markers straight at the project's tempo, with no analysis. Use it for a loop played to a click.
+- `Warp as …-bar loop` fits the whole file to that many bars. Use it for a loop that is exactly 1, 2, 4 or 8 bars long.
+- `Set 1.1.1 here` moves the bar's start to the marker when the tempo is right but the clip starts half a beat off.
+
+`Remove all warp markers` and `Ctrl+Z` take the clip back to how it was.
+
 ## Edit and Select menus
 
 The Playlist's menu has an `Edit` and a `Select` submenu. `Edit` holds the clip commands: cut, copy and paste, `Shift left`, `Shift right`, `Shift up`, `Shift down`, `Make unique`, `Make unique as sample`, `Insert space`, `Delete space`, the merge commands and the fade options. `Select` has `Select by selected source` (`Shift+C`), `Invert selection` (`Shift+I`), `Deselect` (`Ctrl+D`), the muted and the overlapping clips, and `Magic lasso`. With `Magic lasso` on, move the mouse in a loop around clips, without pressing a button, to select them.
@@ -84,6 +96,19 @@ With `Pattern blocks (current project)` on in the Playlist's menu, a section und
 - `Alt+T` adds a marker. Click a marker to jump to it.
 - `Ctrl`+wheel zooms, `Alt`+wheel changes the track height.
 - The strip above the ruler shows the whole song. Drag it to scroll, or drag its window's edges to zoom. A plain click there does nothing, so a click meant for the ruler can't move the view.
+
+### File markers in audio clips
+
+A WAV file can carry markers that another program put in it, such as cue points, named regions, a loop and tempo information. LYNX SHARE reads them when the file is a `.wav`:
+
+- **Cue points** show as small flags on the top of the audio clip with a thin line down the clip: orange for a marker, blue for the start of a region and a darker blue for its end. Their names come from the file. Point at a flag and the hint bar names it.
+- **Regions** are cue points with a length. Right-click the clip and open `Region › Select region`: the list has `Full` and every cue point by its name, and choosing one selects that part of the clip.
+- `Copy file markers to the Playlist` in the clip's menu adds the file's markers to the Playlist's own markers (`Alt+T` adds one by hand).
+- The file's **loop** (the first one in its `smpl` chunk) becomes the sample's loop. Its **tempo** information (the `acid` beats) and FL's slice count are read as well.
+
+When you export a WAV, the export window's `Tempo information`, `Loop markers` and `Playlist markers` boxes write them back into the file: the Playlist markers as cue points with their names, the loop, and the tempo. See [Exporting](/wiki/exporting/).
+
+What is not read: markers in other file types (AIFF, FLAC, MP3 and so on), in WAV files whose name does not end in `.wav`, or in 64-bit WAV (RF64) files; and the broadcast time reference and `iXML` data. Such files play, but without their markers.
 
 ## Automation
 
@@ -124,7 +149,7 @@ The arrangement box in the toolbar switches between arrangements. A project can 
 ## Good to know
 
 - The Playlist is heard only in Song mode. In Pattern mode, `Space` plays the current pattern, whatever is on the tracks.
-- `View › Layout style › Clip-launch layout` adds a grid of clips and scenes next to the Playlist. It is optional. See [Layouts](/wiki/layouts/).
+- `View › Layout › Clip-launch (Ableton Live)` adds a grid of clips and scenes next to the Playlist. It is optional. See [Layouts](/wiki/layouts/).
 - With several overlapping automation clips on one control, the choice of which one plays can differ from FL Studio's (0.1.25 release notes).
 - As in FL Studio, a pattern plays from one clip at a time. When a later clip of the same pattern starts, on any track, the earlier clip starts no more notes from there. Clips of different patterns play together. This holds in new projects and FL Studio projects. A .lynx project saved before 0.1.27 keeps playing every clip in full.
 - A tempo moved by a linked MIDI controller does not resize audio clips.
@@ -137,3 +162,4 @@ The arrangement box in the toolbar switches between arrangements. A project can 
 - [Recording](/wiki/recording/)
 - [Exporting](/wiki/exporting/)
 - [Layouts](/wiki/layouts/)
+- [Stretch and warp modes](/wiki/stretch-and-warp-modes/)

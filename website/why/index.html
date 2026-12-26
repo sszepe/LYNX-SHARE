@@ -8,7 +8,7 @@
 <meta property="og:title" content="Why LYNX · LYNX SHARE">
 <meta property="og:description" content="What LYNX SHARE does that other DAWs do not: online sessions, FL Studio and Ableton Live projects both ways, FL plugin settings on its own engines, three layouts, plugin crash protection, free on three systems.">
 <meta property="og:site_name" content="LYNX SHARE">
-<meta property="og:image" content="https://lynx-share.com/assets/img/hero.webp?v=0.1.34">
+<meta property="og:image" content="https://lynx-share.com/assets/img/hero.webp?v=0.1.35.1">
 <meta property="og:url" content="https://lynx-share.com/why/">
 <meta property="og:locale" content="en_US">
 <meta property="og:locale:alternate" content="zh_CN">
@@ -59,7 +59,7 @@ lang=pick(q)||pick(saved);
 if(!lang){var nl=navigator.languages&&navigator.languages.length?navigator.languages:[navigator.language];for(var i=0;i<nl.length&&!lang;i++)lang=pick(nl[i]);}
 lang=lang||"en";
 if(q&&pick(q))try{localStorage.setItem("lynx-lang",lang);}catch(e){}
-window.LYNX_LANG=lang;window.LYNX_V="183e0d36";
+window.LYNX_LANG=lang;window.LYNX_V="4216713e";
 var F={"ja":"JP","ko":"KR","zh-Hans":"SC","zh-Hant":"TC"};
 (window.LYNX_FONT=function(l){if(!F[l]||document.getElementById("cjk-"+l))return;var k=document.createElement("link");k.id="cjk-"+l;k.rel="stylesheet";
   k.href="https://fonts.googleapis.com/css2?family=Noto+Sans+"+F[l]+":wght@400;500;700&display=swap";document.head.appendChild(k);})(lang);
@@ -70,18 +70,18 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
 })();
 </script>
 <meta name="theme-color" content="#0d0e12">
-<link rel="icon" type="image/png" sizes="64x64" href="/assets/img/favicon.png?v=0.1.26-logo2">
-<link rel="icon" type="image/png" sizes="32x32" href="/assets/img/favicon-32.png?v=0.1.26-logo2">
-<link rel="icon" type="image/png" sizes="16x16" href="/assets/img/favicon-16.png?v=0.1.26-logo2">
-<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png?v=0.1.26-logo2">
+<link rel="icon" type="image/png" sizes="64x64" href="/assets/img/favicon.png?v=0.1.35-logo3">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/img/favicon-32.png?v=0.1.35-logo3">
+<link rel="icon" type="image/png" sizes="16x16" href="/assets/img/favicon-16.png?v=0.1.35-logo3">
+<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png?v=0.1.35-logo3">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/assets/site.css?v=183e0d36">
+<link rel="stylesheet" href="/assets/site.css?v=4216713e">
 </head>
 <body>
 <header class="top"><div class="wrap">
-  <a href="/" class="brand"><img src="/assets/img/logo.png?v=0.1.26-logo2" srcset="/assets/img/favicon-32.png?v=0.1.26-logo2 1x, /assets/img/favicon.png?v=0.1.26-logo2 2x, /assets/img/logo.png?v=0.1.26-logo2 4x" alt="" width="32" height="32">LYNX SHARE</a>
+  <a href="/" class="brand"><img src="/assets/img/logo.png?v=0.1.35-logo3" srcset="/assets/img/favicon-32.png?v=0.1.35-logo3 1x, /assets/img/favicon.png?v=0.1.35-logo3 2x, /assets/img/logo.png?v=0.1.35-logo3 4x" alt="" width="32" height="32">LYNX SHARE</a>
   <nav class="links" aria-label="Site"><a href="/features/" data-i18n="nav.features">Features</a><a href="/learn/" data-i18n="nav.learn">Learn</a><a href="/why/" aria-current="page" data-i18n="nav.why">Why LYNX</a><a href="/instruments-and-effects/" data-i18n="nav.cat">Plugins</a><a href="/updates/" data-i18n="nav.updates">Updates</a><a href="/wiki/" data-i18n="nav.wiki">Wiki</a><a href="/faq/" data-i18n="nav.faq">FAQ</a></nav>
   <div class="navbtns">
     <label class="lang"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/></svg><span id="langCode" aria-hidden="true">EN</span><select id="lang" aria-label="Language" data-i18n-aria="aria.lang"></select></label>
@@ -110,7 +110,7 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
     <article class="pain"><p class="who"><span>FL Studio</span><span>Ableton Live</span></p><h3 data-i18n="why.pain.9.c">Sidechaining takes five steps in the mixer.</h3><p data-i18n="why.pain.9.l">Effects with a side input have a "Sidechain from" list of the mixer inserts: pick one and the route is made. Third-party plugins with a second input get the same list.</p></article>
     <article class="pain"><p class="who"><span>FL Studio</span></p><h3 data-i18n="why.pain.10.c">Moving a mixer track rewires the sends and sidechains.</h3><p data-i18n="why.pain.10.l">Moving, inserting or deleting mixer tracks keeps sends, sidechains, automation and MIDI links on the track they belong to.</p></article>
     <article class="pain"><p class="who"><span>FL Studio</span><span data-i18n="why.pain.most">Most DAWs</span></p><h3 data-i18n="why.pain.11.c">Heavy instruments use up the computer, and bouncing them loses the way back.</h3><p data-i18n="why.pain.11.l">Right-click a channel in the Channel rack and choose Freeze: it plays audio rendered from it and its instrument is unloaded, third-party plugins included. Unfreeze brings back exactly what was there, and Tools › Plugin performance monitor shows which plugin uses the time.</p></article>
-    <article class="pain"><p class="who"><span>FL Studio</span><span data-i18n="why.pain.most">Most DAWs</span></p><h3 data-i18n="why.pain.12.c">Too many windows before the first song.</h3><p data-i18n="why.pain.12.l">View › Layout style › Simple layout shows one window with the tracks and the timeline, in the style of BandLab and FL Studio Mobile, and a first-song tour goes through it step by step. The welcome card of the first start opens it for people coming from BandLab, FL Studio Mobile or GarageBand, and the full windows stay one click away.</p></article>
+    <article class="pain"><p class="who"><span>FL Studio</span><span data-i18n="why.pain.most">Most DAWs</span></p><h3 data-i18n="why.pain.12.c">Too many windows before the first song.</h3><p data-i18n="why.pain.12.l">View › Layout › Simple (BandLab) shows one window with the tracks and the timeline, in the style of BandLab and FL Studio Mobile, and a first-song tour goes through it step by step. The welcome card of the first start opens it for people coming from BandLab, FL Studio Mobile or GarageBand, and the full windows stay one click away.</p></article>
   </div>
   <p class="painmore"><a class="btn btn-ghost btn-sm" href="/fixes/" data-i18n="why.pain.all">Every complaint and what LYNX SHARE does about it</a></p>
 </div></section>
@@ -181,8 +181,8 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
   <div class="prose">
     <h2 data-i18n="why.work.t">Three layouts in one program</h2>
     <p class="lead2" data-i18n="why.work.l">The FL Studio workflow by default, clip launching in the style of Ableton Live, or one simple window in the style of BandLab and FL Studio Mobile. Switch at any time.</p>
-    <p data-i18n="why.work.p1">The default is the FL Studio workflow: Channel rack, Piano roll, Playlist and Mixer. View › Layout style › Clip-launch layout adds a clip grid next to the Playlist, in the style of Ableton Live, where Playlist tracks are columns and scenes are rows. Clips have launch modes, quantization, legato, loop and follow actions, and a Grid / Both / Song switch chooses what plays.</p>
-    <p data-i18n="why.work.p4">View › Layout style › Simple layout mixes BandLab's approachable one-window style with FL Studio Mobile's way of working, and suits a first song: one window with the tracks and the timeline, a New track chooser that adds a voice, an instrument, a sampler or a starter beat in one click, loops, pads and quick recording, a track dock with one-knob effects and a Chord pad, and a Finish dock that saves the song as a file. FL Studio Mobile projects (.flm) open in it. A first-song tour shows the way step by step. The setup wizard offers the three layouts at the first start, and switching later keeps the project as it is.</p>
+    <p data-i18n="why.work.p1">The default is the FL Studio workflow: Channel rack, Piano roll, Playlist and Mixer. View › Layout › Clip-launch (Ableton Live) adds a clip grid next to the Playlist, in the style of Ableton Live, where Playlist tracks are columns and scenes are rows. Clips have launch modes, quantization, legato, loop and follow actions, and a Grid / Both / Song switch chooses what plays.</p>
+    <p data-i18n="why.work.p4">View › Layout › Simple (BandLab) mixes BandLab's approachable one-window style with FL Studio Mobile's way of working, and suits a first song: one window with the tracks and the timeline, a New track chooser that adds a voice, an instrument, a sampler or a starter beat in one click, loops, pads and quick recording, a track dock with one-knob effects and a Chord pad, and a Finish dock that saves the song as a file. FL Studio Mobile projects (.flm) open in it. A first-song tour shows the way step by step. The setup wizard offers the three layouts at the first start, and switching later keeps the project as it is.</p>
     <h3 data-i18n="why.limits">Limits</h3>
     <ul>
       <li data-i18n="why.work.x1">The Clip-launch and Simple layouts are optional. The FL Studio workflow is unchanged when they are off.</li>
@@ -190,7 +190,7 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
     </ul>
     <p><a class="tlink" href="/wiki/layouts/" data-i18n="why.guide">Read the guide</a></p>
   </div>
-  <figure class="whyfig"><a class="shot" href="/assets/img/cliplaunch.webp?v=0.1.34"><img src="/assets/img/cliplaunch.webp?v=0.1.34" srcset="/assets/img/cliplaunch.webp?v=0.1.34 1x, /assets/img/cliplaunch@2x.webp?v=0.1.34 2x" alt="The Clip-launch layout: a clip grid with scenes next to the Playlist" data-i18n-alt="why.work.alt" loading="lazy" width="1920" height="1080"></a><figcaption data-i18n="why.work.cap">The Clip-launch layout in 0.1.34.</figcaption></figure>
+  <figure class="whyfig"><a class="shot" href="/assets/img/cliplaunch.webp?v=0.1.35"><img src="/assets/img/cliplaunch.webp?v=0.1.35" srcset="/assets/img/cliplaunch.webp?v=0.1.35 1x, /assets/img/cliplaunch@2x.webp?v=0.1.35 2x" alt="The Clip-launch layout: a clip grid with scenes next to the Playlist" data-i18n-alt="why.work.alt" loading="lazy" width="1920" height="1080"></a><figcaption data-i18n="why.work.cap">The Clip-launch layout in 0.1.34.</figcaption></figure>
 </div></section>
 
 <section class="why" id="crash"><div class="wrap split">
@@ -226,19 +226,19 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
     </ul>
     <p><a class="tlink" href="/download/" data-i18n="nav.download">Download</a> · <a class="tlink" href="/wiki/install/" data-i18n="why.guide">Read the guide</a> · <a class="tlink" href="https://github.com/Ka1-S/LYNX-SHARE">GitHub</a></p>
   </div>
-  <figure class="whyfig narrow"><img class="mark" src="/assets/img/lynx-share-logo.svg?v=0.1.26-logo2" alt="" loading="lazy" width="240" height="240"></figure>
+  <figure class="whyfig narrow"><img class="mark" src="/assets/img/lynx-share-logo.svg?v=0.1.35-logo3" alt="" loading="lazy" width="240" height="240"></figure>
 </div></section>
 
 </main>
 <footer><div class="wrap">
-  <a href="/" class="brand" style="font-size:16px"><img src="/assets/img/logo.png?v=0.1.26-logo2" srcset="/assets/img/favicon-32.png?v=0.1.26-logo2 1x, /assets/img/favicon.png?v=0.1.26-logo2 2x, /assets/img/logo.png?v=0.1.26-logo2 4x" alt="" width="26" height="26" style="width:26px;height:26px">LYNX SHARE</a>
+  <a href="/" class="brand" style="font-size:16px"><img src="/assets/img/logo.png?v=0.1.35-logo3" srcset="/assets/img/favicon-32.png?v=0.1.35-logo3 1x, /assets/img/favicon.png?v=0.1.35-logo3 2x, /assets/img/logo.png?v=0.1.35-logo3 4x" alt="" width="26" height="26" style="width:26px;height:26px">LYNX SHARE</a>
   <span>© 2026 · AGPL-3.0</span>
   <span data-i18n="f.logo">Logo by w3teal</span>
   <div class="links2"><a href="https://github.com/Ka1-S/LYNX-SHARE">GitHub</a><a href="https://github.com/Ka1-S/LYNX-SHARE/releases">Releases</a><a href="https://github.com/Ka1-S/LYNX-SHARE/issues">Issues</a><a href="https://discord.gg/7FDWSkKg8j">Discord</a><a href="/#support" data-i18n="f.support">Support</a><a href="/#signing" data-i18n="f.sign">Code signing &amp; privacy</a></div>
   <p class="legal" data-i18n="legal">LYNX SHARE is an independent project, not affiliated with or endorsed by Image-Line, Ableton or BandLab. FL Studio and FL Studio Mobile are trademarks of Image-Line Software; Ableton and Live are trademarks of Ableton AG; BandLab is a trademark of BandLab Technologies.</p>
 </div></footer>
 <script>window.LYNX_EN={"dl.yours":"Your system","aria.step":"{0}, step {1}","ws.none":"Nothing found","ws.ph":"Search the wiki"};</script>
-<script src="/assets/site.js?v=183e0d36" defer></script>
-<script src="/assets/motion.js?v=183e0d36" defer></script>
+<script src="/assets/site.js?v=4216713e" defer></script>
+<script src="/assets/motion.js?v=4216713e" defer></script>
 </body>
 </html>

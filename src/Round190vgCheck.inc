@@ -28,8 +28,8 @@
                 for (const auto& id : tourStops (s))
                     if (const auto* i = findItem (id); i == nullptr || (i->layouts & layoutBit (s)) == 0)
                         bad.add (juce::String (id));
-            check ("the tour: six stops per layout, each a row of that layout", bad.isEmpty() && tourStops (layoutstyle::Style::pattern).size() == 6
-                                                                                    && tourStops (layoutstyle::Style::clipLaunch).size() == 6
+            check ("the tour: six stops per layout, each a row of that layout", bad.isEmpty() && tourStops (layoutstyle::Style::pattern).size() == 7 // (round 191d, A15d: + the first step)
+                                                                                    && tourStops (layoutstyle::Style::clipLaunch).size() == 7
                                                                                     && tourStops (layoutstyle::Style::simple).size() == 6,
                    bad.joinIntoString (", "));
             bad.clear();
@@ -164,7 +164,8 @@
                 for (const auto& r : rows)
                 {
                     hand += toolsguide::findItem (r.id) != nullptr ? 1 : 0;
-                    tools += r.group == toolsguide::Group::editing ? 1 : 0;
+                    // (the editing tools from the registry; round 190wr's hand-written audio clip tools are rows of the group too)
+                    tools += r.group == toolsguide::Group::editing && toolsguide::findItem (r.id) == nullptr ? 1 : 0;
                     gens += r.group == toolsguide::Group::instruments ? 1 : 0;
                     fxs += r.group == toolsguide::Group::effects ? 1 : 0;
                     if (r.group == toolsguide::Group::instruments || r.group == toolsguide::Group::effects)
@@ -177,10 +178,15 @@
                        withCatalogue * 10 >= (gens + fxs) * 9);
 
                 // ---- Show me on every row (the plugins: a few of each kind, they share their kind's target)
+                // (round 190yn: Notes and Lyrics open docked; the docks Show me opened are closed after the rows)
+                const auto notesBefore = ui.isNotesShowing(), lyricsBefore = ui.isLyricsShowing();
                 juce::StringArray failed;
                 int shownCount = 0, geni = 0, fxi = 0;
                 for (const auto& r : rows)
                 {
+                    // (round 191u, b1: a LYNX feature's row runs its Try it, a menu, a window or a web page, with no ring)
+                    if (r.open.rfind ("feature:", 0) == 0)
+                        continue;
                     if (r.group == toolsguide::Group::instruments && geni++ >= 3)
                         continue;
                     if (r.group == toolsguide::Group::effects && fxi++ >= 3)
@@ -206,6 +212,10 @@
                 }
                 check (L + ": Show me rings a control on screen for every row (" + juce::String (shownCount) + ")", failed.isEmpty(),
                        failed.joinIntoString (", "));
+                if (! notesBefore && ui.isNotesShowing())
+                    ui.hideNotes();
+                if (! lyricsBefore && ui.isLyricsShowing())
+                    ui.hideLyrics();
                 closeAllToolWindows();
                 if (auto* h = juce::Component::getCurrentlyModalComponent())
                     h->exitModalState (0);
@@ -241,7 +251,7 @@
                 settle (40);
                 guide.settleForCheck();
                 walk = walk && guide.tourStep() == 0;
-                check (L + ": the tour starts at stop 1, Next and Back move it", walk && stops == 6);
+                check (L + ": the tour starts at stop 1, Next and Back move it", walk && stops == (style == layoutstyle::Style::simple ? 6 : 7)); // (round 191d, A15d)
                 guide.clickForCheck ("skip");
                 settle (10);
                 check (L + ": Skip tour ends it", ! guide.coachShowing() && guide.tourStep() == -1 && guide.state().tourDone);
@@ -251,7 +261,7 @@
                     settle (40);
                     guide.settleForCheck();
                     if (guide.tourStep() != i || ! guide.coachShowing() || guide.ringForCheck().isEmpty() || guide.coachTargetForCheck() == nullptr)
-                        stopFails.add (juce::String (i + 1) + " " + juce::String (toolsguide::tourStops (style)[(std::size_t) juce::jmin (i, 5)]));
+                        stopFails.add (juce::String (i + 1) + " " + juce::String (toolsguide::tourStops (style)[(std::size_t) juce::jmin (i, (int) toolsguide::tourStops (style).size() - 1)]));
                     guide.clickForCheck ("next");
                 }
                 settle (20);

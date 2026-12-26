@@ -94,6 +94,7 @@
 #include "core/BeepMap.h"
 #include "core/Sawer.h"
 #include "core/Slayer.h"
+#include "core/FxSleep.h"
 #include "core/Toxic.h"
 #include "core/Harmless.h"
 #include "core/Harmor.h"
@@ -205,6 +206,7 @@
 #include "core/HeldNotes.h"
 #include "core/Templates.h"
 #include "flp/Flp.h"
+#include "core/Utf8Clean.h" // round 190wc (audit B4-1)
 #include "ui/I18nData.h"
 #include "ui/I18nEnglish.h"
 #include "ui/I18nLocale.h"
@@ -243,6 +245,15 @@ struct Register
             std::printf ("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);             \
         }                                                                                \
     } while (false)
+
+// Round 190zp-B: the menu key captions of core/LiveKeys.h / core/SessionKeys.h are written in the display OS's key names
+// (core/KeyText.h); tests that compare them with Windows' names set them for their run (macOS CI writes "⌘" otherwise)
+struct KeyNamesAs190zp
+{
+    lynx::modmap::Os was = lynx::keytext::displayOs();
+    explicit KeyNamesAs190zp (lynx::modmap::Os os = lynx::modmap::Os::windows) { lynx::keytext::setDisplayOs (os); }
+    ~KeyNamesAs190zp() { lynx::keytext::setDisplayOs (was); }
+};
 
 // Engines that compute in x87 80-bit long double (FL's own arithmetic) match their goldens to the last bit on x86. On
 // ARM64 (Apple Silicon) long double is not the x87 format, so there they hold to a looser bound (round 117).
@@ -8288,6 +8299,7 @@ TEST (vocodex_vocodes_side_inputs)
     VocodexSpec spec;
     lynx::EffectSlot slot = lynx::makeEffectSlot (lynx::EffectKind::vocodex);
     slot.state = spec.bytes();
+    slot.engineRev = 17; // (the plugin as created; revision 18 warms the gains up through FL's pre-roll, round 190yu)
     auto fx = lynx::makeEffect (slot);
     fx->prepare (48000.0);
     CHECK (fx->latencySamples() == 0);
@@ -8532,6 +8544,34 @@ TEST (pitch_correction_bypass_is_a_pure_delay)
     for (std::size_t i = 4000; i < in.size(); ++i)
         worst = std::max (worst, std::abs (formant[i] - in[i - 257]));
     CHECK (worst < 1e-5f);
+}
+
+TEST (pitch_correction_fl_render_preroll_and_no_pdc)
+{
+    // Round 190ym (EffectSlot::engineRev 10): FL's Pitcher reports no latency, and FL's render runs it on 256 samples
+    // of silence before the song; a slot below revision 10 keeps 9 samples of latency and no pre-roll
+    std::vector<float> in (48000);
+    for (std::size_t i = 0; i < in.size(); ++i)
+        in[i] = 0.5f * (float) std::sin (2.0 * 3.141592653589793 * 452.0 * (double) i / 48000.0);
+    auto slot = lynx::makeEffectSlot (lynx::EffectKind::pitchCorrect); // chromatic, instant, A 440
+    CHECK (slot.engineRev >= 10);
+    auto now = lynx::makeEffect (slot);
+    auto old = slot;
+    old.engineRev = 9;
+    auto ref = lynx::makeEffect (old);
+    now->prepare (48000.0);
+    ref->prepare (48000.0);
+    std::vector<float> zl (256, 0.0f), zr (256, 0.0f);
+    ref->process (zl.data(), zr.data(), 256, old.params, 120.0); // the pre-roll by hand
+    auto l = in, r = in, l2 = in, r2 = in;
+    for (std::size_t i = 0; i < l.size(); i += 480)
+    {
+        now->process (l.data() + i, r.data() + i, 480, slot.params, 120.0);
+        ref->process (l2.data() + i, r2.data() + i, 480, old.params, 120.0);
+    }
+    CHECK (l == l2 && r == r2);
+    CHECK (now->latencySamples() == 0);
+    CHECK (ref->latencySamples() == 9);
 }
 
 TEST (pitch_correction_formant_path)
@@ -9485,6 +9525,7 @@ TEST (harmor_engine)
     lynx::ChannelDef c;
     c.instrument = lynx::InstrumentKind::harmor;
     c.pluginState = blob;
+    c.engineRev = 22; // (round 190zq: the reference model's libm maths; revision 23's FastMath is -189 dB from it, Det190zqA2Tests)
     auto render = [] (const lynx::ChannelDef& def, int total, float gl, float gr, int offAt) {
         auto inst = lynx::makeInstrument (lynx::InstrumentKind::harmor);
         inst->configure (def, 120.0);
@@ -10317,6 +10358,7 @@ TEST (sawer_engine)
     c.instrument = lynx::InstrumentKind::sawer;
     c.pluginState = dflt;
     c.samplePath = tablePath;
+    c.engineRev = 11; // (the reference is a fresh engine with 1 rate set; revision 12's FL rate sets: engine190y3)
     auto inst = lynx::makeInstrument (lynx::InstrumentKind::sawer);
     inst->configure (c, 120.0);
     inst->prepare (44100.0);
@@ -10806,8 +10848,11 @@ TEST (harmless_rack)
         rms[4 + 4 * (7 + 13 * 3 + 12)] = 1; // RMS detector on the master (decoded in REA_rodada40)
         CHECK (lynx::hlfx::makeMaximusPreset (rms) != nullptr);
         auto masterMid = st;
-        masterMid[0x1fc] = 1; // "Master Mid mode": not decoded
+        masterMid[0x1fc] = 1; // "Master Mid mode": only where asked for (round 190ym: the Maximus effect, from revision 10)
         CHECK (lynx::hlfx::makeMaximusPreset (masterMid) == nullptr);
+        const auto mid = lynx::hlfx::makeMaximusPreset (masterMid, lynx::hlfx::MaximusBuild::shared, false, true);
+        CHECK (mid != nullptr && lynx::hlfx::maximusMidMode (*mid));
+        CHECK (lynx::hlfx::makeMaximusPreset (masterMid, lynx::hlfx::MaximusBuild::soundgoodizer, false, true) == nullptr);
     }
 }
 
@@ -11536,7 +11581,9 @@ TEST (love_philter_engine)
         CHECK (slot.has_value() && slot->kind == lynx::EffectKind::lovePhilter);
         if (! slot || slot->kind != lynx::EffectKind::lovePhilter)
             return;
-        auto fx = lynx::makeEffect (*slot);
+        auto dllSlot = *slot;
+        dllSlot.engineRev = 17; // (the DLL goldens have no FL pre-roll: revision 18's warm-up is FL's render, round 190yu)
+        auto fx = lynx::makeEffect (dllSlot);
         fx->prepare (44100.0);
         std::vector<float> l (inL), r (inR);
         for (int s = 0; s < N; s += 512)
@@ -12093,7 +12140,9 @@ TEST (multiband_delay_exact)
         CHECK (slot && slot->kind == lynx::EffectKind::multibandDelay && slot->state == st);
         if (! slot)
             return;
-        auto fx = lynx::makeEffect (*slot);
+        auto dllSlot = *slot;
+        dllSlot.engineRev = 17; // (the DLL goldens have no FL pre-roll: revision 18's warm-up is FL's render, round 190yu)
+        auto fx = lynx::makeEffect (dllSlot);
         fx->prepare (44100.0);
         std::vector<float> l (inL), r (inR);
         for (int i = 0, k = 0; i < 8192; ++k)
@@ -12332,10 +12381,14 @@ TEST (fruity_panomatic_balance_blood_overdrive)
 
     // the mixer effects from the FL import: controls as parameters; host blocks of any size
     auto viaImport = [&] (const char* plugin, const std::vector<std::uint8_t>& st, lynx::EffectKind kind, std::initializer_list<Gold> gold) {
-        const auto slot = lynx::effectFromFl (plugin, st, 120.0);
+        auto slot = lynx::effectFromFl (plugin, st, 120.0);
         CHECK (slot && slot->kind == kind);
         if (! slot)
             return;
+        // (round 190yz: the DLL goldens start the engine as the harness did, one frame and a flush; from revision 19 a
+        // PanOMatic slot also runs FL's mixer call on silence first: Dspfix190yzTests.inc)
+        if (kind == lynx::EffectKind::fruityPanOMatic)
+            slot->engineRev = 18;
         auto fx = lynx::makeEffect (*slot);
         fx->prepare (44100.0);
         std::vector<float> l (inL), r (inR);
@@ -13624,6 +13677,7 @@ TEST (gms_engine)
     lynx::ChannelDef c;
     c.instrument = lynx::InstrumentKind::gms;
     c.pluginState = blob;
+    c.engineRev = 17; // (renderReference is the plugin as created: revision 18 adds FL's render resets, round 190yu)
     auto inst = lynx::makeInstrument (lynx::InstrumentKind::gms);
     inst->configure (c, 140.0);
     inst->prepare (44100.0);
@@ -13712,6 +13766,7 @@ TEST (toxic_engine)
     lynx::ChannelDef c;
     c.instrument = lynx::InstrumentKind::toxic;
     c.pluginState = blob;
+    c.engineRev = 19; // (round 190zf: from 20 the rate is set once more after the state, as FL does; the reference does not)
     auto inst = lynx::makeInstrument (lynx::InstrumentKind::toxic);
     inst->configure (c, 140.0);
     inst->prepare (44100.0);
@@ -14456,7 +14511,10 @@ TEST (fruity_phaser_engine)
     if (slot)
     {
         CHECK (lynx::phaserfx::fromParams (slot->params.data()) == ouch);
-        auto fx = lynx::makeEffect (*slot);
+        // the DLL goldens have no pre-roll: a slot below revision 10 (round 190ym) starts its LFO at phase 0
+        auto old = *slot;
+        old.engineRev = 9;
+        auto fx = lynx::makeEffect (old);
         fx->prepare (48000.0);
         std::vector<float> l (4096), r (4096);
         for (int n = 0; n < 4096; ++n)
@@ -14464,8 +14522,32 @@ TEST (fruity_phaser_engine)
             l[(std::size_t) n] = in[2 * (std::size_t) n];
             r[(std::size_t) n] = in[2 * (std::size_t) n + 1];
         }
-        fx->process (l.data(), r.data(), 4096, slot->params, 120.0);
+        fx->process (l.data(), r.data(), 4096, old.params, 120.0);
         CHECK (close (l[1000], -0.788047731f) && close (r[4095], -0.0348635167f));
+        // revision 10: FL's render pre-roll, one 256-sample block of silence after the flush, before the first sample
+        CHECK (slot->engineRev >= 10);
+        auto now = lynx::makeEffect (*slot);
+        now->prepare (48000.0);
+        std::vector<float> l2 (4096), r2 (4096), ref (2 * 4096 + 512, 0.0f);
+        for (int n = 0; n < 4096; ++n)
+        {
+            l2[(std::size_t) n] = in[2 * (std::size_t) n];
+            r2[(std::size_t) n] = in[2 * (std::size_t) n + 1];
+        }
+        now->process (l2.data(), r2.data(), 4096, slot->params, 120.0);
+        lynx::phaserfx::Engine e;
+        e.setRate (48000);
+        e.load (ouch);
+        e.reset();
+        e.render (ref.data(), ref.data(), 256);
+        std::copy (in.begin(), in.begin() + 2 * 4096, ref.begin());
+        for (int o = 0; o < 4096; o += 512)
+            e.render (ref.data() + 2 * o, ref.data() + 2 * o, 512);
+        bool same = true;
+        for (int n = 0; n < 4096; ++n)
+            same = same && l2[(std::size_t) n] == ref[2 * (std::size_t) n] && r2[(std::size_t) n] == ref[2 * (std::size_t) n + 1];
+        CHECK (same);
+        CHECK (! close (l2[1000], -0.788047731f) || ! close (r2[4095], -0.0348635167f)); // the LFO did move
     }
     auto v2 = bytes;
     v2[0] = 2; // FL reads only versions below 2
@@ -15722,6 +15804,146 @@ TEST (slayer_host_levels_and_automation)
     CHECK (plain != ref);
 }
 
+TEST (slayer_sleep_exact)
+{
+    // round 190yp: FL Slayer skips its renders while it rests (Instrument::idle, the rack's beginChunk / idle / render
+    // order) bit for bit: the output and the whole engine state (slayer::stateDigest) equal the sleep-off run's, with
+    // settings (latch, mode, effect, mod wheel), channel pitch and tempo changed in the silence, notes in other modes and
+    // odd block sizes
+    const auto dll = slayerDll();
+    if (dll.empty() || ! lynx::slayerDllUsable (dll))
+        return;
+    const bool wasOn = lynx::fxsleep::enabled();
+    const double rate = 48000.0;
+    struct Step
+    {
+        double at;
+        int kind; // 0 note on, 1 note off, 2 parameter before the chunk, 3 parameter inside it (with notes), 4 channel pitch, 5 tempo
+        int a;
+        float b;
+    };
+    const std::vector<Step> script = {
+        { 0.0, 0, 48, 0.8f }, { 0.0, 0, 55, 0.7f }, { 0.5, 1, 48, 0 }, { 0.5, 1, 55, 0 },
+        { 1.5, 2, 26, 1.0f },        // latch on in the silence (the engine's idle count moves)
+        { 2.0, 2, 24, 3.0f / 5.0f }, // strum mode
+        { 2.3, 2, 28, 0.3f },        // mod wheel (a queued CC 1)
+        { 2.6, 4, 0, 0.5f },         // channel pitch (a pitch bend)
+        { 2.8, 5, 0, 97.0f },        // tempo
+        { 3.0, 2, 20, 9.0f / 15.0f }, // the chorus (never rests)
+        { 3.4, 2, 20, -1.0f },       // back to the run's effect
+        { 3.8, 2, 26, 0.0f },        // latch off
+        { 4.0, 0, 52, 0.9f }, { 4.0, 3, 13, 0.3f }, { 4.0, 0, 59, 0.6f }, { 4.3, 1, 52, 0 }, { 4.3, 1, 59, 0 },
+        { 6.0, 2, 24, 4.0f / 5.0f }, // solo glide
+        { 6.5, 0, 50, 0.8f }, { 6.7, 0, 57, 0.8f }, { 6.9, 1, 57, 0 }, { 7.0, 1, 50, 0 },
+        { 9.0, 2, 24, 0.0f }, { 9.0, 0, 60, 0.7f }, { 9.2, 1, 60, 0 },
+    };
+    static const int sizes[] = { 512, 333, 97, 256, 480, 128, 441, 64, 389, 1024, 17, 700 };
+    const auto total = (std::int64_t) (11.0 * rate);
+    struct Out
+    {
+        std::vector<float> l, r;
+        std::map<int, std::uint64_t> digests; // chunk index → state after its render
+        int skipped = 0;
+    };
+    // `want`: the chunks to take the state after (the sleep-on run's: after a wake, a step and at the end)
+    auto run = [&] (const std::vector<std::uint8_t>& st, int fx, bool sleep, const std::map<int, std::uint64_t>* want) {
+        lynx::fxsleep::setEnabled (sleep);
+        Out o;
+        o.l.assign ((std::size_t) total, 0.0f);
+        o.r.assign ((std::size_t) total, 0.0f);
+        lynx::ChannelDef c;
+        c.instrument = lynx::InstrumentKind::slayer;
+        c.pluginState = st;
+        c.samplePath = dll;
+        c.modelParams = { 0.0f };
+        auto inst = lynx::makeInstrument (lynx::InstrumentKind::slayer);
+        inst->configure (c, 140.0);
+        inst->prepare (rate);
+        const auto fxValue = fx >= 0 ? (float) fx / 15.0f : (float) lynx::slayerStateParams (st)[20] / 15.0f;
+        if (fx >= 0)
+            inst->setParameter (20, fxValue);
+        std::int64_t pos = 0;
+        int chunk = 0;
+        bool slept = false;
+        while (pos < total)
+        {
+            const auto n = (int) std::min<std::int64_t> (sizes[chunk % (int) std::size (sizes)], total - pos);
+            bool notes = false, stepHere = false;
+            for (const auto& s : script)
+            {
+                const auto at = (std::int64_t) (s.at * rate);
+                if (at < pos || at >= pos + n)
+                    continue;
+                stepHere = true;
+                notes = notes || s.kind == 0 || s.kind == 1 || s.kind == 3;
+                if (s.kind == 2)
+                    inst->setParameter (s.a, s.b < 0.0f ? fxValue : s.b);
+                else if (s.kind == 4 || s.kind == 5)
+                {
+                    if (s.kind == 4)
+                        c.sampler.pitch = s.b;
+                    inst->configure (c, s.kind == 5 ? (double) s.b : 140.0);
+                }
+            }
+            inst->beginChunk (n);
+            const auto last = pos + n >= total;
+            const auto wasAsleep = slept;
+            slept = ! notes && ! last && inst->idle();
+            if (slept)
+                ++o.skipped;
+            else
+            {
+                for (const auto& s : script)
+                    if (const auto at = (std::int64_t) (s.at * rate); at >= pos && at < pos + n)
+                    {
+                        if (s.kind == 3)
+                            inst->setParameter (s.a, s.b);
+                        else if (s.kind == 0)
+                            inst->noteOn (s.a, s.b);
+                        else if (s.kind == 1)
+                            inst->noteOff (s.a);
+                    }
+                inst->render (o.l.data() + pos, o.r.data() + pos, n, 0.8f, 0.7f);
+                if (want != nullptr ? want->count (chunk) != 0 : wasAsleep || stepHere || last)
+                    o.digests[chunk] = lynx::slayer::stateDigest (*inst);
+            }
+            pos += n;
+            ++chunk;
+        }
+        return o;
+    };
+    struct Case
+    {
+        const char* preset;
+        int fx; // −1: the preset's own
+        bool rests;
+    };
+    const Case cases[] = { { "BASS Ebass", -1, true }, { "ELEKTRO Pumpy Bass", -1, true }, { "BASS Slap 3", -1, true }, { "DIST WahWah", -1, true },
+                           { "BASS Ebass", 0, true }, { "BASS Ebass", 12, true }, { "BASS Ebass", 13, true }, { "BASS Ebass", 9, false },
+                           { "BASS Ebass", 14, false }, { "BASS Ebass", 1, false }, { "POWER Rock", -1, false } };
+    for (const auto& k : cases)
+    {
+        const auto st = slayerPreset (k.preset);
+        CHECK (! st.empty());
+        if (st.empty())
+            continue;
+        const auto on = run (st, k.fx, true, nullptr);
+        const auto off = run (st, k.fx, false, &on.digests);
+        CHECK (off.skipped == 0);
+        CHECK (off.l == on.l && off.r == on.r);
+        int compared = 0, same = 0;
+        for (const auto& [chunk, d] : on.digests)
+            if (const auto it = off.digests.find (chunk); it != off.digests.end())
+                ++compared, same += it->second == d;
+        CHECK (compared > 0 && same == compared);
+        CHECK (k.rests ? on.skipped > 100 : on.skipped == 0);
+        if (off.l != on.l || off.r != on.r || same != compared || (k.rests ? on.skipped <= 100 : on.skipped != 0))
+            std::printf ("  slayer sleep: %s fx %d: skipped %d, digests %d of %d, output %s\n", k.preset, k.fx, on.skipped, same, compared,
+                         off.l == on.l && off.r == on.r ? "same" : "DIFF");
+    }
+    lynx::fxsleep::setEnabled (wasOn);
+}
+
 TEST (slayer_and_fruity_dance_import)
 {
     // FL Slayer plays on the exact engine when the installation's engine DLL is there (otherwise on the engine with LYNX SHARE's own data);
@@ -15987,6 +16209,9 @@ TEST (newtone_rack_follows_transport)
 }
 #include "HardcoreTests.inc"
 #include "DistructorTests.inc"
+#include "ChoiceText190zz.inc" // round 190zz-A (190zv O5)
+#include "Fxui190zjTests.inc" // round 190zj (sub-round fxui)
+#include "Fxcap190zvC2Tests.inc" // round 190zv (sub-round C2)
 
 // --- missing files (core/MissingFiles.h) ------------------------------------------------------------------------
 
@@ -17640,6 +17865,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Menus168zTests.inc"
 #include "Session168aTests.inc"
 #include "Live169bTests.inc"
+#include "Collab190xfTests.inc" // round 190xf: live sessions — forward secrecy, admission, delivery / order, trim, chat
 #include "Hotfix01313Tests.inc" // round 190rj: hotfix 0.1.31.3 (Online Sessions, PipeWire channel order)
 #include "Live169jTests.inc"
 #include "Live190ahTests.inc"
@@ -17662,6 +17888,8 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "FlPaths124Tests.inc"
 #include "Auto125Tests.inc"
 #include "Rec170dTests.inc"
+#include "Rec190znTests.inc" // round 190zn: the ping's noise, MIDI input times
+#include "Rec190zqBTests.inc" // round 190zq-B: F4 under load (the live clock after a stall, each port's stamp distance)
 #include "Rec177dTests.inc"
 #include "Pain177dTests.inc"
 #include "Mixer177dTests.inc"
@@ -17766,6 +17994,11 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "FlmImport190feTests.inc" // round 190fe: cut groups, 3x Osc lanes, effect Mix, rack parts
 #include "FlmImport190fnTests.inc" // round 190fn: FLM resources folders (O1), FL Studio Mobile Rack in an .flp, META, short SEND
 #include "Bridge176aTests.inc"
+#include "Hosting190zoATests.inc" // round 190zo-A: PACE licence wrapper from the export directory
+#include "core/ExtrasDefaults.h"
+#include "core/PluginTitle.h"
+#include "PluginTitle190zsTests.inc" // round 190zs: plugin window titles (#521, #522)
+#include "DeltaListen190zsTests.inc" // round 190zs: Delta listen per effect slot (#524)
 #include "Issues178aTests.inc"
 #include "Mixer177aTests.inc"
 #include "ClipLauncher181aTests.inc"
@@ -17776,6 +18009,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Groove190fmTests.inc"
 #include "AlsDevices190bqTests.inc"
 #include "AlsDevices190cfTests.inc"
+#include "Lead190zpTests.inc" // round 190zp (lead): Live's legacy Redux -> Lo-fi
 #include "AlsDevices190edTests.inc"
 #include "LiveDev190kkTests.inc" // round 190kk: Erosion → Corrode, Vinyl → Platter, Corpus → Soundboard, Looper, MIDI Effect Racks (uses als190cf::)
 #include "Meld190koTests.inc" // round 190ko: Meld → Braid, Spectral Time → Timeprism, Spectral Resonator → Harmonia (uses als190cf::)
@@ -17786,12 +18020,19 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "LynxModel190nmTests.inc" // round 190nm
 #include "LynxModel190nnTests.inc" // round 190nn
 #include "Tetra190ixTests.inc" // round 190ix
+#include "Tetra190yoTests.inc" // round 190yo (ledger A-Tetra)
 #include "Helix190jaTests.inc" // round 190ja
+#include "HelixFit190zjTests.inc" // round 190zj (fit)
 #include "Helix190miTests.inc" // round 190mi
 #include "Helix190mlTests.inc" // round 190ml
 #include "Helix190mtTests.inc" // round 190mt
 #include "Helix190ocTests.inc" // round 190oc: Helix round 4 (grain / spectral unison, reverse grains)
+#include "Helix190yzTests.inc" // round 190yz: helixfuzz findings (backwards grains on a shorter sample, a NaN sample rate, the take hand-over)
+#include "Dspfix190yzTests.inc" // round 190yz: Lattice Mod's bounded tap glide, Utility's Live controls, Pitch shift's reported delay
 #include "AlsDevices190fmTests.inc"
+#include "Als190xeTests.inc" // round 190xe: envelopes as Live plays them, lot 7 guitar devices (after the Als / AlsDevices helpers)
+#include "Als191haTests.inc" // round 191h-A: lot 8 Live devices, Auto Pan-Tremolo rate table, edited devices back to Live (after Als190xeTests.inc)
+#include "Formats190xpTests.inc" // round 190xp: LV2_PATH, AIFF / FLAC / RF64 markers, the WAV marker round trip
 #include "Merge180cTests.inc"
 #include "Slicer180cTests.inc"
 #include "Slicer190fTests.inc"
@@ -17893,6 +18134,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Extras190amTests.inc"
 #include "Extras190qkTests.inc" // round 190qk: the extras on by default, the user-set list
 #include "Extras190roTests.inc" // round 190ro: Clip-launch strips on (the .flp export unchanged), one-row picks into .als
+#include "Extras190ylTests.inc" // round 190yl: the extras page names its gesture and sound defaults from lists
 #include "PlaylistView190soTests.inc" // round 190so: pinned tracks, mixer rows, wide meters, marker keys, FL's Playlist digits
 #include "Workflow190iuTests.inc" // round 190iu: issues #186 and #191
 #include "Reload190aoTests.inc"
@@ -18060,6 +18302,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "ApexMeter190gpTests.inc"
 #include "Toolchain190gtTests.inc"
 #include "RenderAhead190gqTests.inc"
+#include "Swing190yiTests.inc" // round 190yi (notes B43, #479): swing on an off-beat sixteenth, both modes, render-ahead
 #include "Morphine399_190vdTests.inc" // round 190vd (issue #399): Morphine chords (FL mono presets), notes deleted while they play
 #include "Diptych190vkTests.inc" // round 190vk (issue #398): Diptych, the dimension chorus (core/Diptych.h)
 #include "Ui034_190vmTests.inc" // round 190vm: #399, a native's preset changed while its notes sound
@@ -18113,6 +18356,8 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Pr190jvTests.inc" // round 190jv: Piano roll Scale highlighting › Automatic (FL's key guess)
 #include "PrArp190jvTests.inc" // round 190jv: FL's Piano roll arpeggiator patterns (TPRArpForm law)
 #include "Flm190jvTests.inc" // round 190jv: FL Studio Mobile racks with several instruments / an effect first (BUILD-LIST 19)
+#include "FlmApp190zvTests.inc" // round 190zv: the "FL Studio Mobile" generator (the whole app) plays its instrument channel
+#include "Fx191aBTests.inc" // round 191a-B: SoundFont EMU-envelope velocity law (revision 24)
 #include "FlmExport190ogTests.inc" // round 190og: Save a copy as FL Studio Mobile project (.flm), the writer, the LYNX chunk
 #include "Spin190kbTests.inc" // round 190kb: the worker pool's waiting (statistics, tuning, bounded task-graph waits, adaptive spin)
 #include "Beat190krTests.inc" // round 190kr: the worker pool wakes only the workers a chunk's work needs; the same samples
@@ -18137,6 +18382,8 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Details190ldTests.inc" // round details2_190ld: FL slot and Playlist track lock state, Live Shift+Space continue, FL tool names
 #include "Details190ldPluginTests.inc" // round details2_190ld: Vocoder band levels published while watched, Patcher activity measured only while watched
 #include "Ara190kxTests.inc" // round 190kx: ARA 2 on audio clips (the clips as playback regions, ids, tempo, the clip menu)
+#include "Ara190xkTests.inc" // round 190xk (gap S7): the ARA host tells a plugin only what changed (no index-only updates, a steady tempo map, held during drags)
+#include "Ara190ydTests.inc" // round 190yd: ARA key / chords / read back / shared undo (B12), Newtone idle blocks, Center law, sibilant balance, engine 2 timbre, Melody of a solo voice (row 629)
 #include "LoopAnalysis190kxTests.inc" // round 190kx: loop analysis (key and tempo of the user's own loops; core/LoopAnalysis.h)
 #include "Vocal190liTests.inc" // round 190li: Newtone natural engine (engine 1), modulation / drift split, sung centre, analysis octave guard
 #include "Newtone190lmTests.inc" // rollup 0.1.30 step 8: a new Newtone slot (natural engine) analysed with "Separate close notes"
@@ -18178,6 +18425,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Issues190odTests.inc" // round 190od: issues #236, #238, #239, #240
 #include "Issues190oqTests.inc" // round 190oq: issues #243 (ARA insert, tempo map), #252 (start page)
 #include "Perf190ofTests.inc" // round 190of: the monitor's Longest / Spikes, the split CPU meter (P24), latency check
+#include "Notes191dATests.inc" // round 191d-A (NOTES-SWEEP C35): the Plugin performance monitor's per-track sums
 #include "Tracker190obTests.inc" // round 190ob (0.1.31): tracker follow-ups (module volume automation, the default key)
 #include "Gap190ogTests.inc" // round gap190og (0.1.31): Live Duplicate Loop, Crop Clip, velocity Randomize, mappable transport, Edit menu on devices
 #include "Host190ohTests.inc" // round 190oh: plugin host review, FL's wrapper Settings › GUI (P3)
@@ -18211,6 +18459,11 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "AutoLinks190ovTests.inc" // round 190ov (0.1.31): FL automation clips linked to several controls
 #include "PluginPack190ovTests.inc" // round 190ov (0.1.31): the later LYNX-own engines in the plugin pack
 #include "AutoModes190paTests.inc" // round 190pa (0.1.31): automation write modes (P21), range edits on chosen tracks (P14)
+#include "Razor190y0Tests.inc" // round 190y0 (0.1.35, issue #426): razor edits on audio / pattern / automation clips, copy by drag
+#include "Razor190y2Tests.inc" // round 190y2 (0.1.35, issue #426 part 2): stretch a range, several ranges at once
+#include "Polymeter190y6Tests.inc" // round 190y6 (0.1.35, issue #451): per-row step length (polyrhythm), loop points in row steps, exports
+#include "UiText190yeTests.inc" // round 190ye (0.1.35, B13 UI text + owner items): Live's default set for a new Clip-launch song
+#include "UiText190yqTests.inc" // round 190yq (0.1.35, B13 UI text / windows + B5 docs): Show empty patterns, Tools guide rows, row hover lint
 #include "Tracks190peTests.inc" // round 190pe (0.1.31): track versions (P20) and the import of tracks from another project (P11)
 #include "Jsfx190pjTests.inc" // round 190pj (0.1.32): JSFX support stages 1-2 (issue #241)
 #include "Issue258_190pvTests.inc" // round 190pv: issue #258, a cloned channel's own automation drives its sound
@@ -18255,6 +18508,7 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Q1a190rwTests.inc" // round 190rw (0.1.32 stage Q1 part A: Playlist, Piano roll, Channel rack): the defects it found and fixed
 #include "Q1c190rzTests.inc" // round 190rz (0.1.32 Q1 part C): the rows parts A and B left not exercised
 #include "Q1b190rxTests.inc" // round 190rx (0.1.32 Q1 part B): the defects the feature audit found and fixed
+#include "ZigSources190xqTests.inc" // round 190xq: CMake's sources are all in the Windows zig build (scripts/check-zig-sources.py)
 #include "Q3190ryTests.inc" // round 190ry (0.1.32 stage Q3, fluidity): native engines offered without listing FL's folders; the big UI project
 #include "Issues190seTests.inc" // round 190se: #324 a looped time selection past the song's end plays its clips once, #323 the Browser's double click
 #include "Issue325Tests.inc" // round 190sg (issue #325): a sample dropped on an audio clip replaces its channel's sample (FL 2026)
@@ -18289,9 +18543,125 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "Round190usTests.inc" // round 190us: #388 font list faces; item 134 Clip-launch plays on past the song end, plugins see what plays
 #include "Round190utTests.inc" // round 190ut (issues #389, #390, item 132): linked mutes agree, rack selection knobs, FL's Playlist Ctrl / Shift
 #include "ToolsGuide190vgTests.inc" // round 190vg (0.1.34 block D): the Tools guide (core/ToolsGuide.h, core/ToolsGuideCatalog.h)
+#include "ToolsGuide190zcDTests.inc" // round 190zc-D (0.1.35 B5): plugin when / where lines, search-only words, toolbar and chord rows
 #include "AnalyseSample190vjTests.inc" // round 190vj (0.1.34 block C): the Analyse sample panel's logic, Recent downloads' watcher, links
+#include "Downloader190xaTests.inc" // round 190xa (0.1.35 "Get from a link" part C): the user's downloader, its logic and translation tables
+#include "Opus190xcTests.inc" // round 190xc: LYNX's Opus / WebM reader (damaged files too), the downloader's JavaScript runtime
 #include "Lmms190txTests.inc" // round 190tx (issue #362, queue 0.1.34 item 9): LMMS .mmp / .mmpz import (core/LmmsImport.h)
 #include "Crashes190vlTests.inc" // round 190vl (issues #401, #403, #402): the quick tip never asks its own scale; dialogs scroll above the buttons
 #include "Round190vqTests.inc" // round 190vq (issues #411, #407, #412): Chopper Group notes, Clone keeps names, the shortcut set
 #include "QuickWins190vtTests.inc" // round 190vt: the 0.1.34 REA quick wins (FL, Live, FL Studio Mobile)
 #include "Startup190vuTests.inc" // round 190vu (issue #433): a start that does not finish makes the next one a safe start (core/StartupGuard.h)
+#include "Bugs035_190wcTests.inc" // round 190wc (0.1.35 first fixes): #446 Playlist mute / solo heard at once, #457 wheel setting on every fader, #459 / #460 pins, #455 Simple Add
+#include "Bugs035b_190wmTests.inc" // round 190wm (0.1.35 second batch): #468 output guard + chain-preset audit, #456 unique clones channels, #476 I/O click, #473 / #341, extras
+#include "Tempo190xgTests.inc" // round 190xg: FL's reading of a tempo clip (Song::tempoRev 2)
+#include "Perf190xzTests.inc" // round 190xz: the rack's activity lights on its frames (audit row 294)
+#include "Perf190y7Tests.inc" // round 190y7 (0.1.35 perf part 4): repaints of things that did not change
+#include "Perf190wvTests.inc" // round 190wv (W4 perf batch 6): the Ctrl+wheel zoom glide, Pitch shift reports its delay
+#include "Bugs190wpTests.inc" // round 190wp (0.1.35 fix batch 3): FLAC in the tools, Maximus' other curve shapes, old FL packs
+#include "Bugs190wrTests.inc" // round 190wr (0.1.35 fix batch 4): freeze stems in the song's pieces, the split render with controllers, the smart jobs
+#include "Smart190xhTests.inc" // round 190xh (0.1.35, audit W2 gap #2): the smart tools' key, onset, tempo and chord detectors
+#include "Stab190xdTests.inc" // round 190xd (0.1.35 stability batch 8): safe numbers, settings depth cap, crash classes, save temps
+#include "Robust190wxTests.inc" // round 190wx (0.1.35 robustness batch 7): nesting, size clamps, SFZ budgets, scan licence windows
+#include "Recio190xrTests.inc" // round 190xr (0.1.35 batch B10): Disk recording options, step edit keys, I/O and collaboration small features
+#include "Sweep190xvTests.inc" // round 190xv (0.1.35 NOTES-SWEEP): the opt-in anonymous session counter (core/SessionCounter.h)
+#include "ClipTools190xyTests.inc" // round 190xy (issue #367): Tame sibilance / Level the clip, the clip's pre-FX volume envelope
+#include "PreFx190y1Tests.inc" // round 190y1 (issue #315): Create pre-FX volume automation (Fruity Balance in slot 1 + its Volume clip)
+#include "Surround190yaTests.inc" // round 190ya (issue #289): the N-channel Master, the fold-down, the channel mask, the Surround Panner
+#include "FlpExport190y5Tests.inc" // round 190y5: every FL-native effect LYNX makes is exported as FL's own plugin + its automation
+#include "Sf2Mods190ybTests.inc" // round 190yb (Discord): SoundFont 2.01 modulators (pmod / imod, the default modulators)
+#include "Security190ybTests.inc" // round 190yb: file-reader hardening (fuzzing + read-through), the damaged inputs
+#include "TypingKeys190ybTests.inc" // round 190yb (Discord): a typing-keyboard key that stayed stuck
+#include "FlInterop190y9Tests.inc" // round 190y9: FL interop part 2 (Squeeze / Vintage Phaser / Pitch Shifter / LuxeVerb writers, BooBass automation, rack loops in MIDI / DAWproject)
+#include "Engine190xoTests.inc" // round 190xo (0.1.35 batch B4 part 1): Braid's LFO 1 transformers, Tetra's Sync loop, Echoform's glide
+#include "Engine190xsTests.inc" // round 190xs (0.1.35 batch B4 part 2): Harmor / Transistor Bass live edits, Echoform Hybrid / Tape glide
+#include "Engine190xxTests.inc" // round 190xx (0.1.35 batch B4 part 3): a clip sliced while it plays, the Ogun bank data, the song end in renders
+#include "Engine190y3Tests.inc" // round 190y3 (0.1.35 engine parity part 4): Autogun's Magic Dust stage on AVX2 kernels, the same samples
+#include "Engine190y8Tests.inc" // round 190y8 (0.1.35 engine parity part 5): Sawer revision 13, FL's rate sets around the state
+#include "Issues190xmUiTests.inc" // round 190xm (0.1.35 GitHub issues batch): #483 export wildcards
+#include "Issues190xmPlTests.inc" // round 190xm part pl (#439, #477, #484, #488-#490): the Playlist's mouse, wheel and zoom extras
+#include "Issues190xmDevTests.inc" // round 190xm part dev: issues #474 (raw MIDI on Linux), #472 (FPC envelope editor)
+#include "Issues190xmPinsTests.inc" // round 190xm part pins: #430 pin colours, #458 pin pages, #425 the shortcuts switch, #424 #449 #453 key-map actions
+#include "Issues190xmEngTests.inc" // round 190xm part eng (0.1.35): #496 polyphony counts voices, #493 track delete / undo silence
+#include "Engine190ygTests.inc" // round 190yg (0.1.35 engine parity part 6, instruments): SimSynth revision 14, Patcher passes the song on
+#include "Rollup190yjTests.inc" // rollup 190yj (0.1.35 integration): revisions 14 (190yg) and 15 (190wp's Sytrus FLAT, moved) apart
+#include "Formatsci190yhTests.inc" // round 190yh (0.1.35 B11 formats leftovers + B9 release process): FLM automation, DAWproject sends, MIDI export notes
+#include "Formats190ywTests.inc" // round 190yw (0.1.35 B11 formats / B10 / B9): #510 FL effect pattern events, .als clip envelopes, MIDI / DAWproject
+#include "Templates190ywTests.inc" // round 190yw (0.1.35 J-templates): templates in subfolders, .flp / .als templates, FL's .nfo and installed templates
+#include "Audio190ywTests.inc" // round 190yw (0.1.35 B11, sub-round b): export rates / MP3 VBR, WAV LIST/INFO, gapless MP3
+#include "Misc190ywTests.inc" // round 190yw (sub-round c): Missing files names, FL backup levels, ...
+#include "Formats190zbTests.inc" // round 190zb: issue #510 for FL's generators (measured raw ranges, GMS parameter numbers)
+#include "Sytrus190zfTests.inc" // round 190zf: Sytrus parameters by FL's numbers (song-start values into the state, live operator volumes / filter values)
+#include "Midi190zbaTests.inc" // round 190zb (sub-round a): MIDI learn detection, Value Scaling, velocity mapping, metronome extras, capture dot, step lengths
+#include "Safety190zbbTests.inc" // round 190zb_b: crash offers, update channel, load log, settings transfer, safe start, cache
+#include "Formats190zbcTests.inc" // round 190zb (sub-round c): Edison undo modes, fast scan, export options, sampler / groove readers, missing-file candidates
+#include "Io190ywTests.inc" // round 190yw (0.1.35 audit: file types on every OS, groove formats, device open, Link hint)
+#include "Engine190ymTests.inc" // round 190ym (0.1.35 engine parity part 7, effects): Drum Buss ceiling, Waveshaper, Utility beyond 24 dB, effect revision 10
+#include "Engine190ytTests.inc" // round 190yt (0.1.35 engine part 8): #502 Mod X / Y offset automation (revision 17), #479 8th-note swing, stopped quiet instruments
+#include "Views190zcTests.inc" // round 190zc (audit B13): the mixer separation knob as an automation target (FL 0x1FC2)
+#include "Timing190ykTests.inc" // round 190yk (0.1.35 batch B15, engine timing): revision 16, the Sampler end reads and the clip end fade
+#include "Rest190yoTests.inc" // round 190yo (0.1.35 audit batch B14): FPC multi-drop, Drum Rack pad copy, chain paste, FLM MiniSynth OSC Mod, FLEX note
+#include "Issues190yrTests.inc" // round 190yr (0.1.35 GitHub issues #479 #501 #503-#508 #510 #511): crash attribution, swing reach, export lead-in, spacers, smooth zoom
+#include "Issues190yrFlpTests.inc" // round 190yr (#502 #510): .flp pattern events / song-start values on hosted plugins, Mod X / Y offsets
+#include "Fx190yuTests.inc" // round 190yu (0.1.35 effects parity part 2): GMS render resets (revision 18)
+#include "Perf190yyTests.inc" // round 190yy (0.1.35 performance part 3): transport reset = the export start, resampler seeds
+#include "Engine190zhTests.inc" // round 190zh (0.1.35 B15 engine + B1 perf + a324c5): FL's slot switch, track EQ, master pitch and main swing as automation targets
+#include "PocketUi190yzTests.inc" // round 190yz: the FL Studio Mobile module pages (captions translated, pages registered)
+#include "RackCmd190yzTests.inc" // round 190yz rackcmd (0.1.35 B14 part 2): rack variation commands (MIDI / Key Map Mode), chain / pad extract to a new track
+#include "EventEdit190zcWTests.inc" // round 190zc-W (0.1.35 B13 tool windows): FL's event editor Edit menu, Relocate events, Auto smoothing
+#include "ResFix190zoDTests.inc" // round 190zo-D (D1): FLM DW Sampler / Slicer and Fruity Slicer read a mapped (> 30 s) sample whole
+#include "PerfAuto190zhTests.inc" // round 190zh (0.1.35 item 4): effect live meters once per block
+#include "Banks190zfTests.inc" // round 190zf (sub-round banks): FL generator bank gaps, revision 20 (Toxic TBio sources / rate after state, Kepler / Exo / Transistor Bass warm-up, Exo tails and saturation HQ)
+#include "Health190zfTests.inc" // round 190zf (health2): LYNX Synth 4-point band-limiting, Hush 48 kHz grid filters (revision 20)
+#include "Fxinst190zfTests.inc" // round 190zf (sub-round fxinst): GMS / DrumSynth Live FL calls, Distructor default chorus, Drumpad first-hit noise and velocity (revision 20)
+#include "Engine190zkTests.inc" // round 190zk (190zh decision 1): automated slot switches fade (LYNX extra) or step (FL-exact)
+#include "Dsp190zkBTests.inc" // round 190zk-B (0.1.35 B2 native DSP CPU): exact sleeps of FL-port / built-in effects, visual taps, Peak Controller, DirectWave idle
+#include "Tools190zkCTests.inc" // round 190zk-C (0.1.35 B12 smart tools): slice preview, key alternatives / sections, beat grid phase, chord tool, Fruity Slicer 2 import
+#include "Dsp190zkATests.inc" // round 190zk (sub-round A, 0.1.35 B2): own / Live-device effects sleep in silence bit for bit, revision 22 law-1 reverbs
+#include "Transport190zjTests.inc" // round 190zj (190zf's D7 b): the rack makes only the transport calls an engine reads
+#include "Formats190zjTests.inc" // round 190zj: Live Utility's Bass Mono / wide widths on the Utility's Live controls (.als import / export)
+#include "Dspq190zjTests.inc" // round 190zj (sub-round dspq): DX10 FL calls, Patcher generator gains (revision 21)
+#include "Keys190zgbTests.inc" // round 190zg-b (0.1.35 UX part 3, keys and accessibility): Audio editor / Tracker keys in the key map
+#include "Look190zgTests.inc" // round 190zg-c (0.1.35 UX part 3, the look): Text size for literal sizes, colour-blind state pairs, theme fixes kept by tests
+#include "StaleDrag190znTests.inc" // round 190zn-B (issue #515): a drag whose release the window manager took ends at once
+#include "PianoRoll190zsBTests.inc" // round 190zs-B: issue #523 (Porta key), 5b FL preset cache, 5c start-up writes off the message thread
+#include "Engine190zqTests.inc" // round 190zq (0.1.35 engine part 9): a channel put in / moved mid-song keeps the others' sound (audio clips, per-channel state by identity)
+#include "Stretch190zqTests.inc" // round 190zq-C (0.1.35 engine part 9, B15): pitch track at the splice frames (exact)
+#include "Stretch190zuBTests.inc" // round 190zu-B (0.1.35 engine part 10): General's percussive law (revision 23), exact splice savings
+#include "Dsp190zqATests.inc" // round 190zq (sub-round A, 0.1.35 engine part 9): Lattice Mod / Echoform / Voice Shift sleep in silence bit for bit
+#include "Det190zqA2Tests.inc" // round 190zq-A2 (427611, ChannelDef::engineRev 23): DetMath in six engines, revision 22 kept, 23 within FastMath's error
+#include "Look190zpATests.inc" // round 190zp-a (0.1.35 UX part 4, the look): plugin editors' caption room
+#include "Link190zpTests.inc" // round 190zp-B (0.1.35 UX part 4): Live's Link Tracks (shared time selection, linked clip edits)
+#include "Ux190zpcTests.inc" // round 190zp-c (0.1.35 UX part 4, sub-round C): Touch pads geometry, Custom actions
+#include "Update190ztTests.inc" // round 190zt (audit J-updater 7bb084, I-updateCheck a271b0): signed update metadata (minisign over SHA256SUMS.txt)
+#include "Update191hcTests.inc" // round 191h-C (audit J-updater bbb0dc): the Windows helper keeps the installed version aside (ownedInstallNames)
+#include "Engine190zuTests.inc" // round 190zu (0.1.35 engine part 10, lead): item 4, solo renders of stretched audio clips repeat
+#include "Engine190zuATests.inc" // round 190zu-A (190zq decision 1): automated values move inside their units (RackState::unitSplit, revision 23 LYNX songs); old law kept for rev 22 / FL
+#include "Decision190zuCTests.inc" // round 190zu-C (190zq owner decisions 9 / 11 / 12): Live's sidechain tap points + mono, export dither kinds, dB pan laws
+#include "LiveAutoFilter190zvATests.inc" // round 190zv-A (0.1.35 B4 Live rows): Live Auto Filter modulation laws (Peak Controller / Filter, revision 24)
+#include "Perf190zyBTests.inc" // round 190zy-B (0.1.35 plugin performance): native engines' vector paths = their scalar bits; FL data files kept per process
+#include "Io190zzTests.inc" // round 190zz (0.1.35 B10 / B11, lead): SysEx to the hardware MIDI ports
+#include "Formats190zzbTests.inc" // round 190zz-b (0.1.35 B11 formats): export MID box, SF2 levels, downgrade targets, modules, LMMS, substitutes
+#include "Remote190zzCTests.inc" // round 190zz-C (B10 remote / collaboration): OSC parser fuzz / round trip / address map / gate, phone remote rules, kept chat and presence cues, support thank-you state
+#include "Engine191aTests.inc" // round 191a (0.1.35 engine part 11): hosted VST3 / CLAP / VST2 parameters move inside their units (RackState::unitSplit, revision 23 LYNX songs); revision 22 / FL keep the old law
+#include "Cpu191aCTests.inc" // round 191a-C (0.1.35 engine part 11, B2): exact CPU wins (Pocket SuperSaw hold, Ember paired post, Quell band law)
+#include "Stretch191aATests.inc" // round 191a-A (0.1.35 engine part 11): General's percussive law switched off (STRICT gate), revision 23 = 22 bit for bit
+#include "Notes191dBTests.inc" // round 191d sub-round B (NOTES-SWEEP B18): the optional reader clamps (gzip sniff prefix, ZIP name index, IT shared samples, .als group nesting and pass x note budget)
+#include "Dsp191gATests.inc" // round 191g-A (0.1.35 leftovers, own effects): the exact CPU wins' claims (libm skips, phase wraps, Prism's copied designs, Voice Shift's rest fast paths) and Glow Leveler's revision-28 side-chain refit
+#include "Dsp191gBTests.inc" // round 191g-B (0.1.35 leftover instrument rows): Sytrus FFT butterflies and Helix paired filters = their scalar bits
+#include "Dsp191gCTests.inc" // round 191g-C (0.1.35 FL captures): Fruity Big Clock state, Keyboard Controller smoothing (revision 28)
+#include "Formats191hbTests.inc" // round 191h-B (0.1.35 leftover formats): OpenMPT mix levels, LMMS LADSPA effects / Kicker on natives
+#include "Ui191iTests.inc" // round 191i (0.1.35 leftover UI and views rows): the Picker panel's Sort › Audio / Automations
+#include "Issues191jTests.inc" // round 191j (issues #531 / #532 / #533): FL's "Infinite" = no length, names that are not UTF-8, LV2 folders through a link once, shortcuts with a menu open
+#include "Discover191uTests.inc" // round 191u: the discoverability package (Work like, What's new, FeatureMap, pop-out)
+#include "Issues191mTests.inc" // round 191m (issues #468 input loop guard, #483 names per format, #519, #517)
+#include "MidiRec191nTests.inc" // round 191n (issue #538): a Clip-launch / Simple take into a new clip of the armed track
+#include "Idle191pTests.inc" // round 191p: the RAM readout lists the process tree only when it can have changed (idle CPU)
+#include "WriteBlock191sTests.inc" // round 191s (Discord): a refused recording / save / export says why (core/WriteBlock.h)
+#include "Fpc191sTests.inc" // round 191s (issue #472): FPC's envelope editor, several points at once and its Options menu
+#include "Env191vTests.inc" // round 191v: the Envelope / instrument tab as FL 2026's (FL's page on every Sampler and on LYNX Synth)
+#include "Follow191kATests.inc" // round 191k-A (0.1.35 follow-ups, revision 32): Timeprism frame spread over a hop, FLM 3x Osc velocity -> pan law and Free Run inside FL
+#include "Follow191kBTests.inc" // round 191k-B (191h D3 fast scan kinds, D4 File › Project files... list)
+#include "Follow191kCTests.inc" // round 191k-C (0.1.35 follow-up): Facet EQ per-band dynamics (Pro-Q 4), the channel Velocity slot played live, the 0.1.26 copy target
+#include "Issues191zTests.inc" // round 191z (issues #539 Sytrus / Ogun / Autogun noise, #540 FL note fine pitch)
+#include "Reuse191oTests.inc" // round 191o: a project opened over another plays its own engine revision (RackState::build)

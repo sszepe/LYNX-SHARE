@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #include <juce_audio_formats/juce_audio_formats.h>
 
@@ -20,7 +21,13 @@ class SampleLibrary
 public:
     SampleLibrary();
 
+    // `path`: the file, or (round 190yw) a name from core/SampleFiles.h samplePlayKey — the file + "|mp3-gapless", its
+    // gapless decode, cached apart from the file's own
     std::shared_ptr<const SampleData> load (const juce::String& path);
+    // Round 190xe (Live's Sample Reference.als: 2,677 short samples, 2.9 GB decoded): the sample from the memory-mapped disk
+    // cache whatever its length (as samples above streamAboveSeconds always are), so a project with thousands of short
+    // samples keeps them out of the process's memory. Shares load()'s cache: either one finds what the other loaded.
+    std::shared_ptr<const SampleData> loadMapped (const juce::String& path);
     // The sample when something already holds it loaded (nullptr otherwise): never reads the file (round 149: the
     // stream prefetcher looked its clips up with load(), which decoded again every audio clip whose channel plays a
     // time-stretched copy, seconds on every edit of a song with many of them)
@@ -75,8 +82,26 @@ public:
         // round 190gn (A2): the stretched copies mapped from the disk cache (locked in RAM: not the process's memory)
         int stretchedMapped = 0;
         std::int64_t stretchedMappedBytes = 0;
+        // round 190zo-C: of the mapped samples, those mapped because RAM was over its budget (setRamBudget)
+        int budgetMapped = 0;
+        std::int64_t budgetMappedBytes = 0;
     };
     static MemoryUse memoryUse();
+    // Round 190zo-C: the bytes of the mapped samples (and stretched copies) that are in memory right now (-1: can't
+    // tell). Any thread except the audio thread; costs a page-table walk of every mapping (the RAM view, not per frame).
+    static std::int64_t residentMappedBytes();
+
+    // Round 190zo-C (ledger E-streaming:2.0:3771c3): a budget for the decoded samples held in RAM (0 = no limit, the
+    // default for every engine the app does not set it for: renders, tests). Past it, a sample that only audio clips play
+    // (setMappablePaths) is decoded to the memory-mapped disk cache instead of RAM, as samples above streamAboveSeconds
+    // always are: the same floats and file metadata (loop, markers, ACID beats), so never a sound change; the stream
+    // prefetcher reads ahead of the playhead as for those. Samples other players read (samplers, slicers, effects) stay
+    // in RAM whatever the budget: only the audio clip path is known to read mapped samples ahead of the audio thread.
+    static void setRamBudget (std::int64_t bytes) noexcept;
+    static std::int64_t ramBudget() noexcept;
+    // The paths that only audio clips play in the project being opened (AudioEngine::setSong and the imports set it
+    // before their samples are read). A path left out of it is read into RAM again if the budget had mapped it.
+    static void setMappablePaths (std::set<juce::String> paths);
     // the bytes of the mapped stretched copies that are resident and locked right now (-1: can't tell); the load log
     // shows it next to stretchedMappedBytes: equal = no page of them can fault on the audio thread
     static std::int64_t lockedStretchedBytes();
@@ -108,14 +133,25 @@ public:
     // user is told why). Set once at start-up.
     using SoundFileDecoder = juce::File (*) (const juce::File& file);
     static void setSoundFileDecoder (SoundFileDecoder decoder) noexcept;
+    // round 190wx (L-1, L-9): the most frames `file` can hold for what `reader` reads (PCM: its bytes; compressed: far
+    // more); createReader cuts a header's claimed length to it. Public for the checks.
+    static juce::int64 framesFileCanHold (const juce::File& file, const juce::AudioFormatReader& reader);
 
 private:
-    std::unique_ptr<juce::AudioFormatReader> createReader (const juce::File& file);
+    // `gaplessMp3` (round 190yw): an MP3 file is decoded with mp3::Timing::gapless (a name from samplePlayKey)
+    std::unique_ptr<juce::AudioFormatReader> createReader (const juce::File& file, bool gaplessMp3 = false);
     std::shared_ptr<const SampleData> loadStreamed (const juce::File& file, juce::AudioFormatReader& reader);
-    std::shared_ptr<const SampleData> decode (const juce::String& path);
+    std::shared_ptr<const SampleData> decode (const juce::String& path, bool mapped = false);
+    std::shared_ptr<const SampleData> loadVia (const juce::String& path, bool mapped);
 
     juce::AudioFormatManager formats;
 };
 // Brings in from disk the range [from, to) (seconds) of a mapped sample. Any thread except the audio thread.
 void prefetchSample (const SampleData& data, double fromSeconds, double toSeconds);
+
+// Round 190yh (audit G-audioDecode "an unreadable sample has no import-report line"): why a file that exists could not be
+// decoded, in English for the import report: "the file is empty", "not an audio format LYNX reads", or a known audio
+// container whose encoding LYNX does not decode or which is damaged. "" when the file is a readable audio file that holds
+// no audio (FL keeps such zero-length WAVs inside some projects: they play silence in FL too, nothing is lost).
+std::string undecodableReason (const juce::File& file);
 } // namespace lynx

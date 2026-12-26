@@ -1,4 +1,6 @@
 #include "ui/SupportLynx.h"
+#include "ui/ButtonRow.h" // round 190zp-a (issue #518)
+#include "ui/OpenLink.h" // round 190xr: links in offline mode
 #include "engine/SafeWrite.h"
 
 #include <cmath>
@@ -26,13 +28,21 @@ class SupportText final : public juce::Component
 public:
     static constexpr int textWidth = 460;
 
-    SupportText()
+    // round 190zz-C (audit I-support:1.0:7887d2): `thanks` = the person opened the donation page from this window before:
+    // a thank-you line first; the last line says how a monthly donation is made on the Ko-fi page
+    explicit SupportText (bool thanks = false)
     {
+        if (thanks)
+            thanksLine = tr ("Thank you for supporting LYNX SHARE!");
         paragraphs = { tr ("LYNX SHARE is free and open source, made by an independent developer."),
                        tr ("Donations keep the project going. They pay for the server (VPS) behind sharing, the relay and the tests; the AI tools "
-                           "and tokens used in development; the website; the Apple developer account for signed Mac builds; and the reference "
+                           "and tokens used in development; the website; later, an Apple developer account for signed Mac builds; and the reference "
                            "plugins used to check the sound quality."),
-                       tr ("Donating is optional and never unlocks anything. Everything in LYNX SHARE stays free for everyone.") };
+                       tr ("Donating is optional and never unlocks anything. Everything in LYNX SHARE stays free for everyone."),
+                       tr ("Once or every month: \"Donate monthly\" opens the same Ko-fi page; tick \"Make this monthly\" there before you donate."),
+                       tr ("\"Liberapay\" and \"GitHub Sponsors\" open LYNX SHARE's pages there instead: Liberapay for a donation every week, month or year, GitHub Sponsors once or every month.") };
+        if (thanksLine.isNotEmpty())
+            paragraphs.insert (0, thanksLine);
         int h = 6;
         for (int i = 0; i < paragraphs.size(); ++i)
             h += (int) std::ceil (layout (i).getHeight()) + gap;
@@ -60,9 +70,13 @@ private:
     juce::TextLayout layout (int i) const
     {
         juce::AttributedString s;
-        const auto last = i == paragraphs.size() - 1;
-        // (the middle paragraph, the list of costs, a step quieter)
-        s.append (paragraphs[i], theme::font (theme::type::body + 0.5f, last), i == 1 ? theme::colour::textSecondary : theme::colour::textPrimary);
+        const auto first = thanksLine.isNotEmpty() ? 1 : 0; // (the thank-you line, in the accent, comes before the texts)
+        const auto k = i - first;
+        // (the list of costs and the monthly note a step quieter; "never unlocks anything" in bold)
+        if (i < first)
+            s.append (paragraphs[i], theme::font (theme::type::body + 1.5f, true), theme::colour::accent);
+        else
+            s.append (paragraphs[i], theme::font (theme::type::body + 0.5f, k == 2), k == 1 || k >= 3 ? theme::colour::textSecondary : theme::colour::textPrimary);
         s.setWordWrap (juce::AttributedString::byWord);
         s.setLineSpacing (2.0f);
         juce::TextLayout l;
@@ -71,20 +85,33 @@ private:
     }
 
     juce::StringArray paragraphs;
+    juce::String thanksLine;
 };
 
 // round 190jp (design190ia slice 20): the one LYNX dialog frame (it was this window's look: the strip, the frame) with
-// its title row; "Donate on Ko-fi" stays the accent default
+// its title row; the first Donate button stays the accent default
 class SupportWindow final : public ui::dialog::Dialog
 {
 public:
-    SupportWindow() : ui::dialog::Dialog (tr ("Support LYNX SHARE"), SupportText::textWidth + 2 * ui::dialog::padding)
+    // round 190zz-C (audit I-support:1.0:7887d2): "Donate once" (the accent default) and "Donate monthly" both open the
+    // Ko-fi page (links only: LYNX handles no payment); "Close"
+    explicit SupportWindow (bool thanks) : ui::dialog::Dialog (tr ("Support LYNX SHARE"), SupportText::textWidth + 2 * ui::dialog::padding), text (thanks)
     {
         setComponentID ("support.window");
         addContent (text);
-        auto& donate = addDialogButton (tr ("Donate on Ko-fi"), 1, true);
+        auto& donate = addDialogButton (tr ("Donate once"), 1, true);
         donate.setComponentID ("support.donate");
         donate.setTooltip (juce::String (links::donate));
+        auto& monthly = addDialogButton (tr ("Donate monthly"), 2);
+        monthly.setComponentID ("support.monthly");
+        monthly.setTooltip (juce::String (links::donate));
+        // 0.1.35 (owner): Liberapay and GitHub Sponsors, after Ko-fi's two (Ko-fi stays the accent default)
+        auto& liberapay = addDialogButton (tr ("Liberapay"), 3);
+        liberapay.setComponentID ("support.liberapay");
+        liberapay.setTooltip (juce::String (links::liberapay));
+        auto& sponsors = addDialogButton (tr ("GitHub Sponsors"), 4);
+        sponsors.setComponentID ("support.sponsors");
+        sponsors.setTooltip (juce::String (links::sponsors));
         addDialogButton (tr ("Close"), 0, false, true);
     }
 
@@ -103,20 +130,35 @@ void styleButton (juce::TextButton& b, bool primary)
 
 void openDonatePage()
 {
-    juce::URL (links::donate).launchInDefaultBrowser();
+    lynx::openWebLink (links::donate);
 }
 
 std::unique_ptr<juce::AlertWindow> makeSupportWindow()
 {
-    return std::make_unique<SupportWindow>();
+    return makeSupportWindow (supportnote::thanked (loadState()));
+}
+
+std::unique_ptr<juce::AlertWindow> makeSupportWindow (bool thankYou)
+{
+    return std::make_unique<SupportWindow> (thankYou);
 }
 
 void showSupportWindow()
 {
     auto* window = makeSupportWindow().release();
     window->enterModalState (true, juce::ModalCallbackFunction::create ([] (int result) {
-                                 if (result == 1)
-                                     openDonatePage();
+                                 if (result >= 1 && result <= 4)
+                                 {
+                                     if (result == 3)
+                                         lynx::openWebLink (links::liberapay);
+                                     else if (result == 4)
+                                         lynx::openWebLink (links::sponsors);
+                                     else
+                                         openDonatePage();
+                                     auto s = loadState(); // (round 190zz-C: the window thanks them from now on)
+                                     supportnote::donated (s, juce::Time::currentTimeMillis());
+                                     saveState (s);
+                                 }
                              }),
                              true);
     keepAboveMainWindow (*window);
@@ -170,7 +212,8 @@ NoteCard::NoteCard (std::function<void (supportnote::Choice)> onChoice) : choice
         };
         addAndMakeVisible (*b);
     }
-    setSize (width, height);
+    // (round 190zp-a: wider when the buttons' texts need it, a translation or a larger Text size)
+    setSize (juce::jmax (width, 28 + 8 + ui::buttonrow::needed (buttonRow())), height);
 }
 
 juce::TextButton* NoteCard::buttonForSnapshot (supportnote::Choice c)
@@ -198,15 +241,18 @@ void NoteCard::paint (juce::Graphics& g)
                       area.removeFromTop (50), juce::Justification::centredLeft, 3, 1.0f);
 }
 
+std::vector<std::pair<juce::Component*, int>> NoteCard::buttonRow()
+{
+    // (issue #518, round 190zp-a: the three buttons one gap apart, the row at the right; on macOS "Support" touched "Not now")
+    return { { &supportButton, ui::buttonrow::widthOf (supportButton, 28, 84) }, { &laterButton, ui::buttonrow::widthOf (laterButton, 28, 84) },
+             { &neverButton, ui::buttonrow::widthOf (neverButton, 28, 120) } };
+}
+
 void NoteCard::resized()
 {
     auto row = getLocalBounds().reduced (14, 12).removeFromBottom (28);
     row.removeFromLeft (8);
-    const auto w = [] (juce::TextButton& b) { return b.getBestWidthForHeight (28) + 18; };
-    supportButton.setBounds (row.removeFromLeft (juce::jmax (84, w (supportButton))));
-    neverButton.setBounds (row.removeFromRight (juce::jmax (120, w (neverButton))));
-    row.removeFromRight (6);
-    laterButton.setBounds (row.removeFromRight (juce::jmax (84, w (laterButton))));
+    ui::buttonrow::placeRight (row, buttonRow());
 }
 
 // --- the start-up note -------------------------------------------------------------------------------------------------
@@ -299,7 +345,7 @@ void StartupNote::place()
     if (card == nullptr)
         return;
     const auto inset = bottomInset != nullptr ? bottomInset() : 0;
-    card->setTopLeftPosition (parent.getWidth() - NoteCard::width - 16, parent.getHeight() - inset - NoteCard::height - 12);
+    card->setTopLeftPosition (parent.getWidth() - card->getWidth() - 16, parent.getHeight() - inset - NoteCard::height - 12);
 }
 
 void StartupNote::chosen (supportnote::Choice c)

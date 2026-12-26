@@ -2,6 +2,30 @@
     // queue item 58 (a file dropped into LYNX on Linux finishes the XDND drag as accepted: JUCE fix 62), queue item 82
     // (the Playlist's Time markers › Delete, as FL's). Included in the app class of Main.cpp; --round190tetest <report>
     // and --selftest "round190te".
+    // Round 190yh (audit L-selftest, the window-manager leg of scripts/selftest-wm.sh): a test window's native window is
+    // shown and holds the keys before the check clicks and types, as a real window does before the user acts. Under a
+    // window manager both arrive some time after setVisible (the manager maps the window, then gives it the focus): the
+    // checks clicked and typed before that and the keys went nowhere. On a bare X server and on Windows this returns at
+    // once. `settle` dispatches the messages (the focus event among them); at most `ms`.
+    static void waitUntilShownAndFocused (juce::ComponentPeer* peer, const std::function<void()>& settle, int ms = 3000)
+    {
+        if (peer == nullptr)
+            return;
+       #if JUCE_LINUX || JUCE_BSD
+        if (auto* display = juce::lynxX11Display(); display != nullptr)
+            lynx::xdndtest::waitViewable (display, (unsigned long) (juce::pointer_sized_uint) peer->getNativeHandle(), ms);
+       #endif
+        const auto end = juce::Time::getMillisecondCounter() + (juce::uint32) ms;
+        for (auto asked = false; ! peer->isFocused() && juce::Time::getMillisecondCounter() < end;)
+        {
+            if (! asked)
+                peer->grabFocus(), asked = true;
+            settle();
+            juce::Thread::sleep (10);
+        }
+        settle();
+    }
+
     juce::String round190teCheck (juce::String& log)
     {
         using namespace lynx;
@@ -74,9 +98,9 @@
                 juce::String d;
                 const auto& s = offline.getSong();
                 for (std::size_t c = 0; c < s.channels.size(); ++c)
-                    d << juce::String::fromUTF8 (s.channels[c].name.c_str()) << "->" << s.channels[c].mixerTrack << " ";
+                    d << lynx::utf8text::toJuce (s.channels[c].name) << "->" << s.channels[c].mixerTrack << " ";
                 for (int t = 3; t <= 5 && t < (int) s.mixer.size(); ++t)
-                    d << "| " << t << " " << juce::String::fromUTF8 (s.mixer[(std::size_t) t].name.c_str()) << " " << juce::String::toHexString ((int) s.mixer[(std::size_t) t].colour);
+                    d << "| " << t << " " << lynx::utf8text::toJuce (s.mixer[(std::size_t) t].name) << " " << juce::String::toHexString ((int) s.mixer[(std::size_t) t].colour);
                 return d;
             };
             // channels 1 and 2 selected, insert 3 selected: 1 -> 3, 2 -> 4, the inserts named and coloured after them
@@ -166,7 +190,12 @@
                 window.setUsingNativeTitleBar (true);
                 window.setContentNonOwned (&ui, true);
                 window.setVisible (true);
+                waitUntilShownAndFocused (window.getPeer(), [&] { // (round 190yh: under a window manager; JUCE's messages too)
+                    settle();
+                    for (int i = 0; i < 256 && juce::detail::dispatchNextMessageOnSystemQueue (true); ++i) {}
+                });
                 ui.workspaceForTest().activate (Panel::channelRack);
+                // (round 190yi's B21 wait for the same thing: rollup 190yj keeps round 190yh's waitUntilShownAndFocused above)
                 ui.grabKeyboardFocus(); // (as the app's main window gives it at start)
                 for (int k = 0; k < 20; ++k)
                     settle();
@@ -174,7 +203,8 @@
                 auto* peer = strips.getPeer() != nullptr ? strips.getPeer() : window.getPeer();
                 if (peer != nullptr && strips.isShowing())
                 {
-                    const auto at = peer->getComponent().getLocalPoint (&strips, strips.headerAreaForSnapshot (3).getCentre().toFloat());
+                    // (round 190yv: a peer takes its points unscaled: times the global scale, LYNX_UI_SCALE=200 in the WM leg without xsettingsd)
+                    const auto at = peer->getComponent().getLocalPoint (&strips, strips.headerAreaForSnapshot (3).getCentre().toFloat()) * peer->getComponent().getDesktopScaleFactor();
                     const auto now = juce::Time::currentTimeMillis();
                     peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, at, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0.0f, now);
                     peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, at, {}, 1.0f, 0.0f, now + 40);
@@ -298,7 +328,9 @@
             settle (400);
             auto* peer = window.getPeer();
             const auto handle = peer != nullptr ? (unsigned long) (juce::pointer_sized_uint) peer->getNativeHandle() : 0ul;
-            const auto physical = [] (juce::Point<int> g) { return juce::Desktop::getInstance().getDisplays().logicalToPhysical (g); };
+            // (round 190yv: a component's screen point times the global scale is the Displays' logical point: LYNX_UI_SCALE=200, the
+            // Linux WM leg without xsettingsd, ran these checks with a global scale of 2 and their pointer at half the place)
+            const auto physical = [] (juce::Point<int> g) { return juce::Desktop::getInstance().getDisplays().logicalToPhysical ((g.toFloat() * juce::Desktop::getInstance().getGlobalScaleFactor()).roundToInt()); };
             // the XdndActionCopy atom (atoms are the server's: any connection gives the same number)
             unsigned long copyAtom = 0;
             if (auto* x11 = dlopen ("libX11.so.6", RTLD_NOW))

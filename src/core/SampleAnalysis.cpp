@@ -9,7 +9,9 @@
 
 #include "core/AutoWarp.h"
 #include "core/ClipWarp.h"
+#include "core/AudioFeatures.h"
 #include "core/Instruments.h"
+#include "core/KeyDetect.h"
 #include "core/Loudness.h"
 #include "core/Song.h"
 #include "core/TempoDetect.h"
@@ -107,7 +109,93 @@ Span excerptOf (double totalSeconds) noexcept
     return { start, length };
 }
 
-Report analyse (const SampleData& audio, const std::string& fileName)
+double gridPhase (const SampleData& audio, double bpm)
+{
+    const auto frames = audio.frames();
+    if (! (bpm > 0.0) || ! (audio.sampleRate > 0.0) || frames < 1024)
+        return 0.0;
+    const auto beat = 60.0 / bpm;
+    const auto hop = (double) std::max<long long> (16, std::llround (0.005 * audio.sampleRate)) / audio.sampleRate;
+    // the whole band's onset curve and the bass band's (a 2-pole low-pass at 150 Hz, run twice), each scaled to its peak
+    const auto* l = audio.leftData();
+    const auto* r = audio.isStereo() ? audio.rightData() : nullptr;
+    const auto whole = tempodetect::onsetCurve (l, r, frames, audio.sampleRate, hop);
+    std::vector<float> low (frames);
+    {
+        const auto w = 2.0 * 3.141592653589793 * 150.0 / audio.sampleRate;
+        const auto a = w / (1.0 + w);
+        double y1 = 0.0, y2 = 0.0, y3 = 0.0, y4 = 0.0;
+        for (std::size_t i = 0; i < frames; ++i)
+        {
+            const auto x = r != nullptr ? 0.5 * ((double) l[i] + (double) r[i]) : (double) l[i];
+            y1 += a * (x - y1);
+            y2 += a * (y1 - y2);
+            y3 += a * (y2 - y3);
+            y4 += a * (y3 - y4);
+            low[i] = (float) y4;
+        }
+    }
+    const auto bass = tempodetect::onsetCurve (low.data(), nullptr, frames, audio.sampleRate, hop);
+    const auto n = std::min (whole.size(), bass.size());
+    if (n < 8)
+        return 0.0;
+    const auto peakOf = [n] (const std::vector<float>& c) {
+        float m = 0.0f;
+        for (std::size_t i = 0; i < n; ++i)
+            m = std::max (m, c[i]);
+        return m > 0.0f ? 1.0f / m : 0.0f;
+    };
+    const auto kw = peakOf (whole), kb = peakOf (bass);
+    std::vector<double> c (n);
+    for (std::size_t i = 0; i < n; ++i)
+        c[i] = (double) whole[i] * kw + 2.0 * (double) bass[i] * kb;
+    const auto at = [&c, n, hop] (double t) {
+        const auto x = t / hop;
+        const auto i = (std::size_t) x;
+        if (i + 1 >= n)
+            return 0.0;
+        const auto f = x - (double) i;
+        return c[i] * (1.0 - f) + c[i + 1] * f;
+    };
+    const auto total = (double) frames / audio.sampleRate;
+    auto best = 0.0, bestScore = -1.0;
+    for (auto phase = 0.0; phase < beat; phase += hop)
+    {
+        double score = 0.0;
+        for (auto t = phase; t < total; t += beat)
+            score += at (t);
+        if (score > bestScore + 1.0e-9)
+        {
+            bestScore = score;
+            best = phase;
+        }
+    }
+    return best;
+}
+
+Report analyse (const SampleData& audio, const std::string& fileName, const std::function<bool()>& cancelled)
+{
+    auto out = analyseValues (audio, fileName, cancelled);
+    if (! out.valid || (cancelled && cancelled()))
+        return out;
+    // round 190zk-C: what the panel draws to check the result (the beat grid, the key per section) and the key's
+    // neighbours. The detectors read the whole file (the key: its first 4 minutes, as above).
+    const features::Mono all { audio.leftData(), audio.isStereo() ? audio.rightData() : nullptr, audio.frames(), audio.sampleRate };
+    const auto& res = out.loop;
+    if (res.bpm > 0.0)
+        out.gridStart = res.wholeBeats || res.tempoSource == loopanalysis::TempoSource::acid ? 0.0 : gridPhase (audio, res.bpm);
+    if (res.key && res.keySource != loopanalysis::KeySource::name)
+    {
+        const auto k = keydetect::detect (all, {}, cancelled);
+        out.keyAlternatives = keydetect::alternatives (k, *res.key, 3);
+    }
+    if (out.seconds >= 40.0 && ! (cancelled && cancelled()))
+        out.keySections = keydetect::sections (all, 20.0, {}, cancelled);
+    out.valid = ! (cancelled && cancelled());
+    return out;
+}
+
+Report analyseValues (const SampleData& audio, const std::string& fileName, const std::function<bool()>& cancelled)
 {
     Report out;
     const auto frames = audio.frames();
@@ -132,9 +220,40 @@ Report analyse (const SampleData& audio, const std::string& fileName)
     for (std::size_t i = 0; i < count; ++i)
         mono.left[i] = 0.5f * (l[i] + r[i]);
 
+    // the key of the whole file (up to 4 minutes, from its start: a key is heard over the whole piece), sure or not
+    const auto wholeKey = [&] (loopanalysis::Result& res) {
+        if (res.key)
+            return;
+        const features::Mono all { audio.leftData(), audio.isStereo() ? audio.rightData() : nullptr, frames, audio.sampleRate };
+        if (const auto k = keydetect::detect (all, {}, cancelled); k.key)
+        {
+            res.key = k.key;
+            res.keyConfidence = k.confidence;
+            res.keySource = loopanalysis::KeySource::detected;
+            out.keyUnsure = ! k.sure;
+        }
+    };
     if (out.seconds <= loopanalysis::maxSeconds)
     {
         out.loop = loopanalysis::analyse (mono, fileName);
+        // no loop of whole beats (an excerpt, a take): the "Detect tempo" detector's tempo when its pulse is clear
+        if (out.loop.bpm <= 0.0 && out.seconds >= 8.0 && ! (cancelled && cancelled()))
+        {
+            tempodetect::Options o;
+            o.snapToLength = false;
+            o.cancelled = cancelled;
+            if (const auto t = tempodetect::detect (mono.left.data(), nullptr, mono.left.size(), mono.sampleRate, o); t.bpm > 0.0 && t.confidence >= 0.35)
+            {
+                out.loop.bpm = t.bpm;
+                out.loop.tempoConfidence = t.confidence;
+                out.loop.tempoSource = loopanalysis::TempoSource::detected;
+                out.loop.beats = out.seconds * t.bpm / 60.0;
+                out.loop.wholeBeats = false;
+            }
+        }
+        if (! (cancelled && cancelled()))
+            wholeKey (out.loop);
+        out.valid = ! (cancelled && cancelled());
         return out;
     }
 
@@ -163,6 +282,7 @@ Report analyse (const SampleData& audio, const std::string& fileName)
         // "Detect tempo" detector, core/TempoDetect, as its dialog reads any clip: its estimate whenever it finds a pulse)
         tempodetect::Options o;
         o.snapToLength = false; // (the stretch's length means nothing)
+        o.cancelled = cancelled;
         const auto t = tempodetect::detect (mono.left.data(), nullptr, mono.left.size(), mono.sampleRate, o);
         if (t.bpm > 0.0)
         {
@@ -179,12 +299,9 @@ Report analyse (const SampleData& audio, const std::string& fileName)
         res.keyConfidence = 1.0f;
         res.keySource = loopanalysis::KeySource::name;
     }
-    else if (const auto d = loopanalysis::detectKey (mono); d.key)
-    {
-        res.key = d.key;
-        res.keyConfidence = std::clamp (d.margin * 5.0f, 0.0f, 1.0f); // (as loopanalysis::analyse rates it)
-        res.keySource = loopanalysis::KeySource::detected;
-    }
+    else if (! (cancelled && cancelled()))
+        wholeKey (res);
+    out.valid = ! (cancelled && cancelled());
     return out;
 }
 
@@ -398,7 +515,7 @@ std::string percentDecode (const std::string& s)
 
 bool isArchiveHost (const std::string& host) { return host == "archive.org" || host == "www.archive.org"; }
 
-const char* const linkAudioExtensions[] { "wav", "mp3", "flac", "ogg", "oga", "m4a", "aif", "aiff", "opus", "wv" };
+const char* const linkAudioExtensions[] { "wav", "mp3", "flac", "ogg", "oga", "m4a", "aif", "aiff", "opus", "wv", "weba", "mka" };
 
 // the parts of a path after "/<word>/" ("/details/abc/x.mp3" -> {"abc", "x.mp3"})
 std::vector<std::string> partsAfter (const std::string& path, const std::string& word)
@@ -477,7 +594,7 @@ std::vector<ArchiveFile> archiveAudioFiles (const std::vector<ArchiveFile>& file
         const auto ext = lower (extensionOf (name));
         if (ext == "flac" || ext == "wav" || ext == "aif" || ext == "aiff") return 0;
         if (ext == "mp3") return 1;
-        if (ext == "ogg" || ext == "oga" || ext == "opus" || ext == "m4a") return 2;
+        if (ext == "ogg" || ext == "oga" || ext == "opus" || ext == "weba" || ext == "m4a") return 2;
         return -1;
     };
     auto stem = [] (const std::string& name) {
@@ -574,6 +691,8 @@ std::string audioSignature (const unsigned char* b, std::size_t n)
         return "ogg";
     if (at (0, "wvpk"))
         return "wv";
+    if (n >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) // EBML: WebM / Matroska (round 190xc)
+        return "webm";
     if (at (4, "ftyp"))
         return "m4a";
     if (at (0, "ID3"))

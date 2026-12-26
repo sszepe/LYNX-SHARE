@@ -44,6 +44,13 @@ struct PdcPlan
     bool any() const noexcept;
 };
 
+// Round 190yk (perfbench --nopdc, E-pdc): a benchmark switch that builds every plan as if no channel or slot had a latency,
+// so a project renders without any compensation delay line (its paths then do not line up). Off everywhere but there.
+namespace pdcbench
+{
+inline std::atomic<bool> off { false };
+}
+
 // `channelLatency[c]` = latency of the channel's instrument; `slotLatency[t][s]` = of the slot's
 // effect (0 if disabled). Vectors smaller than the Song count as 0.
 // `sampleRate` converts the tracks' manual latencies (ms) to samples.
@@ -72,6 +79,16 @@ int insertEffectsLatency (const PdcPlan& plan, const Song& song, int track, doub
 // (141 samples at 44.1 kHz, 153 at 48 kHz). tests/MixerQol190qhTests.inc measures it.
 int switchFadeSamples (double sampleRate) noexcept;
 
+// Round 190zk (round 190zh's owner decision 1; LYNX extra "mixer.automatedSlotFade", on by default): a slot that an
+// automation clip switches on or off (FL's target 0x1F00) crossfades over switchFadeSamples too, as LYNX's own switch
+// does: no click. Off (Settings › LYNX extras, and its "FL-exact" button): the slot steps on or off at once, as FL's
+// setter does (FLEngine 0x1046a70, docs/analise/REA_rodada190zh.md). Read by the audio thread.
+inline std::atomic<bool>& automatedSlotFade() noexcept
+{
+    static std::atomic<bool> on { true };
+    return on;
+}
+
 // Stereo delay line with an integer delay, allocated on creation. process() does not allocate.
 class DelayLine
 {
@@ -86,6 +103,7 @@ public:
     DelayLine (int delaySamples, std::shared_ptr<DelayLine> previous, int previousDelay, int fadeSamples);
 
     int length() const noexcept { return delay; }
+    int ringLength() const noexcept { return capacity; } // (round 190yp: the samples the ring holds)
     // (audio thread, round 190qh) a line whose move to no delay is over: it changes nothing any more
     bool passesThrough() const noexcept { return delay == 0 && ! moving; }
     void process (float* left, float* right, int n) noexcept; // in place

@@ -26,6 +26,8 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "core/Song.h"
 
@@ -92,8 +94,21 @@ enum Param
     // amplifier — LYNX's own static law of the amplifier stage after the FET (level-dependent H2 / H3, a DC part, the
     // harmonics led by a first-order pre-emphasis), fitted on our Comp Off / Comp On stairs of the reference (REA_rodada190mg_dyn
     // §3). The value carries the compressed path's level at the amplifier: (dB + 64) / 128 (the translator's Input + voicing gain)
-    fetAmp
+    fetAmp,
+    // round 190y3, hidden like fetLaw (saved while non-zero; 0 = off, every project before): Range at its top (60 dB)
+    // means no limit (120 dB), as Live's Glue Compressor's "Range >= 50" (live-rows §8: Live reached 78.6 dB of
+    // reduction where Crest stopped at 60). Set only by the Glue translator; below its top the Range knob limits as before
+    rangeOpen,
+    // round 190yu, hidden like rangeOpen (saved while non-zero; 0 = off, every project before, FL imports and new
+    // instances): Live's Glue Compressor law. 1 = the input is clamped at ±20 (+26 dBFS) before the detector and the gain
+    // stage, as Live's Glue measured (190cz z3 pre40 / pre50 stairs: the output turns square from +26…+28 dBFS in, the
+    // same at every Range; z1 pre70: a square of ±0.03 at Range >= 60, ±0.11 at Range 40), and past 11.5 dB of reduction
+    // its deeper law (liveGlueBend* in DynamicsSuite.cpp); 0.5 = the clamp only (Live's Range 50 … 60). Set only by the
+    // Glue translator
+    liveGlue
 };
+// round 190y3: the reduction's limit (dB): Range, or 120 with rangeOpen on and Range at its top
+double rangeLimitDb (const EffectParams& p) noexcept;
 double fetAmpDb (float v) noexcept;   // the wet path's gain to the amplifier's reference level (dB)
 float fetAmpValue (double db) noexcept;
 constexpr int fetVoices = 10;
@@ -234,6 +249,15 @@ enum Global { xover1 = legacyBands * fieldsPerBand, xover2, xover3, slope, looka
               c6Float0 };
 enum C6Field { c6On, c6Freq, c6Width, c6Thr, c6Range, c6Gain, c6Att, c6Rel, c6Fields };
 inline int c6Param (int band, int field) noexcept { return c6Float0 + c6Fields * band + field; }
+// Round 190zj (B-LiveEQThree db04ee, owner decision R2 a of round 190yz), hidden (saved while non-zero; only Live's EQ
+// Three translator sets them): the slot opens on Live's EQ Three face (plugui::eqThreeLayout: GainLow / GainMid / GainHi,
+// the L / M / H kill keys, FreqLow / FreqHi and 24 / 48) instead of Prism's own page, and which of the three bands are
+// killed (1 = killed). Prism's engine never reads them: the face edits Prism's own controls (eqThreeEdit).
+constexpr int eqThreeFace = c6Float0 + 2 * c6Fields, eqThreeKill0 = eqThreeFace + 1;
+// the edits one change on the EQ Three face makes: a kill key also sets the bands' solo switches (the bands still on are
+// soloed, none = no solo; all killed = Prism's lowest output, as the translator does), the 24 / 48 switch also sets both
+// crossovers' own slopes; any other control is itself alone
+std::vector<std::pair<int, float>> eqThreeEdit (const EffectParams& p, int param, float value);
 float c6FreqValue (double hz) noexcept;
 float c6WidthValue (double q) noexcept;
 float c4LawValue (bool opto) noexcept;

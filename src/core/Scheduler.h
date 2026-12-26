@@ -16,6 +16,11 @@ namespace lynx
 // started. Two clips of the same channel overlapping (FL's crossfaded vocal comps) both play, as in FL (REA_rodada107 §5).
 constexpr int audioClipKeyBase = 128;
 constexpr int audioClipKey (std::size_t playlistIndex) noexcept { return audioClipKeyBase + (int) (playlistIndex % 1000000u); }
+namespace clipfollow
+{
+// Issue #493 (round 190xm, core/ClipFollow.h): the key a voice of a Playlist clip that is gone takes (no clip has it)
+constexpr int goneKey (int previousIndex) noexcept { return audioClipKeyBase + 1000000 + (previousIndex % 1000000); }
+} // namespace clipfollow
 
 constexpr float noOffLength = -2.0f; // NoteEvent::lengthTicks of a note that gets no "off" (round 190tc)
 
@@ -198,6 +203,13 @@ inline double ticksPerSample (double bpm, double sampleRate) noexcept
 // declick bits, where its file starts): the Scheduler's, and the Playlist's clip Preview through the clip's channel
 // (round 190ey, live check 190ew PL-3). `tps` = ticks per sample.
 NoteEvent audioClipNote (const Song& song, const Clip& clip, std::size_t clipIndex, double tps) noexcept;
+// Issue #493 (round 190xm, core/ClipFollow.h): after the Playlist's audio clips changed while playing, at startTick (the
+// block's first sample): each audio clip in progress that plays in the song and whose voice does not sound
+// (sounding (context, channel, key) == 0; −1 = not this renderer's channel, left alone) starts there, mid-way, as a
+// start of playback starts it; each audio clip already over (cut or trimmed before the play head) whose voice still
+// sounds gets its "off". Returns how many events it added (unsorted).
+int followClipsAt (const Song& song, double startTick, double ticksPerSampleValue, EventBuffer& out, std::int64_t songLength, bool wrap,
+                   int (*sounding) (void* context, int channel, int key), void* context) noexcept;
 
 // Generates the pattern's events (playing in a loop) in the interval [startTick, startTick + numSamples * tps).
 // A note starting at t generates "on" at t and "off" at t + length.
@@ -275,13 +287,22 @@ struct ScheduleIndex
     std::vector<int> nextOfPattern;
     // Round 190gp: the Playlist's clips by time, so a block visits only the clips it can reach instead of every clip.
     // Bucket b holds, in Playlist order, the clips whose [start, end + 1] meets [b · bucketTicks, (b + 1) · bucketTicks)
-    // (the first bucket also every clip that starts before 0, the last every clip that reaches past it).
+    // (the first bucket also every clip that starts before 0, the last every clip that reaches past it). Round 190ys: the
+    // automation clips are in none (nothing that visits the buckets plays them).
     // bucketTicks 0 = none (every clip is visited, as before). `clipCount`: the Playlist it was built for.
     std::int64_t bucketTicks = 0;
     std::size_t clipCount = 0;
     std::vector<std::uint32_t> bucketFirst; // bucket b's clips: bucketClips[bucketFirst[b] … bucketFirst[b + 1])
     std::vector<std::uint32_t> bucketClips;
+    // Round 190zh (a324c5): the Playlist's automation clips on the main swing (FL 0x40000001), in Playlist order. Empty:
+    // every note takes Song::swing, as before
+    std::vector<std::uint32_t> swingClips;
 };
+
+// Round 190zh: the main swing at song tick `tick` (Song::swing's 0…1) — its clips by the rule of every target (the clip
+// that plays, else the last one that ended, else Song::swing; Song::targetValueAt), the value by FL's law
+// (fltarget::swingAmount: FL's 0…128). Without clips (or index), Song::swing.
+float swingAt (const Song& song, const ScheduleIndex* index, double tick) noexcept;
 
 // FL's pattern clip takeover (Song::patternClipTakeover, issue #158): the song tick from which Playlist clip `clipIndex`
 // starts no more notes — the start of the first later clip of its pattern that plays (on any track; the same start:
@@ -300,6 +321,20 @@ PlayedTiming playedTiming (const Note& note, float swing, const ChannelDef* c) n
 
 // The largest Misc › Shift of the channels, in ticks.
 std::int64_t maxChannelShift (const std::vector<ChannelDef>& channels) noexcept;
+
+// Round 190wv (Song::tempoRev 1): while one lives on this thread, the blocks scheduled start between two samples of
+// tick / tps's grid (a moving tempo held per FL tick: RackRenderer::planTempoSegments), and an event's sample counts from
+// the block's own start. Without one, a block starts on a whole sample of tick / tps (one tempo; tempoRev 0).
+struct ScopedTickFrame
+{
+    explicit ScopedTickFrame (bool on) noexcept;
+    ~ScopedTickFrame() noexcept;
+    ScopedTickFrame (const ScopedTickFrame&) = delete;
+    ScopedTickFrame& operator= (const ScopedTickFrame&) = delete;
+
+private:
+    bool was;
+};
 
 ScheduleIndex makeScheduleIndex (const Song& song);
 // ScheduleIndex::songLength of a song: max (songLength(), loopEnd) while the time selection loops (loopPlays()), else
@@ -340,6 +375,17 @@ bool resumeAudioClipAt (const Song& song, const Clip& clip, std::size_t key, dou
 void scheduleSongAround (const Song& song, const TrackMask& taken, const TrackMask& givenBack, double startTick, int numSamples,
                          double ticksPerSampleValue, EventBuffer& out, bool resume, const ScheduleIndex* index, bool wrap,
                          bool chase, bool fill = false) noexcept;
+// Issue #446 (round 190wc): the Playlist's mutes changed while playing (a track muted, un-muted or soloed, a clip muted with
+// the Mute tool). Each audio clip in progress at startTick that the song no longer plays gets its "off" on the block's
+// first sample, and each one it plays again that does not sound starts there, in the middle, as a start of playback
+// would start it. `sounding (context, channel, key)`: 1 its voice sounds, 0 it does not, -1 the channel is not this
+// renderer's (left alone). Notes of pattern clips end where they were going to (core/Scheduler.h ScheduledNotes, FL).
+// Returns how many events it added (unsorted).
+int followPlaylistMutes (const Song& song, double startTick, double ticksPerSampleValue, EventBuffer& out, const ScheduleIndex* index, bool wrap,
+                         int (*sounding) (void* context, int channel, int key), void* context, const TrackMask* skipTracks = nullptr) noexcept;
+// What the Playlist's mutes are now (track mutes, clip mutes, a comping audition): two songs that play the same clips have
+// the same value. RackState::build keeps it; the renderer compares it with the snapshot it played before.
+std::uint64_t playlistMuteSignature (const Song& song) noexcept;
 
 // One clip played once where it is (no song loop), its events in the block (not sorted): Performance mode's passes.
 // Round 190pm: `pass` = the clip's loops played before this one (a launched clip's), for its notes' Conditions; `fill` = Fill on.

@@ -1,10 +1,13 @@
 #include "ui/QuickPick.h"
+#include "engine/SafeText.h"
 
 #include "core/PluginPicks.h" // (round 190qi's Recent list: the extra's switch)
 #include "core/Rack.h"
 
 #include <algorithm>
 
+#include "core/Discover.h"   // (round 191u: menus.lynxCategory)
+#include "core/FeatureMap.h" // (round 191u: LYNX's own plugins)
 #include "core/FlSynths.h"
 #include "core/NativeEngines.h"
 #include "core/PluginCatalog.h"
@@ -161,7 +164,7 @@ bool categorizedItems (juce::PopupMenu& menu, AudioEngine& engine, const std::ve
     };
     std::function<juce::PopupMenu (const plugincatalog::MenuFolder&)> submenu = [&] (const plugincatalog::MenuFolder& f) {
         juce::PopupMenu m;
-        for (const auto& sub : f.sub) m.addSubMenu (juce::String::fromUTF8 (sub.name.c_str()), submenu (sub));
+        for (const auto& sub : f.sub) m.addSubMenu (lynx::utf8text::toJuce (sub.name), submenu (sub));
         addItems (m, f.items);
         return m;
     };
@@ -180,11 +183,11 @@ bool categorizedItems (juce::PopupMenu& menu, AudioEngine& engine, const std::ve
         {
             if (view == plugincatalog::MenuView::tree)
             {
-                menu.addSubMenu (juce::String::fromUTF8 (f.name.c_str()), submenu (f));
+                menu.addSubMenu (lynx::utf8text::toJuce (f.name), submenu (f));
                 continue;
             }
-            menu.addSectionHeader (juce::String::fromUTF8 (f.name.c_str()));
-            for (const auto& sub : f.sub) menu.addSubMenu (juce::String::fromUTF8 (sub.name.c_str()), submenu (sub));
+            menu.addSectionHeader (lynx::utf8text::toJuce (f.name));
+            for (const auto& sub : f.sub) menu.addSubMenu (lynx::utf8text::toJuce (sub.name), submenu (sub));
             addItems (menu, f.items);
         }
         // Tree: the folders as submenus first, then the root entries
@@ -247,10 +250,54 @@ std::string effectKey (const EffectSlot& slot)
     return std::string ("lynx:fx:") + effectInfo (slot.kind).name;
 }
 
+std::string builtinName (const std::string& key)
+{
+    for (const char* prefix : { "lynx:gen:", "lynx:fx:" })
+        if (key.rfind (prefix, 0) == 0)
+            return key.substr (std::char_traits<char>::length (prefix));
+    return key;
+}
+
+namespace
+{
+template <typename Entry, typename Thing>
+bool lynxGroup (juce::PopupMenu& menu, AudioEngine& engine, const std::vector<Entry>& entries, bool instruments, std::function<void (Thing)> add)
+{
+    if (! discover::lynxCategoryShown())
+        return false;
+    juce::PopupMenu group;
+    auto& host = engine.getPluginHost();
+    for (const auto& own : featuremap::ownPlugins)
+    {
+        if (own.instrument != instruments)
+            continue;
+        for (const auto& e : entries)
+            if (e.folder != 3 && e.key.rfind ("lynx:", 0) == 0 && builtinName (e.key) == own.name && ! host.isHidden (e.key))
+            {
+                group.addItem (shownName (engine, e.key, e.label), e.available, false, [&engine, key = e.key, make = e.make, add] {
+                    if (auto thing = make())
+                    {
+                        engine.getPluginHost().notePluginPicked (key); // (round 190qi: Recent)
+                        add (std::move (*thing));
+                    }
+                });
+                break;
+            }
+    }
+    if (group.getNumItems() == 0)
+        return false;
+    menu.addSubMenu ("LYNX SHARE", group); // (the product's name: not translated)
+    menu.addSeparator();
+    return true;
+}
+} // namespace
+
 void addGeneratorMenu (juce::PopupMenu& menu, AudioEngine& engine, std::function<void (ChannelDef)> pick,
                        std::function<void()> chooseSample, const ChannelDef* current, juce::Component* owner)
 {
     const auto entries = generatorEntries (engine, true);
+    // round 191u (round 2, item b1): LYNX's own instruments first, in a "LYNX SHARE" group (extra menus.lynxCategory)
+    lynxGroup<GeneratorEntry, ChannelDef> (menu, engine, entries, true, pick);
     // issue #130: the plugin list first (the user's own instruments are the ones they reach for most), then FL's
     // generator categories below
     juce::PopupMenu plugins;
@@ -277,7 +324,7 @@ void addGeneratorMenu (juce::PopupMenu& menu, AudioEngine& engine, std::function
             }
             else
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("FL engines"),
-                                                        tr ("This engine needs the data files of an FL Studio installation, which were not found or could not be read."));
+                                                        tr ("This engine needs the data files of an FL Studio installation, which were not found or could not be read. Install FL Studio, or set its folder in Settings › Files › FL Studio folder."));
         });
     });
     if (chooseSample)
@@ -291,13 +338,13 @@ juce::File pluginDatabaseFolder()
 
 juce::File pluginDatabaseFolder (bool instruments, const std::string& userFolder)
 {
-    return juce::File (juce::String::fromUTF8 (plugindb::folderOnDisk (pluginDatabaseFolder().getFullPathName().toStdString(), instruments, userFolder).c_str()));
+    return juce::File (lynx::utf8text::toJuce (plugindb::folderOnDisk (pluginDatabaseFolder().getFullPathName().toStdString(), instruments, userFolder)));
 }
 
 juce::File pluginDatabaseEntry (const std::string& key, bool instruments)
 {
     const auto path = plugindb::entryFile (pluginDatabaseFolder().getFullPathName().toStdString(), key, instruments);
-    return path.empty() ? juce::File() : juce::File (juce::String::fromUTF8 (path.c_str()));
+    return path.empty() ? juce::File() : juce::File (lynx::utf8text::toJuce (path));
 }
 
 namespace
@@ -401,19 +448,19 @@ juce::String shownName (AudioEngine& engine, const std::string& key, const juce:
 {
     const auto& names = engine.getPluginHost().pluginNames();
     if (const auto it = names.find (key); it != names.end())
-        return juce::String::fromUTF8 (it->second.c_str());
+        return lynx::utf8text::toJuce (it->second);
     return original;
 }
 
 juce::String slotName (AudioEngine& engine, const EffectSlot& slot)
 {
     if (! slot.title.empty()) // (round 190tc: the slot's own name, FL's "Plugin name" box / the .flp's)
-        return juce::String::fromUTF8 (slot.title.c_str());
-    const auto original = juce::String::fromUTF8 (projectcontents::effectSlotName (slot).c_str());
+        return lynx::utf8text::toJuce (slot.title);
+    const auto original = lynx::utf8text::toJuce (projectcontents::effectSlotName (slot));
     if (slot.kind == EffectKind::plugin)
         return slot.plugin.id.empty() ? original : shownName (engine, slot.plugin.id, original);
     if (slot.kind == EffectKind::patcher && slot.patcher.isRack()) // (round 183c: a rack: its name, else its kind's)
-        return slot.patcher.rack.front().name.empty() ? tr ("Audio Effect Rack") : juce::String::fromUTF8 (slot.patcher.rack.front().name.c_str());
+        return slot.patcher.rack.front().name.empty() ? tr ("Audio Effect Rack") : lynx::utf8text::toJuce (slot.patcher.rack.front().name);
     if (slot.isSubstitute() || original != juce::String (effectInfo (slot.kind).name)) // (a stand-in shows what it stands for)
         return original;
     return shownName (engine, std::string ("lynx:fx:") + effectInfo (slot.kind).name, original);
@@ -450,7 +497,7 @@ std::vector<Pick> renamed (AudioEngine& engine, const std::vector<Entry>& entrie
     const auto& names = engine.getPluginHost().pluginNames();
     for (const auto& e : entries)
         if (const auto it = names.find (e.key); it != names.end())
-            out.push_back ({ juce::String::fromUTF8 (it->second.c_str()), [make = e.make, add] {
+            out.push_back ({ lynx::utf8text::toJuce (it->second), [make = e.make, add] {
                                 if (auto thing = make())
                                     add (std::move (*thing));
                             } });
@@ -650,6 +697,16 @@ bool addFolderGroups (juce::PopupMenu& menu, AudioEngine& engine, std::function<
             }
         });
     });
+}
+
+bool addLynxGroup (juce::PopupMenu& menu, AudioEngine& engine, std::function<void (EffectSlot)> add)
+{
+    return lynxGroup<EffectEntry, EffectSlot> (menu, engine, effectEntries (engine, true), false, std::move (add));
+}
+
+bool addLynxGroup (juce::PopupMenu& menu, AudioEngine& engine, std::function<void (ChannelDef)> add)
+{
+    return lynxGroup<GeneratorEntry, ChannelDef> (menu, engine, generatorEntries (engine, true), true, std::move (add));
 }
 
 void addPicks (juce::PopupMenu& menu, const std::vector<Pick>& picks)

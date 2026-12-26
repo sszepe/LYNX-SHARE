@@ -190,7 +190,13 @@
             int slot = -1;
             offline.editSong ([&] (Song& s) { slot = mixerops::openSampleInMasterEditor (s, EffectKind::newtone, file.getFullPathName().toStdString()); }, false);
             auto editor = makeNewtoneEditor (offline, 0, slot);
-            pump (300, {}); // (a fresh slot commits its analysis asynchronously)
+            // (a fresh slot commits its analysis asynchronously.) Round 190yn: waited for, up to 10 s, instead of a fixed 300 ms:
+            // macOS CI's runner delivered the commit later than that (the knobs below found the notes; this check did not)
+            const auto committed = [&] {
+                const auto& fx = offline.getSong().mixer[0].effects;
+                return slot >= 0 && slot < (int) fx.size() && noteCountOf (newtonefx::trackOf (fx[(std::size_t) slot].state)) > 0;
+            };
+            pump (10000, committed);
             auto event = [] (juce::Component& target, juce::Point<int> p, juce::Point<int> down, bool dragged) {
                 auto source = juce::Desktop::getInstance().getMainMouseSource();
                 const auto now = juce::Time::getCurrentTime();
@@ -514,6 +520,11 @@
                 std::vector<float> played;
                 playSong (played);
                 auto exported = exportSong();
+                // (round 190yk: to the clip's end — from engine revision 16 a clip's sharp end fades its last frame out over
+                // 10 ms, as FL's does; the export keeps that tail, while playback wraps to the clip's start under it)
+                if (const auto first = firstSound (exported); first >= 0)
+                    exported.resize (std::min (exported.size(), (std::size_t) first
+                                                                    + (std::size_t) std::floor ((double) edited->frames() * setup.deviceRate / setup.fileRate)));
                 juce::String detail;
                 check (name + ": the Playlist plays the sent clip as the export renders it", compare (played, exported, detail), detail);
                 const auto a = firstSound (exported);

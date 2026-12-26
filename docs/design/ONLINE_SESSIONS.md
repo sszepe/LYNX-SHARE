@@ -484,6 +484,32 @@ messages per join):
 >   the session (they were let in by the host anyway); there is no forward secrecy (a code that leaks later decrypts
 >   a recording of the traffic — the code dies with the session); no per-install identity keys yet. A PAKE + Noise
 >   handshake (below) fixes these and fits behind the same `Sealer` / `Opener` when direct links come.
+>
+> **Round 190xf (0.1.35): forward secrecy, admission, relay restarts.**
+>
+> - **Key exchange per connection**: a guest's `hello` / `resume` carries `"kx"` (a fresh X25519 public key, hex) and
+>   `"fs":1`. When the host lets it in (or takes it back) the host answers, still under the session key, with
+>   `{"t":"kx","pub","hostKey","sig"}`: its own fresh X25519 key and an Ed25519 signature (the host identity key that
+>   seek / host already prove) over "LYNX SHARE live exchange v1|room|" + both public keys. The guest checks the
+>   signature and that `hostKey` is the host it knocked on. Both sides then take **channel keys**: BLAKE2b-512 keyed
+>   with the session key over (domain, room, X25519 shared secret, guest key, host key), split into host→guest and
+>   guest→host keys. Everything after that between the two goes in **version-2 frames** (`[0x4C][2]…`, additional
+>   data "LYNX SHARE live channel v2", XChaCha20-Poly1305 as before). The ephemeral secrets and channel keys are wiped
+>   when the connection ends (leave, removal, a drop, the end); every reconnect makes new ones. So a recording of the
+>   traffic plus a code that leaks later no longer opens the session's content, and one participant can no longer read
+>   another one's channel. All primitives are Monocypher's (X25519, BLAKE2b, Ed25519, XChaCha20-Poly1305).
+> - **Before 0.1.35**: `protocolVersion` stays 4. A guest without `kx` is still let in and stays on the session key
+>   (the host's hint bar says to update it); a 0.1.35 guest at an older host sees no `kx` answer and stays on the
+>   session key too.
+> - **Admission (audit W6-I-1)**: before anything is parsed, a frame from a peer the host has not let in (on a guest:
+>   anyone but its host, and session-key frames from a peer that has a channel) may only be one small `J` control
+>   message: ≤ 4096 bytes, JSON nesting ≤ 8, canonical UTF-8, and a type from a short list (host side: hello, seek,
+>   resume, bye; guest side: kx, host, back, deny). Fragments and media from such a peer are dropped before
+>   reassembly. Relay text frames are checked the same way (≤ 4096 bytes, nesting ≤ 4, peer numbers 1..255).
+> - **Relay restarts**: the relay saves its rooms on a clean shutdown and closes sockets with **4004 "relay
+>   restarting"** (SHARE_API.md §3.5). Clients show "Reconnecting…", retry with a short backoff (×1.5 up to 5 s, with
+>   jitter) and resume from the journal / replay log; a host whose room is gone (a relay crash) registers it again
+>   under the same id and token. Only the host's own `end` tells guests "The host ended the live session".
 
 - **Invite code** `LYNX-7F3K-Q9WM`: `7F3K` = the room id (server-side lookup), `Q9WM` = a 20-bit secret made by the
   host's LYNX and never sent to the server. The **whole code** is the password of a PAKE (CPace over X25519 with
@@ -996,6 +1022,87 @@ records); the stems travel as media and the guest hears them. Playing the host's
   in its window, an internal preset browser) — only what its automatable parameters express crosses, by design of
   "values, never a state"; choosing a program / preset by index; a per-guest cap on hosted instances and the host's
   CPU meter for them; undo for a parameter change; the shared list surviving a host restart.
+
+#### Felt latency of a remote parameter move (round 190zz-C, audit I-remotePlugins:2.0:45bf52)
+
+`LYNX --liveremotelat report.txt --relay URL --plugin X.vst3 --moves N` (src/engine/LiveSoak.cpp) runs a host and a
+guest in one process: the host shares the plugin, the guest plays a 4-note riff through it, then turns the plugin's
+first parameter N times. Per move it times **when the host has the value** (its running instance plays it: what the
+host hears) and **when the guest has the new render** (the new stems arrived and the editor says *Up to date*: what
+the guest hears). `scripts/live-remote-latency.sh` runs it over a local relay inside `unshare -Urn` with `tc netem` on
+the loopback (each client <-> relay pass delayed; one hop = two passes).
+
+Measured 2026-12-17 (round 190zz-C, Linux, LYNX Release build, the DPF *Kars* synth, 10 moves per profile, a busy
+machine: other builds ran meanwhile, so read the medians, not single moves). "Host" = the host's running plugin has
+the value (what the host hears); "guest" = the guest has the new render (what the guest hears). Raw data:
+`/mnt/e/lynx-work/io035_190zz/C/data/latency/`.
+
+| profile (per loopback pass) | client <-> relay RTT | host median / p95 | guest median / p95 | moves the guest never got (60 s) |
+| --- | --- | --- | --- | --- |
+| clean | 0.08 ms | 94 / 105 ms | 2.8 / 11.2 s | 0 / 10 |
+| delay 60 ± 15 ms | 118 ms | 196 / 226 ms | 2.2 / 5.8 s | 0 / 10 |
+| loss 3.5 %, 20 ± 5 ms, reorder | 40 ms | 96 / 354 ms | 2.2 / 2.4 s | 0 / 10 (2 / 10 in a second run) |
+| far 120 ± 30 ms | 236 ms | 343 / 704 ms | 2.1 / 2.4 s | 2 / 10 |
+| lossy 8 %, 40 ± 10 ms | 78 ms | 106 / 192 ms | 3.6 / 7.9 s | 0 / 10 |
+
+Reading: the **host hears a guest's knob move within about one round trip** (≈ 100 ms on a LAN-like link, 200–350 ms
+across continents). The **guest hears it after about 2.2 s**: almost all of it is the live stand-ins' wait of 2 s
+after the last change (`standInDelayMs`, so a knob being turned is rendered once, not 30 times), then the render and
+the stems' transfer; outliers (5–11 s) are moves that landed while the previous render was still running or being
+sent. **Open finding:** under the *far* profile (and once under *loss*) 2 of 10 moves' renders never reached the guest
+within 60 s although the host had the value — a stall to investigate in the live-session code (P5-A1 render
+scheduling or the stems' media transfer under delay / loss). Also seen: for Kars the parameter list A1 sends holds only
+JUCE's "MIDI Ch. n CC m" stand-ins (the route looks for the first other name and found none; the real parameters are
+probably cut by the 1024-parameter cap — not checked further), so a guest cannot reach Kars's own knobs: the MIDI CC
+filter of `describeForSharing` misses this plugin. The timing above does not depend on which parameter moves (any
+value change renders again).
+
+#### P5-A1b: guests share their own plugins — design (not built; audit I-remotePlugins:0.5:566eb6)
+
+A1 made the renderer a property of the *part* (`PluginRef::playedBy`, `remoteplug::toRender`: the participant a
+part's plugin is played by renders it for its owner), so a guest's plugin needs no new rendering model. What it needs:
+
+1. **Opt-in on both sides.** The host gets "Guests may share their plugins" in *People and permissions* (off by
+   default; per guest). A guest who may gets *File › Online session › Share plugins with the session...* (A1's list
+   and licence notice, worded for the guest).
+2. **Wire.** guest → host `offer {plugins}` (A1's `shared` entries, from `PluginHost::describeForSharing` on the
+   guest); the host checks the guest may share, caps it (32 plugins, 1024 parameters each, the same `remoteplug::clean`)
+   and puts it in its `shared` list with an `owner` tag per entry, sent to everyone (the guest's own entries come back
+   too). `Shared` gets `owner` (0 / missing = the host: older copies keep working).
+3. **Authority.** `remoteplug::sanitize` allows `playedBy` = the host *or* the owner of that plugin id in the current
+   shared list, never anyone else; a part whose owner left or stopped sharing keeps its last stems (A1's *away* /
+   *no longer shared* states, with the owner's name).
+4. **Rendering and values.** The owner guest runs `hostedTick` for the parts it plays (A1 runs it on the host only)
+   and renders them for their owners through its live stand-in worker; the stems travel as media to the part's owner
+   via the host like any other medium (the guest's media limit counts them).
+5. **The end.** As A1: everyone keeps audio stand-ins only; the owner's real state never left its computer.
+
+Effort: about two rounds (wire + authority + UI one, rendering on a guest and the end-to-end livetest leg with a
+plugin on the guest the other). Tests: `tests/Remote190aiTests.inc`'s cases with a guest owner; `--livetest
+--plugin` with the plugin added on Ana instead of the host.
+
+#### Presence, room discovery, a room that outlives everyone (audit I-onlineSessions:1.0:83cbad; round 190zz-C)
+
+Built: the session chat's **presence list** — every participant with their colour, *here since* / *away since*
+(this computer's clock, from when it saw them come or go), *playing, bar N* (their playhead), *recording*, *typing...*
+— and the chat's cues (§ chat below). Not built (open): **cursors / selection** (a `presence` field with the selected
+pattern / clips and their drawing on the Playlist and Piano roll: those windows' rounds), **room discovery** (a list of
+open rooms needs a relay endpoint and an opt-in "listed" flag: relay work on the VPS), **a room that survives every
+participant restarting** (the host's journal already resumes the room after the host restarts while guests wait; a
+room with nobody in it needs the relay to keep it past its idle timeout: relay work).
+
+#### Chat: history and presence cues (round 190zz-C, audit I-liveChat c5fa7c / 676e6d)
+
+The 190zb decision "chat history storage", taken with the recommended option: **local-only, opt-in, per room**. The
+chat window's **Keep this chat on this computer** (off by default) writes the room's lines to
+`Live session/Chats/<room>.txt` in the profile (`core/LiveChatLog.h`: at most 1000 lines); nothing is stored on the
+relay and each person decides for their own computer; unticking deletes the file. Joining the same room again shows
+the kept lines first (*Earlier in this room*) and keeps going. *File › Online session › Saved chats...* reads and
+deletes them any time, also after the session. Cues: the host numbers every line (`id` in `chat`, snapshots carry it);
+a person with the chat open reports the last line they saw (`seen {id}`, guest → host) and the host passes everybody's
+on (`reads {reads: [[tag, id], ...]}`): your last line shows *Delivered* or *Read by Ana, Lia*; a guest's line shows
+*Sending...* until the host has passed it on; `typing` (at most every 2.5 s, passed on at most once a second per
+person) shows *Ana is typing...* for 6 s. Older copies ignore the new messages and fields.
 
 ### 9.1 What is free and what might cost money
 

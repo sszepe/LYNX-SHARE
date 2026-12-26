@@ -1,5 +1,6 @@
 ---
-source: df14a107f8
+source: 7a067620a3
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 Er zijn twee manieren om met anderen aan een project te werken, en beide staan onder `Bestand › Online sessie`. Een pakket is een bestand dat je naar een vriend stuurt, die een deel terugstuurt. Het heeft geen netwerk, account of server nodig. Een livesessie verbindt iedereen via internet door het LYNX SHARE-relay, en elke wijziging bereikt iedereen. Aan één project doen maximaal 4 mensen mee, jou meegerekend.
 
@@ -69,11 +70,23 @@ Het menu `Bestand › Online sessie` heeft deze opdrachten zolang een sessie loo
 | `Livesessie beëindigen` | Voor de host. Iedereen vertrekt en de code werkt niet meer |
 | `Livesessie verlaten` | Voor een gast. Jouw deel van het project blijft bij jou |
 
-In `Mensen en rechten...` krijgt elke persoon een van vier rollen: `De eigen kanalen, patterns, inserts en rijen`, `De eigen delen + tempo en projectinstellingen`, `Alles` of `Alleen luisteren (geen bewerkingen)`. Een toestemming uitzetten verwijdert nooit iets. De vijfde keuze, `Uit de sessie verwijderen`, haalt de persoon uit de sessie. Standaard krijgt de sessie dan een nieuwe uitnodigingscode voor nieuwe deelnemers, en wie nog in de sessie zit gaat door; `Dezelfde code houden` houdt de oude code.
+De chat bewaart de laatste 300 berichten. Wie laat deelneemt of na een verbroken verbinding terugkomt, krijgt ze van de host. De chat wordt niet met het project opgeslagen: als de sessie eindigt is hij weg, dus kopieer eerst wat je wilt bewaren.
+
+In `Mensen en rechten...` krijgt elke persoon een van vier rollen: `De eigen kanalen, patterns, inserts en rijen`, `De eigen delen + tempo en projectinstellingen`, `Alles` of `Alleen luisteren (geen bewerkingen)`. Een toestemming uitzetten verwijdert nooit iets. De vijfde keuze, `Uit de sessie verwijderen`, haalt de persoon uit de sessie. Standaard krijgt de sessie dan een nieuwe uitnodigingscode voor nieuwe deelnemers, en wie nog in de sessie zit gaat door. `Dezelfde code houden` houdt de oude code.
+
+### Limieten van de chat
+
+`Sessiechat...` is een gewone tekstchat voor de mensen in de sessie. De limieten:
+
+- Eén bericht bevat maximaal 600 bytes. Langere tekst wordt afgekapt, nooit midden in een teken. Letters zoals ä of 例 nemen meer dan één byte in beslag, dus een bericht in die schriften bevat minder tekens.
+- Stuurtekens worden verwijderd, en spaties en lege regels aan het begin en het eind vallen weg.
+- Elke computer bewaart de laatste 300 regels. Een gast die laat binnenkomt, krijgt de meest recente 60.
+- Er wordt niets opgeslagen. De chat maakt geen deel uit van het project en is weg zodra de sessie eindigt of je vertrekt. Kopieer alles wat je wilt bewaren.
+- Het bericht van een gast gaat eerst naar de host en komt in de volgorde van de host bij iedereen terug. Als je niet verbonden bent, meldt de chat dat het bericht niet is verzonden.
 
 ## Plugins die de anderen niet hebben
 
-Een kanaal of insert waarvan de plugin niet op jouw computer is geïnstalleerd, speelt een stand-in en toont een oranje badge `R` in het Channel Rack en de Mixer.
+Een kanaal of insert waarvan de plugin niet op jouw computer is geïnstalleerd, speelt een stand-in en toont een oranje badge `R` in het Channel rack en de Mixer.
 
 - In een pakket zijn de stand-ins audiorenders die worden gemaakt als het pakket wordt opgeslagen. Ze volgen clips die je verplaatst, maar niet wijzigingen in de noten van een plugin die je niet hebt. Vraag de eigenaar om een nieuw pakket.
 - In een livesessie worden delen die een plugin gebruiken die iemand niet heeft, gerenderd door degene die hem wel heeft en als audio naar de anderen gestreamd.
@@ -91,13 +104,21 @@ Een gast doet dit:
 
 1. Open het pluginmenu van een van je kanalen of effectslots. De gedeelde plugins staan bovenaan, onder `Op de computer van <host>`.
 2. Kies er een. In zijn venster staan de parameters van de plugin als schuifregelaars, met `Parameters zoeken`.
-3. Voeg noten toe en beweeg de schuifregelaars. Het venster toont `Updating...` terwijl de computer van de host rendert, daarna `Bijgewerkt`.
+3. Voeg noten toe en beweeg de schuifregelaars. Het venster toont `Bijwerken...` terwijl de computer van de host rendert, daarna `Bijgewerkt`.
 
 - De plugin blijft op de computer van de host en draait onder de licentie van de host. LYNX SHARE stuurt de plugin, zijn bestanden, zijn presets of zijn licentie nooit door.
 - De gast hoort een render die na een moment de noten en waarden volgt. Het wordt niet live afgespeeld en de gast krijgt het eigen venster van de plugin niet.
 - Zolang de host weg is, speelt de laatste render. Het delen stopt als de sessie eindigt, en de laatste render blijft.
 - Een gast met de rol `Alleen luisteren (geen bewerkingen)` kan gedeelde plugins niet gebruiken.
 - Bij sommige pluginlicenties mogen anderen de plugin niet bedienen, ook niet op afstand. Controleer elke licentie voordat je deelt.
+
+Kosten en limieten:
+
+- De computer van de host doet al het werk. Die speelt de noten van elke gast door de gedeelde plugin, rendert het geluid en stuurt de audio naar de gast. Een trage host of een zware plugin vertraagt de render voor iedereen die hem gebruikt, en het kost CPU op de host terwijl de gasten bewerken.
+- De schuifbewegingen van een gast worden verzameld en een paar keer per seconde weggeschreven, niet bij elke muisbeweging. De host accepteert van elke gast maximaal 40 parameterwijzigingen per seconde, met een korte uitbarsting van maximaal 120. Daarboven worden wijzigingen geweigerd totdat de ruimte weer is aangevuld, dus een heel snelle sweep kan in stappen aankomen.
+- De host kan maximaal 32 plugins tegelijk delen. Een plugin toont maximaal 1024 parameters.
+- Alleen noten, automatisering en parameterwaarden van 0 tot 1 gaan naar de host. De eigen opgeslagen status, presets en bestanden van een plugin niet.
+- De gast hoort een render, dus een wijziging is pas na een moment te horen. De editor toont `Gespeeld door <host>`, en de statusregel toont `Bijwerken...` terwijl de host rendert.
 
 ## Wat er over het netwerk gaat
 
@@ -108,14 +129,15 @@ Een livesessie maakt alleen verbinding zolang je in een sessie zit. Alles gaat v
 ## Goed om te weten
 
 - `Alleen het eigen deel` is een beleefdheid tussen muzikanten, geen kopieerbeveiliging. Het pakket is een gewone zip.
-- Iedereen in een sessie zou LYNX SHARE 0.1.33 moeten gebruiken. Een gast met 0.1.32 kan meedoen en bewerken, maar speelt een insert waarvan de effecten uit staan met de effecten aan, en toont geen vastgezette tracks en geen notities bij tracks en inserts; de kant met 0.1.33 toont een melding om bij te werken. In een sessie met een host op 0.1.32 blijven de effectschakelaar, vastgezette tracks en notities van een gast met 0.1.33 niet bewaard. Een gast met 0.1.31.x houdt bovendien zijn eigen tempo en projectinstellingen, en de host wordt hiervan op de hoogte gesteld. De samenvatting van het pakket waarschuwt als de versies verschillen.
-- Nog niet gedeeld in een live sessie: VCA's, het hoofdvolume, modulators, het clipraster, grooves, mixsnapshots en het uiterlijk van de Master. Een wijziging in een van deze blijft op je computer, en een hint zegt dat de eerste keer.
+- Iedereen in een sessie zou LYNX SHARE 0.1.33 moeten gebruiken. Een gast met 0.1.32 kan meedoen en bewerken, maar speelt een insert waarvan de effecten uit staan met de effecten aan, en toont geen vastgezette tracks en geen notities bij tracks en inserts. De kant met 0.1.33 toont een melding om bij te werken. In een sessie met een host op 0.1.32 blijven de effectschakelaar, vastgezette tracks en notities van een gast met 0.1.33 niet bewaard. Een gast met 0.1.31.x houdt bovendien zijn eigen tempo en projectinstellingen, en de host wordt hiervan op de hoogte gesteld. De samenvatting van het pakket waarschuwt als de versies verschillen.
+- Nog niet gedeeld in een livesessie: VCA's, het hoofdvolume, modulators, het clipraster, grooves, mixsnapshots en het uiterlijk van de Master. Een wijziging in een van deze blijft op je computer, en een hint zegt dat de eerste keer.
 - Een gast wiens verbinding wegvalt, maakt zelf opnieuw verbinding en houdt zijn bewerkingen.
 - Sluit LYNX SHARE van de host tijdens een sessie, dan biedt de volgende start aan om hem te hervatten, en de gasten verbinden zelf opnieuw.
 - Als LYNX SHARE van een gast tijdens een sessie sluit, vraagt de volgende start of je weer naar binnen wilt. Met `Weer meedoen` kom je terug als dezelfde persoon, met je deel en alles wat je had veranderd. Dit werkt 12 uur lang.
 - De Linux-versie kan sinds 0.1.26 een livesessie hosten.
 - In een livesessie brengen ongedaan maken en opnieuw alleen je eigen bewerkingen terug.
 - Iedereen met de uitnodigingscode kan vragen om deel te nemen, maar pas nadat de host hem binnenlaat.
+- In de offlinemodus (`Opties › Algemene instellingen...`, `Offlinemodus`) maakt LYNX SHARE geen verbinding, dus kun je geen livesessie starten of eraan deelnemen. Een project als pakket sturen werkt nog wel.
 
 ## Gerelateerd
 
@@ -124,3 +146,4 @@ Een livesessie maakt alleen verbinding zolang je in een sessie zit. Alles gaat v
 - [Plugins van derden](/wiki/plugins/)
 - [Ongedaan maken en geschiedenis](/wiki/undo-history/)
 - [Probleemoplossing](/wiki/troubleshooting/)
+- [Meerdere projecten tegelijk](/wiki/multi-window/)

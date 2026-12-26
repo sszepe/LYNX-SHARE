@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![Das Hauptfenster mit dem Demo-Projekt: Werkzeugleiste oben, Browser links, dahinter die Playlist und darüber das schwebende Channel Rack](/assets/img/wiki/desktop.webp)
 
@@ -48,7 +48,7 @@ Eine Gruppe namens `Multilink zu Controllern` gibt es auch, sie ist standardmä�
 
 ## Die Hinweisleiste
 
-In Ruhe steht in der Hinweisleiste `Point at anything for help`, dazu `F1` für die Tastenkürzel-Übersicht, `F5` bis `F9` für die Fenster und `Space` für Wiedergabe und Stopp. Über einem Bedienelement nennt sie dessen Namen und listet auf, was Ziehen, `Ctrl`, `Alt` und Rechtsklick dort bewirken. Lange Aufgaben wie die Plugin-Suche im Hintergrund melden darin ihren Fortschritt.
+In Ruhe steht in der Hinweisleiste `Auf etwas zeigen für Hilfe`, dazu `F1` für die Tastenkürzel-Übersicht, `F5` bis `F9` für die Fenster und `Space` für Wiedergabe und Stopp. Über einem Bedienelement nennt sie dessen Namen und listet auf, was Ziehen, `Ctrl`, `Alt` und Rechtsklick dort bewirken. Lange Aufgaben wie die Plugin-Suche im Hintergrund melden darin ihren Fortschritt.
 
 ## Die fünf Fenster
 
@@ -80,7 +80,7 @@ Der Browser ist der Hintergrund der Arbeitsfläche: Er bleibt seitlich angedockt
 
 `Hilfe › Werkzeug-Guide...` listet jedes Fenster, jede Schaltfläche der Werkzeugleiste, jedes Bearbeitungswerkzeug, jedes eingebaute Instrument und jeden Effekt des Layouts, in dem du bist. Jede Zeile sagt, was das Werkzeug ist, wann man es nutzt und welche Taste es in deiner Tastenbelegung hat. Tippe in das Suchfeld (es findet auch Wörter der Beschreibungen, daher listet „Hall“ die Hall-Effekte) oder wähle oben eine Gruppe.
 
-- `Zeig es mir` (oder `Enter` oder ein Doppelklick) zeigt das Fenster und hebt das Bedienelement darin mit einem Ring hervor, mit einer kurzen Karte daneben. Ein Klick irgendwo sonst schließt die Karte.
+- `Anzeigen` (oder `Enter` oder ein Doppelklick) zeigt das Fenster und hebt das Bedienelement darin mit einem Ring hervor, mit einer kurzen Karte daneben. Ein Klick irgendwo sonst schließt die Karte.
 - `So geht's...` öffnet die Hilfekarte des Fensters, und `Wiki-Seite` öffnet die Seite eines eingebauten Plugins.
 - `Rundgang machen` startet den Rundgang durch die Hauptfenster.
 
@@ -93,7 +93,7 @@ Der Werkzeug-Guide ist auch in der Befehlspalette (`?`). Er hat keine Taste, dam
 - Solange du nichts verschoben, in der Größe geändert oder abgelöst hast, nehmen die Fenster ihre Standardplätze wieder ein, sobald sich die Größe des Hauptfensters ändert. Danach wird deine Anordnung gemerkt und skaliert mit dem Fenster.
 - `F12` schließt die Fenster für Plugins, Kanaleinstellungen und Werkzeuge. Die fünf Hauptfenster schließt es nicht.
 - Solange das Tastaturklavier der Schreibtastatur an ist (`Ctrl+T`), spielen Buchstabentasten Noten, und die meisten Ein-Buchstaben-Kürzel ruhen.
-- `Ansicht › Layout-Stil` schaltet zwischen dem Pattern-Arbeitsablauf (Standard) und dem Clip-Start-Arbeitsablauf um, der neben der Playlist ein Clip-Raster hinzufügt.
+- `Ansicht › Layout` schaltet zwischen dem Pattern-Arbeitsablauf (Standard) und dem Clip-Start-Arbeitsablauf um, der neben der Playlist ein Clip-Raster hinzufügt.
 
 ## Verwandt
 

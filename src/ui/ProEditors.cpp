@@ -1,3 +1,5 @@
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/SlotWatch.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "ui/WindowPlaces.h"
@@ -6,6 +8,7 @@
 
 #include <cmath>
 #include <map>
+#include <set> // (round 190yz: the Pocket pages' selftest report)
 #include <tuple>
 
 #include "core/WindowFit.h"
@@ -19,6 +22,7 @@
 #include "ui/DynamicsDisplays.h"
 #include "ui/ParametricEqEditor.h"
 #include "ui/ProEditorBase.h"
+#include "ui/PaintAB.h" // (round 190zy-A: Strike's body base)
 #include "ui/WindowOwner.h"
 
 namespace lynx
@@ -89,7 +93,7 @@ void scaleLabels (juce::Graphics& g, const LevelScale& s, juce::Rectangle<float>
 class ApexEditor final : public ProEditor
 {
 public:
-    ApexEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::apexLimiter, d, 950, 600) { knobRanges = captionAbove = true; fillDemo(); }
+    ApexEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::apexLimiter, d, 950, 600) { knobRanges = captionAbove = opaqueBody = true; fillDemo(); }
 
 private:
     enum { idPanel = 1, idGain, idCeiling, idTp, idAdvanced, idLoudness, idLoudReset, idLevel };
@@ -246,7 +250,7 @@ private:
             out.push_back (knob ({ p.getX() + 346.0f, p.getY() + 34.0f, 80.0f, 66.0f }, apex::pLink, tr ("Transients")));
             out.push_back (knob ({ p.getX() + 428.0f, p.getY() + 34.0f, 80.0f, 66.0f }, apex::pLinkRelease, tr ("Release")));
             out.push_back (button ({ p.getRight() - 30.0f, p.getY() + 4.0f, 26.0f, p.getHeight() - 8.0f }, idAdvanced,
-                                   juce::String::fromUTF8 (advancedOpen ? "\xc2\xab" : "\xc2\xbb"), advancedOpen,
+                                   lynx::utf8text::toJuce (advancedOpen ? "\xc2\xab" : "\xc2\xbb"), advancedOpen,
                                    tr ("Advanced: DC offset filter, unity gain, audition limiting, side-chain triggering")));
             if (advancedOpen)
             {
@@ -368,7 +372,7 @@ private:
     {
         ui::Hint h;
         if (plot().contains (p))
-            h.text = tr ("Grey: the input after the gain; blue: the output; red from the top: the gain reduction. Wheel: gain");
+            h.text = tr ("Gray: the input after the gain; blue: the output; red from the top: the gain reduction. Wheel: gain");
         return h;
     }
 
@@ -636,6 +640,7 @@ public:
     // round 190dm: + a row for Air and Mix (500 → 596)
     HushEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::hushDeEsser, d, 720, 596)
     {
+        opaqueBody = true; // (round 190zo-B: paintBody starts with displayBackground (bodyArea()))
         knobRanges = true; // round tp172b4: each knob's scale under it, the value on hover
         fillDemo();
         if (! displayShown()) setSize (720, 596 - (int) waveH);
@@ -837,7 +842,7 @@ private:
         const auto& song = engine.getSong();
         for (int t = 1; t < (int) song.mixer.size(); ++t)
             if (t != track)
-                from.addItem (juce::String (t) + " " + juce::String::fromUTF8 (song.mixer[(std::size_t) t].name.c_str()), true, ext && fx->sidechain == t, [assign, t] { assign (t); });
+                from.addItem (juce::String (t) + " " + lynx::utf8text::toJuce (song.mixer[(std::size_t) t].name), true, ext && fx->sidechain == t, [assign, t] { assign (t); });
         menu.addSubMenu (tr ("Ext: side chain from"), from);
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
     }
@@ -1139,7 +1144,7 @@ private:
 class CrestEditor final : public ProEditor
 {
 public:
-    CrestEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::crestCompressor, d, 860, 560) { hoverValues = true; fillDemo(); }
+    CrestEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::crestCompressor, d, 860, 560) { hoverValues = opaqueBody = true; fillDemo(); }
 
 private:
     enum { idThreshold = 1, idKnee, idSideChain, idInMeter, idScNode0 = 10 };
@@ -1373,7 +1378,7 @@ private:
         if (tab.r.isEmpty()) return;
         g.setColour (colour::textSecondary);
         g.setFont (font (type::small, true));
-        g.drawText (juce::String::fromUTF8 (kneeOpen ? "\xc2\xab" : "\xc2\xbb"), tab.r.withHeight (18.0f), juce::Justification::centred, false);
+        g.drawText (lynx::utf8text::toJuce (kneeOpen ? "\xc2\xab" : "\xc2\xbb"), tab.r.withHeight (18.0f), juce::Justification::centred, false);
         const juce::Point<float> centre (tab.r.getCentreX(), tab.r.getCentreY() + 8.0f);
         g.saveState();
         g.addTransform (juce::AffineTransform::rotation (juce::MathConstants<float>::halfPi, centre.x, centre.y));
@@ -1758,6 +1763,7 @@ class PrismEditor final : public ProEditor
 public:
     PrismEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::prismMultiband, d, 920, 600)
     {
+        opaqueBody = true; // (round 190zo-B: paintBody starts with displayBackground (bodyArea()))
         knobRanges = true; // round tp172b4: each knob's scale under it (as the reference's band panel), the value on hover
         referenceLabels = true;
         specArea = plot();
@@ -2450,6 +2456,7 @@ private:
         auto b = nodeAt (e.position);
         if (b < 0) b = bandAtX (e.position.x);
         if (b < 0 || w.deltaY == 0.0f) return true;
+        if (! ui::wheelTurnsKnobs (e)) return true; // (issue #457, round 190wc: Settings › "Mouse wheel on knobs and faders")
         const auto now = juce::Time::getMillisecondCounter();
         const auto dt = juce::jlimit (65.0, 360.0, (double) (now - lastWheelMs));
         lastWheelMs = now;
@@ -2605,7 +2612,7 @@ private:
             g.fillPath (tabShape);
             g.setColour (juce::Colour (0xff222222));
             g.setFont (font (15.0f, true));
-            g.drawText (juce::String::fromUTF8 (expert ? "\xc2\xab" : "\xc2\xbb"), tab.withHeight (18.0f).translated (0.0f, 2.0f), juce::Justification::centred, false);
+            g.drawText (lynx::utf8text::toJuce (expert ? "\xc2\xab" : "\xc2\xbb"), tab.withHeight (18.0f).translated (0.0f, 2.0f), juce::Justification::centred, false);
             g.saveState();
             const auto mid = juce::Point<float> (tab.getCentreX(), tab.getCentreY() + 8.0f);
             g.addTransform (juce::AffineTransform::rotation (-juce::MathConstants<float>::halfPi, mid.x, mid.y));
@@ -2810,6 +2817,7 @@ class EmberEditor final : public ProEditor
 public:
     EmberEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::ember, d, 960, 540)
     {
+        opaqueBody = true; // (round 190zo-B: paintBody starts with displayBackground (bodyArea()))
         specArea = disp();
         specMinHz = 20.0;
         specMaxHz = 20000.0;
@@ -3277,7 +3285,7 @@ private:
 class AetherEditor final : public ProEditor
 {
 public:
-    AetherEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::aether, d, 720, 520) { fillDemo(); }
+    AetherEditor (AudioEngine& e, int t, int s, bool d) : ProEditor (e, t, s, EffectKind::aether, d, 720, 520) { opaqueBody = true; fillDemo(); }
 
 private:
     enum { idLink = 1, idPower };
@@ -4155,6 +4163,7 @@ private:
 #include "ui/ProEditorsStrips.inc"
 #include "ui/ProEditorsStrike.inc" // round trans189d: Strike Shaper
 #include "ui/PocketEditors.inc"
+#include "ui/PocketEditors190yz.inc" // round 190yz: nine more FLM module pages
 
 // --- windows -------------------------------------------------------------------------------------------------
 std::unique_ptr<ProEditor> make (AudioEngine& engine, int track, int slot, bool demo)
@@ -4183,6 +4192,24 @@ std::unique_ptr<ProEditor> make (AudioEngine& engine, int track, int slot, bool 
         case EffectKind::pocketGate: return std::make_unique<PocketGateEditor> (engine, track, slot, demo);
         case EffectKind::pocketTapeDelay: return std::make_unique<PocketTapeDelayEditor> (engine, track, slot, demo);
         case EffectKind::pocketMultiFx: return std::make_unique<PocketMultiFxEditor> (engine, track, slot, demo);
+        case EffectKind::pocketCompressor: return std::make_unique<PocketCompressorEditor> (engine, track, slot, demo); // round 190yz
+        case EffectKind::pocketAutoduck: return std::make_unique<PocketAutoduckEditor> (engine, track, slot, demo);
+        case EffectKind::pocketFlanger: return std::make_unique<PocketFlangerEditor> (engine, track, slot, demo);
+        case EffectKind::pocketPhaser: return std::make_unique<PocketPhaserEditor> (engine, track, slot, demo);
+        case EffectKind::pocketSpacer: return std::make_unique<PocketSpacerEditor> (engine, track, slot, demo);
+        case EffectKind::pocketSpreader: return std::make_unique<PocketSpreaderEditor> (engine, track, slot, demo);
+        case EffectKind::pocketTremolo: return std::make_unique<PocketTremoloEditor> (engine, track, slot, demo);
+        case EffectKind::pocketWowFlutter: return std::make_unique<PocketWowFlutterEditor> (engine, track, slot, demo);
+        case EffectKind::pocketWaveshaper: return std::make_unique<PocketWaveshaperEditor> (engine, track, slot, demo);
+        case EffectKind::pocketComb: return std::make_unique<PocketCombEditor> (engine, track, slot, demo);
+        case EffectKind::pocketGraphicEq: return std::make_unique<PocketGraphicEqEditor> (engine, track, slot, demo);
+        case EffectKind::pocketMultiband: return std::make_unique<PocketMultibandEditor> (engine, track, slot, demo);
+        case EffectKind::pocketTapeStop: return std::make_unique<PocketTapeStopEditor> (engine, track, slot, demo);
+        case EffectKind::pocketEq: return std::make_unique<PocketEqEditor> (engine, track, slot, demo);
+        case EffectKind::pocketFilter: return std::make_unique<PocketFilterEditor> (engine, track, slot, demo);
+        case EffectKind::pocketReverb2: return std::make_unique<PocketReverb2Editor> (engine, track, slot, demo);
+        case EffectKind::pocketReverb: return std::make_unique<PocketReverbEditor> (engine, track, slot, demo, false);
+        case EffectKind::pocketReverbClassic: return std::make_unique<PocketReverbEditor> (engine, track, slot, demo, true);
         default: return nullptr;
     }
 }
@@ -4243,7 +4270,7 @@ class ProEditorWindow final : public juce::DocumentWindow
 {
 public:
     ProEditorWindow (std::unique_ptr<ProEditor> editor, const juce::String& title, AudioEngine& engine, int track, int slot)
-        : DocumentWindow (title, colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
+        : DocumentWindow (title, colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
         setUsingNativeTitleBar (true);
@@ -4255,8 +4282,8 @@ public:
         setConstrainer (aspect.get());
         setResizable (true, false);
         centreWithSize (w, h);
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
         // round 126: fade / scale in — on the holder: the editor's own transform is the holder's scale (round 190bj)
         if (content != nullptr)
             if (auto* holder = getContentComponent())
@@ -4298,7 +4325,13 @@ bool handles (EffectKind kind) noexcept
            || kind == EffectKind::shellChannel || kind == EffectKind::strikeShaper
            || kind == EffectKind::pocketDistortion || kind == EffectKind::pocketLimiterClassic
            || kind == EffectKind::pocketLimiter || kind == EffectKind::pocketTranceDelay || kind == EffectKind::pocketLeveller
-           || kind == EffectKind::pocketGate || kind == EffectKind::pocketTapeDelay || kind == EffectKind::pocketMultiFx;
+           || kind == EffectKind::pocketGate || kind == EffectKind::pocketTapeDelay || kind == EffectKind::pocketMultiFx
+           || kind == EffectKind::pocketCompressor || kind == EffectKind::pocketAutoduck || kind == EffectKind::pocketFlanger // round 190yz
+           || kind == EffectKind::pocketPhaser || kind == EffectKind::pocketSpacer || kind == EffectKind::pocketSpreader
+           || kind == EffectKind::pocketTremolo || kind == EffectKind::pocketWowFlutter || kind == EffectKind::pocketWaveshaper
+           || kind == EffectKind::pocketComb || kind == EffectKind::pocketGraphicEq || kind == EffectKind::pocketMultiband
+           || kind == EffectKind::pocketTapeStop || kind == EffectKind::pocketEq || kind == EffectKind::pocketFilter
+           || kind == EffectKind::pocketReverb2 || kind == EffectKind::pocketReverb || kind == EffectKind::pocketReverbClassic;
 }
 
 void open (AudioEngine& engine, int track, int slot)
@@ -4317,7 +4350,7 @@ void open (AudioEngine& engine, int track, int slot)
     auto editor = make (engine, track, slot, false);
     if (editor == nullptr) return;
     const auto& mixer = engine.getSong().mixer;
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     const auto title = utf8 (effectInfo (mixer[(std::size_t) track].effects[(std::size_t) slot].kind).name) + " - "
                        + (name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) })) + " (" + tr ("slot {0}", { juce::String (slot + 1) }) + ")";
     open[key] = std::make_unique<ProEditorWindow> (std::move (editor), title, engine, track, slot);
@@ -4359,6 +4392,35 @@ juce::Image windowContentForSnapshot (AudioEngine& engine, int track, int slot, 
 
 void close (int track, int slot) { windows().erase ({ track, slot }); }
 void closeAll() { windows().clear(); }
+
+void setPaintShortcuts (bool on) { pro::ProEditor::paintShortcuts = on; } // round 190zo-B
+juce::Rectangle<int> liveRepaintArea (juce::Component& editor)
+{
+    auto* editorPro = dynamic_cast<pro::ProEditor*> (&editor);
+    return editorPro != nullptr ? editorPro->liveArea() : juce::Rectangle<int>();
+}
+
+bool pocketPageReport (juce::Component& editor, std::vector<int>& params, std::vector<int>& controlsPerPage) // round 190yz
+{
+    auto* pocket = dynamic_cast<PocketPanel*> (&editor);
+    if (pocket == nullptr) return false;
+    params = pocket->heldParams();
+    controlsPerPage = pocket->controlsPerPage();
+    return true;
+}
+juce::String pocketShownText (juce::Component& editor, int param)
+{
+    auto* pocket = dynamic_cast<PocketPanel*> (&editor);
+    return pocket != nullptr ? pocket->shownText (param) : juce::String();
+}
+void pocketShowPage (juce::Component& editor, int page)
+{
+    if (auto* pocket = dynamic_cast<PocketPanel*> (&editor)) pocket->showPage (page);
+}
+juce::StringArray pocketSqueezedCaptions()
+{
+    return PocketPanel::squeezedLabels();
+}
 } // namespace ProEditorWindows
 
 std::unique_ptr<juce::Component> makeProEditor (AudioEngine& engine, int track, int slot, bool demo)

@@ -238,6 +238,15 @@ struct Settings
     // the release, a high-frequency band that is reduced less, its own peak reduction / Hi Freq / gain laws). Uses
     // gain, peakReduction, hiFreq, limit, autoMakeup / makeupRef; the other switches above are ignored
     int cellLaw = 0;
+    // round 190yu (Glow Leveler from EffectSlot::engineRev 18): the idle response, measured at 48 kHz, is moved to the
+    // running rate through its bilinear analog prototype (as its comment always said); off = its 48 kHz coefficients at
+    // every rate (the 4 Hz high pass an octave higher at 96 kHz: −1.2 dB at 20 Hz), as before
+    bool rateIdle = false;
+    // round 191g-A (Glow Leveler from EffectSlot::engineRev 28): the side chain's peaking filters keep their 48 kHz
+    // response in Hz at the other rates (each a biquad fitted once per rate to the 48 kHz design's level, 50 Hz … 16 kHz);
+    // off = the cookbook design at the running rate (its bilinear squeeze differs per rate: at 14.5 kHz the side chain
+    // heard 7.2 / 7.8 / 9.3 dB at 44.1 / 48 / 96 kHz), as before. 48 kHz is the same either way
+    bool rateSideChain = false;
 };
 double autoMakeupDb (double peakReduction) noexcept; // round 152: AUTO MAKEUP's gain (dB) at a peak reduction dial
 double gainForMakeupDb (double db) noexcept;          // round 165x: the gain dial giving makeupDb (inverse)
@@ -259,6 +268,10 @@ private:
     Biquad scHigh190, scLow190; // round 190fx: the even weighting (Settings::scWeighting)
     double scShift190 = 0.0;    // its level shift (dB) that keeps the chain's 1 kHz gain where the emphasis put it
     double scDesignedRate = 0.0;
+    bool scDesignedFit = false; // round 191g-A: the side chain designed with Settings::rateSideChain
+    struct FitMemo { double rate = 0.0, in[3] {}, out[5] {}; }; // out: b0, b1, b2, a1, a2 (a0 = 1)
+    FitMemo scFit[5];           // round 191g-A: the five side-chain filters refitted at the running rate (prepare())
+    void fittedPeaking (FitMemo& m, double hz, double q, double db) noexcept;
     // round 190lf: the cell law's state (Settings::cellLaw = 1)
     void processCell (float* l, float* r, int n, const Settings& s) noexcept;
     struct Peak2 { double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1[2] {}, x2[2] {}, y1[2] {}, y2[2] {}; };
@@ -266,6 +279,9 @@ private:
     double cellHiFreq = -1.0, cellRate = 0.0;
     double ccf = 0.0, ccs = 0.0, cc3 = 0.0, cexp = 0.0, cenv = 0.0, cyp[2] {}, chx[2] {}, chy[2] {};
     float last = 0.0f;
+    // round 190yu: the idle response at the running rate (Settings::rateIdle)
+    const double* idleFor (const Settings& s, bool numerator) noexcept;
+    double idleMB[4] {}, idleMA[4] {}, idleRate = 0.0;
 };
 } // namespace opto
 

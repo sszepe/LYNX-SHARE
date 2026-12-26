@@ -2,6 +2,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -42,7 +43,45 @@ private:
     juce::Rectangle<float> track() const;
     AudioEngine& engine;
     double shownFraction = -1.0;
+    // round 190yt (190yp's D6: Song::songLength walks every clip; this bar asked it at every timer tick): the length kept
+    // for the engine's publish / open count, the mode and the current pattern it was worked out for
+    mutable double lengthKept = 1.0;
+    mutable std::uint64_t lengthPublish = ~std::uint64_t { 0 }, lengthOpen = 0;
+    mutable int lengthMode = -1, lengthPattern = -2;
     bool dragging = false;
+};
+
+// Round 190yl (audit C-liveArrangement 2c7ece, capture 190yl L2): Live's Loop Start and Loop Length boxes in the
+// Clip-launch control bar, around the Punch-In / Loop / Punch-Out switches ("3. 1. 1" and "4. 0. 0": bars. beats.
+// sixteenths, the start counted from 1, the length from 0). A vertical drag moves the part under the mouse (bars, beats or
+// sixteenths), a double-click types the value; with no loop yet the boxes are dimmed and the first edit makes one.
+class LoopField final : public juce::Component,
+                        public ui::HintSource
+{
+public:
+    enum class Kind { start, length };
+    LoopField (AudioEngine& e, Kind k);
+    void update();
+    void paint (juce::Graphics& g) override;
+    void mouseDown (const juce::MouseEvent& e) override;
+    void mouseDrag (const juce::MouseEvent& e) override;
+    void mouseDoubleClick (const juce::MouseEvent& e) override;
+    ui::Hint hintAt (juce::Point<int> position) override;
+    void typeIn(); // the box that asks for the value (a double-click, the "⋯" menu's row)
+    // "3. 1. 1" (a start, from 1) or "4. 0. 0" (a length, from 0); `bar` / `beat` in ticks (a sixteenth is ppq / 4)
+    static juce::String format (std::int64_t ticks, bool length, std::int64_t bar, std::int64_t beat);
+    // the ticks of "3.1.1" / "4" / "2.2" (a start counts from 1, a length from 0); nullopt when it isn't one
+    static std::optional<std::int64_t> parse (const juce::String& text, bool length, std::int64_t bar, std::int64_t beat);
+    juce::String textForSnapshot() const;
+
+private:
+    std::int64_t value() const;  // the start or the length, in ticks (a default range when there is no loop)
+    void set (std::int64_t ticks); // one undo step
+    AudioEngine& engine;
+    Kind kind;
+    juce::String shown;
+    int dragPart = 0;          // 0 bars, 1 beats, 2 sixteenths
+    std::int64_t dragFrom = 0; // the value at the press
 };
 
 // The time display: bar : beat : step, minutes : seconds : hundredths or SMPTE time code (a click switches; the
@@ -217,6 +256,7 @@ class PerformanceMeter final : public juce::Component,
 {
 public:
     void setValues (double cpu01, std::int64_t memoryBytes, int polyphony);
+    static inline std::int64_t benchMemory = 0; // round 191d (notes C3): --paintbench's frozen RAM read-out (0 = live)
     // Real-time health (REA round 87): callbacks that missed their deadline (the crackles), the highest load since
     // the last update and the heaviest channels / effects ("name 12%").
     // `deviceUnderruns`: the driver's own count (−1: it does not report one), shown like FL's "N underruns".
@@ -224,6 +264,9 @@ public:
                       int deviceUnderruns = -1);
     // After dropouts on Windows shared mode: the ASIO driver to suggest (round 160; empty = none)
     void setDriverTip (const juce::String& asioDriver) { driverTip = asioDriver; }
+    // Round 190xv (pro audit DET:47): the open device's buffer, so the hint says what the deadline is ("256 samples =
+    // 5.8 ms at 44,100 Hz"); 0 = no device
+    void setDeviceBuffer (int samples, double sampleRate) { bufferSamples = samples; bufferRate = sampleRate; }
     // Round 190gg (B5): the dropouts since the start, the last one's time and cause (ui/PluginMonitorWindow.h
     // describeDropouts), at the end of the CPU hint
     void setDropouts (const juce::String& text) { dropoutText = text; }
@@ -246,6 +289,27 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override;
     juce::PopupMenu makeMenu(); // the right-click menu (shots)
     std::function<void()> onOpenMonitor, onRefreshChanged;
+    // Round 190zo-C (ledgers M-memory:3.0:79df70, E-streaming:2.0:3771c3): a click on the RAM readout (LYNX extra; a
+    // double-click still opens the monitor, FL's gesture) opens what the memory is made of. The main window fills the
+    // engine's parts; the meter adds the processes' own figures.
+    struct MemoryParts
+    {
+        std::int64_t samplesRam = 0, stretchedRam = 0, mapped = 0, mappedResident = -1, undo = 0, ramBudget = 0, diskCache = -1;
+        int samples = 0, mappedCount = 0, budgetMapped = 0, undoSteps = 0;
+        // the meter's own: this process's working set, its helper processes' (plugin sandboxes, bridges) and how many
+        std::int64_t self = 0, children = 0;
+        int childCount = 0;
+    };
+    std::function<MemoryParts()> memoryParts;
+    std::function<std::int64_t()> diskCacheBytes; // (slow: called on a background thread)
+    std::function<void()> onOpenCacheSettings;
+    void mouseUp (const juce::MouseEvent& e) override;
+    void showMemoryBreakdown();
+    std::unique_ptr<juce::Component> makeMemoryBreakdown(); // (its content; tests / shots)
+    MemoryParts currentMemoryParts() const; // (tests / shots)
+    // the rows the breakdown shows: {name, value, note} (English names through tr; tests / shots read them)
+    static std::vector<std::array<juce::String, 3>> breakdownRows (const MemoryParts& parts);
+    static int childProcessCount(); // the helper processes processTreeMemoryBytes counted last
     enum Refresh { slow, medium, fast };
     static inline int refresh = medium;   // saved in the UI options ("cpuRefresh")
     // round 190ld: FL's "Misc" radio pair, what the panel's second number shows: the voice count (FL's default) or the
@@ -262,12 +326,19 @@ public:
     int historyCount() const noexcept { return cpuHistoryCount; }
 
     static std::int64_t processMemoryBytes(); // working set of this process (0 if unknown)
+    // round 190yf (M-memory): the working set of this process and of the processes it started (bridged plugin hosts,
+    // helpers), as the perf harness counts it; the toolbar's RAM readout. Message thread. Round 191p: the processes are
+    // listed again only after this process started a program, every 30 s, or with `fresh` (core/TreeListing.h)
+    static std::int64_t processTreeMemoryBytes (bool fresh = false);
+    static int processTreeListings(); // (round 191p: how many listings so far; the self-test)
     static std::int64_t processPrivateBytes(); // memory only this process holds (Windows: private bytes; else the working set)
 
 private:
     std::uint64_t overDeadline = 0, lateCalls = 0, underruns = 0;
     int deviceUnderruns = -1;
     juce::String driverTip, dropoutText, smartTipText;
+    int bufferSamples = 0; // (round 190xv)
+    double bufferRate = 0.0;
     double peakLoad = 0.0;
     juce::StringArray heaviest;
     juce::uint32 lastGlitchAt = 0; // ms counter of the last new over-deadline callback (0 = none)
@@ -281,6 +352,7 @@ private:
     int cpuHistoryCount = 0;
     juce::int64 paintedSignature = -1;
     bool glitchShown = false;
+    int clickSerial = 0; // (round 190zo-C: a second click of a double-click cancels the breakdown its first one asked for)
     juce::Rectangle<float> barBox() const;
 };
 
@@ -333,30 +405,54 @@ private:
 // toolbar (`rows` = 1; shown only while something is pinned) or as the "Pinned actions" toolbar panel (`rows` = 2). The
 // chips are painted here (no child per pin); their states (lit = a switch that is on, greyed = can't run now) are asked
 // for when the bar shows, when the mouse comes over it, after a click, and when the song changes (MainComponent).
+// Round 190xm (LYNX's own): #425 a chip shows its action's shortcut after its name (dimmer, as the command palette; the
+// first thing left out when the chip is squeezed), #430 a pin's own colour, #438 a run flashes the chip in the accent
+// (a ~1 s fade; a timer only while one fades), #458 pin pages: the bar shows one page's pins (setPins with their indices
+// in the layout), with the page arrows and numbers at its right end while there are two or more pages.
 class PinnedBar final : public juce::Component,
-                        public ui::HintSource
+                        public ui::HintSource,
+                        private juce::Timer
 {
 public:
     struct State
     {
         bool enabled = true, lit = false;
-        juce::String why; // the hint when it can't run
+        juce::String why;  // the hint when it can't run
+        juce::String keys; // round 190xm (#425): its shortcut ("" = none)
     };
-    void setPins (const std::vector<toolbarlayout::Pin>& pins);
+    // the pins the bar shows (one page's); `indices`: their places in the layout's pins (empty: 0, 1, 2...). The callbacks
+    // get those places (onRun, onMenu, onPinToPage); onMove and onMore get the chips' places on the page.
+    void setPins (const std::vector<toolbarlayout::Pin>& pins, std::vector<int> indices = {});
     void setRows (int rows);
-    void setStates (std::vector<State> states);
+    void setStates (std::vector<State> states); // (one per chip shown)
+    // round 190xm (#458): `count` pages (1: no page control), `shown` the page shown, their names ("" = "Page N")
+    void setPages (int count, int shown, juce::StringArray names = {});
+    void setShowKeys (bool on); // (#425: Layout::pinKeys)
+    void flash (int pinIndex);  // (#438: the pin just ran)
     bool hasPins() const noexcept { return ! names.isEmpty(); }
     int idealWidth (int height) const;          // the one-row bar: every chip; the panel: its two rows
     int chipAt (juce::Point<int> p) const;      // -1: none
     juce::Rectangle<int> chipBounds (int index) const;
+    int pinIndexOf (int chip) const noexcept { return juce::isPositiveAndBelow (chip, (int) pinIndex.size()) ? pinIndex[(std::size_t) chip] : -1; }
     std::function<void (int)> onRun, onMenu;    // a pin's index
     std::function<void()> onBarMenu;            // a right-click beside the chips
     std::function<void()> onWantStates;         // asks the owner to call setStates
     std::function<void (int from, int to)> onMove; // a chip dragged sideways
     std::function<void (int first)> onMore;     // the "»" chip: the pins from `first` on did not fit
+    std::function<void (int page)> onPage;      // (#458) a page arrow or number clicked, or the wheel over them
+    std::function<void()> onPageMenu;           // (#458) a right-click on the page control
+    std::function<void (int pin, int page)> onPinToPage; // (#458) a chip dropped on a page number
     bool framed = false;                        // the Grouped look: the row in a raised frame
     bool caption = true;                        // the row's "PINNED" caption (not on the one-row toolbar's panel)
     int firstHidden() const noexcept { return firstCut; } // -1: every chip shows
+    // (checks) the page control's parts: -10 previous, -11 next, -100 - n page n; -1 none
+    int pagePartAt (juce::Point<int> p) const;
+    juce::Rectangle<int> pagePartBounds (int part) const;
+    bool keyShownForCheck (int chip) const noexcept { return juce::isPositiveAndBelow (chip, (int) keyShown.size()) && keyShown[(std::size_t) chip]; }
+    bool keyRoomForCheck (int chip) const; // (shown, and its room holds the whole text)
+    float flashLevelForCheck (int chip) const;
+    int pageControlWidth() const;               // 0: no page control
+    int captionLead() const;                    // (round 190xm) the "PINNED" caption's room (its translation's width)
 
     void paint (juce::Graphics& g) override;
     void resized() override;
@@ -366,15 +462,25 @@ public:
     void mouseDown (const juce::MouseEvent& e) override;
     void mouseDrag (const juce::MouseEvent& e) override;
     void mouseUp (const juce::MouseEvent& e) override;
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override; // (#458: over the pages)
     ui::Hint hintAt (juce::Point<int> position) override;
 
 private:
     void layoutChips();
+    void timerCallback() override;
     juce::StringArray names, ids;
+    std::vector<int> pinIndex;              // chip -> the pin's index in the layout
+    std::vector<juce::Colour> colours;      // (#430) transparent: none
     std::vector<State> states;
     std::vector<juce::Rectangle<int>> chips;
-    int rows = 1, hover = -1, pressed = -1, dragTo = -1, firstCut = -1;
-    juce::Rectangle<int> moreChip;
+    std::vector<bool> keyShown;             // (#425) the chip has room for its shortcut
+    std::vector<std::pair<int, double>> flashes; // (#438) pin index, start (ms)
+    int rows = 1, hover = -1, pressed = -1, dragTo = -1, firstCut = -1, dragPage = -1;
+    int pageCount = 1, pageShown = 0;
+    juce::StringArray pageNames;
+    bool showKeys = true;
+    juce::Rectangle<int> moreChip, pageArea;
+    std::vector<std::pair<int, juce::Rectangle<int>>> pageParts; // (#458) part id, bounds
     bool dragging = false;
 };
 
@@ -643,7 +749,8 @@ private:
 //  - Track header (#300): the linked track headers' elements, volume as fader or knob, the I/O column
 //  - Menus (#300, round 190tr): the user's own menus (ui/MenuEditorPage.h)
 // Every change applies at once (Host::setLayout, ...).
-class CustomizePanel final : public juce::Component
+class CustomizePanel final : public juce::Component,
+                             private juce::ScrollBar::Listener // (issue #460)
 {
 public:
     struct Host
@@ -656,6 +763,10 @@ public:
         std::function<void (int, std::function<void()>)> renamePreset; // asks the new name; then
         std::function<void()> openPalette;                    // Pinned actions › Add...
         std::function<void (int)> renamePin;                  // asks the pin's name
+        std::function<juce::String (const std::string&)> pinKeys; // a pin's shortcut, by its id (round 190xm, #425; may be empty)
+        // round 190zc-W (C-customize e8394c): where a pin's action is, in the user's language ("File > Export",
+        // "Piano Roll"); empty: the action isn't there now (its menu item, LYNX extra or setting is off)
+        std::function<juce::String (const std::string&)> pinPlace;
         std::function<void()> headerChanged;                  // trackheader::current() changed (the Playlist, the settings)
         std::function<bool (const char*)> extraOn;            // the LYNX extras the pages switch (their own settings)
         std::function<void (const char*, bool)> setExtra;
@@ -666,10 +777,23 @@ public:
     std::function<void (const toolbarlayout::Layout&)> onChange;   // (with the second constructor)
     void paint (juce::Graphics& g) override;
     void resized() override;
+    // round 190xt (audit C-customize "no hover"): the row under the mouse gets a faint tint (Panels and Pinned actions)
+    void mouseMove (const juce::MouseEvent& e) override;
+    void mouseExit (const juce::MouseEvent& e) override;
+    int hoverRowForCheck() const noexcept { return hoverRow; } // (round 190xt: checks / shots)
     void mouseDown (const juce::MouseEvent& e) override;
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override; // (issue #460: the pins' list)
+    // round 190zc-W (C-customize 37bc6f, UX-customize-D03): a panel's row is dragged up or down (Move up / Move down stay)
+    void mouseDrag (const juce::MouseEvent& e) override;
+    void mouseUp (const juce::MouseEvent& e) override;
+    bool dragRowForCheck (int fromRow, int toRow); // (checks: the drag as rows; true when the order changed)
     bool keyPressed (const juce::KeyPress& key) override;
     void select (toolbarlayout::Group g);
     void showTab (int tab);
+    // issue #460 (round 190wc): the Pinned actions list scrolls; the first row shown and the rows that fit (the checks)
+    int pinsScrolled() const noexcept { return pinScroll; }
+    int pinRowsShown() const;
+    void selectPin (int index); // (and scrolls it into view)
     int currentTab() const noexcept { return tab; }
     void refresh(); // the toolbar changed elsewhere (its menu, the edit mode)
 
@@ -682,14 +806,23 @@ private:
     void move (int delta);
     void refreshPresetBox();
     void refreshPins();
+    void scrollPinsTo (int first);
+    void scrollBarMoved (juce::ScrollBar*, double start) override { scrollPinsTo (juce::roundToInt (start)); }
     void refreshHeader();
     juce::Rectangle<int> listArea() const;
     juce::Rectangle<int> pinListArea() const;
+    juce::String pinKeysOf (const std::string& id); // (round 190xm, #425: Host::pinKeys, kept per pin)
+    std::vector<std::pair<std::string, juce::String>> pinKeyCache;
+    std::vector<std::pair<std::string, juce::String>> pinPlaceCache; // (round 190zc-W)
+    juce::String pinPlaceOf (const std::string& id);
     juce::Rectangle<int> pageArea() const;
     static constexpr int rowHeight = 24;
     Host host;
     toolbarlayout::Layout layout;
     toolbarlayout::Group selected = toolbarlayout::Group::transport;
+    int hoverRow = -1; // (round 190xt: the list row under the mouse, -1 none)
+    bool dragMoved = false; // (round 190zc-W: a row was dragged; the layout is sent once, on mouse up)
+    void dragTo (int row);
     int tab = 0, selectedPin = 0;
     std::array<juce::TextButton, tabCount> tabButtons;
     // Toolbar
@@ -703,9 +836,11 @@ private:
     // Pinned actions
     juce::ComboBox pinPlaceBox;
     juce::TextButton pinAddButton, pinRenameButton, pinUpButton, pinDownButton, pinRemoveButton;
+    juce::ScrollBar pinBar { true }; // (issue #460: shown while more pins than rows)
+    int pinScroll = 0;
     // Track header
     std::array<juce::ToggleButton, trackheader::elementCount> headerChecks;
-    juce::ToggleButton insertsSwitch, metersSwitch, roomSwitch;
+    juce::ToggleButton insertsSwitch, metersSwitch, roomSwitch, ioClickSwitch; // (ioClickSwitch: issue #476, round 190wm)
     juce::ComboBox volumeAsBox;
     juce::TextButton headerDefaultButton;
     // Menus (round 190tr, #300)

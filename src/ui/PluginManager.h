@@ -17,4 +17,13 @@ void showPluginManager (AudioEngine& engine, std::function<void()> onFolders);
 
 // The content, for --snapshot mode (`persistent` false: sample plugins, nothing saved).
 std::unique_ptr<juce::Component> makePluginManagerPanel (AudioEngine& engine, bool persistent, std::function<void()> onFolders = {});
+// Round 190wx (--round190wxshot): the sample panel as the scan shows it while a plugin's licence window waits for the user
+// (`file` non-empty), and the failed sample row's reason in its tooltip
+// Round 190zc-W (C-pluginManager eef970), checks: the right-click menu of the first row that has (or has not) failed
+juce::PopupMenu pluginManagerRowMenuForCheck (juce::Component& panel, bool failedRow);
+std::unique_ptr<juce::Component> makePluginManagerPanelForShot (AudioEngine& engine, const juce::String& waitingFor, const juce::String& failedReason);
+// Round 190zb_c (--formats190zbcshot): the sample panel with Verify plugins off and one row a fast scan found
+std::unique_ptr<juce::Component> makePluginManagerPanelForFastScanShot (AudioEngine& engine);
+// the Status tooltip of the panel's first failed row (for the shot's report)
+juce::String pluginManagerFailedTooltip (juce::Component& panel);
 } // namespace lynx

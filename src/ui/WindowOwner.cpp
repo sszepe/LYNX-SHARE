@@ -1,6 +1,7 @@
 #include "core/EscClose.h"
 #include "engine/SafeWrite.h"
 #include "ui/WindowOwner.h"
+#include "ui/WindowHints.h"
 #include "core/HostKeyGate.h"
 #include "ui/NativeChild.h"
 #include "ui/Workspace.h"
@@ -13,6 +14,7 @@
 #include "ui/Theme.h"
 #include "ui/ImageCaches.h"
 #include "platform/Paths.h"
+#include "platform/CrashGuard.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -25,6 +27,11 @@
 #include <memory>
 #include <optional>
 #include <ctime>
+
+namespace juce
+{
+extern int lynxMenuForegroundOverride; // (issue #541: cmake/LynxPatchJuce.cmake fix 610, juce_PopupMenu.cpp)
+}
 
 #if JUCE_WINDOWS
  #include <windows.h>
@@ -339,11 +346,6 @@ juce::Image logoSmallImage()
     return juce::ImageCache::getFromMemory (logo::pngSmall, (int) sizeof (logo::pngSmall));
 }
 
-juce::Image logoTinyImage()
-{
-    return juce::ImageCache::getFromMemory (logo::pngTiny, (int) sizeof (logo::pngTiny));
-}
-
 juce::Image logoMarkImage()
 {
     return juce::ImageCache::getFromMemory (logo::markPng512, (int) sizeof (logo::markPng512));
@@ -367,7 +369,7 @@ juce::Image logoAt (int px)
     auto& img = cache[px];
     if (img.isNull())
     {
-        img = px <= 20 ? logoTinyImage() : px <= 32 ? logoSmallImage() : logoImage();
+        img = px <= 32 ? logoSmallImage() : logoImage();
         while (img.getWidth() / 2 >= px)
             img = img.rescaled (img.getWidth() / 2, img.getHeight() / 2, juce::Graphics::highResamplingQuality);
         if (img.getWidth() != px)
@@ -425,12 +427,17 @@ void applyOwnership (juce::Component& window)
             // (Image::getPixelAt, then a colour and a mask pixmap) and sends it as _NET_WM_ICON: the 512 px logo cost ~90 M
             // instructions (~25 ms) on every editor window opened, 90 % of a native editor's open. A 128 px icon (what a
             // task bar or a window switcher shows) is 16 times less, and a window keeps the one its native window got.
+            // (round 190zy-C: "lynxIconLater": a plugin window opening loading gets it once its frame is on the screen,
+            // applyWindowIconNow: the first icon of a session is ~8 ms, the logo decoded and scaled)
             const auto stamp = (juce::int64) (juce::pointer_sized_int) peer;
-            if ((juce::int64) window.getProperties().getWithDefault ("lynxIconPeer", 0) != stamp)
+            if ((juce::int64) window.getProperties().getWithDefault ("lynxIconPeer", 0) != stamp && ! (bool) window.getProperties()["lynxIconLater"])
             {
                 peer->setIcon (logoAt (128));
                 window.getProperties().set ("lynxIconPeer", stamp);
             }
+            // round 190xm (issue #499): transient for the main window, a dialog, its size limits (ui/WindowHints.h;
+            // once per native window: a window shown through windowhints::prepare has them already)
+            windowhints::markSecondaryWindow (window);
            #else
             peer->setIcon (logoImage());
            #endif
@@ -1064,7 +1071,37 @@ LRESULT CALLBACK pluginKeyProc (int code, WPARAM removal, LPARAM data)
 } // namespace
 #endif
 
-void closeModalWindows() { juce::ModalComponentManager::deleteInstance(); }
+void closeModalWindows()
+{
+    // Round 190xd (UI monkey under ASan, seed 3212: "attempting free on address which was not malloc()-ed" at quit, the
+    // heap corruption of seeds 3212 / 3213 / 3214 / 3201): JUCE's built-in file chooser (FileChooser::NonNative, used
+    // when no system dialog exists) puts its dialog box in the modal stack with deleteWhenDismissed, although the box is
+    // a member of the chooser. JUCE's own dismissal is the manager's update: it runs the box's callback, which ends the
+    // chooser (the box's deletion clears that flag), before it deletes anything. At quit that update never comes (JUCE
+    // posts no message once the quit is posted: a dismissed component stays in the stack), so deleting the manager
+    // deleted the member. So here the boxes still up are dismissed and the manager's update runs now, directly (a box
+    // dismissed within a second of opening can open the built-in one again: up to 4 rounds); then the manager goes.
+    if (auto* manager = juce::ModalComponentManager::getInstanceWithoutCreating())
+    {
+        auto* updates = (juce::AsyncUpdater*) manager; // (a private base of the manager, hence the C cast)
+        for (int round = 0; round < 4; ++round)
+        {
+            updates->handleAsyncUpdate(); // (removes the dismissed components after their callbacks; nothing else)
+            bool dismissed = false;
+            for (int i = manager->getNumModalComponents(); --i >= 0;)
+                if (auto* box = dynamic_cast<juce::FileChooserDialogBox*> (manager->getModalComponent (i)))
+                {
+                    box->exitModalState (0);
+                    dismissed = true;
+                }
+            if (! dismissed)
+                break;
+        }
+        updates->handleAsyncUpdate();
+        updates->cancelPendingUpdate();
+    }
+    juce::ModalComponentManager::deleteInstance();
+}
 
 bool modalDialogOpen()
 {
@@ -1208,6 +1245,23 @@ void forwardUnusedPluginKeys (juce::Component& window)
     window.addKeyListener (&keyForwarder()); // (JUCE adds it once)
 }
 
+void applyWindowIconNow (juce::Component& window)
+{
+    if (! window.getProperties().contains ("lynxIconLater"))
+        return;
+    window.getProperties().remove ("lynxIconLater");
+   #if JUCE_LINUX || JUCE_BSD
+    if (auto* top = dynamic_cast<juce::TopLevelWindow*> (&window); top != nullptr && ! nativechild::isAttached (window))
+        if (auto* peer = top->getPeer())
+            if (const auto stamp = (juce::int64) (juce::pointer_sized_int) peer;
+                (juce::int64) window.getProperties().getWithDefault ("lynxIconPeer", 0) != stamp)
+            {
+                peer->setIcon (logoAt (128));
+                window.getProperties().set ("lynxIconPeer", stamp);
+            }
+   #endif
+}
+
 void keepAboveMainWindow (juce::Component& window)
 {
     window.addKeyListener (&keyForwarder()); // (JUCE adds it once)
@@ -1312,6 +1366,7 @@ class ScrollingContent final : public juce::Component,
 public:
     explicit ScrollingContent (std::unique_ptr<juce::Component> c) : content (c.release())
     {
+        natural = { content->getWidth(), content->getHeight() };
         setName (content->getName());
         viewport.setViewedComponent (content, true); // (the viewport deletes it)
         viewport.setScrollBarThickness (12);
@@ -1326,7 +1381,11 @@ public:
             content->removeComponentListener (this);
     }
 
-    void resized() override { viewport.setBounds (getLocalBounds()); }
+    void resized() override
+    {
+        viewport.setBounds (getLocalBounds());
+        stretchContent();
+    }
 
     // on the screen: fitted again with the window's real frame, and the window placed so it is all on the screen
     void parentHierarchyChanged() override
@@ -1344,10 +1403,11 @@ public:
         const auto area = usableScreen();
         auto* window = getTopLevelComponent() != this ? getTopLevelComponent() : nullptr;
         const auto frame = windowFrame (window);
-        const auto f = windowfit::scrollFit (content->getWidth(), content->getHeight(), area.getWidth(), area.getHeight(), frame.getLeftAndRight(),
+        const auto f = windowfit::scrollFit (natural.x, natural.y, area.getWidth(), area.getHeight(), frame.getLeftAndRight(),
                                              frame.getTopAndBottom(), viewport.getScrollBarThickness());
         viewport.setScrollBarsShown (f.scrollsV, f.scrollsH);
         setSize (f.w, f.h);
+        stretchContent();
         if (window != nullptr && window->isOnDesktop())
             fitWindowOnScreen (*window);
     }
@@ -1355,12 +1415,33 @@ public:
 private:
     void componentMovedOrResized (juce::Component&, bool, bool wasResized) override
     {
-        if (wasResized)
-            fit(); // (the window follows its content's size)
+        if (! wasResized || stretching)
+            return;
+        natural = { content->getWidth(), content->getHeight() };
+        fit(); // (the window follows its content's size)
+    }
+
+    // Issue #499 (round 190xm): a window made wider or taller than its content (by hand, or by a tiling window manager
+    // such as Hyprland or i3) showed the content at its own size and an empty bar beside it: the Chord progression tool,
+    // the tallest of the piano roll's tools, scrolls on a screen under about 800 px, the others do not and stretch. The
+    // content now takes the viewport's room beyond its own size as an unscrolled window's content does; smaller, it
+    // keeps its own size and scrolls as before
+    void stretchContent()
+    {
+        if (content == nullptr)
+            return;
+        const juce::ScopedValueSetter<bool> ours (stretching, true);
+        const auto w = juce::jmax (natural.x, viewport.getMaximumVisibleWidth());
+        const auto h = juce::jmax (natural.y, viewport.getMaximumVisibleHeight());
+        content->setSize (w, h);
+        // (the scroll bars follow the new size: one that is no longer needed goes, and the room it took goes to the content)
+        content->setSize (juce::jmax (natural.x, viewport.getMaximumVisibleWidth()), juce::jmax (natural.y, viewport.getMaximumVisibleHeight()));
     }
 
     juce::Component::SafePointer<juce::Component> content;
     juce::Viewport viewport;
+    juce::Point<int> natural; // the content's own size (the size it asked for)
+    bool stretching = false;
 };
 } // namespace
 
@@ -1377,11 +1458,87 @@ std::unique_ptr<juce::Component> fitContentToScreen (std::unique_ptr<juce::Compo
     return std::make_unique<ScrollingContent> (std::move (content));
 }
 
+namespace
+{
+int& windowOrderDepth() noexcept
+{
+    static int depth = 0;
+    return depth;
+}
+
+int& windowOrderTrips() noexcept
+{
+    static int trips = 0;
+    return trips;
+}
+
+// The crash guard's breadcrumb (sessions/session-<pid>.txt) when the order keeper refuses to run: a crash report with
+// it shows a window-order loop was being held off. Rate-limited (a modal dialog makes every bring-to-front of the main
+// window refuse; the steps are written synchronously).
+void noteWindowOrderRefused (const char* why)
+{
+    ++windowOrderTrips();
+    static double lastMs = -1.0e9;
+    static const char* lastWhy = nullptr;
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    if (why == lastWhy && now - lastMs < 10000.0)
+        return;
+    lastWhy = why;
+    lastMs = now;
+    crashguard::note (std::string ("window order (a07c8bfb guard): ") + why);
+}
+
+// Skipped while a modal component was up: matched again from the message loop once it is gone (not from inside any
+// bring-to-front, so never part of the loop above; a dialog closing does not always bring the main window to the front)
+void matchWindowOrderAfterModal()
+{
+    static bool pending = false;
+    if (pending)
+        return;
+    pending = true;
+    juce::Timer::callAfterDelay (250, [] {
+        pending = false;
+        if (juce::Component::getCurrentlyModalComponent() != nullptr)
+            matchWindowOrderAfterModal();
+        else
+            matchWindowOrderToScreen();
+    });
+}
+} // namespace
+
+int windowOrderDepthForTest() noexcept { return windowOrderDepth(); }
+int windowOrderTripsForTest() noexcept { return windowOrderTrips(); }
+
 void matchWindowOrderToScreen()
 {
     auto* owner = mainWindow().getComponent();
     if (owner == nullptr)
         return;
+    // Crash a07c8bfb (0.1.34 Linux, opening a .lynx; round 190wq's UI monkey hit it within a minute under load: plain
+    // clicks, Esc, a drag): with a modal component up this was endless. Raising a window above the main window brings
+    // JUCE's modal components to the front (Component::internalBroughtToFront -> ModalComponentManager::
+    // bringModalComponentsToFront), which brings the main window (or another window) to the front again, whose
+    // brought-to-front listener (OrderKeeper) called this again, until the stack overflowed. Structurally:
+    // - never re-entered: a call made while one runs is that one's own echo;
+    // - no toFront at all while any modal component is up: JUCE keeps the modal one in front and would undo the order
+    //   at once anyway. The order is matched again at the next bring-to-front after the modal one is gone (the main
+    //   window coming back to the front when the dialog closes).
+    if (windowOrderDepth() > 0)
+    {
+        noteWindowOrderRefused ("re-entry refused");
+        return;
+    }
+    if (juce::Component::getCurrentlyModalComponent() != nullptr)
+    {
+        noteWindowOrderRefused ("skipped, a modal component is up");
+        matchWindowOrderAfterModal();
+        return;
+    }
+    struct Depth
+    {
+        Depth() noexcept { ++windowOrderDepth(); }
+        ~Depth() { --windowOrderDepth(); }
+    } const reentry;
 
     // the windows above the main window, from the lowest up (raising them in that order keeps their order). Issue #188
     // (round 190ir): a minimised window is not on the screen, so it is not put back above the main window in JUCE's list
@@ -1536,6 +1693,13 @@ struct DockPlaceKeeper final : juce::ComponentListener
         const juce::ScopedValueSetter<bool> guard (busy, true);
         auto r = nativechild::boundsIn (c, *editorDock);
         const auto area = editorDock->getLocalBounds();
+        // round 191t: a docked LYNX editor that grew past the workspace (its Scaling menu, its content) shrinks to it again
+        // when it can be resized (its corner stays reachable); its place keeps the dragger's looser rule below
+        if (r.getWidth() > area.getWidth() || r.getHeight() > area.getHeight())
+        {
+            const auto fitted = dockedFit (c, r, area);
+            r.setSize (fitted.getWidth(), fitted.getHeight());
+        }
         r.setX (juce::jlimit (-r.getWidth() + 80, juce::jmax (0, area.getWidth() - 80), r.getX()));
         r.setY (juce::jlimit (0, juce::jmax (0, area.getHeight() - 24), r.getY()));
         if (inMain)
@@ -1746,7 +1910,7 @@ int moveDockedEditors (bool intoMainWindow)
     return moved;
 }
 
-bool dockOrKeepAbove (juce::DocumentWindow& window)
+bool dockOrKeepAbove (juce::DocumentWindow& window, bool showWhenDone)
 {
     if (nativechild::isAttached (window) || isEditorInMainWindow (window))
         return true;
@@ -1754,15 +1918,32 @@ bool dockOrKeepAbove (juce::DocumentWindow& window)
     // issue #191: opened from a floating panel window in the Clip-launch or Simple layout, it would dock behind that
     // window: it opens as a window of its own (above the main window, as the panel) instead
     const auto fromFloating = layoutstyle::current() != layoutstyle::Style::pattern && openedFromFloatingPanel();
-    if (area == nullptr || editorsDetached || fromFloating || ! nativechild::dockingEnabled() || ! area->isShowing() || ! window.isOnDesktop())
+    // round 190wv (W4 item 1, Windows): a window made off the desktop (DocumentWindow's addToDesktop false) docks without a
+    // top-level window made first (three native windows per editor before: made, made again for the native title bar,
+    // then a child window), and goes on the desktop only when it does not dock
+    const auto madeOff = ! window.isOnDesktop() && window.getParentComponent() == nullptr;
+    const auto toDesktop = [&window, madeOff] {
+        if (! madeOff)
+            return;
+        window.addToDesktop (window.getDesktopWindowStyleFlags()); // (shown as its visible flag says)
+    };
+    if (area == nullptr || editorsDetached || fromFloating || ! nativechild::dockingEnabled() || ! area->isShowing() || ! (window.isOnDesktop() || madeOff))
     {
+        toDesktop();
+        if (showWhenDone) // PR #509 (FKHR26): it was kept hidden until now; can't dock: shown as its own window, as before
+        {
+            window.setVisible (true);
+            keepAboveMainWindow (window);
+            window.toFront (true);
+            return false;
+        }
         keepAboveMainWindow (window);
         return false;
     }
 
     // where its code put it (centred, aligned, remembered) and the size of what it shows
-    const auto screen = window.getScreenBounds();
-    const auto visible = window.isVisible();
+    const auto screen = window.isOnDesktop() ? window.getScreenBounds() : window.getBounds();
+    const auto visible = window.isVisible() || showWhenDone;
 
     // off the desktop first, so no top-level window is made again on the way: LYNX's title bar (a child window has no
     // native one) with the close button alone (no minimise / maximise of the system's kind for a child window), and no
@@ -1771,10 +1952,9 @@ bool dockOrKeepAbove (juce::DocumentWindow& window)
     window.removeFromDesktop();
     useDockedLook (window);
 
-    auto r = area->getLocalArea (nullptr, screen).withSize (window.getWidth(), window.getHeight());
-    const auto bounds = area->getLocalBounds();
-    r.setX (juce::jlimit (0, juce::jmax (0, bounds.getWidth() - r.getWidth()), r.getX()));
-    r.setY (juce::jlimit (0, juce::jmax (0, bounds.getHeight() - r.getHeight()), r.getY()));
+    // round 191t: inside the workspace, a resizable window shrunk to it (191q: LYNX Tune's bottom was out of reach on a
+    // 1080p notebook at 125-150 %), the title bar and the close button reachable
+    const auto r = dockedFit (window, area->getLocalArea (nullptr, screen).withSize (window.getWidth(), window.getHeight()), area->getLocalBounds());
 
     // round 190jy: drawn by the main window when the setting is on (and it can be), else a native child window
     const auto docked = (editorsInMainNow() && dockInMainWindow (window, *area, r, visible)) || dockAsChildWindow (window, *area, r, visible);
@@ -1787,6 +1967,103 @@ bool dockOrKeepAbove (juce::DocumentWindow& window)
         return false;
     }
     listenAsDocked (window);
+    return true;
+}
+
+namespace
+{
+bool dockFitOn = true;
+}
+
+void setDockFitForTest (bool on)
+{
+    dockFitOn = on;
+}
+
+bool editorsDetachedNow()
+{
+    return editorsDetached;
+}
+
+juce::Rectangle<int> dockedFit (juce::Component& window, juce::Rectangle<int> r, juce::Rectangle<int> area)
+{
+    if (area.getWidth() <= 0 || area.getHeight() <= 0 || r.isEmpty())
+        return r;
+    if (! dockFitOn) // (RC-3: the place clamped into the workspace, the size kept)
+    {
+        r.setX (juce::jlimit (area.getX(), juce::jmax (area.getX(), area.getRight() - r.getWidth()), r.getX()));
+        r.setY (juce::jlimit (area.getY(), juce::jmax (area.getY(), area.getBottom() - r.getHeight()), r.getY()));
+        return r;
+    }
+    // how it may be sized: a ResizableWindow by its own switch and constrainer, a docked plugin frame by DockedSizing
+    juce::ComponentBoundsConstrainer* limits = nullptr;
+    bool resizable = false;
+    if (auto* rw = dynamic_cast<juce::ResizableWindow*> (&window))
+    {
+        resizable = rw->isResizable() && ! rw->isFullScreen() && ! rw->isMinimised();
+        limits = rw->getConstrainer();
+    }
+    else if (auto* sizing = dynamic_cast<DockedSizing*> (&window))
+    {
+        limits = sizing->dockedLimits();
+        resizable = limits != nullptr;
+    }
+    const auto fits = [&area] (juce::Rectangle<int> b) { return b.getWidth() <= area.getWidth() && b.getHeight() <= area.getHeight(); };
+    if (resizable && ! fits (r))
+    {
+        juce::ComponentBoundsConstrainer none;
+        auto* c = limits != nullptr ? limits : &none;
+        const auto old = r;
+        // the constrainer's own answer for the workspace's size, as a drag of the bottom-right corner (both sides), the
+        // bottom edge (an aspect ratio then follows the height) or the right edge (it follows the width)
+        const auto shrunk = [&] (bool bottom, bool right) {
+            auto b = r.withSize (juce::jmin (r.getWidth(), area.getWidth()), juce::jmin (r.getHeight(), area.getHeight()));
+            // (limits far out: a window's "keep on screen" amounts must not act here, an empty limit would squash it)
+            c->checkBounds (b, old, { -(1 << 20), -(1 << 20), 1 << 21, 1 << 21 }, false, false, bottom, right);
+            return b.withPosition (old.getPosition()); // (the corner's drag keeps the top-left)
+        };
+        // first both sides by one factor (an editor scales its body with the smaller side: shrinking one side alone left
+        // the rest of the window empty canvas), then the constrainer's own answers
+        const auto factor = juce::jmin ((double) area.getWidth() / (double) r.getWidth(), (double) area.getHeight() / (double) r.getHeight());
+        auto best = r.withSize ((int) std::floor (r.getWidth() * factor), (int) std::floor (r.getHeight() * factor));
+        c->checkBounds (best, old, { -(1 << 20), -(1 << 20), 1 << 21, 1 << 21 }, false, false, true, true);
+        best.setPosition (old.getPosition());
+        if (! fits (best) || best.isEmpty())
+            best = shrunk (true, true);
+        for (const auto [bottom, right] : { std::pair { true, false }, std::pair { false, true } })
+        {
+            if (fits (best))
+                break;
+            if (const auto b = shrunk (bottom, right); fits (b) || (b.getWidth() <= best.getWidth() && b.getHeight() <= best.getHeight()))
+                best = b;
+        }
+        // never larger than it was, never empty
+        if (best.getWidth() <= old.getWidth() && best.getHeight() <= old.getHeight() && ! best.isEmpty())
+            r = best;
+    }
+    // moved as little as possible: its title bar never above the workspace, its right end (the close button) inside when it is
+    // wider than the workspace (core/WindowFit.h, as a window of its own on its screen)
+    const auto placed = windowfit::place ({ r.getX(), r.getY(), r.getWidth(), r.getHeight() }, { area.getX(), area.getY(), area.getWidth(), area.getHeight() });
+    return { placed.x, placed.y, placed.w, placed.h };
+}
+
+bool fitDockedWindow (juce::Component& window)
+{
+    auto* area = editorDock;
+    if (area == nullptr || area->getWidth() <= 0 || area->getHeight() <= 0)
+        return false;
+    const auto inMain = area->hasEditorWindow (window);
+    const auto native = ! inMain && nativechild::isAttached (window);
+    if (! inMain && ! native && window.getParentComponent() != area)
+        return false;
+    const auto now = nativechild::boundsIn (window, *area);
+    const auto r = dockedFit (window, now, area->getLocalBounds());
+    if (r == now)
+        return false;
+    if (native)
+        nativechild::place (window, *area, r);
+    else
+        window.setBounds (r);
     return true;
 }
 
@@ -1890,6 +2167,45 @@ void setWindowScreenPosition (juce::Component& window, juce::Point<int> screenTo
         return;
     }
     window.setTopLeftPosition (screenTopLeft);
+}
+
+// issue #541 (round 191ab)
+bool appInFront()
+{
+    if (juce::lynxMenuForegroundOverride >= 0) // (the self-test's simulated state)
+        return juce::lynxMenuForegroundOverride != 0;
+    return juce::Process::isForegroundProcess();
+}
+
+bool appLeftFront()
+{
+    static const bool off = juce::SystemStats::getEnvironmentVariable ("LYNX_FIX610", {}) == "0";
+    struct State
+    {
+        bool seenInFront = false;
+        juce::uint32 outSince = 0;
+    };
+    // (the self-test's simulated state has its own: the real one goes on after the check as if it had not run)
+    static State real, simulated;
+    auto& state = juce::lynxMenuForegroundOverride >= 0 ? simulated : real;
+    if (off)
+        return false;
+    if (appInFront())
+    {
+        state.seenInFront = true;
+        state.outSince = 0;
+        return false;
+    }
+    if (! state.seenInFront)
+        return false;
+    const auto now = juce::Time::getMillisecondCounter();
+    if (state.outSince == 0)
+        state.outSince = juce::jmax ((juce::uint32) 1, now);
+#if JUCE_LINUX || JUCE_BSD
+    return now - state.outSince >= 250;
+#else
+    return true;
+#endif
 }
 
 } // namespace lynx

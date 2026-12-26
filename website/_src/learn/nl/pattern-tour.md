@@ -1,11 +1,11 @@
 ---
-source: 7f57110df8
+source: b57760f791
 ---
 ## Het Channel Rack
 
 ![Het Channel Rack: één rij per geluid, één vakje per stap](/assets/img/learn/pattern-tour-1.webp)
 
-1. Klik op de welkomstkaart op `FL Studio`, of kies `Beeld › Lay-outstijl › Pattern-lay-out (standaard)`. Het Channel Rack (`F6`) toont de startkanalen: Kick, Clap, Hat, Snare en Synth.
+1. Klik op de welkomstkaart op `FL Studio`, of kies `Beeld › Lay-out › Pattern (FL Studio)`. Het Channel Rack (`F6`) toont de startkanalen: Kick, Clap, Hat, Snare en Synth.
 2. Elke rij is een geluid en elk vakje is een stap (een zestiende noot). Klik op een vakje om een slag toe te voegen, klik er nog eens op om hem te verwijderen.
 3. Een kick op stap 1, 5, 9 en 13, een clap op 5 en 13 en hi-hats ertussen vormen een basisbeat.
 4. Druk op Afspelen (of de spatiebalk). In de Pattern-modus herhaalt het pattern zich.
@@ -32,7 +32,7 @@ source: 7f57110df8
 
 1. Druk op `F9` voor de Mixer.
 2. Elk kanaal speelt naar de Mixer-track (insert) waarvan het nummer in zijn routevak staat: het kleine vak tussen de knoppen en de naam van het kanaal in het Channel Rack (de startkanalen gebruiken 1 tot 5). Sleep het vak of draai het muiswiel erboven om het te wijzigen, dubbelklik erop om die Mixer-track te zien en druk op `Ctrl+L` om de geselecteerde kanalen vrije Mixer-tracks te geven.
-3. Playlist-tracks bevatten alleen clips, dus Playlist-track 1 is niet Mixer-track 1: een clip speelt via de Mixer-tracks van zijn kanalen, waar hij ook staat. Wijs naar de kop van een Playlist-track om te lezen waar de clips te horen zijn; `Playlist-sporen koppelen aan mixersporen` in het Playlist-menu maakt er paren van, track 1 met Mixer-track 1 enzovoort. Meer in [Tracks routeren in de Mixer](/learn/mixer-routing/).
+3. Playlist-tracks bevatten alleen clips, dus Playlist-track 1 is niet Mixer-track 1: een clip speelt via de Mixer-tracks van zijn kanalen, waar hij ook staat. Wijs naar de kop van een Playlist-track om te lezen waar de clips te horen zijn; `Playlist-tracks koppelen aan mixertracks` in het Playlist-menu maakt er paren van, track 1 met Mixer-track 1 enzovoort. Meer in [Tracks routeren in de Mixer](/learn/mixer-routing/).
 4. Sleep een fader om het niveau van een Mixer-track in te stellen en voeg effecten toe in de slots. De Master-track links is wat je hoort en exporteert.
 
 ## Goed om te weten

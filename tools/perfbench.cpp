@@ -36,11 +36,33 @@
 //                   and the position wraps, as the app's callback does it (core/RenderAhead.h planSubBlock)
 //   --correlation   the meters also sum each insert's L·R, L² and R², as while the Mixer's correlation bars show (round
 //                   190ro: their audio-thread cost, an A/B with and without)
+//   --nopdc         (round 190yk) every plan built as if nothing had a latency: no compensation delay lines, so a run
+//                   with and one without it give the delay compensation's own cost (the paths no longer line up)
 //   --latency356on  (round 190te) the LYNX extra "Tempo-synced effects follow the latency before them" on (issue #356)
 //   --paced         the blocks come at real time, as a device's callbacks: reports the callbacks that ran past their
 //                   block's duration (dropouts), the worst callback, and the process CPU (every thread)
+//   --stoppedfirst S (round 190xz, audit P8) S seconds rendered with the transport stopped first (not measured), as the
+//                   app's engine runs before Play; the measured part then plays from the song's start: the blocks after Play
+//   --firstblocks N (round 190xz) the wall time of each of the first N measured blocks
+//   --stoppedsleep  (round 190yp, M-idle) the renderer's sleep while stopped on (RackRenderer::setStoppedSleep), as the
+//                   app's live engine runs it (LYNX_STOPPED_SLEEP); with --stopped: the cost of an open, stopped project
+// LYNX_PB_REV=n / LYNX_PB_CHANNEL_REV=n: every effect slot / channel at engine revision n (round 190zu-A: 22 = the
+// automation's whole-mix grid of projects saved before revision 23; LYNX_UNIT_SPLIT=0 the same for any project)
+//   --autoslots N   (round 190zq) a Utility slot at the end of inserts 1…N, each with an automation clip on its first
+//                   parameter over the whole song; --plainslots N the same slots without clips (the difference = the cost
+//                   of automated slots: the pieces the automation cuts and the moving values)
+//   --editswap N[:kind] (round 190zk, audit M-pdcReplan 7ab162 / 31f7b4, issue #427) every N measured blocks the song is
+//                   published again as the live engine publishes an edit (RackState::build from the running snapshot,
+//                   movePdcLines on) and the renderer swaps to it before the block. kind: same (the song as it is: a clip
+//                   drag's snapshot, nothing structural; default), insert (an empty insert put in before insert 1, then
+//                   taken out again at the next swap: every insert moves) or channel (a silent channel put in first, then
+//                   taken out). Reports the calling thread's instructions of the blocks right after a swap against the
+//                   other blocks' (the audio side's cost of a publish) and the build's time; the output hash shows
+//                   whether the swaps changed the sound (same / insert / channel keep it: compare with a run without)
 
 #include <algorithm>
+#include <atomic>
+#include <new>
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -62,10 +84,33 @@
 #if ! defined(_WIN32)
  #include <sys/resource.h>
 #endif
+#if defined(__APPLE__) && ! defined(RUSAGE_THREAD)
+ #define RUSAGE_THREAD RUSAGE_SELF // (rollup 190yj: macOS has no per-thread usage; the process' counts there)
+#endif
 #if defined(__linux__)
  #include <linux/perf_event.h>
  #include <sys/ioctl.h>
  #include <sys/syscall.h>
+ #include <unistd.h>
+#endif
+#if defined(_WIN32) // (round 191h-C, L-perfGates 4e22ae: perfbench on Windows, perf-xos.yml)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include <psapi.h>
+struct rusage // (no getrusage here: the spike report's page-fault / context-switch columns read 0)
+{
+    long ru_minflt = 0, ru_majflt = 0, ru_nvcsw = 0, ru_nivcsw = 0;
+};
+constexpr int RUSAGE_THREAD = 1;
+inline int getrusage (int, rusage* u) { *u = rusage {}; return 0; }
+#endif
+#if defined(__APPLE__) // (round 191h-C: the calling thread's instructions and cycles, proc_pidinfo PROC_PIDTHREADCOUNTS)
+ #include <libproc.h>
+ #include <pthread.h>
+ #include <sys/proc_info.h>
+ #include <sys/sysctl.h>
  #include <unistd.h>
 #endif
 
@@ -79,6 +124,8 @@
 #include "core/LoadTrace.h"
 #include "core/Meters.h"
 #include "core/RackRenderer.h"
+#include "core/MixerOps.h" // (round 190zk: --editswap insert)
+#include "core/RackOps.h"  // (round 190zk: --editswap channel)
 #include "core/RenderAhead.h"
 #include "core/PerfProjects.h"
 #include "core/ShowcaseSong.h"
@@ -109,10 +156,47 @@ void applySwitches()
         setSynthVoiceLanes (! off ("LYNX_SYNTH_LANES"));
 }
 
-#if defined(_WIN32) // (no thread CPU clock here: the process' CPU time)
-using clockid_t = int;
-constexpr clockid_t CLOCK_THREAD_CPUTIME_ID = 0, CLOCK_PROCESS_CPUTIME_ID = 1;
-double cpuMs (clockid_t) { return 1000.0 * (double) std::clock() / CLOCKS_PER_SEC; }
+#if defined(_WIN32)
+// (round 191h-C, L-perfGates 4e22ae) the thread's / process' CPU time from their cycle counters (QueryThreadCycleTime /
+// QueryProcessCycleTime: counted at every switch, exact) at the rate the counter runs on this machine, measured once
+// against the performance counter while this thread spins. GetThreadTimes is tick-sampled (15.6 ms steps, and bimodal
+// for threads that wake with the tick, COMMON-RULES 190wa); std::clock is wall time with MinGW's runtime.
+#undef CLOCK_THREAD_CPUTIME_ID // (winpthreads' clock_gettime reads GetThreadTimes: tick-sampled)
+#undef CLOCK_PROCESS_CPUTIME_ID
+constexpr int CLOCK_THREAD_CPUTIME_ID = 0, CLOCK_PROCESS_CPUTIME_ID = 1;
+unsigned long long threadCycles()
+{
+    ULONG64 c = 0;
+    QueryThreadCycleTime (GetCurrentThread(), &c);
+    return (unsigned long long) c;
+}
+unsigned long long processCycles()
+{
+    ULONG64 c = 0;
+    QueryProcessCycleTime (GetCurrentProcess(), &c);
+    return (unsigned long long) c;
+}
+double cyclesPerMs()
+{
+    static const double rate = [] {
+        LARGE_INTEGER f {}, a {}, b {};
+        QueryPerformanceFrequency (&f);
+        double best = 0.0;
+        for (int k = 0; k < 3; ++k) // (the highest of three 30 ms spins: a switch away only lowers it)
+        {
+            QueryPerformanceCounter (&a);
+            const auto c0 = threadCycles();
+            do
+                QueryPerformanceCounter (&b);
+            while ((double) (b.QuadPart - a.QuadPart) < 0.03 * (double) f.QuadPart);
+            const auto ms = 1000.0 * (double) (b.QuadPart - a.QuadPart) / (double) f.QuadPart;
+            best = std::max (best, (double) (threadCycles() - c0) / ms);
+        }
+        return best > 0.0 ? best : 1.0;
+    }();
+    return rate;
+}
+double cpuMs (int clock) { return (double) (clock == CLOCK_THREAD_CPUTIME_ID ? threadCycles() : processCycles()) / cyclesPerMs(); }
 #else
 double cpuMs (clockid_t clock)
 {
@@ -153,13 +237,63 @@ struct InstructionCounter
             v = -1;
         return v;
     }
+#elif defined(_WIN32)
+    // (round 191h-C) no instruction counter without a driver: the calling thread's CPU cycles (QueryThreadCycleTime), which
+    // the GATE line reports as cycles_per_sample / edit_cycles, never as instructions
+    static constexpr bool cycles = true;
+    unsigned long long total = 0, since = 0;
+    bool running = false;
+    void start() { total = 0; since = threadCycles(); running = true; }
+    void pause() { if (running) total += threadCycles() - since; running = false; }
+    void resume() { if (! running) since = threadCycles(); running = true; }
+    long long read() const { return (long long) (total + (running ? threadCycles() - since : 0)); }
+#elif defined(__APPLE__) && defined(PROC_PIDTHREADCOUNTS)
+    // (round 191h-C) the calling thread's instructions, summed over the performance levels (proc_pidinfo
+    // PROC_PIDTHREADCOUNTS, macOS 13+); -1 where the kernel counts none (a virtual machine without the counters)
+    unsigned long long total = 0, since = 0;
+    bool running = false;
+    static long long now()
+    {
+        static const int levels = [] {
+            int n = 0;
+            size_t size = sizeof (n);
+            return sysctlbyname ("hw.nperflevels", &n, &size, nullptr, 0) == 0 && n > 0 && n <= 8 ? n : 1;
+        }();
+        std::uint64_t tid = 0;
+        pthread_threadid_np (nullptr, &tid);
+        alignas (8) unsigned char buffer[sizeof (proc_threadcounts) + 8 * sizeof (proc_threadcounts_data)] {};
+        const auto size = (int) (sizeof (proc_threadcounts) + (size_t) levels * sizeof (proc_threadcounts_data));
+        if (proc_pidinfo (getpid(), PROC_PIDTHREADCOUNTS, tid, buffer, size) != size)
+            return -1;
+        const auto* counts = reinterpret_cast<const proc_threadcounts*> (buffer);
+        unsigned long long sum = 0;
+        for (int k = 0; k < levels; ++k)
+            sum += counts->ptc_counts[k].ptcd_instructions;
+        return sum > 0 ? (long long) sum : -1;
+    }
+    void start() { total = 0; const auto v = now(); since = v < 0 ? 0 : (unsigned long long) v; running = v >= 0; }
+    void pause() { const auto v = now(); if (running && v >= 0) total += (unsigned long long) v - since; running = false; }
+    void resume() { const auto v = now(); if (v >= 0) { since = (unsigned long long) v; running = true; } }
+    long long read() const
+    {
+        const auto v = running ? now() : 0;
+        if (running && v < 0)
+            return -1;
+        const auto sum = total + (running ? (unsigned long long) v - since : 0);
+        return sum > 0 ? (long long) sum : -1;
+    }
 #else
     void start() {}
     void pause() {}
     void resume() {}
     long long read() { return -1; }
 #endif
+#if ! defined(_WIN32)
+    static constexpr bool cycles = false;
+#endif
 };
+// (round 191h-C) the counter's unit in the human-readable lines
+constexpr const char* counterUnit = InstructionCounter::cycles ? "cycles" : "instructions";
 
 std::string toLocal (std::string p)
 {
@@ -187,7 +321,11 @@ Song importProject (const std::string& path)
 // the process' peak resident memory in MB (-1 when unknown)
 double peakRssMb()
 {
-#if ! defined(_WIN32)
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters {};
+    if (K32GetProcessMemoryInfo (GetCurrentProcess(), &counters, sizeof (counters)))
+        return (double) counters.PeakWorkingSetSize / 1048576.0; // (round 191h-C: the peak working set)
+#else
     rusage usage {};
     if (getrusage (RUSAGE_SELF, &usage) == 0)
  #if defined(__APPLE__)
@@ -275,6 +413,66 @@ std::pair<double, double> levelDb (const std::vector<float>& l, const std::vecto
 }
 } // namespace
 
+// Round 190y4 (audit P8): the allocations made while the blocks render (operator new on any thread while the timed part
+// of a block runs: the audio thread and the workers; must be 0 once playing), printed per repetition
+namespace
+{
+std::atomic<bool> pbCountingAllocs { false };
+std::atomic<long long> pbAllocs { 0 }, pbAllocBytes { 0 };
+inline void pbNoteAlloc (std::size_t size) noexcept
+{
+    if (pbCountingAllocs.load (std::memory_order_relaxed))
+    {
+        pbAllocs.fetch_add (1, std::memory_order_relaxed);
+        pbAllocBytes.fetch_add ((long long) size, std::memory_order_relaxed);
+    }
+}
+} // namespace
+
+void* operator new (std::size_t size)
+{
+    pbNoteAlloc (size);
+    if (auto* p = std::malloc (size == 0 ? 1 : size))
+        return p;
+    throw std::bad_alloc();
+}
+void* operator new[] (std::size_t size) { return operator new (size); }
+void* operator new (std::size_t size, const std::nothrow_t&) noexcept
+{
+    pbNoteAlloc (size);
+    return std::malloc (size == 0 ? 1 : size);
+}
+void* operator new[] (std::size_t size, const std::nothrow_t& t) noexcept { return operator new (size, t); }
+void* operator new (std::size_t size, std::align_val_t al)
+{
+    pbNoteAlloc (size);
+    const auto a = std::max<std::size_t> ((std::size_t) al, sizeof (void*));
+#if defined(_WIN32) // (round 191h-C: no aligned_alloc in the Windows C runtime; the aligned deletes below free it)
+    if (auto* p = _aligned_malloc ((size + a - 1) / a * a, a))
+#else
+    if (auto* p = std::aligned_alloc (a, (size + a - 1) / a * a))
+#endif
+        return p;
+    throw std::bad_alloc();
+}
+void* operator new[] (std::size_t size, std::align_val_t al) { return operator new (size, al); }
+inline void pbAlignedFree (void* p) noexcept
+{
+#if defined(_WIN32)
+    _aligned_free (p);
+#else
+    std::free (p);
+#endif
+}
+void operator delete (void* p) noexcept { std::free (p); }
+void operator delete[] (void* p) noexcept { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept { std::free (p); }
+void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
+void operator delete (void* p, std::align_val_t) noexcept { pbAlignedFree (p); }
+void operator delete[] (void* p, std::align_val_t) noexcept { pbAlignedFree (p); }
+void operator delete (void* p, std::size_t, std::align_val_t) noexcept { pbAlignedFree (p); }
+void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { pbAlignedFree (p); }
+
 int main (int argc, char** argv)
 {
     if (argc < 2)
@@ -293,14 +491,20 @@ int main (int argc, char** argv)
     }
     int blockSize = 256, threads = 0, reps = 5;
     double seconds = 0.0, warmup = 0.0;
+    double stoppedFirst = 0.0; // (round 190xz)
+    int firstBlocks = 0;
+    int editSwap = 0;            // (round 190zk) --editswap N
+    std::string editKind = "same";
     bool offline = false, meters = true, stopped = scenario == "idle" || scenario == "afterstop", units = false, aheadMode = false, paced = false, appTransport = false,
-         aheadAlways = false, correlation = false;
+         aheadAlways = false, correlation = false, stoppedSleep = false;
     std::vector<int> liveChannels;
     std::vector<std::string> deactivateSpecs;
     int loopBars = 0;
     bool gate = false;
     const bool playWarmup = scenario == "afterstop"; // (the warmup plays, the measured part is stopped)
     const char* raw = nullptr;
+    int autoSlots = 0;        // round 190zq (item 1): --autoslots N / --plainslots N
+    bool autoSlotsMoving = true;
     for (int i = 2; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -321,8 +525,26 @@ int main (int argc, char** argv)
             raw = next();
         else if (a == "--stopped")
             stopped = true;
+        else if (a == "--stoppedsleep") // (round 190yp: the app's live engine, RackRenderer::setStoppedSleep, AudioEngine.cpp)
+            stoppedSleep = true;
         else if (a == "--warmup") // seconds rendered first and not measured (an idle project: past the effects' smart disable hold)
             warmup = std::max (0.0, std::atof (next()));
+        else if (a == "--stoppedfirst") // (round 190xz, P8: the first blocks after Play)
+            stoppedFirst = std::max (0.0, std::atof (next()));
+        else if (a == "--firstblocks")
+            firstBlocks = std::max (0, std::atoi (next()));
+        else if (a == "--editswap") // (round 190zk)
+        {
+            const std::string v = next();
+            editSwap = std::max (0, std::atoi (v.c_str()));
+            if (const auto colon = v.find (':'); colon != std::string::npos)
+                editKind = v.substr (colon + 1);
+        }
+        else if (a == "--autoslots" || a == "--plainslots") // (round 190zq, item 1: the cost of automated slots)
+        {
+            autoSlots = std::max (0, std::atoi (next()));
+            autoSlotsMoving = a == "--autoslots";
+        }
         else if (a == "--units") // the renderer's own per-channel / per-slot CPU (as renderwav's LYNX_PROFILE)
             units = true;
         else if (a == "--ahead")
@@ -343,6 +565,8 @@ int main (int argc, char** argv)
             deactivateSpecs.push_back (next());
         else if (a == "--correlation") // round 190ro: the Mixer's correlation bars' sums (core/Meters.h correlationWanted)
             correlation = true;
+        else if (a == "--nopdc") // round 190yk (E-pdc): no delay compensation (core/Pdc.h pdcbench): the PDC lines' cost by difference
+            pdcbench::off = true;
         else if (a == "--latency356on") // round 190te (issue #356): the LYNX extra "Tempo-synced effects follow the latency before them"
             latencytransport::patternOn = true;
     }
@@ -403,6 +627,35 @@ int main (int argc, char** argv)
         return 2;
     }
 
+    // round 190zq (item 1, the cost of an automated slot): --autoslots N adds a Utility slot at the end of inserts 1…N
+    // (the Master when the mixer has no inserts) with an automation clip moving its first parameter over the whole song
+    // (a point every beat); --plainslots N adds the same slots without the clips: the two runs' difference is what the
+    // automation costs (the pieces it cuts and the values it moves)
+    if (autoSlots > 0)
+    {
+        std::int64_t end = 0;
+        for (const auto& c : song.playlist)
+            end = std::max (end, c.end());
+        end = std::max<std::int64_t> (end, (std::int64_t) 64 * ppq);
+        const auto inserts = std::max (1, (int) song.mixer.size() - 1);
+        for (int k = 0; k < autoSlots; ++k)
+        {
+            const auto track = song.mixer.size() > 1 ? 1 + k % inserts : 0;
+            auto& effects = song.mixer[(std::size_t) track].effects;
+            effects.push_back (makeEffectSlot (EffectKind::utility));
+            if (! autoSlotsMoving)
+                continue;
+            AutomationTarget target { AutomationTargetKind::effectParam, track, (int) effects.size() - 1, 0 };
+            const auto index = perfprojects::addAutomation (song, target, "Auto slot " + std::to_string (k + 1),
+                                                            perfprojects::wavePoints ((double) end / ppq, 1.0, 0.4f, 0.6f, k));
+            int lane = 0;
+            for (const auto& c : song.playlist)
+                lane = std::max (lane, c.track + 1);
+            perfprojects::addAutomationClip (song, index, lane, 0, end);
+        }
+        std::printf ("%s: %d Utility slots added%s\n", autoSlotsMoving ? "autoslots" : "plainslots", autoSlots,
+                     autoSlotsMoving ? ", each with an automation clip on its first parameter" : " (no automation)");
+    }
     const auto importMs = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - import0).count();
     // round 190of: LYNX_PB_SMARTALL=1 = FL's Tools > Macros > "Switch smart disable for all plugins" (every slot on), and
     // LYNX_PB_SLOTS=1 lists how many slots have it on as imported
@@ -444,6 +697,26 @@ int main (int argc, char** argv)
                 slotRev (slot);
         for (auto& c : song.channels)
             docRev (c.patcher);
+    }
+    // round 190zu-A: LYNX_PB_CHANNEL_REV=n gives every channel (and the generator nodes of Patchers) engine revision n, as
+    // LYNX_PB_REV does the slots: LYNX_PB_REV=22 / LYNX_PB_CHANNEL_REV=22 render as a project saved before revision 23
+    // (RackState::unitSplit's law needs every unit at 23: either switch alone gives the whole-mix grid)
+    if (const char* rev = std::getenv ("LYNX_PB_CHANNEL_REV"))
+    {
+        const auto n = std::atoi (rev);
+        std::function<void (PatcherDoc&)> docRev = [&] (PatcherDoc& doc) {
+            for (auto& node : doc.nodes)
+            {
+                node.channel.engineRev = n;
+                docRev (node.channel.patcher);
+                docRev (node.effect.patcher);
+            }
+        };
+        for (auto& c : song.channels)
+        {
+            c.engineRev = n;
+            docRev (c.patcher);
+        }
     }
     // round 190op (P4): deactivated channels / inserts (RackState::build plays the projection: they are not loaded)
     for (const auto& spec : deactivateSpecs)
@@ -502,6 +775,28 @@ int main (int argc, char** argv)
             renderer->setWorkerPool (pool.get());
         renderer->prepare (sampleRate, std::max (2048, blockSize));
         renderer->setProfiling (units);
+        renderer->setStoppedSleep (stoppedSleep);
+        // round 190zk (--editswap): the two songs the publishes alternate between, the live engine's build settings, and
+        // the snapshots kept alive (the one playing and the one before it)
+        std::array<Song, 2> swapSongs;
+        RackState::Factories swapFactories;
+        std::unique_ptr<const RackState> swapNow, swapBefore;
+        int swaps = 0;
+        bool afterSwap = false;
+        std::vector<double> swapInstr, otherInstr, swapBuildMs;
+        if (editSwap > 0 && ! aheadMode)
+        {
+            swapSongs[0] = song;
+            swapSongs[1] = song;
+            if (editKind == "insert")
+                mixerops::insertTrack (swapSongs[1], 1);
+            else if (editKind == "channel")
+                insertChannel (swapSongs[1], 0, ChannelDef {});
+            else if (editKind == "channelend") // (round 190zq: the same channel put in after the others: nothing moves)
+                insertChannel (swapSongs[1], (int) swapSongs[1].channels.size(), ChannelDef {});
+            swapFactories.samples = provider;
+            swapFactories.movePdcLines = true; // (AudioEngine: a live device's rebuild)
+        }
         auto bank = std::make_unique<MeterBank>();
         bank->correlationWanted.store (correlation, std::memory_order_relaxed); // (round 190ro; nothing reads them, so they stay wanted)
         const auto levels = std::getenv ("LYNX_PB_LEVELS") != nullptr; // (round 190of)
@@ -563,6 +858,14 @@ int main (int argc, char** argv)
         };
         auto stepTicks = [&] (int n) { return appTransport ? n * renderahead::transportTps (bpmNow, sampleRate) : n * tps; };
         double warmTick = 0.0;
+        if (stoppedFirst > 0.0) // (round 190xz: the engine runs stopped before Play, at the song's start)
+        {
+            std::vector<float> wl ((std::size_t) blockSize), wr ((std::size_t) blockSize);
+            blockPlaying = false;
+            for (int done = 0, total = (int) (stoppedFirst * sampleRate); done < total; done += blockSize)
+                renderBlock (0.0, blockSize, wl.data(), wr.data());
+            blockPlaying = ! stopped;
+        }
         if (warmup > 0.0) // (stopped: the same position; playing: the song advances and the measured part starts later)
         {
             std::vector<float> wl ((std::size_t) blockSize), wr ((std::size_t) blockSize);
@@ -590,7 +893,25 @@ int main (int argc, char** argv)
         std::vector<double> callbackMs;
         const auto processCpu0 = cpuMs (CLOCK_PROCESS_CPUTIME_ID);
         const auto pool0 = pool != nullptr ? pool->stats() : WorkerPool::Stats {}; // (round 190kb)
+        // round 190y4 (audit P8): LYNX_PB_SPIKES=1: for each callback over its block, (with --units) the units that took the
+        // most of it (channels and insert slots, any thread), the worker pool's rounds and waits in it, the calling thread's instructions in it, and its page faults /
+        // context switches: work, or waiting?
+        static const bool spikes = std::getenv ("LYNX_PB_SPIKES") != nullptr;
+        std::vector<std::uint64_t> unitsBefore;
+        const auto unitCount = song.channels.size() + song.mixer.size() * (std::size_t) maxEffectSlots;
+        const auto snapUnits = [&] (std::vector<std::uint64_t>& to) {
+            const auto& u = renderer->unitTimes();
+            to.resize (unitCount);
+            for (std::size_t c = 0; c < song.channels.size() && c < (std::size_t) RackRenderer::maxChannels; ++c)
+                to[c] = u.channelNs[c].load (std::memory_order_relaxed);
+            for (std::size_t k = 0; k < song.mixer.size() * (std::size_t) maxEffectSlots; ++k)
+                to[song.channels.size() + k] = u.effectNs[k].load (std::memory_order_relaxed);
+        };
+        long long spikeInstr0 = 0;
+        rusage spikeUsage0 {};
+        WorkerPool::Stats spikePool0 {};
         counter.start();
+        const auto allocs0 = pbAllocs.load(), allocBytes0 = pbAllocBytes.load();
         for (std::size_t pos = 0; pos < totalSamples; pos += (std::size_t) blockSize)
         {
             const auto n = (int) std::min<std::size_t> ((std::size_t) blockSize, totalSamples - pos);
@@ -603,8 +924,32 @@ int main (int argc, char** argv)
                 spinMs += cpuMs (CLOCK_THREAD_CPUTIME_ID) - spin0;
                 due += std::chrono::duration_cast<std::chrono::steady_clock::duration> (period);
             }
+            if (spikes)
+            {
+                if (units)
+                    snapUnits (unitsBefore);
+                spikeInstr0 = counter.read();
+                getrusage (RUSAGE_THREAD, &spikeUsage0);
+                if (pool != nullptr)
+                    spikePool0 = pool->stats();
+            }
+            if (editSwap > 0 && ! aheadMode && pos > 0 && (pos / (std::size_t) blockSize) % (std::size_t) editSwap == 0) // (round 190zk)
+            {
+                counter.pause();
+                ++swaps;
+                const auto b0 = std::chrono::steady_clock::now();
+                auto next = RackState::build (Song (swapSongs[(std::size_t) (swaps & 1)]), statePtr, sampleRate, swapFactories);
+                swapBuildMs.push_back (std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - b0).count());
+                swapBefore = std::move (swapNow);
+                swapNow = std::move (next);
+                statePtr = swapNow.get();
+                afterSwap = true;
+                counter.resume();
+            }
+            const auto blockInstr0 = editSwap > 0 ? counter.read() : 0;
             const auto c0 = cpuMs (clock);
             const auto w0 = std::chrono::steady_clock::now();
+            pbCountingAllocs.store (true, std::memory_order_relaxed);
             if (appTransport && ! stopped)
             {
                 // the callback's loop: sub-blocks up to the loop's end, the position as Transport moves it
@@ -615,7 +960,12 @@ int main (int argc, char** argv)
                     const auto sb = renderahead::planSubBlock (model, tick, done, tpsNow);
                     model.offset = done;
                     renderBlock (sb.start, sb.samples, left.data() + pos + (std::size_t) done, right.data() + pos + (std::size_t) done);
-                    tick = sb.next;
+                    // (round 190zu-A: as AudioEngine since round 190wv — a block whose tempo moved tick by tick moves on with the
+                    // tempo the rack reported after it, Transport::tickExact; before, this model moved on with the tempo before
+                    // it, so under a moving tempo every block render-ahead had planned looked like a jump and was dropped)
+                    tick = renderer->tickExactBlock()
+                               ? renderahead::planSubBlock (model, tick, done, tpsNow, renderahead::transportTps (renderer->currentBpm(), sampleRate)).next
+                               : sb.next;
                     done += sb.samples;
                 }
             }
@@ -625,21 +975,84 @@ int main (int argc, char** argv)
                 renderBlock (stopped ? 0.0 : tick, n, left.data() + pos, right.data() + pos);
                 tick += stopped ? 0.0 : step;
             }
+            pbCountingAllocs.store (false, std::memory_order_relaxed);
+            if (editSwap > 0) // (round 190zk) the block's own instructions: right after a swap, or not
+            {
+                const auto blockInstr = (double) (counter.read() - blockInstr0);
+                (afterSwap ? swapInstr : otherInstr).push_back (blockInstr);
+                afterSwap = false;
+            }
             const auto spent = cpuMs (clock) - c0;
             const auto wallSpent = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - w0).count();
+            // round 190y4 (P8): LYNX_PB_BLOCKLOG=<file>: every measured block of rep 0: its index, wall ms and the calling
+            // thread's instructions (with --threads 0, all of the block's work: which blocks are heavy, whatever the load)
+            if (static auto* blockLog = std::getenv ("LYNX_PB_BLOCKLOG") != nullptr && rep == 0 ? std::fopen (std::getenv ("LYNX_PB_BLOCKLOG"), "w") : nullptr; blockLog != nullptr && rep == 0)
+            {
+                static long long lastInstr = 0;
+                const auto nowInstr = counter.read();
+                std::fprintf (blockLog, "%zu %.4f %lld\n", pos / (std::size_t) blockSize, wallSpent, nowInstr - lastInstr);
+                lastInstr = nowInstr;
+            }
             if (paced)
             {
                 callbackMs.push_back (wallSpent);
                 worstMs = std::max (worstMs, wallSpent);
                 if (wallSpent > 1000.0 * n / sampleRate)
                     ++over; // the callback itself took longer than its block lasts
+                if (spikes && wallSpent > 1000.0 * n / sampleRate)
+                {
+                    std::vector<std::uint64_t> after;
+                    if (units)
+                        snapUnits (after);
+                    else
+                        after = unitsBefore; // (no units: none listed)
+                    rusage u1 {};
+                    getrusage (RUSAGE_THREAD, &u1);
+                    std::vector<std::pair<std::uint64_t, std::size_t>> top;
+                    std::uint64_t sum = 0;
+                    for (std::size_t k = 0; k < after.size(); ++k)
+                        if (after[k] > unitsBefore[k])
+                            top.push_back ({ after[k] - unitsBefore[k], k }), sum += after[k] - unitsBefore[k];
+                    std::sort (top.begin(), top.end(), [] (const auto& a, const auto& b) { return a.first > b.first; });
+                    std::printf ("spike: rep %d block %zu %.3f ms, units %.3f ms, caller %.0f k instructions, minflt %ld majflt %ld nvcsw %ld nivcsw %ld:",
+                                 rep, pos / (std::size_t) blockSize, wallSpent, (double) sum * 1e-6, (double) (counter.read() - spikeInstr0) * 1e-3,
+                                 u1.ru_minflt - spikeUsage0.ru_minflt, u1.ru_majflt - spikeUsage0.ru_majflt, u1.ru_nvcsw - spikeUsage0.ru_nvcsw,
+                                 u1.ru_nivcsw - spikeUsage0.ru_nivcsw);
+                    if (pool != nullptr)
+                    {
+                        const auto p1 = pool->stats();
+                        std::printf (" pool rounds %llu, caller wait %.3f ms (sleeps %llu), waits %.3f ms (sleeps %llu), worker sleeps %llu;",
+                                     (unsigned long long) (p1.rounds - spikePool0.rounds), (double) (p1.callerWaitNs - spikePool0.callerWaitNs) * 1e-6,
+                                     (unsigned long long) (p1.callerSleeps - spikePool0.callerSleeps), (double) (p1.waitNs - spikePool0.waitNs) * 1e-6,
+                                     (unsigned long long) (p1.waitSleeps - spikePool0.waitSleeps), (unsigned long long) (p1.sleeps - spikePool0.sleeps));
+                    }
+                    for (std::size_t i = 0; i < top.size() && i < 4; ++i)
+                    {
+                        const auto k = top[i].second;
+                        if (k < song.channels.size())
+                            std::printf (" [ch %zu %s %.3f ms]", k, song.channels[k].name.c_str(), (double) top[i].first * 1e-6);
+                        else
+                        {
+                            const auto t = (k - song.channels.size()) / (std::size_t) maxEffectSlots, slot = (k - song.channels.size()) % (std::size_t) maxEffectSlots;
+                            std::printf (" [insert %zu slot %zu %s %.3f ms]", t, slot + 1,
+                                         slot < song.mixer[t].effects.size() ? effectInfo (song.mixer[t].effects[slot].kind).name : "?", (double) top[i].first * 1e-6);
+                        }
+                    }
+                    std::printf ("\n");
+                }
                 if (std::chrono::steady_clock::now() > due) // finished after the next block was due: a dropout
                 {
+                    // round 190wv (W4 P8): LYNX_PB_DROPOUTS=1 says which blocks were late (the first blocks after Play?)
+                    static const bool sayDropouts = std::getenv ("LYNX_PB_DROPOUTS") != nullptr;
+                    if (sayDropouts)
+                        std::printf ("dropout: rep %d block %zu took %.3f ms\n", rep, pos / (std::size_t) blockSize, wallSpent);
                     ++dropouts;
                     due = std::chrono::steady_clock::now(); // (the device goes on from now)
                 }
             }
             used += spent;
+            if (const auto b = pos / (std::size_t) blockSize; (int) b < firstBlocks) // (round 190xz)
+                std::printf ("first blocks: rep %d block %zu took %.3f ms (wall)\n", rep, b, wallSpent);
             blockCpu.push_back (paced ? wallSpent : spent);
             if (meters) // the UI's meter reads (Mixer + Playlist headers), as often as a 60 Hz timer would
                 if ((pos / (std::size_t) blockSize) % std::max<std::size_t> (1, (std::size_t) (sampleRate / 60 / blockSize)) == 0)
@@ -661,6 +1074,16 @@ int main (int argc, char** argv)
         }
         if (paced) // every thread's CPU, the render-ahead thread and the workers included (not the pacing's spin)
             used = cpuMs (CLOCK_PROCESS_CPUTIME_ID) - processCpu0 - spinMs;
+        if (editSwap > 0 && ! swapInstr.empty() && ! otherInstr.empty()) // (round 190zk) the audio side of a publish
+        {
+            auto sorted = [] (std::vector<double> v) { std::sort (v.begin(), v.end()); return v; };
+            const auto sw = sorted (swapInstr), ot = sorted (otherInstr), bm = sorted (swapBuildMs);
+            const auto med = ot[ot.size() / 2];
+            std::printf ("editswap %s: %d swaps; block after a swap: median %.0f instructions (%.2fx the other blocks' median %.0f), worst %.0f (%.2fx); "
+                         "other blocks' worst %.0f (%.2fx); swap build median %.2f ms, worst %.2f ms\n",
+                         editKind.c_str(), swaps, sw[sw.size() / 2], sw[sw.size() / 2] / std::max (1.0, med), med, sw.back(), sw.back() / std::max (1.0, med),
+                         ot.back(), ot.back() / std::max (1.0, med), bm[bm.size() / 2], bm.back());
+        }
         if (paced)
         {
             std::sort (callbackMs.begin(), callbackMs.end());
@@ -706,13 +1129,14 @@ int main (int argc, char** argv)
         {
             const auto& st = ahead->stats();
             std::printf ("ahead: blocks %llu, from ring %llu, waited %llu, inline %llu, flushes %llu, drains %llu, engagements %llu, ahead channels %d, "
-                         "ahead inserts %d, boundary %d, window %d samples, split mismatches %llu, backoffs %llu, probes %llu, kept on %llu (for fewer overruns %llu), kept off %llu (probe cpu %.1f%% off / %.1f%% on, overruns %.0f / %.0f per minute)\n",
+                         "ahead inserts %d, boundary %d, window %d samples, split mismatches %llu, backoffs %llu, probes %llu, kept on %llu (for fewer overruns %llu), kept off %llu (probe cpu %.1f%% off / %.1f%% on, overruns %.0f / %.0f per minute), wait sleeps %llu\n",
                          (unsigned long long) st.blocks.load(), (unsigned long long) st.fromRing.load(), (unsigned long long) st.waited.load(),
                          (unsigned long long) st.inline_.load(), (unsigned long long) st.flushes.load(), (unsigned long long) st.drains.load(),
                          (unsigned long long) st.engagements.load(), st.aheadChannels.load(), st.aheadTracks.load(), st.boundary.load(), st.window.load(),
                          (unsigned long long) st.splitMismatches.load(), (unsigned long long) st.backoffs.load(),
                          (unsigned long long) st.probes.load(), (unsigned long long) st.keptOn.load(), (unsigned long long) st.keptForOverruns.load(), (unsigned long long) st.keptOff.load(),
-                         (double) st.probeCpuOff.load(), (double) st.probeCpuOn.load(), (double) st.probeOverOff.load(), (double) st.probeOverOn.load());
+                         (double) st.probeCpuOff.load(), (double) st.probeCpuOn.load(), (double) st.probeOverOff.load(), (double) st.probeOverOn.load(),
+                         (unsigned long long) st.waitSleeps.load()); // (round 190wv)
         }
         counter.pause();
         const auto wallMs = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - wall0).count();
@@ -743,10 +1167,11 @@ int main (int argc, char** argv)
         cpu.push_back (used);
         nsPerSample.push_back (used * 1e6 / (double) totalSamples);
         instr.push_back (instructions);
-        std::printf ("rep %d: cpu %.1f ms (%.2f%% of a core), wall %.1f ms, %.1f ns/sample, %.3f G instructions (%.0f/sample), "
+        std::printf ("rep %d: cpu %.1f ms (%.2f%% of a core), wall %.1f ms, %.1f ns/sample, %.3f G %s (%.0f/sample), "
                      "block p99 %.1f%% of budget, hash %016llx\n",
-                     rep, used, 100.0 * used / audioMs, wallMs, used * 1e6 / (double) totalSamples, (double) instructions * 1e-9,
+                     rep, used, 100.0 * used / audioMs, wallMs, used * 1e6 / (double) totalSamples, (double) instructions * 1e-9, counterUnit,
                      (double) instructions / (double) totalSamples, 100.0 * p99 / budget, (unsigned long long) h);
+        std::printf ("rep %d: allocations while rendering: %lld (%lld bytes), any thread\n", rep, pbAllocs.load() - allocs0, pbAllocBytes.load() - allocBytes0);
         if (units && rep == 0)
         {
             const auto& u = renderer->unitTimes();
@@ -771,6 +1196,9 @@ int main (int argc, char** argv)
             for (std::size_t i = 0; i < rows.size() && i < shownRows; ++i)
                 std::printf ("  %6.2f%% of a core  %s\n", 100.0 * rows[i].first * 1e-6 / audioMs, rows[i].second.c_str());
         }
+        if (rep == 0 && renderer->splitPieceCount() > 0) // (round 190zu-A: RackState::unitSplit's law played)
+            std::printf ("unitsplit: %llu pieces played by the units' own automation law, %llu grid points inside them\n",
+                         (unsigned long long) renderer->splitPieceCount(), (unsigned long long) renderer->subPointCount());
         if (raw != nullptr && rep == 0)
         {
             std::ofstream r (raw, std::ios::binary);
@@ -783,10 +1211,10 @@ int main (int argc, char** argv)
         return v[v.size() / 2];
     };
     const auto audioMs = 1000.0 * (double) totalSamples / sampleRate;
-    std::printf ("RESULT %s block=%d threads=%d: median cpu %.1f ms = %.2f%% of a core, %.1f ns/sample, %.0f instructions/sample, "
+    std::printf ("RESULT %s block=%d threads=%d: median cpu %.1f ms = %.2f%% of a core, %.1f ns/sample, %.0f %s/sample, "
                  "hash %016llx%s\n",
                  scenario.c_str(), blockSize, threads, median (cpu), 100.0 * median (cpu) / audioMs, median (nsPerSample),
-                 (double) median (instr) / (double) totalSamples, (unsigned long long) firstHash, sameHash ? "" : " (HASH VARIES BETWEEN REPS)");
+                 (double) median (instr) / (double) totalSamples, counterUnit, (unsigned long long) firstHash, sameHash ? "" : " (HASH VARIES BETWEEN REPS)");
     // rep 0's build decodes the samples (a project's load); the later ones build everything new from decoded samples
     // (the reps must not share instruments: their outputs are compared). An edit's snapshot (perfgate190id) is a
     // build from the previous one, as AudioEngine publishes it: unchanged channels and effects are kept.
@@ -833,11 +1261,13 @@ int main (int argc, char** argv)
         std::printf ("GATE scenario=%s block=%d threads=%d seconds=%.2f cpu_pct=%.3f ns_per_sample=%.2f instr_per_sample=%.0f import_ms=%.2f "
                      "build_ms=%.2f rebuild_ms=%.2f edit_ms=%.2f rss_mb=%.1f hash=%016llx hash_stable=%d",
                      scenario.c_str(), blockSize, threads, audioMs / 1000.0, 100.0 * median (cpu) / audioMs, median (nsPerSample),
-                     median (instr) < 0 ? -1.0 : (double) median (instr) / (double) totalSamples, importMs, firstBuild, rebuild, edit, peakRssMb(),
+                     median (instr) < 0 || InstructionCounter::cycles ? -1.0 : (double) median (instr) / (double) totalSamples, importMs, firstBuild, rebuild, edit, peakRssMb(),
                      (unsigned long long) firstHash, sameHash ? 1 : 0);
         std::printf (" out_rms_db=%.5f out_peak_db=%.5f", firstLevel.first, firstLevel.second);
         if (editInstructions > 0)
-            std::printf (" edit_instr=%.0f", editInstructions);
+            std::printf (InstructionCounter::cycles ? " edit_cycles=%.0f" : " edit_instr=%.0f", editInstructions);
+        if (InstructionCounter::cycles && median (instr) > 0) // (round 191h-C: Windows, the calling thread's CPU cycles)
+            std::printf (" cycles_per_sample=%.0f", (double) median (instr) / (double) totalSamples);
         if (paced)
             std::printf (" dropouts_per_min=%.2f overruns_per_min=%.2f", median (droppedPerMin), median (overPerMin));
         std::printf ("\n");

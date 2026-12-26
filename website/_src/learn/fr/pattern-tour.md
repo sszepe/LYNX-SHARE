@@ -1,11 +1,11 @@
 ---
-source: 7f57110df8
+source: b57760f791
 ---
 ## Le Channel Rack
 
 ![Le Channel Rack : une ligne par son, une case par pas](/assets/img/learn/pattern-tour-1.webp)
 
-1. Sur la carte de bienvenue, cliquez sur `FL Studio`, ou choisissez `Vue › Style de disposition › Disposition Pattern (par défaut)`. Le Channel Rack (`F6`) affiche les canaux de départ : Kick, Clap, Hat, Snare et Synth.
+1. Sur la carte de bienvenue, cliquez sur `FL Studio`, ou choisissez `Vue › Disposition › Pattern (FL Studio)`. Le Channel Rack (`F6`) affiche les canaux de départ : Kick, Clap, Hat, Snare et Synth.
 2. Chaque ligne est un son et chaque case est un pas (une double croche). Cliquez sur une case pour ajouter un coup, cliquez de nouveau pour le retirer.
 3. Une grosse caisse sur les pas 1, 5, 9 et 13, un clap sur 5 et 13 et des charleys entre les deux forment un beat de base.
 4. Appuyez sur Lecture (ou sur la barre d'espace). En mode Pattern, le pattern boucle.
@@ -32,7 +32,7 @@ source: 7f57110df8
 
 1. Appuyez sur `F9` pour ouvrir le Mixer.
 2. Chaque canal joue dans la piste du Mixer (insert) dont le numéro figure dans sa case de routage : la petite case entre les boutons et le nom du canal dans le Channel Rack (les canaux de départ utilisent 1 à 5). Faites glisser la case ou tournez la molette de la souris dessus pour la changer, double-cliquez dessus pour voir cette piste du Mixer, et appuyez sur `Ctrl+L` pour donner aux canaux sélectionnés des pistes du Mixer libres.
-3. Les pistes de la Playlist ne contiennent que des clips, donc la piste 1 de la Playlist n'est pas la piste 1 du Mixer : un clip joue à travers les pistes du Mixer de ses canaux, où qu'il se trouve. Pointez l'en-tête d'une piste de la Playlist pour lire où ses clips sont entendus ; `Lier les pistes de la Playlist aux pistes de mixage` dans le menu de la Playlist les associe, la piste 1 avec la piste 1 du Mixer et ainsi de suite. Plus d'infos dans [Router des pistes dans le Mixer](/learn/mixer-routing/).
+3. Les pistes de la Playlist ne contiennent que des clips, donc la piste 1 de la Playlist n'est pas la piste 1 du Mixer : un clip joue à travers les pistes du Mixer de ses canaux, où qu'il se trouve. Pointez l'en-tête d'une piste de la Playlist pour lire où ses clips sont entendus ; `Lier les pistes de la Playlist aux pistes du Mixer` dans le menu de la Playlist les associe, la piste 1 avec la piste 1 du Mixer et ainsi de suite. Plus d'infos dans [Router des pistes dans le Mixer](/learn/mixer-routing/).
 4. Faites glisser un fader pour régler le niveau d'une piste du Mixer et ajoutez des effets dans ses slots. La piste Master, à gauche, est ce que vous entendez et ce que vous exportez.
 
 ## Bon à savoir

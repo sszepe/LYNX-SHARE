@@ -118,10 +118,26 @@ std::vector<std::uint8_t> exportFlp (const Song& song, const Options& options, R
 std::vector<std::uint8_t> fruityLimiterDefaultState();
 // A fresh FL 2026 Fruity Parametric EQ 2 (version 8, 354 bytes), as FL saves a new instance (round 189k capture)
 std::vector<std::uint8_t> parametricEq2DefaultState();
-// The FL plugin and state a Master look's slot (EffectSlot::look) is written as; nullopt for any other slot
+// The FL plugin and state a Master look's slot (EffectSlot::look) is written as, and a Fruity Balance LYNX made (round
+// 190y1, #315); nullopt for any other slot
 std::optional<std::pair<std::string, std::vector<std::uint8_t>>> nativeLookState (const EffectSlot& slot);
-// LYNX's 3x Osc with no state, as FL's own version-14 state
+// Round 190y5: the FL plugin and state an FL-native slot LYNX made (or one imported from an .flp and edited since) is
+// written as: FL's own plugin with the slot's settings (core/FlStateWrite.h), so it reaches FL with its automation
+// instead of being rendered into its insert. nullopt: the kind has no known FL layout, or the slot holds LYNX-only
+// settings FL's plugin can't (the export then renders the insert, as before). An unchanged import keeps FL's own bytes
+// (originMatches) and is not asked here. `kinds` lists every kind that has a writer (HANDOFF table, tests).
+std::optional<std::pair<std::string, std::vector<std::uint8_t>>> freshNativeState (const EffectSlot& slot);
+std::vector<EffectKind> freshNativeKinds();
+// What LYNX's 3x Osc engine plays for a channel with NO state, written as FL's own version-14 state: every setting 0, one
+// sine. Not what a new 3x Osc is: that is newThreeOscState (issue #544). For channels that have no state (projects
+// saved before 0.1.35, fillThreeOscState) and as LMMS' starting point.
 std::vector<std::uint8_t> defaultThreeOscState();
+// A new 3x Osc as FL Studio makes one (its Plugin database entry, FL 2026): three sines an octave apart, osc 2 at mix 64
+// and -12 semitones, osc 3 at mix 32 and -24. LYNX's new channel without FL Studio starts from it.
+std::vector<std::uint8_t> newThreeOscState();
+// A 3x Osc channel without a state (0.1.34 and older made them so without FL Studio, and saved them): the state its engine
+// plays, so that its page has its controls and the sound stays what it was. Every other channel is left alone.
+void fillThreeOscState (ChannelDef& channel);
 
 // FL value helpers (exposed for tests)
 int envelopeTimeValue (double seconds) noexcept; // inverse of flp::Channel::envelopeTime (v ≥ 101)

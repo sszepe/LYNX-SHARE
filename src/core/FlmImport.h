@@ -44,6 +44,10 @@ struct FlmImportOptions
     // Round 190og: filled with (FLM channel index in the file, content id) → the pattern made for it (the .flm export's
     // LYNX chunk regroups them; see importFlm). nullptr = not wanted.
     std::map<std::pair<int, std::uint32_t>, int>* contentPatterns = nullptr;
+    // Round 191k-A: the module is FL's "FL Studio Mobile" / "FL Studio Mobile Rack" generator inside an .flp (FL's
+    // notes): a 3x Osc keeps FLM's own velocity -> pan law (NoteTracking::flmPan / flmMid; FL's .flp import uses them
+    // at ChannelDef::engineRev 32 on). A .flm import leaves them unset.
+    bool insideFl = false;
 };
 
 // FLM's resources inside an FL Studio installation folder (FlPathRoots::factoryData), or "" when there is none.
@@ -108,4 +112,12 @@ struct FlmRackChannel
 };
 std::optional<FlmRackChannel> importFlmRackState (const std::vector<std::uint8_t>& pluginState, const FlmImportOptions& options,
                                                   double bpm, const std::string& channelName, std::string* why = nullptr);
+// Round 190zv: the "FL Studio Mobile" generator (the whole FLM app inside FL): its state is "SSLF" + a whole FLM project;
+// its one instrument channel's rack is imported as importFlmRackState imports a rack. nullopt (`why`) with none or several.
+std::optional<FlmRackChannel> importFlmAppState (const std::vector<std::uint8_t>& pluginState, const FlmImportOptions& options,
+                                                 double bpm, const std::string& channelName, std::string* why = nullptr);
+// Round 191g-C (A-3xOsc:6.0): false when a 3x Osc module of this "FL Studio Mobile" / "FL Studio Mobile Rack" generator
+// state plays its arpeggiator with a setting the import does not convert in a way that sounds closer to FL (a named
+// chord, range 0; FL 2026 /R renders: LYNX's stand-in arp is further from FL than no arp there). True otherwise.
+bool flmThreeOscArpConverts (const std::vector<std::uint8_t>& pluginState, bool app);
 } // namespace lynx

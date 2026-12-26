@@ -1,4 +1,5 @@
 #include "ui/AudioToMidi.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 #include "ui/BasicPitchSession.h"
 
@@ -12,9 +13,12 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include "core/AudioEdit.h"
+#include "core/ChordDetect.h"
 #include "core/ClipOps.h"
 #include "core/StemSplit.h"
 #include "ui/I18n.h"
+#include "ui/Theme.h" // (round 190zp-c: the notes preview)
+#include "platform/Paths.h"
 #include "ui/OnnxRuntime.h"
 
 namespace lynx
@@ -127,7 +131,7 @@ private:
     {
         if (status == nullptr)
             return true;
-        error = juce::String::fromUTF8 (api->GetErrorMessage (status));
+        error = lynx::utf8text::toJuce (api->GetErrorMessage (status));
         api->ReleaseStatus (status);
         return false;
     }
@@ -190,6 +194,7 @@ struct Request
 {
     a2m::Mode mode = a2m::Mode::harmony;
     std::optional<a2m::ConvertOptions> options;
+    bool chords = false; // (round 190xh) the Chord lane's detection: chords of the audio (core/ChordDetect), as notes
 };
 
 Request requestOf (const a2m::ConvertOptions& options)
@@ -205,8 +210,55 @@ std::vector<a2m::Note> analyse (const std::vector<float>& mono, double rate, con
 {
     if (mono.empty() || rate <= 0.0)
         return {};
+    if (request.chords)
+    {
+        // round 190xh (audit W2 gap #2): the chords of the audio itself (chroma, triads, Viterbi) instead of the
+        // harmony transcription's notes (own progressions: majmin recall 0.78 -> 0.99), handed on as the chords' notes
+        // (root, third, fifth and the root an octave lower) so the Chord lane names them on its own grid
+        std::vector<a2m::Note> notes;
+        for (const auto& c : chorddetect::detect (mono.data(), mono.size(), rate, {}, cancelled))
+            if (c.root >= 0)
+                for (const auto key : { 48 + c.root, 48 + c.root + (c.minor ? 3 : 4), 48 + c.root + 7, 36 + c.root })
+                {
+                    a2m::Note n;
+                    n.start = c.start;
+                    n.end = c.end;
+                    n.key = key;
+                    notes.push_back (n);
+                }
+        if (progress)
+            progress (1.0);
+        return cancelled && cancelled() ? std::vector<a2m::Note> {} : notes;
+    }
     if (request.mode == a2m::Mode::drums)
         return a2m::drumHits (mono.data(), (std::int64_t) mono.size(), rate);
+    // round 190yd: Melody on a solo voice or instrument reads Newtone's notes (a2m::voiceMelody); other audio the model's
+    if (request.mode == a2m::Mode::melody && (! request.options || ! request.options->polyphonic))
+    {
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        a2m::VoiceOptions voice;
+        if (request.options)
+        {
+            const auto settings = a2m::noteOptionsOf (*request.options);
+            voice.minSeconds = settings.minNoteSeconds;
+            voice.minKey = settings.minKey;
+            voice.maxKey = settings.maxKey;
+            voice.bends = request.options->pitchBends;
+        }
+        if (progress)
+            progress (0.1);
+        if (auto notes = a2m::voiceMelody (mono.data(), (std::int64_t) mono.size(), rate, voice))
+        {
+            if (timing != nullptr)
+            {
+                timing[0] = timing[1] = 0.0;
+                timing[2] = (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0;
+            }
+            return std::move (*notes);
+        }
+        if (cancelled && cancelled())
+            return {};
+    }
     if (model == nullptr)
         return {};
 
@@ -238,7 +290,8 @@ public:
         : juce::Thread ("LYNX audio to MIDI"), mono (std::move (audio)), rate (sampleRate), request (std::move (r)), onResult (std::move (done))
     {
         active() = this;
-        window = std::make_unique<juce::AlertWindow> (tr ("Convert to MIDI"), tr ("Converting to MIDI..."), juce::MessageBoxIconType::NoIcon);
+        window = request.chords ? std::make_unique<juce::AlertWindow> (tr ("Chord lane"), tr ("Detecting chords..."), juce::MessageBoxIconType::NoIcon)
+                                : std::make_unique<juce::AlertWindow> (tr ("Convert to MIDI"), tr ("Converting to MIDI..."), juce::MessageBoxIconType::NoIcon);
         window->addProgressBarComponent (shownProgress);
         window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<juce::AlertWindow> alive (window.get());
@@ -275,7 +328,7 @@ private:
     void run() override
     {
         basicpitch::Session local;
-        if (request.mode != a2m::Mode::drums)
+        if (request.mode != a2m::Mode::drums && ! request.chords)
         {
             if (! local.open (error))
                 return;
@@ -341,7 +394,7 @@ bool startJob (std::vector<float> mono, double rate, const Request& request, Con
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Convert to MIDI"), tr ("Audio is still being converted to MIDI. Try again when that has finished."));
         return false;
     }
-    if (mode != a2m::Mode::drums)
+    if (mode != a2m::Mode::drums && ! request.chords)
     {
         // the runtime first: a computer that can't run it gets the reason at once (unloaded again right away)
         onnx::Runtime runtime;
@@ -373,6 +426,91 @@ void noNotes()
 {
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Convert to MIDI"), tr ("No notes were found in this audio."));
 }
+
+// Round 190zp-c (D-audioToMidi b6e0c0, a LYNX extra: Live's Convert to MIDI commits at once): the notes found, drawn as a
+// small piano roll (time left to right, pitch bottom to top, velocity as brightness), before they are added
+class NotePreview final : public juce::Component
+{
+public:
+    explicit NotePreview (std::vector<a2m::Note> n) : notes (std::move (n)) { setSize (520, 220); }
+    void paint (juce::Graphics& g) override
+    {
+        const auto area = getLocalBounds().toFloat().reduced (4.0f);
+        g.setColour (theme::colour::bg0);
+        g.fillRoundedRectangle (area, theme::radius::sm);
+        if (notes.empty())
+            return;
+        auto lo = 127, hi = 0;
+        auto end = 0.0;
+        for (const auto& n : notes)
+        {
+            lo = std::min (lo, n.key);
+            hi = std::max (hi, n.key);
+            end = std::max (end, n.end);
+        }
+        lo = std::max (0, lo - 2);
+        hi = std::min (127, hi + 2);
+        const auto rows = (float) (hi - lo + 1), rowH = area.getHeight() / rows;
+        for (int k = lo; k <= hi; ++k) // the black keys' rows, as the Piano roll's
+            if (const auto pc = k % 12; pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10)
+            {
+                g.setColour (theme::colour::rowBlack);
+                g.fillRect (area.getX(), area.getBottom() - (float) (k - lo + 1) * rowH, area.getWidth(), rowH);
+            }
+        const auto xOf = [&] (double t) { return area.getX() + (float) (end > 0.0 ? t / end : 0.0) * area.getWidth(); };
+        for (const auto& n : notes)
+        {
+            const juce::Rectangle<float> r (xOf (n.start), area.getBottom() - (float) (n.key - lo + 1) * rowH, std::max (2.0f, xOf (n.end) - xOf (n.start)),
+                                            std::max (1.5f, rowH - 1.0f));
+            g.setColour (theme::noteColour (n.velocity));
+            g.fillRoundedRectangle (r, 1.0f);
+        }
+    }
+    int count() const noexcept { return (int) notes.size(); }
+
+private:
+    std::vector<a2m::Note> notes;
+};
+
+// the switch (the options dialog's "Preview the notes before adding them", this run of LYNX; on by default)
+bool& previewNotes()
+{
+    static bool on = true;
+    return on;
+}
+
+class PreviewWindow final : public juce::AlertWindow
+{
+public:
+    explicit PreviewWindow (std::vector<a2m::Note> notes)
+        : juce::AlertWindow (tr ("Convert to MIDI"), tr ("{0} notes found. Add them?", { juce::String ((int) notes.size()) }), juce::MessageBoxIconType::NoIcon),
+          preview (std::move (notes))
+    {
+        addCustomComponent (&preview);
+        addButton (tr ("Add notes"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    }
+    ~PreviewWindow() override { removeCustomComponent (0); }
+
+private:
+    NotePreview preview;
+};
+
+// shows the notes and runs `apply` on "Add notes" (test mode, the switch off and an empty result: at once, as before)
+void previewThen (const std::vector<a2m::Note>& notes, std::function<void()> apply)
+{
+    if (notes.empty() || platform::testMode() || ! previewNotes())
+    {
+        apply();
+        return;
+    }
+    auto* w = new PreviewWindow (notes);
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([apply] (int r) {
+                            if (r == 1)
+                                apply();
+                        }),
+                        true);
+}
 } // namespace
 
 namespace
@@ -400,7 +538,7 @@ std::optional<ClipWork> prepareClip (AudioEngine& engine, int clipIndex, const R
     if (clip.kind != ClipKind::audio || clip.channel < 0 || clip.channel >= (int) song.channels.size())
         return {};
     const auto channel = song.channels[(std::size_t) clip.channel];
-    const auto source = juce::String::fromUTF8 (channel.samplePath.c_str());
+    const auto source = lynx::utf8text::toJuce (channel.samplePath);
     const auto sample = engine.getSampleLibrary().load (source);
     if (sample == nullptr || sample->frames() == 0)
         return {};
@@ -462,10 +600,12 @@ void convertClip (AudioEngine& engine, int clipIndex, const Request& request, st
     const auto rate = work->rate;
     const auto mode = request.mode;
     startJob (std::move (mono), rate, request, [&engine, clipIndex, mode, w = std::move (*work), done] (std::vector<a2m::Note> notes) {
-        if (applyClip (engine, clipIndex, mode, w, std::move (notes)) < 0)
-            noNotes();
-        else if (done)
-            done();
+        previewThen (notes, [&engine, clipIndex, mode, w, done, notes] { // (round 190zp-c: shown before they are added)
+            if (applyClip (engine, clipIndex, mode, w, notes) < 0)
+                noNotes();
+            else if (done)
+                done();
+        });
     });
 }
 
@@ -474,6 +614,13 @@ void detectClip (AudioEngine& engine, int clipIndex, std::function<void (std::ve
 {
     Request request;
     request.mode = a2m::Mode::harmony;
+    request.chords = true; // (round 190xh: the chords of the audio itself; the options below only matter if that path is off)
+    // (round 190wr: the chord lane keeps the thresholds its chords were measured with, 0.7 / 0.4 — "Fewer ghost notes" —
+    // while Convert to MIDI › Harmony moved to Basic Pitch's own)
+    a2m::ConvertOptions chordNotes;
+    chordNotes.noteSensitivity = a2m::fewerGhostsNoteSensitivity;
+    chordNotes.splitSensitivity = a2m::fewerGhostsSplitSensitivity;
+    request.options = chordNotes;
     auto work = prepareClip (engine, clipIndex, request);
     if (! work)
         return;
@@ -503,7 +650,7 @@ void detectClip (AudioEngine& engine, int clipIndex, std::function<void (std::ve
                 out.push_back (t);
         }
         if (out.empty())
-            noNotes();
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Chord lane"), tr ("No chords were found in this audio."));
         else
             done (std::move (out), clip.start, clip.end());
     });
@@ -520,7 +667,8 @@ void convertAudio (AudioEngine& engine, std::vector<float> mono, double sampleRa
         place.channel = request.options->channel;
         place.quantizeTicks = request.options->quantize ? request.options->gridTicks : 0;
     }
-    startJob (std::move (mono), sampleRate, request, [&engine, mode, names, place, done] (std::vector<a2m::Note> notes) {
+    startJob (std::move (mono), sampleRate, request, [&engine, mode, names, place, done] (std::vector<a2m::Note> found) {
+      previewThen (found, [&engine, mode, names, place, done, notes = found] { // (round 190zp-c: shown before they are added)
         auto added = -1;
         engine.editSong ([&] (Song& s) {
             const auto ticksPerSecond = s.bpm / 60.0 * ppq;
@@ -532,6 +680,7 @@ void convertAudio (AudioEngine& engine, std::vector<float> mono, double sampleRa
             noNotes();
         if (done)
             done (added < 0 ? 0 : (int) notes.size());
+      });
     });
 }
 
@@ -608,8 +757,18 @@ public:
                                             tr ("Higher finds quieter notes (and more false ones). Basic Pitch's default: 70 %."));
         split = std::make_unique<SliderRow> (tr ("Split sensitivity"), o.splitSensitivity,
                                              tr ("Higher splits a held sound into more repeated notes. Basic Pitch's default: 50 %."));
+        // round 190wr: Basic Pitch's own thresholds are the default; LYNX's earlier ones stay one tick away
+        fewer = std::make_unique<ToggleRow> (tr ("Fewer ghost notes"), isFewer(),
+                                             tr ("LYNX's thresholds until 0.1.34: fewer false notes, but some quiet ones are missed."));
+        fewer->toggle.onClick = [this] {
+            const auto on = fewer->toggle.getToggleState();
+            note->slider.setValue (std::round ((on ? a2m::fewerGhostsNoteSensitivity : a2m::basicPitchNoteSensitivity) * 100.0f), juce::dontSendNotification);
+            split->slider.setValue (std::round ((on ? a2m::fewerGhostsSplitSensitivity : a2m::basicPitchSplitSensitivity) * 100.0f), juce::dontSendNotification);
+        };
+        note->slider.onValueChange = split->slider.onValueChange = [this] { fewer->toggle.setToggleState (isFewer(), juce::dontSendNotification); };
         addCustomComponent (note.get());
         addCustomComponent (split.get());
+        addCustomComponent (fewer.get());
         addTextEditor ("minimum", juce::String (juce::roundToInt (o.minNoteMs)), tr ("Shortest note (ms)"));
 
         juce::StringArray keys;
@@ -625,8 +784,11 @@ public:
         quantize = std::make_unique<ToggleRow> (tr ("Quantize to the snap grid"), o.quantize && gridTicks > 0,
                                                 tr ("Note starts and ends move to the nearest grid line."));
         quantize->toggle.setEnabled (gridTicks > 0);
+        preview = std::make_unique<ToggleRow> (tr ("Preview the notes before adding them (LYNX)"), previewNotes(),
+                                               tr ("The notes found are drawn first; Add notes puts them in the project, Cancel leaves it as it was."));
         addCustomComponent (bends.get());
         addCustomComponent (quantize.get());
+        addCustomComponent (preview.get()); // round 190zp-c (D-audioToMidi b6e0c0)
 
         // the channel that plays them: a new Synth channel (as the three menu items), or one of the song's instruments
         juce::StringArray names { tr ("New channel (Synth)") };
@@ -635,7 +797,7 @@ public:
             if (a2m::canPlayNotes (song.channels[(std::size_t) c]))
             {
                 channels.push_back (c);
-                names.add (juce::String (c + 1) + "  " + juce::String::fromUTF8 (song.channels[(std::size_t) c].name.c_str()));
+                names.add (juce::String (c + 1) + "  " + lynx::utf8text::toJuce (song.channels[(std::size_t) c].name));
             }
         addComboBox ("channel", names, tr ("Play them on"));
         getComboBoxComponent ("channel")->setSelectedItemIndex (0, juce::dontSendNotification);
@@ -647,6 +809,12 @@ public:
             const auto now = minimum->getText().trim().getIntValue();
             if (now == (poly ? 50 : 128))
                 minimum->setText (poly ? "128" : "50", juce::dontSendNotification);
+            // (round 190wr: the thresholds too — Basic Pitch's for chords, the Melody item's 0.7 / 0.4 one at a time)
+            if (poly == isFewer() && (poly || isBasicPitch()))
+            {
+                fewer->toggle.setToggleState (! poly, juce::dontSendNotification);
+                fewer->toggle.onClick();
+            }
         };
 
         addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
@@ -665,6 +833,7 @@ public:
         if (r.minKey > r.maxKey)
             std::swap (r.minKey, r.maxKey);
         r.pitchBends = bends->toggle.getToggleState();
+        previewNotes() = preview->toggle.getToggleState(); // (round 190zp-c: kept for the menu's quick items too)
         r.quantize = gridTicks > 0 && quantize->toggle.getToggleState();
         r.gridTicks = gridTicks;
         const auto pick = getComboBoxComponent ("channel")->getSelectedItemIndex();
@@ -673,9 +842,20 @@ public:
     }
 
 private:
+    bool isFewer() const
+    {
+        return juce::roundToInt (note->slider.getValue()) == juce::roundToInt (a2m::fewerGhostsNoteSensitivity * 100.0f)
+               && juce::roundToInt (split->slider.getValue()) == juce::roundToInt (a2m::fewerGhostsSplitSensitivity * 100.0f);
+    }
+    bool isBasicPitch() const
+    {
+        return juce::roundToInt (note->slider.getValue()) == juce::roundToInt (a2m::basicPitchNoteSensitivity * 100.0f)
+               && juce::roundToInt (split->slider.getValue()) == juce::roundToInt (a2m::basicPitchSplitSensitivity * 100.0f);
+    }
+
     std::int64_t gridTicks;
     std::unique_ptr<SliderRow> note, split;
-    std::unique_ptr<ToggleRow> bends, quantize;
+    std::unique_ptr<ToggleRow> bends, quantize, fewer, preview;
     std::vector<int> channels; // the channel combo's items after the first: song channel indices
 };
 } // namespace
@@ -684,6 +864,13 @@ void detectClipNotes (AudioEngine& engine, int clipIndex, std::function<void (st
 {
     detectClip (engine, clipIndex, std::move (done));
 }
+
+std::unique_ptr<juce::Component> makeConvertPreviewForCheck (std::vector<a2m::Note> notes)
+{
+    return std::make_unique<PreviewWindow> (std::move (notes));
+}
+
+bool& convertPreviewSwitch() { return previewNotes(); }
 
 a2m::ConvertOptions& lastConvertOptions()
 {

@@ -1,4 +1,8 @@
 #include "ui/AutoLookEditor.h"
+#include "engine/SafeText.h"
+#include "engine/SafeWrite.h" // round 190xr: offline-mode.txt
+#include "core/Offline.h"
+#include "ui/OpenLink.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "ui/RemoteControl.h"
 #include "core/KnobWheel.h" // (issue #302, round 190sr)
@@ -7,10 +11,16 @@
 #include "ui/NumBox.h"
 #include "ui/DemoMode.h" // round 190pl
 #include "ui/SettingsPages.h"
+#include "ui/SettingsDialog.h" // round 190yv (647559): restartForSettings
 #include "ui/LabelFont.h"
 #include "core/TextSize.h"
 #include "ui/RemoteControlSettings.h"
 #include "platform/Paths.h"
+#include "platform/CrashGuard.h" // (round 190zb_b: the import names this process)
+#include "ui/Notices.h"
+#include "ui/SettingsTransferUi.h" // round 190zb_b (audit J-profile fc6946)
+#include "ui/CacheViewUi.h" // round 190zb_b (audit J-cleanup 140259 / c4daa9)
+#include "ui/HintBar.h"
 #include "platform/FileTypes.h"
 #include "platform/Package.h"
 
@@ -26,14 +36,18 @@
 #include "core/ToolbarLayout.h"
 #include "engine/AudioEngine.h"
 #include "engine/PluginHost.h"
+#include "engine/RawMidiInput.h" // issue #474 (round 190xm)
 #include "platform/LinuxRealtime.h"
 #include "ui/AutomationUi.h"
 #include "ui/DetailView.h"
 #include "ui/Dialogs.h"
 #include "ui/MapMode.h"
+#include "ui/MappingCurve.h" // round 190zb
+#include "ui/RemoteOscDialog.h" // round 190zz-C: OSC and the phone remote
 #include "ui/I18n.h"
 #include "ui/MixerComponent.h"
 #include "ui/AudioEditor.h" // (rollup 0.1.32 step 2: the audio editor's wheel extra)
+#include "core/UndoKeys.h" // (round 190zg: the audio editor's undo extras)
 #include "ui/NewProjectDialog.h"
 #include "ui/PianoRollComponent.h"
 #include "ui/PlaylistComponent.h"
@@ -56,8 +70,23 @@ juce::File autosaveFolder()
     return lynx::platform::settingsFile ("autosave");
 }
 
+// issue #527 (round 190zy): the before / after pair shots lay the rows out the old way while this is set
+bool& rowsBefore527() noexcept
+{
+    static bool on = false;
+    return on;
+}
+
 namespace
 {
+// Round 190zp-B (audit C-settings 6fa113 / K-lang-en 0b99f8, UX-settings-C03): the pages name FL Studio where FL's Pattern
+// layout is in use; the Clip-launch (Live) and Simple (BandLab) layouts show the same line without FL's name, whose
+// users do not know FL's behaviour. Both are translated keys.
+juce::String flWords (const char* inPattern, const char* elsewhere)
+{
+    return tr (layoutstyle::current() == layoutstyle::Style::pattern ? inPattern : elsewhere);
+}
+
 constexpr int labelWidth = 190;
 constexpr int rowHeight = 26;
 constexpr int rowGap = 5; // round 163: tighter (was 8)
@@ -94,18 +123,48 @@ struct Rows
     }
 
     // label + control (control width 0 = to the right edge)
-    // round 165o: a caption wider than the label column (a long translation) gets its own line above the control
+    // (round 165o put a caption wider than the label column on its own line above the control)
+    // issue #527 (round 190zy): one line per row. A caption wider than the label column keeps its line when the control
+    // leaves it the room: the control moves right, past the whole caption (a narrow control, e.g. "Number of effect slots on
+    // new mixer tracks" with its 80 px box), or a control that runs to the right edge starts after the caption and keeps
+    // at least `minFlexibleControl` px. Only a caption that does not fit even then (a long translation in a narrow window)
+    // is shortened with "…" at the label column, its whole text in the tooltip (the line above the control is gone).
+    static constexpr int minFlexibleControl = 220, captionGap = 8;
     juce::Rectangle<int> row (juce::Label& label, int controlWidth = 260, int height = rowHeight)
     {
         height = h (height);
-        if (theme::labelColumnWidth ({ &label }, 0, 2000) > labelWidth + labelWidth / 10) // a slight squeeze is fine
+        if (rowsBefore527 ()) // (pair shots only: the rows as round 165o laid them out)
         {
-            label.setBounds (area.getX(), y, area.getWidth(), h (18));
-            y += h (18);
+            if (theme::labelColumnWidth ({ &label }, 0, 2000) > labelWidth + labelWidth / 10)
+            {
+                label.setBounds (area.getX(), y, area.getWidth(), h (18));
+                y += h (18);
+            }
+            else
+                label.setBounds (area.getX(), y, labelWidth, height);
+            auto r = juce::Rectangle<int> (area.getX() + labelWidth, y, controlWidth > 0 ? controlWidth : area.getWidth() - labelWidth, height);
+            y += height + rowGap;
+            return r;
+        }
+        const auto needed = theme::labelColumnWidth ({ &label }, 0, 4000);
+        auto controlX = labelWidth;
+        auto width = controlWidth > 0 ? controlWidth : area.getWidth() - labelWidth;
+        if (needed > labelWidth + labelWidth / 10) // a slight squeeze is fine
+        {
+            const auto room = area.getWidth() - (controlWidth > 0 ? controlWidth : minFlexibleControl) - captionGap;
+            if (needed <= room)
+            {
+                controlX = needed + captionGap;
+                if (controlWidth <= 0)
+                    width = area.getWidth() - controlX;
+                label.setBounds (area.getX(), y, needed, height);
+            }
+            else // (cut with "…"; the label's look and feel gives a cut caption its whole text as the tooltip: tooltipIfCut)
+                label.setBounds (area.getX(), y, labelWidth, height);
         }
         else
             label.setBounds (area.getX(), y, labelWidth, height);
-        auto r = juce::Rectangle<int> (area.getX() + labelWidth, y, controlWidth > 0 ? controlWidth : area.getWidth() - labelWidth, height);
+        auto r = juce::Rectangle<int> (area.getX() + controlX, y, juce::jmin (width, area.getWidth() - controlX), height);
         y += height + rowGap;
         return r;
     }
@@ -184,12 +243,12 @@ public:
 
         for (auto* c : std::initializer_list<juce::Component*> { &workflowTitle, &layoutStyleLabel, &layoutStyleBox, &layoutStyleNote, &alsSessionLabel, &alsSessionBox, &languageTitle, &displayTitle, &startupTitle, &editingTitle, &backupTitle,
                                                                  &pluginsTitle, &languageLabel, &languageBox, &languageNote, &scaleLabel, &scaleBox, &menuLabel, &menuBox, &macMenuLabel, &macMenuBox,
-                                                                 &wavesLabel, &wavesBox, &stereoWaves, &noteNamesLabel, &noteNamesBox, &blackNotesLabel, &blackNotesBox, &everyKeyNames, &rackColumn, &rackStepColour, &pluginStyleLabel, &pluginStyleBox, &artMotion, &reducedEffects, &uiAnimations, &animationLabel, &animationBox, &animationNote, &gpuRendering, &editorsInMain, &templateLabel, &templateBox, &templateNote, &startupProjectLabel, &startupProjectBox, &newTrackSlotsLabel, &newTrackSlotsBox, &splash, &startupSound, &scanAtStart, &supportNoteBox, &menuEntry,
+                                                                 &wavesLabel, &wavesBox, &stereoWaves, &noteNamesLabel, &noteNamesBox, &blackNotesLabel, &blackNotesBox, &everyKeyNames, &rackColumn, &rackStepColour, &pluginStyleLabel, &pluginStyleBox, &artMotion, &reducedEffects, &reduceMotionLabel, &reduceMotionBox, &animationLabel, &animationBox, &animationNote, &gpuRendering, &editorsInMain, &templateLabel, &templateBox, &templateNote, &startupProjectLabel, &startupProjectBox, &newTrackSlotsLabel, &newTrackSlotsBox, &splash, &startupSound, &scanAtStart, &supportNoteBox, &openInRunning, &menuEntry,
                                                                  &typingPiano, &keepEditors, &rememberSeek, &clipsLoop, &autoClipsAtPlayback, &firstChannel, &monoPaint, &altMeterScale, &autoSelectLinked, &noTypingPriority, &hoverValues, &escCloses, &editInLabel, &editInBox, &knobWheelLabel, &knobWheelBox, &undoLabel,
-                                                                 &undoBox, &alternateUndo, &hintsTitle, &manageMessages, &messagesNote, &autosaveLabel, &autosaveBox, &keepLabel, &keepBox, &openBackups, &backupQuiet, &longestWaitLabel, &longestWaitBox, &unusedTakes, &saveWindow, &detachNew,
+                                                                 &undoBox, &alternateUndo, &hintsTitle, &manageMessages, &messagesNote, &autosaveLabel, &autosaveBox, &keepLabel, &keepBox, &openBackups, &backupQuiet, &longestWaitLabel, &longestWaitBox, &unusedTakes, &saveWindow, &exportSettings, &importSettings, &settingsTransferNote, &cacheTitle, &cacheSizes, &cacheBudgetLabel, &cacheBudgetBox, &clearCache, &videoSoundFolder, &detachNew,
                                                                  &sandboxLabel, &sandboxBox, &sandboxNote, &substitutes, &substitutesNote, &sampleAccurate, &limitEditors, &managePlugins, &manageShortcuts, &shortcutsNote, &shortcutSetLabel, &shortcutSetBox,
-                                                                 &reportsTitle, &crashLabel, &crashBox, &crashNote, &updatesTitle, &checkUpdates, &checkNow, &updatesNote,
-                                                                 &previousLabel, &goBack, &autoNameChannels, &restoreAfterSolo, &readSampleTempo, &historyNewestFirst, &projectLayout, &historyOnUndo, &undoKnobTweaks, &dataSizeLabel, &dataSizeBox, &clickHold, &bothButtons })
+                                                                 &reportsTitle, &crashLabel, &crashBox, &crashNote, &sessionCounter, &sessionCounterNote, &updatesTitle, &checkUpdates, &checkNow, &updatesNote, &channelLabel, &channelBox,
+                                                                 &previousLabel, &goBack, &lastCheckNote, &offlineTitle, &offlineMode, &offlineNote, &autoNameChannels, &restoreAfterSolo, &readSampleTempo, &historyNewestFirst, &projectLayout, &historyOnUndo, &undoKnobTweaks, &dataSizeLabel, &dataSizeBox, &clickHold, &bothButtons })
             add (*c);
 
         setupFontRow();
@@ -204,7 +263,7 @@ public:
             if (hooks.setGeneral)
                 hooks.setGeneral (options);
         };
-        styleNote (layoutStyleNote, tr ("Three workflows in one program. Switch any time in View › Layout style: the project stays the same, only the windows change.") + "\n"
+        styleNote (layoutStyleNote, tr ("Three layouts in one program. Switch any time in View › Layout: the project stays the same, only the windows change.") + "\n"
                                         + tr ("Pattern workflow: works the way FL Studio does, with the Channel Rack, Piano Roll, Playlist and Mixer.") + "\n"
                                         + tr ("Clip-launch workflow: clips and scenes launched from a grid, in the style of Ableton Live, with a Session mixer and the clip and device views; patterns and the Channel Rack stay one click away.") + "\n"
                                         + tr ("Simple workflow: BandLab's approachable one-window style mixed with FL Studio Mobile's way of working, with tracks and a timeline, loops, pads and quick recording; FL Studio Mobile projects (.flm) open too."));
@@ -221,6 +280,10 @@ public:
         remoteControl.setEnabled (hooks.setGeneral != nullptr);
         remoteControl.setTooltip (tr ("Allows authenticated local applications to read and edit this project."));
         styleNote (remoteStatus, tr (remoteui::status()));
+        add (oscButton); // round 190zz-C (I-remoteControl fc6f76 / 6ea82d, LYNX's own): OSC and the phone remote
+        oscButton.setButtonText (tr ("OSC and phone remote..."));
+        oscButton.setTooltip (tr ("Control LYNX SHARE from TouchOSC, Lemur or a phone or tablet (off until you turn it on)"));
+        oscButton.onClick = [] { remoteui::showOscDialog(); };
         startTimerHz (2);
 
         styleLabel (languageLabel, tr ("Language"));
@@ -228,7 +291,7 @@ public:
         int id = 1;
         for (const auto& l : i18n::languages())
         {
-            languageBox.addItem (juce::String::fromUTF8 (l.nativeName), id);
+            languageBox.addItem (lynx::utf8text::toJuce (l.nativeName), id);
             if (options.language == l.id)
                 languageBox.setSelectedId (id, juce::dontSendNotification);
             ++id;
@@ -241,7 +304,7 @@ public:
             resized();
         };
         // the translations added in 0.1.20: an invitation to improve them (GitHub issue form)
-        translationLink.setFont (juce::FontOptions (13.0f), false, juce::Justification::centredLeft);
+        translationLink.setFont (theme::font (theme::type::body), false, juce::Justification::centredLeft); // (round 191i, 224258: the body role, 13 px at 100 %)
         // (round 190sc: the theme's link colour, as every other link; the red accent read as an error and was 4.0:1 on the page)
         add (translationLink);
         updateTranslationLink();
@@ -269,8 +332,8 @@ public:
         macMenuBox.setVisible (modmap::hostOs() == modmap::Os::mac);
 
         styleLabel (wavesLabel, tr ("Waveform colors")); // (round 190qw, 190qx §2.1: the box picks colours)
-        wavesBox.addItem (tr ("Clean (the clip colour)"), 1);
-        wavesBox.addItem (tr ("Spectral colours (warm = bass, cool = treble)"), 2);
+        wavesBox.addItem (tr ("Clean (the clip color)"), 1);
+        wavesBox.addItem (tr ("Spectral colors (warm = bass, cool = treble)"), 2);
         wavesBox.setSelectedId (options.waveSpectral ? 2 : 1, juce::dontSendNotification);
         wavesBox.onChange = [this] { change ([&] { options.waveSpectral = wavesBox.getSelectedId() == 2; }); };
         toggle (stereoWaves, tr ("Stereo (left and right channels apart)"), options.waveStereo, [this] (bool on) { options.waveStereo = on; });
@@ -299,9 +362,14 @@ public:
                 [this] (bool on) { options.artMotion = on; });
         toggle (reducedEffects, tr ("Reduced effects in plugin editors (no glows or animations, for slower graphics cards)"), options.reducedEffects,
                 [this] (bool on) { options.reducedEffects = on; });
-        // round 179a: FL's General › Animations, as one switch (REA_rodada179a.md part D)
-        toggle (uiAnimations, tr ("Animations: panels fade in and out, buttons light up gently, the wheel glides"), options.uiAnimations,
-                [this] (bool on) { options.uiAnimations = on; });
+        // round 179a: FL's General › Animations, as one switch (REA_rodada179a.md part D); issue #520 (round 190zp): as
+        // "Reduce motion", which follows the system's switch by default (Windows / macOS / the Linux desktop portal)
+        styleLabel (reduceMotionLabel, tr ("Reduce motion"));
+        reduceMotionBox.addItem (tr ("Follow the system"), 1);
+        reduceMotionBox.addItem (trc ("@reduce motion: On"), 2);
+        reduceMotionBox.addItem (trc ("@reduce motion: Off"), 3);
+        reduceMotionBox.setSelectedId (juce::jlimit (0, 2, options.reduceMotion) + 1, juce::dontSendNotification);
+        reduceMotionBox.onChange = [this] { change ([&] { options.reduceMotion = reduceMotionBox.getSelectedId() - 1; }); };
         // round 174e2: how often the playhead, meters and scopes move (the display's refresh by default, as FL)
         styleLabel (animationLabel, tr ("Animation rate"));
         // round 190ip: Balanced (Live's rule: the refresh halved until it is at most 100 Hz); the capped rates are evenly paced
@@ -320,6 +388,14 @@ public:
         styleNote (animationNote, tr ("How often the playhead, meters and scopes move. Display follows your screen's refresh rate "
                                       "(smoothest); Balanced halves it on fast screens (72 Hz on a 144 Hz screen); 60 Hz or 30 Hz "
                                       "use the least CPU (laptops, slower computers)."));
+        // round 190zh (audit M-idle 8f60a4, a LYNX extra): the moving views at most 30 times a second while another
+        // application has the focus (Windows, macOS; ui/FrameTicker.h backgroundCap)
+        toggle (backgroundSlow, tr ("Slower animation while LYNX SHARE is in the background (saves CPU)"), options.backgroundAnimationCap,
+                [this] (bool on) { options.backgroundAnimationCap = on; });
+        add (backgroundSlow);
+       #if ! (JUCE_WINDOWS || JUCE_MAC)
+        backgroundSlow.setVisible (false);
+       #endif
         toggle (gpuRendering, tr ("Draw with the GPU (Direct2D). Turn off if LYNX SHARE crashes in the graphics driver or the screen flickers"),
                 options.gpuRendering, [this] (bool on) { options.gpuRendering = on; });
        #if ! JUCE_WINDOWS
@@ -337,12 +413,26 @@ public:
 
         // FL's Options › General › Miscellaneous › "Default template" (REA_rodada186a; issue #123)
         styleLabel (templateLabel, tr ("Default template"));
-        templateChoices = availableTemplates();
+        templateChoices = availableTemplates (true);
+        // round 190yw (J-templates): FL's combo shows "the same template menu as a popup" (REA_rodada186a): the user's
+        // templates in their folders' submenus, then FL Studio's installed templates when FL is on this computer
         for (int i = 0; i < (int) templateChoices.size(); ++i)
         {
-            if (i == 1 || (templateChoices[(std::size_t) i].kind == TemplateChoice::Kind::user && templateChoices[(std::size_t) i - 1].kind != TemplateChoice::Kind::user))
+            if (i == 1)
                 templateBox.addSeparator();
-            templateBox.addItem (i == 0 ? tr ("Default (LYNX SHARE)") : templateChoiceName (templateChoices[(std::size_t) i]), i + 1);
+            if (templateChoices[(std::size_t) i].kind == TemplateChoice::Kind::lynxDefault || templateChoices[(std::size_t) i].kind == TemplateChoice::Kind::builtIn)
+                templateBox.addItem (i == 0 ? tr ("Default (LYNX SHARE)") : templateChoiceName (templateChoices[(std::size_t) i]), i + 1);
+        }
+        for (const auto kind : { TemplateChoice::Kind::user, TemplateChoice::Kind::flStudio })
+        {
+            if (std::none_of (templateChoices.begin(), templateChoices.end(), [kind] (const TemplateChoice& c) { return c.kind == kind; }))
+                continue;
+            templateBox.addSeparator();
+            if (kind == TemplateChoice::Kind::flStudio)
+                templateBox.addSectionHeading (tr ("FL Studio"));
+            addTemplateTree (*templateBox.getRootMenu(), templateChoices, kind, [this] (juce::PopupMenu& to, std::size_t index) {
+                to.addItem ((int) index + 1, templateChoiceName (templateChoices[index]));
+            });
         }
         {
             const auto current = TemplateChoice::parse (options.defaultTemplate.toStdString());
@@ -359,7 +449,7 @@ public:
         templateBox.onChange = [this] {
             const auto index = templateBox.getSelectedId() - 1;
             if (juce::isPositiveAndBelow (index, (int) templateChoices.size()))
-                change ([&] { options.defaultTemplate = juce::String::fromUTF8 (templateChoices[(std::size_t) index].toText().c_str()); });
+                change ([&] { options.defaultTemplate = lynx::utf8text::toJuce (templateChoices[(std::size_t) index].toText()); });
         };
         // FL's "Startup project", under it (FL's order)
         styleLabel (startupProjectLabel, tr ("Startup project"));
@@ -385,6 +475,11 @@ public:
         toggle (supportNoteBox, tr ("Show the support note"), options.supportNote, [this] (bool on) { options.supportNote = on; });
         supportNoteBox.setTooltip (tr ("Now and then at start-up, a small note in a corner about supporting LYNX SHARE on Ko-fi. "
                                        "Donating is optional and never unlocks anything."));
+        // round 190xd (FL opens a double-clicked project in the FL already running): a second start hands its file over
+        toggle (openInRunning, tr ("Open double-clicked projects in the window already running"), options.openInRunning,
+                [this] (bool on) { options.openInRunning = on; });
+        openInRunning.setTooltip (tr ("A project opened from the file manager while LYNX SHARE runs opens in the running window, as in FL Studio. "
+                                      "Off: it opens in a window of its own. File > Open in new window always opens a new one."));
         // the AppImage on Linux (round 161): its menu entry and the .lynx file type, in the user's ~/.local/share
         toggle (menuEntry, tr ("Show LYNX SHARE in the applications menu and open .lynx files with it"), options.menuEntry,
                 [this] (bool on) { options.menuEntry = on; });
@@ -418,7 +513,8 @@ public:
         // LYNX extra (issue #25): FL plays a stretched pattern clip once; off = FL's behaviour
         toggle (clipsLoop, tr ("Stretched pattern clips loop their pattern (LYNX)"), options.stretchedClipsLoop,
                 [this] (bool on) { options.stretchedClipsLoop = on; });
-        clipsLoop.setTooltip (tr ("On: a pattern clip stretched past its pattern repeats the pattern. Off: it plays the pattern once, as in FL Studio"));
+        clipsLoop.setTooltip (flWords (TR_NOOP ("On: a pattern clip stretched past its pattern repeats the pattern. Off: it plays the pattern once, as in FL Studio"),
+                                       TR_NOOP ("On: a MIDI clip stretched past its notes repeats them. Off: it plays them once")));
         // FL's Options › General › Miscellaneous (round 177b): where "Create automation clip" puts the clip
         // FL's General › Miscellaneous › "Detach all new plugins" (issue #116): plugin windows dock in the desktop by default
         toggle (detachNew, tr ("Detach all new plugins"), options.detachNewPlugins, [this] (bool on) { options.detachNewPlugins = on; });
@@ -429,15 +525,16 @@ public:
         autoClipsAtPlayback.setTooltip (tr ("On: a new automation clip starts at the song position (without a time selection). Off: at the start of the song"));
 
         styleLabel (editInLabel, tr ("Double-click on a pattern clip opens"));
-        const char* choices[] = { TR_NOOP ("Piano Roll when it has piano-roll notes, else Channel Rack"), TR_NOOP ("Channel Rack"), TR_NOOP ("Piano Roll") };
-        for (int i = 0; i < 3; ++i)
+        const char* choices[] = { TR_NOOP ("Piano Roll when it has piano-roll notes, else Channel Rack"), TR_NOOP ("Channel Rack"), TR_NOOP ("Piano Roll"),
+                                  TR_NOOP ("Piano Roll when it has notes, else the Event editor when it has events, else Channel Rack") };
+        for (int i = 0; i < 4; ++i)
             editInBox.addItem (tr (choices[i]), i + 1);
         editInBox.setSelectedId (options.editPatternsIn + 1, juce::dontSendNotification);
         editInBox.onChange = [this] { change ([&] { options.editPatternsIn = editInBox.getSelectedId() - 1; }); };
 
         // issue #302 (round 190sr): what the wheel does over a knob or fader
         styleLabel (knobWheelLabel, tr ("Mouse wheel on knobs and faders"));
-        knobWheelBox.addItem (tr ("Always turns them (as in FL Studio)"), 1);
+        knobWheelBox.addItem (flWords (TR_NOOP ("Always turns them (as in FL Studio)"), TR_NOOP ("Always turns them")), 1);
         knobWheelBox.addItem (tr ("Turns them only with Ctrl held"), 2);
         knobWheelBox.addItem (tr ("Never turns them (the panel scrolls)"), 3);
         knobWheelBox.setSelectedId (knobwheel::clamp (options.knobWheel) + 1, juce::dontSendNotification);
@@ -479,7 +576,8 @@ public:
                   tr ("An undo opens the Browser at Current project › History"), fl.historyOnUndo);
             // round 190mr (DF-141, owner F3; LYNX's switch: FL always does it): a project opens with the windows where they were
             flag (projectLayout, tr ("Load the window layout saved with a project"),
-                  tr ("On: a project opens with its windows where they were when it was saved, as in FL Studio. Off: the layout on screen stays"),
+                  flWords (TR_NOOP ("On: a project opens with its windows where they were when it was saved, as in FL Studio. Off: the layout on screen stays"),
+                           TR_NOOP ("On: a project opens with its windows where they were when it was saved. Off: the layout on screen stays")),
                   fl.projectWindowLayout);
         }
 
@@ -489,9 +587,22 @@ public:
                                  : minutes == 1 ? tr ("Every minute")
                                                 : tr ("Every {0} minutes", { juce::String (minutes) }),
                                  minutes + 1);
-        autosaveBox.setSelectedId (prefs::clampAutosaveMinutes (options.autosaveMinutes) + 1, juce::dontSendNotification);
+        // round 190yw (J-saveSafety:2153cf): FL's two "& before risky operations" levels (REA_rodada118 A1, FL's words):
+        // also a backup before loading or replacing a plugin, a new arrangement, resetting or trimming mixer tracks
+        autosaveBox.addSeparator();
+        autosaveBox.addItem (tr ("Every 5 minutes & before risky operations"), prefs::riskyAutosaveIdBase + 5);
+        autosaveBox.addItem (tr ("Every minute & before risky operations"), prefs::riskyAutosaveIdBase + 1);
+        {
+            const auto minutes = prefs::clampAutosaveMinutes (options.autosaveMinutes);
+            autosaveBox.setSelectedId (options.autosaveBeforeRisky && (minutes == 1 || minutes == 5) ? prefs::riskyAutosaveIdBase + minutes : minutes + 1,
+                                       juce::dontSendNotification);
+        }
         autosaveBox.onChange = [this] {
-            change ([&] { options.autosaveMinutes = autosaveBox.getSelectedId() - 1; });
+            change ([&] {
+                const auto id = autosaveBox.getSelectedId();
+                options.autosaveBeforeRisky = id > prefs::riskyAutosaveIdBase;
+                options.autosaveMinutes = options.autosaveBeforeRisky ? id - prefs::riskyAutosaveIdBase : id - 1;
+            });
             keepBox.setEnabled (options.autosaveMinutes > 0);
         };
 
@@ -503,8 +614,30 @@ public:
         keepBox.onChange = [this] { change ([&] { options.autosaveKeep = keepBox.getSelectedId(); }); };
         openBackups.onClick = [] {
             autosaveFolder().createDirectory();
-            autosaveFolder().startAsProcess();
+            lynx::openWithSystem (autosaveFolder());
         };
+
+        // round 190zb_b (audit J-profile fc6946): the settings to another computer (ui/SettingsTransferUi.h)
+        exportSettings.onClick = [] {
+            settingstransfer::chooseExport (PluginHost::settingsFolder(), [] (int files, const juce::File& zip, const juce::String& error) {
+                if (files <= 0)
+                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Export settings"), error);
+                else
+                    ui::savedFile (tr ("Exported {0} settings files", { juce::String (files) }), zip);
+            });
+        };
+        importSettings.onClick = [] {
+            settingstransfer::chooseImport (PluginHost::settingsFolder(), crashguard::processId(), crashguard::processStartTime(), [] {
+                if (auto* app = juce::JUCEApplicationBase::getInstance())
+                    app->systemRequestedQuit(); // (through the save question)
+            });
+        };
+        styleNote (settingsTransferNote, tr ("One file with your settings, presets, themes and layouts, for another computer. Not in it: caches, "
+                                             "crash reports, the plugin list (the other computer scans its own) and the audio device."));
+        exportSettings.setTooltip (settingsTransferNote.getText());
+        importSettings.setTooltip (tr ("Reads such a file; its settings are used from the next start, and the ones they replace are kept."));
+
+        setupCacheRow(); // round 190zb_b (audit J-cleanup 140259 / c4daa9)
 
         toggle (backupQuiet, tr ("Wait with backups while the song plays or a MIDI keyboard is being played"), options.backupWaitsForQuiet,
                 [this] (bool on) {
@@ -520,7 +653,7 @@ public:
         toggle (unusedTakes, tr ("When a project closes, offer to delete the recordings it no longer uses"), options.askUnusedRecordings,
                 [this] (bool on) { options.askUnusedRecordings = on; });
         // round 190ue (PR #373): FL's Save as window for a new project; its "Don't show this in the future" turns this off
-        toggle (saveWindow, tr ("Ask for a name and location when saving a new project (FL's Save as window)"), options.askSaveWindow,
+        toggle (saveWindow, flWords (TR_NOOP ("Ask for a name and location when saving a new project (FL's Save as window)"), TR_NOOP ("Ask for a name and location when saving a new project")), options.askSaveWindow,
                 [this] (bool on) { options.askSaveWindow = on; });
 
         // round 190jg: Bitwig's plugin hosting modes (was the toggle "Run plugins in a separate process")
@@ -563,7 +696,7 @@ public:
         // tips the first time a window opens and when something can't work yet; on again also brings back "No more tips"
         styleToggle (showTips, tr ("Show tips and hints"));
         showTips.setComponentID ("general.showTips");
-        showTips.setTooltip (tr ("Hints over an empty Playlist, a short tip the first time the Mixer, the Piano roll, the Tracker or the Device view opens, and a tip when something can't work yet. Also in the Help menu."));
+        showTips.setTooltip (tr ("Hints over an empty Playlist, a short tip the first time the Mixer, the Piano roll, the Tracker or the Device view opens, and a tip when something isn't ready yet. Also in the Help menu."));
         showTips.getProperties().set ("lynxSearchText", "tips hints onboarding help don't show tips");
         showTips.setToggleState (hooks.tipsShown ? hooks.tipsShown() : true, juce::dontSendNotification);
         showTips.setEnabled (hooks.showTips != nullptr);
@@ -641,10 +774,24 @@ public:
         styleNote (crashNote, tr ("A report holds LYNX SHARE's version, your system and audio device, the crash or freeze file and the last steps, without "
                                   "your name, file names or projects. It goes to lynx-share.com only with your consent (Help > Report a problem... "
                                   "sends one by hand)."));
+        // round 190xv: the opt-in anonymous session counter (ui/SessionCounter.h), off by default
+        toggle (sessionCounter, tr ("Count sessions (anonymous, helps measure stability)"), options.sessionCounter,
+                [this] (bool on) { options.sessionCounter = on; });
+        styleNote (sessionCounterNote, tr ("When a session ends, LYNX SHARE sends only its version, the system family (Windows, macOS or Linux), "
+                                           "the processor type, how it ended (closed, crashed, froze or stopped otherwise) and its rough length. No ID, "
+                                           "no name, no file; your address is not stored. Off by default."));
+        sessionCounter.setTooltip (sessionCounterNote.getText());
 
         // round 166b: the update check (ui/Updater.h); the Store build has none (the Store updates it)
         toggle (checkUpdates, tr ("Check for updates automatically"), options.checkUpdates, [this] (bool on) { options.checkUpdates = on; });
         checkNow.onClick = [] { updater::checkNow(); };
+        // round 190zb_b (audit I-updateCheck 5f5fb5): the update channel (ids: update::Channel + 1)
+        styleLabel (channelLabel, tr ("Update channel"));
+        channelBox.addItem (tr ("Stable (final versions only)"), 1);
+        channelBox.addItem (tr ("Beta (test versions too)"), 2);
+        channelBox.setSelectedId (juce::jlimit (0, 1, options.updateChannel) + 1, juce::dontSendNotification);
+        channelBox.onChange = [this] { change ([&] { options.updateChannel = channelBox.getSelectedId() - 1; }); };
+        channelBox.setTooltip (tr ("Stable offers only final versions. Beta also offers test versions, which come sooner and may have more bugs."));
         styleNote (updatesNote, tr ("At start-up LYNX SHARE asks GitHub for the newest version number (nothing about you is sent) and shows a bar "
                                     "when a new version is out. Help > Check for updates... asks at any time.")
                                     // round 190ns (issue #233)
@@ -662,8 +809,31 @@ public:
             goBack.setTooltip (tr ("Installs the earlier version again, checked like an update. Your projects stay as they are."));
             goBack.onClick = [] { updater::goBack(); };
         }
-        for (auto* c : std::initializer_list<juce::Component*> { &updatesTitle, &checkUpdates, &checkNow, &updatesNote, &previousLabel, &goBack })
+        for (auto* c : std::initializer_list<juce::Component*> { &updatesTitle, &checkUpdates, &checkNow, &updatesNote, &channelLabel, &channelBox, &previousLabel, &goBack })
             c->setVisible (updater::offered());
+        // round 190xr (audit I-updateCheck): a failed automatic check is said here, until a good check clears it
+        styleNote (lastCheckNote, updater::lastAutomaticFailure()); // (read only: test pages show it too)
+        lastCheckNote.setColour (juce::Label::textColourId, theme::colour::warning);
+        lastCheckNote.setVisible (updater::offered() && lastCheckNote.getText().isNotEmpty());
+
+        // round 190xr (audit I-offline): offline mode as a switch, not only LYNX_OFFLINE / --offline. At once for every
+        // new connection and kept for the next start (offline-mode.txt, read before anything can connect: Main.cpp)
+        styleToggle (offlineMode, tr ("Offline mode (no network connection at all)"));
+        offlineMode.setToggleState (offline::enabled(), juce::dontSendNotification);
+        offlineMode.setEnabled (! offline::forced());
+        offlineMode.onClick = [this] {
+            const auto on = offlineMode.getToggleState();
+            offline::setFromSettings (on);
+            if (persistent)
+                safewrite::replaceWithText (platform::settingsFile ("offline-mode.txt"), on ? "1\n" : "0\n");
+            if (hooks.offlineChanged)
+                hooks.offlineChanged();
+        };
+        styleNote (offlineNote, offline::forced() ? tr ("On for this run: LYNX SHARE was started with LYNX_OFFLINE or --offline.")
+                                                  : tr ("No update check, crash report upload, model download or live session. Projects, plugins and "
+                                                        "the Remote Control API on this computer keep working."));
+        offlineMode.setTooltip (offlineNote.getText());
+        offlineMode.getProperties().set ("lynxSearchText", "offline network internet privacy no connection airplane");
 
         // round 190qx: a one-line tooltip on every control that had neither a tooltip nor a note, and the words people from
         // FL Studio, Live, BandLab or GarageBand type into Settings' find bar (English, not translated)
@@ -701,20 +871,23 @@ public:
             artMotion.setTooltip (tr ("Off: the plugin art of the Themed style stays still"));
             reducedEffects.setTooltip (tr ("Plugin editors draw without glows, blooms or the open animation: lighter on the graphics card"));
             words (reducedEffects, "performance GPU slow graphics");
-            uiAnimations.setTooltip (tr ("Off: panels and buttons change at once, and the mouse wheel scrolls in steps"));
-            words (uiAnimations, "motion fade smooth scrolling reduce motion");
+            reduceMotionBox.setTooltip (tr ("On: panels and buttons change at once and the mouse wheel scrolls in steps. The playhead and the meters keep moving."));
+            words (reduceMotionBox, "motion animations fade smooth scrolling reduce motion accessibility");
             words (animationBox, "fps frame rate refresh rate 144 Hz playhead meters CPU");
+            backgroundSlow.setTooltip (tr ("Off: the playhead and meters keep the Animation rate while another program has the focus"));
+            words (backgroundSlow, "background unfocused focus CPU battery fps");
             gpuRendering.setTooltip (tr ("Off: the windows are drawn by the CPU, which works with every graphics driver"));
             words (gpuRendering, "Direct2D GPU hardware acceleration graphics driver flicker");
             words (templateBox, "template new project default");
             startupProjectBox.setTooltip (tr ("What opens at start-up: an empty project, the default template or the last project you used"));
             words (startupProjectBox, "startup open last project template");
-            newTrackSlotsBox.setTooltip (tr ("How many effect slots a new mixer track has (10, as in FL Studio)"));
+            newTrackSlotsBox.setTooltip (flWords (TR_NOOP ("How many effect slots a new mixer track has (10, as in FL Studio)"), TR_NOOP ("How many effect slots a new mixer track has")));
             words (newTrackSlotsBox, "mixer insert FX effect slots");
             splash.setTooltip (tr ("Shows LYNX SHARE's logo window while the program loads"));
             startupSound.setTooltip (tr ("Plays a short sound when LYNX SHARE has started (Settings › Theme › Startup sound chooses it)"));
             scanAtStart.setTooltip (tr ("At every start, plugins newly added to your plugin folders are found in the background"));
             words (scanAtStart, "plugin scan rescan VST VST3 CLAP");
+            words (openInRunning, "single instance double click file open window running");
             menuEntry.setTooltip (tr ("Adds LYNX SHARE to the desktop's applications menu and opens .lynx files with it"));
             typingPiano.setTooltip (trKeys ("The computer keyboard plays notes, as in FL Studio ({0} switches it)", { ui::keytext::action ("view.typingPiano") }));
             words (typingPiano, "computer keyboard musical typing QWERTY piano");
@@ -723,7 +896,8 @@ public:
             rememberSeek.setTooltip (tr ("Off: the Stop button goes back to the start, and Space to where playback started"));
             words (rememberSeek, "return to start position stop playhead");
             hoverValues.setTooltip (tr ("The value of the knob or fader under the mouse shows beside the cursor, not only in the hint bar"));
-            escCloses.setTooltip (tr ("On, as in FL Studio: Esc closes the focused Playlist, Channel rack, Piano roll, Mixer or plugin window"));
+            escCloses.setTooltip (flWords (TR_NOOP ("On, as in FL Studio: Esc closes the focused Playlist, Channel rack, Piano roll, Mixer or plugin window"),
+                                       TR_NOOP ("On: Esc closes the focused window or plugin window")));
             words (escCloses, "escape key close window");
             editInBox.setTooltip (tr ("Which editor a double-click on a pattern clip in the Playlist opens"));
             knobWheelBox.setTooltip (tr ("Scrolling the Channel Rack or the Mixer past a knob can change it: here the wheel can be kept off knobs and faders, or need Ctrl"));
@@ -737,6 +911,8 @@ public:
             keepBox.setTooltip (tr ("How many backup copies each project keeps; the oldest goes when a new one is written"));
             openBackups.setTooltip (tr ("Opens the folder that holds the backup copies"));
             words (openBackups, "autosave folder backups recover");
+            words (exportSettings, "export import settings backup move new computer migrate transfer profile");
+            words (importSettings, "export import settings backup move new computer migrate transfer profile");
             backupQuiet.setTooltip (tr ("A backup waits while the song plays or you play a MIDI keyboard, up to the longest wait below"));
             longestWaitBox.setTooltip (tr ("A backup that is waiting is written anyway after this long"));
             unusedTakes.setTooltip (tr ("When a project closes, its recorded takes that no clip uses are listed, with an offer to delete them"));
@@ -755,12 +931,15 @@ public:
             words (shortcutSetBox, "keyboard shortcut set ableton live reaper ctrl+d duplicate deselect");
             words (manageMessages, "dialogs questions don't ask again remember my choice warnings");
             words (crashBox, "crash report bug privacy telemetry");
+            words (sessionCounter, "session counter statistics stability crash-free telemetry privacy anonymous");
             checkNow.setTooltip (tr ("Asks now whether a newer version of LYNX SHARE is out"));
             words (checkUpdates, "update new version online privacy");
+            words (channelBox, "update channel stable beta prerelease test version");
             words (remoteControl, "API automation script local control");
+            words (oscButton, "OSC TouchOSC Lemur phone tablet web remote network");
         }
 
-        for (auto* b : { &templateBox, &startupProjectBox, &newTrackSlotsBox, &longestWaitBox, &languageBox, &fontBox, &textSizeBox, &scaleBox, &menuBox, &macMenuBox, &wavesBox, &noteNamesBox, &blackNotesBox, &pluginStyleBox, &animationBox, &editInBox, &knobWheelBox, &undoBox, &longestWaitBox, &autosaveBox, &keepBox, &crashBox, &sandboxBox, &dataSizeBox, &shortcutSetBox })
+        for (auto* b : { &templateBox, &startupProjectBox, &newTrackSlotsBox, &longestWaitBox, &languageBox, &fontBox, &textSizeBox, &scaleBox, &menuBox, &macMenuBox, &wavesBox, &noteNamesBox, &blackNotesBox, &pluginStyleBox, &animationBox, &editInBox, &knobWheelBox, &undoBox, &longestWaitBox, &autosaveBox, &keepBox, &crashBox, &sandboxBox, &dataSizeBox, &shortcutSetBox, &channelBox, &cacheBudgetBox })
             styleCombo (*b);
         juce::ignoreUnused (engine, persistent);
     }
@@ -788,6 +967,13 @@ private:
         }
         fontPreview.setBounds (r.indented (22).translated (0, -3));
         fontNote.setBounds (r.indentedNote (fontNote, 16).translated (0, -5));
+        if (restartNow.isVisible()) // round 190yv (647559): [Restart now] [Later] under the note
+        {
+            auto row = r.indented (24).translated (0, -4);
+            restartNow.setBounds (row.removeFromLeft (theme::buttonWidth (restartNow, 100, Rows::h (220))));
+            row.removeFromLeft (6);
+            restartLater.setBounds (row.removeFromLeft (theme::buttonWidth (restartLater, 70, Rows::h (160))));
+        }
         {
             // the size, then Bold text on the same row (round 190jp)
             auto row = r.row (textSizeLabel, 0);
@@ -811,9 +997,12 @@ private:
         pluginStyleBox.setBounds (r.row (pluginStyleLabel, 300));
         artMotion.setBounds (r.full (24));
         reducedEffects.setBounds (r.full (24));
-        uiAnimations.setBounds (r.full (24));
+        reduceMotionBox.setBounds (r.row (reduceMotionLabel, 220)); // (issue #520)
         animationBox.setBounds (r.row (animationLabel, 180));
         animationNote.setBounds (r.indentedNote (animationNote, 32).translated (0, -3)); // (round 190oj WG-3)
+       #if JUCE_WINDOWS || JUCE_MAC
+        backgroundSlow.setBounds (r.full (24)); // (round 190zh)
+       #endif
        #if JUCE_WINDOWS
         gpuRendering.setBounds (r.full (24));
         editorsInMain.setBounds (r.full (24));
@@ -824,7 +1013,7 @@ private:
         startupProjectBox.setBounds (r.row (startupProjectLabel, 260));
         templateNote.setBounds (r.indentedNote (templateNote, 32).translated (0, -3)); // (round 190oj WG-3)
         newTrackSlotsBox.setBounds (r.row (newTrackSlotsLabel, 80)); // (FL 2026.2, round 190qf)
-        for (auto* t : { &projectLayout, &splash, &startupSound, &scanAtStart, &supportNoteBox })
+        for (auto* t : { &projectLayout, &splash, &startupSound, &scanAtStart, &supportNoteBox, &openInRunning })
             t->setBounds (r.full (24));
         if (menuEntry.isVisible())
             menuEntry.setBounds (r.full (24));
@@ -865,6 +1054,25 @@ private:
         longestWaitBox.setBounds (r.row (longestWaitLabel, 120));
         unusedTakes.setBounds (r.full (24));
         saveWindow.setBounds (r.full (24));
+        {
+            auto row = r.full (24); // (round 190zb_b)
+            exportSettings.setBounds (row.removeFromLeft (juce::jmin (row.getWidth() / 2 - 4, 190)));
+            row.removeFromLeft (8);
+            importSettings.setBounds (row.removeFromLeft (juce::jmin (row.getWidth(), 190)));
+            settingsTransferNote.setBounds (r.note (settingsTransferNote, 32));
+        }
+
+        r.section (cacheTitle); // (round 190zb_b)
+        cacheSizes.setBounds (r.note (cacheSizes, 32, 0));
+        {
+            auto row = r.row (cacheBudgetLabel, 0);
+            cacheBudgetBox.setBounds (row.removeFromLeft (juce::jmin (row.getWidth() / 3, 110)));
+            row.removeFromLeft (8);
+            clearCache.setBounds (row.removeFromLeft (juce::jmin (row.getWidth() / 2 - 4, 150)));
+            row.removeFromLeft (8);
+            videoSoundFolder.setBounds (row.removeFromLeft (juce::jmin (row.getWidth(), 200)));
+        }
+        ramBudgetBox.setBounds (r.row (ramBudgetLabel, 200)); // (round 190zo-C)
 
         r.section (pluginsTitle);
         sandboxBox.setBounds (r.row (sandboxLabel, 300));
@@ -886,9 +1094,19 @@ private:
         r.section (reportsTitle);
         crashBox.setBounds (r.row (crashLabel, 260));
         crashNote.setBounds (r.full (46).translated (0, -3));
+        sessionCounter.setBounds (r.full (24)); // (round 190xv)
+        {
+            // (round 190xv: as many lines as the note wraps to at this width: de / ru need three, en two)
+            juce::AttributedString text (sessionCounterNote.getText());
+            text.setFont (theme::font (theme::type::small));
+            juce::TextLayout fitted;
+            fitted.createLayout (text, (float) juce::jmax (40, width - 40 - juce::jmax (8, sessionCounterNote.getBorderSize().getLeftAndRight() + 2)));
+            sessionCounterNote.setBounds (r.full (juce::jmax (32, 4 + 15 * fitted.getNumLines())).translated (0, -1));
+        }
         r.section (remoteTitle);
         remoteControl.setBounds (r.full (24));
         remoteStatus.setBounds (r.full (36));
+        oscButton.setBounds (r.full (26).removeFromLeft (juce::jmin (260, width - 40)));
         if (updatesTitle.isVisible())
         {
             r.section (updatesTitle);
@@ -896,10 +1114,16 @@ private:
             checkNow.setBounds (row.removeFromRight (juce::jmin (row.getWidth() / 3, 150)));
             checkUpdates.setBounds (row.withTrimmedRight (8));
             updatesNote.setBounds (r.full (32).translated (0, -1));
+            channelBox.setBounds (r.row (channelLabel, 260)); // (round 190zb_b)
             row = r.full (24);
             goBack.setBounds (row.removeFromRight (juce::jmin (row.getWidth() / 3, 150)));
             previousLabel.setBounds (row.withTrimmedRight (8));
+            if (lastCheckNote.isVisible())
+                lastCheckNote.setBounds (r.full (32).translated (0, -1));
         }
+        r.section (offlineTitle); // (round 190xr)
+        offlineMode.setBounds (r.full (24));
+        offlineNote.setBounds (r.full (32).translated (0, -1));
         displayTitle.setVisible (false);
         return r.bottom();
     }
@@ -950,6 +1174,49 @@ private:
         fn();
         if (hooks.setGeneral)
             hooks.setGeneral (options);
+        updateRestartOffer(); // round 190yv (C-settings 647559 / K-typography b93316): the text rows' restart offer
+    }
+
+    // Round 190yv (C-settings:4.0:647559, K-typography:3.0:b93316): the interface font, Text size, Bold text and the
+    // condensed labels are read when each Label, layout and cached font is made, so they still need a restart (a live
+    // switch would leave every Label made before it in the old size). The note under the font row now offers the restart
+    // in place, as soon as a value differs from the one in use: [Restart now] (the save question first, as the language's
+    // prompt) and [Later] (the offer goes until the next change). Not modal; not in --snapshot (no window behind the page).
+    static const juce::String& uiFontAtStart()
+    {
+        static const juce::String font = theme::savedUiFont(); // (read when the page is first made, before any change)
+        return font;
+    }
+
+public:
+    // round 190yv (647559): whether the text settings chosen differ from the ones in use, and whether the offer shows
+    bool textRestartPending() const
+    {
+        return textsize::clamp (options.textSize) != theme::textSize() || juce::jlimit (0, 2, options.boldText) != theme::boldText()
+               || options.condensedLabels != theme::condensedLabels() || options.uiFont != uiFontAtStart();
+    }
+    bool restartOfferShown() const { return restartNow.isVisible(); }
+    juce::Button& restartNowButton() noexcept { return restartNow; }
+    juce::Button& restartLaterButton() noexcept { return restartLater; }
+
+private:
+    void updateRestartOffer()
+    {
+        const auto pending = hooks.setGeneral != nullptr && textRestartPending();
+        if (! pending)
+            restartDismissed = false;
+        const auto show = pending && ! restartDismissed;
+        const auto text = pending ? tr ("The new text settings apply after a restart.")
+                                  : tr ("A new interface font, text size or bold text is applied when LYNX SHARE restarts.");
+        const auto textChanged = text != fontNote.getText();
+        fontNote.setText (text, juce::dontSendNotification);
+        fontNote.setColour (juce::Label::textColourId, pending ? theme::colour::textPrimary
+                                                               : theme::colour::textDisabled.interpolatedWith (theme::colour::textSecondary, 0.5f));
+        if (show == restartNow.isVisible() && ! textChanged)
+            return;
+        restartNow.setVisible (show);
+        restartLater.setVisible (show);
+        resized(); // (the note's height may change with its text)
     }
 
     // Round 190jp (Discord, 0.1.29: "switching Layout style doesn't work"): the page kept the layout style it was opened
@@ -975,11 +1242,31 @@ private:
                                                                  &boldLabel, &boldBox, &condensedLabels })
             add (*c);
         // round 190je (design190ia FM-5): FL's condensed face for the FL-landmark labels, off by default; at the next start
-        toggle (condensedLabels, tr ("Condensed labels (FL style)"), options.condensedLabels, [this] (bool on) { options.condensedLabels = on; });
+        toggle (condensedLabels, flWords (TR_NOOP ("Condensed labels (FL style)"), TR_NOOP ("Condensed labels")), options.condensedLabels, [this] (bool on) { options.condensedLabels = on; });
         condensedLabels.setTooltip (tr ("Menus, the menu bar, the Browser, Playlist track names and Mixer strip names in a condensed face, "
                                         "a step larger, as FL Studio draws them (Open Sans Condensed). Applied when LYNX SHARE restarts."));
         styleLabel (fontLabel, tr ("Interface font"));
         styleNote (fontNote, tr ("A new interface font, text size or bold text is applied when LYNX SHARE restarts."));
+        // round 190yv (647559): the restart offer under the note (hidden until a text setting differs from the one in use)
+        uiFontAtStart();
+        for (auto* b : { &restartNow, &restartLater })
+        {
+            b->setColour (juce::TextButton::buttonColourId, theme::colour::bg3);
+            page().addChildComponent (*b);
+        }
+        restartNow.setColour (juce::TextButton::buttonColourId, theme::colour::accent);
+        restartNow.setColour (juce::TextButton::textColourOffId, theme::colour::onAccent);
+        restartNow.setComponentID ("settings.textRestart");
+        restartLater.setComponentID ("settings.textRestart.later");
+        restartNow.setTooltip (tr ("Asks to save the project, then starts LYNX SHARE again with the new text settings"));
+        restartNow.onClick = [] { restartForSettings(); };
+        restartLater.onClick = [this] {
+            restartDismissed = true;
+            restartNow.setVisible (false);
+            restartLater.setVisible (false);
+            resized();
+        };
+        updateRestartOffer(); // (reopened after a change in this run: the offer is back)
         // issue #189: the text roles' size next to the font (core/TextSize.h), applied at the next start as the font is
         styleLabel (textSizeLabel, tr ("Text size"));
         for (const auto percent : textsize::choices)
@@ -1022,8 +1309,9 @@ private:
     {
         const auto index = fontBox.getSelectedId() - 2;
         const auto family = juce::isPositiveAndBelow (index, fontNames.size()) ? fontNames[index] : theme::defaultUiFont();
-        fontPreview.setFont (family.isNotEmpty() ? juce::Font (juce::FontOptions (family, 14.0f, juce::Font::plain))
-                                                 : juce::Font (juce::FontOptions (14.0f)));
+        // (round 191i, K-a11yVision 224258: the preview follows Text size; the chosen family needs its own font)
+        fontPreview.setFont (family.isNotEmpty() ? juce::Font (juce::FontOptions (family, theme::px (14.0f), juce::Font::plain))
+                                                 : theme::font (theme::px (14.0f)));
         fontReset.setEnabled (fontBox.getSelectedId() != 1);
     }
 
@@ -1040,10 +1328,14 @@ private:
                               juce::dontSendNotification);
         languageNote.setColour (juce::Label::textColourId, noFont ? theme::colour::warning : theme::colour::textDisabled); // (round 190sc: a missing item, not the accent)
         translationLink.setButtonText (tr ("New translation — suggestions welcome"));
+        // (round 190xr: opened by lynx::openWebLink, so offline mode copies it instead; the button itself holds no URL)
+        const auto link = juce::URL ("https://github.com/Ka1-S/LYNX-SHARE/issues/new")
+                              .withParameter ("title", "Translation (" + id + "): ")
+                              .withParameter ("labels", "translation")
+                              .toString (true);
+        translationLink.setURL ({}); // (JUCE sets the URL as tooltip: the text below is set after it)
         translationLink.setTooltip (tr ("Opens a GitHub issue to suggest a better translation"));
-        translationLink.setURL (juce::URL ("https://github.com/Ka1-S/LYNX-SHARE/issues/new")
-                                    .withParameter ("title", "Translation (" + id + "): ")
-                                    .withParameter ("labels", "translation"));
+        translationLink.onClick = [link] { lynx::openWebLink (link); };
     }
 
     AudioEngine& engine;
@@ -1057,8 +1349,9 @@ private:
     juce::ComboBox alsSessionBox;
     SectionTitle languageTitle { tr ("Language and display") }, displayTitle, startupTitle { tr ("Startup") }, editingTitle { tr ("Editing") },
         inputTitle { tr ("Input") }, miscTitle { tr ("Miscellaneous") }, undoTitle { tr ("Undo history") }, // (round 190qx)
-        backupTitle { tr ("Backup") }, hintsTitle { tr ("Hints and warnings") }, pluginsTitle { tr ("Plugins and shortcuts") }, reportsTitle { tr ("Crash reports") }, updatesTitle { tr ("Updates") }, remoteTitle { tr ("Remote control") };
-    juce::Label longestWaitLabel, animationLabel, animationNote, languageLabel, languageNote, scaleLabel, menuLabel, wavesLabel, noteNamesLabel, blackNotesLabel, pluginStyleLabel, editInLabel, knobWheelLabel, macMenuLabel, undoLabel, autosaveLabel, keepLabel, sandboxLabel, sandboxNote, substitutesNote, shortcutsNote, crashLabel, crashNote, updatesNote, previousLabel;
+        backupTitle { tr ("Backup") }, hintsTitle { tr ("Hints and warnings") }, pluginsTitle { tr ("Plugins and shortcuts") }, reportsTitle { tr ("Crash reports") }, updatesTitle { tr ("Updates") }, remoteTitle { tr ("Remote control") },
+        offlineTitle { tr ("Offline mode") };
+    juce::Label longestWaitLabel, reduceMotionLabel, animationLabel, animationNote, languageLabel, languageNote, scaleLabel, menuLabel, wavesLabel, noteNamesLabel, blackNotesLabel, pluginStyleLabel, editInLabel, knobWheelLabel, macMenuLabel, undoLabel, autosaveLabel, keepLabel, sandboxLabel, sandboxNote, substitutesNote, shortcutsNote, crashLabel, crashNote, sessionCounterNote, updatesNote, previousLabel, lastCheckNote, offlineNote, channelLabel;
     juce::Label fontLabel, fontPreview, fontNote, textSizeLabel, boldLabel;
     juce::ComboBox fontBox, textSizeBox, boldBox;
     juce::ToggleButton condensedLabels;
@@ -1066,12 +1359,16 @@ private:
     juce::ComboBox templateBox, startupProjectBox, newTrackSlotsBox;
     std::vector<TemplateChoice> templateChoices; // templateBox's item id - 1
     juce::TextButton fontReset { tr ("Reset to default") };
+    juce::TextButton restartNow { tr ("Restart now") }, restartLater { tr ("Later") }; // round 190yv (647559)
+    bool restartDismissed = false;
     juce::StringArray fontNames;
     juce::ToggleButton remoteControl;
     juce::Label remoteStatus;
+    juce::TextButton oscButton; // (round 190zz-C)
     juce::HyperlinkButton translationLink;
-    juce::ComboBox animationBox, crashBox, languageBox, scaleBox, menuBox, wavesBox, noteNamesBox, blackNotesBox, pluginStyleBox, editInBox, knobWheelBox, macMenuBox, undoBox, autosaveBox, keepBox, longestWaitBox, sandboxBox;
-    juce::ToggleButton detachNew, editorsInMain, stereoWaves, everyKeyNames, rackColumn, rackStepColour, artMotion, reducedEffects, uiAnimations, gpuRendering, splash, startupSound, scanAtStart, supportNoteBox, menuEntry, typingPiano, keepEditors, rememberSeek, clipsLoop, autoClipsAtPlayback, firstChannel, monoPaint, altMeterScale, hoverValues, alternateUndo, substitutes, sampleAccurate, limitEditors, backupQuiet, unusedTakes, checkUpdates, noTypingPriority, autoSelectLinked;
+    juce::ComboBox reduceMotionBox, animationBox, crashBox, languageBox, scaleBox, menuBox, wavesBox, noteNamesBox, blackNotesBox, pluginStyleBox, editInBox, knobWheelBox, macMenuBox, undoBox, autosaveBox, keepBox, longestWaitBox, sandboxBox, channelBox;
+    juce::ToggleButton backgroundSlow; // (round 190zh)
+    juce::ToggleButton detachNew, editorsInMain, stereoWaves, everyKeyNames, rackColumn, rackStepColour, artMotion, reducedEffects, gpuRendering, splash, startupSound, scanAtStart, supportNoteBox, openInRunning, menuEntry, typingPiano, keepEditors, rememberSeek, clipsLoop, autoClipsAtPlayback, firstChannel, monoPaint, altMeterScale, hoverValues, alternateUndo, substitutes, sampleAccurate, limitEditors, backupQuiet, unusedTakes, checkUpdates, noTypingPriority, autoSelectLinked, offlineMode, sessionCounter;
     juce::ToggleButton autoNameChannels, restoreAfterSolo, readSampleTempo, historyNewestFirst; // FL's options of round 190bx (core/FlSettings.h)
     juce::ToggleButton projectLayout, historyOnUndo; // round 190mr (DF-141, DF-135)
     juce::ToggleButton undoKnobTweaks; // round 190mv (DF-134)
@@ -1085,7 +1382,124 @@ private:
     juce::ToggleButton saveWindow; // round 190ue (PR #373)
     juce::TextButton openBackups { tr ("Open backup folder") }, managePlugins { tr ("Plugin manager...") }, manageShortcuts { tr ("Manage shortcuts...") },
         checkNow { tr ("Check now") }, manageMessages { tr ("Manage messages") }, goBack;
-    juce::Label messagesNote;
+    juce::TextButton exportSettings { tr ("Export settings...") }, importSettings { tr ("Import settings...") }; // round 190zb_b
+    juce::Label messagesNote, settingsTransferNote;
+    // round 190zb_b (audit J-cleanup 140259 / c4daa9): Cache, its sizes, budget and Clear (ui/CacheViewUi.h)
+    SectionTitle cacheTitle { tr ("Cache") };
+    juce::Label cacheSizes, cacheBudgetLabel;
+    juce::ComboBox cacheBudgetBox;
+    juce::TextButton clearCache { tr ("Clear cache...") }, videoSoundFolder { tr ("Video sound tracks folder") };
+    bool cacheBusy = false;
+    // round 190zo-C (ledger E-streaming:2.0:3771c3): the decoded samples' RAM budget (core/CacheView.h ramBudgetChoicesGb)
+    juce::Label ramBudgetLabel;
+    juce::ComboBox ramBudgetBox;
+
+    void showCacheSizes (const cacheview::Sizes& sizes)
+    {
+        juce::StringArray parts;
+        for (const auto k : cacheview::kinds)
+        {
+            const auto name = cacheview::nameOf (k);
+            const auto size = cacheview::sizeText (sizes.of (k));
+            parts.add (tr (juce::String::fromUTF8 (name.data(), (int) name.size())) + ": " + juce::String::fromUTF8 (size.data(), (int) size.size()));
+        }
+        styleNote (cacheSizes, parts.joinIntoString (" · ") + "\n"
+                                   + tr ("Clear deletes copies LYNX SHARE makes again when needed. Video sound tracks and ADR takes stay: projects play them."));
+        resized();
+    }
+
+    void measureCacheSizes()
+    {
+        if (! persistent) // (--snapshot, tests: fixed numbers, no disk walk)
+        {
+            cacheview::Sizes sizes;
+            sizes.bytes = { 1288490188, 41943040, 3145728, 0, 125829120, 0 };
+            showCacheSizes (sizes);
+            return;
+        }
+        styleNote (cacheSizes, tr ("Measuring..."));
+        juce::Thread::launch ([safe = juce::Component::SafePointer<GeneralPage> (this)] {
+            const auto sizes = cacheview::measure();
+            juce::MessageManager::callAsync ([safe, sizes] {
+                if (safe != nullptr)
+                    safe->showCacheSizes (sizes);
+            });
+        });
+    }
+
+    void setupCacheRow()
+    {
+        styleLabel (cacheBudgetLabel, tr ("Sample copies at most"));
+        for (const auto gb : cacheview::budgetChoicesGb)
+            cacheBudgetBox.addItem (juce::String (gb) + " GB", gb);
+        cacheBudgetBox.setSelectedId (cacheview::budgetGb().load(), juce::dontSendNotification);
+        cacheBudgetBox.onChange = [this] {
+            if (persistent)
+                cacheview::setBudget (PluginHost::settingsFolder(), cacheBudgetBox.getSelectedId());
+        };
+        cacheBudgetBox.setTooltip (tr ("The decoded and stretched copies of samples; past this size the oldest go at the next start"));
+        clearCache.setTooltip (tr ("Deletes the copies LYNX SHARE makes again when needed (sample copies, waveforms, plugin pictures, decoded audio)"));
+        clearCache.onClick = [this] {
+            if (cacheBusy || ! persistent)
+                return;
+            juce::AlertWindow::showOkCancelBox (
+                juce::MessageBoxIconType::QuestionIcon, tr ("Clear cache"),
+                tr ("Delete the copies LYNX SHARE makes again when needed? Projects may open a little slower the next time. Video sound "
+                    "tracks and ADR takes stay."),
+                tr ("Clear"), tr ("Cancel"), nullptr,
+                juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<GeneralPage> (this)] (int result) {
+                    if (result == 0 || safe == nullptr)
+                        return;
+                    safe->cacheBusy = true;
+                    safe->clearCache.setEnabled (false);
+                    juce::Thread::launch ([safe] {
+                        const auto freed = cacheview::clear();
+                        const auto sizes = cacheview::measure();
+                        juce::MessageManager::callAsync ([safe, freed, sizes] {
+                            const auto text = cacheview::sizeText (freed);
+                            ui::postHint ({ tr ("Cache cleared: {0} freed", { juce::String::fromUTF8 (text.data(), (int) text.size()) }), {}, false, false }, 6000);
+                            if (safe == nullptr)
+                                return;
+                            safe->cacheBusy = false;
+                            safe->clearCache.setEnabled (true);
+                            safe->showCacheSizes (sizes);
+                        });
+                    });
+                }));
+        };
+        videoSoundFolder.setTooltip (tr ("The sound extracted from videos: projects play these files, so Clear keeps them"));
+        videoSoundFolder.onClick = [] {
+            const auto folder = cacheview::folderFor (cacheview::Kind::videoSound);
+            folder.createDirectory();
+            lynx::openWithSystem (folder);
+        };
+        for (auto* c : std::initializer_list<juce::Component*> { &clearCache, &cacheBudgetBox }) // (the Settings search)
+            c->getProperties().set ("lynxSearchText", "cache clear disk space temporary files waveform budget size");
+
+        // round 190zo-C: the RAM budget (ids: the choice + 2, a ComboBox id is never 0)
+        addAndMakeVisible (ramBudgetLabel);
+        addAndMakeVisible (ramBudgetBox);
+        styleLabel (ramBudgetLabel, tr ("Samples in RAM at most"));
+        for (const auto gb : cacheview::ramBudgetChoicesGb)
+        {
+            const auto automatic = cacheview::ramBudgetBytes (cacheview::ramBudgetAutomatic, (std::int64_t) juce::SystemStats::getMemorySizeInMegabytes() * 1024 * 1024);
+            const auto text = gb == cacheview::ramBudgetNoLimit ? tr ("No limit")
+                              : gb == cacheview::ramBudgetAutomatic
+                                  ? tr ("Automatic ({0})", { juce::String ((double) automatic / (1024.0 * 1024.0 * 1024.0), 1) + " GB" })
+                                  : juce::String (gb) + " GB";
+            ramBudgetBox.addItem (text, gb + 2);
+        }
+        ramBudgetBox.setSelectedId (cacheview::ramBudgetGb().load() + 2, juce::dontSendNotification);
+        ramBudgetBox.onChange = [this] {
+            if (persistent)
+                cacheview::setRamBudget (PluginHost::settingsFolder(), ramBudgetBox.getSelectedId() - 2);
+        };
+        ramBudgetBox.setTooltip (tr ("Decoded samples held in memory. Past this, samples that only audio clips play are read from the disk cache "
+                                     "instead, as long samples always are: the same sound, less memory. Automatic: a quarter of this "
+                                     "computer's memory"));
+        ramBudgetBox.getProperties().set ("lynxSearchText", "ram memory budget samples limit cache streaming disk");
+        measureCacheSizes();
+    }
 };
 
 // ================================================================================================================
@@ -1100,9 +1514,9 @@ public:
     {
         for (auto* c : std::initializer_list<juce::Component*> { &deviceTitle, &statusTitle, &recordTitle, &driverLabel, &driverBox, &driverNote, &outputLabel,
                                                                  &outputBox, &inputLabel, &inputBox, &rateLabel, &rateBox, &bufferLabel, &bufferBox,
-                                                                 &bufferNote, &panelButton, &testButton, &status, &load, &outputChannels, &realtime, &recordInput, &recordNote, &inputChannels,
+                                                                 &bufferNote, &panelButton, &testButton, &status, &ioLatency, &load, &outputChannels, &realtime, &recordInput, &recordNote, &inputChannels,
                                                                  &formatLabel, &formatBox, &takeNames, &latencyTitle, &latencyText, &pingOutLabel, &pingOutBox,
-                                                                 &pingInLabel, &pingInBox, &measureButton, &pingNote, &useMeasured, &offsetLabel, &offsetSlider, &offsetNote,
+                                                                 &pingInLabel, &pingInBox, &measureButton, &pingNote, &useMeasured, &measureOnOpen, &offsetLabel, &offsetSlider, &offsetNote,
                                                                  &mixerTitle, &metronomeTrackLabel, &metronomeTrackBox, &metronomeTrackNote, &playTruncated, &resetPlugins,
                                                                  &autoClose, &safeOverloads, &cpuTitle, &threadGenerators, &threadMixer, &smartDisableAll, &smartDisableNew, &renderAhead, &resamplingLabel, &resamplingBox, &resamplingNote })
             add (*c);
@@ -1118,11 +1532,13 @@ public:
         styleNote (driverNote, {});
         styleNote (bufferNote, tr ("Smaller buffers answer faster when you play; larger ones give the CPU more room (fewer clicks)."));
         styleNote (realtime, {});
-        for (auto* l : { &status, &load })
+        for (auto* l : { &status, &ioLatency, &load })
         {
             styleLabel (*l, {}, false);
             l->setJustificationType (juce::Justification::centredLeft);
         }
+        ioLatency.setColour (juce::Label::textColourId, theme::colour::textSecondary);
+        ioLatency.setVisible (false);
         for (auto* b : { &driverBox, &outputBox, &inputBox, &rateBox, &bufferBox })
         {
             styleCombo (*b);
@@ -1199,7 +1615,8 @@ public:
             words (testButton, "no sound test speakers");
             formatBox.setTooltip (tr ("The sample format of new recordings; 24-bit suits most recording"));
             words (formatBox, "bit depth wav recording format 16 24 32 float");
-            takeNames.setTooltip (tr ("Off: a take is named after the project, the date and the time, as in FL Studio"));
+            takeNames.setTooltip (flWords (TR_NOOP ("Off: a take is named after the project, the date and the time, as in FL Studio"),
+                                          TR_NOOP ("Off: a take is named after the project, the date and the time")));
             words (takeNames, "take names recording file names");
             pingOutBox.setTooltip (tr ("The output pair the measuring clicks are played on"));
             pingInBox.setTooltip (tr ("The input the measuring clicks come back on"));
@@ -1228,17 +1645,24 @@ private:
         inputBox.setBounds (r.row (inputLabel, 0));
         rateBox.setBounds (r.row (rateLabel, 160));
         bufferBox.setBounds (r.row (bufferLabel, 260));
-        bufferNote.setBounds (r.indented (18).translated (0, -3));
+        bufferNote.setBounds (r.indentedNote (bufferNote, 18).translated (0, -3)); // (round 190wt: wraps; "...(fewe..." was cut)
         {
+            // (round 190wt, audit W3: es "Reproducir un sonido de prueba" wrapped over the button's edges: both buttons
+            // take their text's width, measured at their own height)
             auto row = r.indented();
-            panelButton.setBounds (row.removeFromLeft (170));
+            for (auto* b : { &panelButton, &testButton })
+                b->setSize (b->getWidth(), row.getHeight());
+            const auto panelWidth = theme::buttonWidth (panelButton, 170, 260);
+            panelButton.setBounds (row.removeFromLeft (panelWidth));
             row.removeFromLeft (8);
-            testButton.setBounds (row.removeFromLeft (150));
+            testButton.setBounds (row.removeFromLeft (juce::jmin (row.getWidth(), theme::buttonWidth (testButton, 150, 260))));
         }
         autoClose.setBounds (r.indented (24)); // (FL: "Auto close", under the device in the Input / output panel)
         safeOverloads.setBounds (r.indented (24)); // (round 190ok: FL's "Safe overloads", the same panel)
         r.section (statusTitle);
         status.setBounds (r.full (22));
+        if (ioLatencyShown) // (round 190xr: only with an input open)
+            ioLatency.setBounds (r.full (22));
         load.setBounds (r.full (22));
         outputChannels.setBounds (r.full (22));
        #if JUCE_LINUX
@@ -1251,12 +1675,13 @@ private:
         formatBox.setBounds (r.row (formatLabel, 320));
         takeNames.setBounds (r.full (24));
         r.section (latencyTitle);
-        latencyText.setBounds (r.full (50));
+        latencyText.setBounds (r.full (66)); // (round 190zn: three lines with the "not measured" hint)
         pingOutBox.setBounds (r.row (pingOutLabel, 260));
         pingInBox.setBounds (r.row (pingInLabel, 260));
         measureButton.setBounds (r.indented().withWidth (240));
-        pingNote.setBounds (r.full (48).translated (0, -2));
+        pingNote.setBounds (r.full (64).translated (0, -2)); // (round 190zn: one line longer)
         useMeasured.setBounds (r.full (24));
+        measureOnOpen.setBounds (r.full (24)); // (round 190zn)
         offsetSlider.setBounds (r.row (offsetLabel, 200));
         offsetNote.setBounds (r.full (32).translated (0, -3));
         r.section (cpuTitle); // (FL's order: Input / output, CPU, Mixer)
@@ -1290,7 +1715,7 @@ private:
         }
         metronomeTrackBox.setSelectedId (engine.getTransport().metronomeTrack.load() + 1, juce::dontSendNotification);
         metronomeTrackBox.onChange = [this] {
-            engine.getTransport().metronomeTrack.store (juce::jmax (0, metronomeTrackBox.getSelectedId() - 1));
+            engine.setMetronomeTrack (juce::jmax (0, metronomeTrackBox.getSelectedId() - 1));
             if (mixeroptions::changed)
                 mixeroptions::changed(); // (ui-options.txt)
         };
@@ -1362,7 +1787,7 @@ private:
             resamplingBox.addItem (tr ("{0}-point sinc", { juce::String (flsettings::interpolationPoints (index)) }), index);
         }
         resamplingBox.setSelectedId (flsettings::clampInterpolation (o.interpolation.load()), juce::dontSendNotification);
-        styleNote (resamplingNote, tr ("64-point sinc and higher use much more CPU while playing. An export always uses 32-point sinc."));
+        styleNote (resamplingNote, tr ("64-point sinc and higher use much more CPU while playing. An export with 'HQ for all plugins' on uses 32-point sinc; without it, this setting."));
         resamplingNote.setVisible (o.interpolation.load() >= flsettings::interpolationHeavyFrom);
         resamplingBox.onChange = [this] {
             const auto index = flsettings::clampInterpolation (resamplingBox.getSelectedId());
@@ -1464,7 +1889,7 @@ private:
             const auto names = engine.getInputChannelNames();
             juce::StringArray list;
             for (const auto& n : names)
-                list.add (juce::String::fromUTF8 (n.c_str()));
+                list.add (lynx::utf8text::toJuce (n));
             styleNote (inputChannels, names.empty() ? tr ("Input channels: none open. Choose an input device above to record a microphone or an instrument.")
                                                     : tr ("Input channels ({0}): {1}", { juce::String ((int) names.size()), list.joinIntoString (", ") }));
         }
@@ -1492,14 +1917,35 @@ private:
             status.setText (error.isNotEmpty() ? error : tr ("No audio device is open: choose an output device."), juce::dontSendNotification);
             status.setColour (juce::Label::textColourId, theme::colour::warning);
             load.setText ({}, juce::dontSendNotification);
+            ioLatency.setText ({}, juce::dontSendNotification);
+            showIoLatency();
             return;
         }
         const auto rate = device->getCurrentSampleRate();
-        const auto latency = prefs::bufferLatencyMs (device->getOutputLatencyInSamples() + device->getCurrentBufferSizeSamples(), rate);
+        // round 190zn (190zm finding 3): the driver's figures as the engine counts them. They hold the buffer already
+        // (ASIO by its rule, JUCE's WASAPI and CoreAudio add it): one more buffer per direction showed ASIO4ALL at 256
+        // samples with a 36.8 ms round trip while takes were moved by 25.2 ms (measured: 29.4)
+        const auto latency = prefs::bufferLatencyMs (device->getOutputLatencyInSamples(), rate);
         status.setText (tr ("{0} is running: {1} Hz, output latency {2} ms",
                             { device->getName(), juce::String ((int) rate), juce::String (latency, 1) }),
                         juce::dontSendNotification);
         status.setColour (juce::Label::textColourId, theme::colour::textPrimary);
+        // round 190xr (audit F-asio): the input side and the round trip too, measured when Recording latency has a ping for
+        // this setup (and "Use the measured round trip" is on), else the sum of the driver's input and output figures
+        if (device->getActiveInputChannels().countNumberOfSetBits() > 0)
+        {
+            const auto l = engine.currentLatency();
+            const auto inMs = prefs::bufferLatencyMs (device->getInputLatencyInSamples(), rate);
+            // (the driver's case: the two figures added, as takes::Latency::roundTrip counts them)
+            const auto tripMs = 1000.0 * l.roundTrip() / juce::jmax (1.0, rate);
+            ioLatency.setText (tr ("Input latency {0} ms", { juce::String (inMs, 1) }) + juce::String::fromUTF8 ("   \xc2\xb7   ")
+                                   + (l.measured >= 0 ? tr ("round trip {0} ms (measured)", { juce::String (tripMs, 1) })
+                                                      : tr ("round trip {0} ms (driver's figures)", { juce::String (tripMs, 1) })),
+                               juce::dontSendNotification);
+        }
+        else
+            ioLatency.setText ({}, juce::dontSendNotification);
+        showIoLatency();
         const auto xruns = device->getXRunCount();
         const auto rt = engine.getRtStats().snapshot();
         const auto dot = juce::String::fromUTF8 ("   \xc2\xb7   ");
@@ -1512,6 +1958,17 @@ private:
        #if JUCE_LINUX
         updateRealtime();
        #endif
+    }
+
+    void showIoLatency()
+    {
+        const auto shown = ioLatency.getText().isNotEmpty();
+        ioLatency.setVisible (shown);
+        if (shown != ioLatencyShown)
+        {
+            ioLatencyShown = shown;
+            resized();
+        }
     }
 
     // Linux: whether the audio thread got real-time priority (round 161), and how to get it when it did not
@@ -1537,21 +1994,44 @@ private:
     }
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
+    // the words of a ping's result (round 190zn: the noise's too)
+    juce::String describePing (const takes::LatencyPing::Result& r) const
+    {
+        const auto ms = juce::String (1000.0 * r.samples / juce::jmax (1.0, sampleRate()), 2);
+        if (r.ok && r.method == takes::LatencyPing::Method::noise)
+            return tr ("Measured with noise (the clicks came back too quietly): {0} samples ({1} ms) round trip, loop level {2} dB.",
+                       { juce::String (r.samples), ms, juce::String (juce::Decibels::gainToDecibels (r.peak, -200.0f), 1) });
+        if (r.ok)
+            return tr ("Measured: {0} samples ({1} ms) round trip, {2} of {3} clicks, level {4} dB.",
+                       { juce::String (r.samples), ms, juce::String (r.found), juce::String (r.sent), juce::String (juce::Decibels::gainToDecibels (r.peak, -100.0f), 1) });
+        if (r.method == takes::LatencyPing::Method::noise || r.problem == "no signal")
+            return tr ("Nothing came back, not even the noise. Connect the output to the input (cable or loopback) and try again. Nothing was stored.");
+        if (r.problem == "unstable")
+            return tr ("The clicks came back at different times ({0} samples apart): the driver is not stable at this buffer size. Nothing was stored.",
+                       { juce::String (r.spread) });
+        return tr ("Only {0} of {1} clicks came back: raise the input level or use a cable loopback. Nothing was stored.",
+                   { juce::String (r.found), juce::String (r.sent) });
+    }
     void timerCallback() override
     {
         updateStatus();
         if (measuring && ! engine.isPinging())
         {
             measuring = false;
-            const auto r = engine.finishLatencyPing();
-            pingResult = r.ok ? tr ("Measured: {0} samples ({1} ms) round trip, {2} of {3} clicks, level {4} dB.",
-                                    { juce::String (r.samples), juce::String (1000.0 * r.samples / juce::jmax (1.0, sampleRate()), 2), juce::String (r.found),
-                                      juce::String (r.sent), juce::String (juce::Decibels::gainToDecibels (r.peak, -100.0f), 1) })
-                              : r.problem == "no signal" ? tr ("No click came back. Connect the output to the input (cable or loopback) and try again.")
-                              : r.problem == "unstable"  ? tr ("The clicks came back at different times ({0} samples apart): the driver is not stable at this buffer size. Nothing was stored.",
-                                                               { juce::String (r.spread) })
-                                                         : tr ("Only {0} of {1} clicks came back: raise the input level or use a cable loopback. Nothing was stored.",
-                                                               { juce::String (r.found), juce::String (r.sent) });
+            pingResult = describePing (engine.finishLatencyPing());
+            refreshRecording();
+        }
+        else if (measuring && engine.isPingPlayingNoise() && ! showingNoise)
+        {
+            showingNoise = true; // (round 190zn)
+            pingResult = tr ("No click came back clearly: measuring with a quiet noise for 3 seconds...");
+            refreshRecording();
+        }
+        // round 190zn: the ping the engine ran by itself as the device opened ("Measure again whenever the device opens")
+        if (const auto ended = engine.lastPingAfterOpenMs(); ended != 0 && ended != pingAfterOpenSeen)
+        {
+            pingAfterOpenSeen = ended;
+            pingResult = tr ("As the device opened:") + " " + describePing (engine.lastPingAfterOpen());
             refreshRecording();
         }
     }
@@ -1619,11 +2099,22 @@ private:
                 return;
             }
             measuring = true;
+            showingNoise = false;
             pingResult = tr ("Measuring... (8 clicks)");
             refreshRecording();
         };
+        // (round 190zn: the noise when the clicks come back too quietly)
         styleNote (pingNote, tr ("Connect the ping output to the ping input with a cable (or a loopback in your interface's mixer) and turn your speakers "
-                                 "down: LYNX SHARE plays 8 clicks and times their way back. The result is kept for this driver, device, sample rate and buffer size."));
+                                 "down: LYNX SHARE plays 8 clicks and times their way back, then a quiet noise if they come back too quietly. The result is "
+                                 "kept for this driver, device, sample rate and buffer size."));
+        styleToggle (measureOnOpen, tr ("Measure again whenever the device opens"));
+        measureOnOpen.setTooltip (tr ("For a loopback that stays connected: the round trip can change a little each time a driver starts. "
+                                      "Plays the clicks (and the noise) on the ping output a second after the device opens."));
+        measureOnOpen.onClick = [this] {
+            auto s = engine.getRecordingSettings();
+            s.measureOnOpen = measureOnOpen.getToggleState();
+            engine.setRecordingSettings (s);
+        };
         styleToggle (useMeasured, tr ("Use the measured round trip instead of the driver's figures"));
         useMeasured.onClick = [this] {
             auto s = engine.getRecordingSettings();
@@ -1651,6 +2142,7 @@ private:
         formatBox.setSelectedId (s.format == takes::SampleFormat::float32 ? 2 : s.format == takes::SampleFormat::pcm16 ? 3 : 1, juce::dontSendNotification);
         takeNames.setToggleState (s.trackTakeNames, juce::dontSendNotification);
         useMeasured.setToggleState (s.useMeasured, juce::dontSendNotification);
+        measureOnOpen.setToggleState (s.measureOnOpen, juce::dontSendNotification);
         offsetSlider.setValue (s.manualOffset, juce::dontSendNotification);
 
         pingOutBox.clear (juce::dontSendNotification);
@@ -1665,7 +2157,7 @@ private:
             pingOutBox.setSelectedId (s.pingOutput + 1, juce::dontSendNotification);
             const auto ins = engine.getInputChannelNames();
             for (int c = 0; c < (int) ins.size(); ++c)
-                pingInBox.addItem (juce::String::fromUTF8 (ins[(std::size_t) c].c_str()), c + 1);
+                pingInBox.addItem (lynx::utf8text::toJuce (ins[(std::size_t) c]), c + 1);
             pingInBox.setSelectedId (s.pingInput + 1, juce::dontSendNotification);
         }
         measureButton.setButtonText (measuring ? tr ("Stop measuring") : tr ("Measure the round trip"));
@@ -1682,6 +2174,11 @@ private:
         if (l.pdc != 0)
             text += ", " + tr ("plugin delay compensation {0}", { juce::String (l.pdc) });
         text += ".";
+        // round 190zn (190zm finding 1): drivers leave out part of the way (ASIO4ALL ~4 ms on a USB interface, Windows
+        // Audio far more), and without a loopback nothing can measure it
+        if (l.measured < 0 && pingResult.isEmpty())
+            text += " " + tr ("Not measured: drivers often report less than the real delay, so takes can land a few ms late. "
+                              "Measure the round trip with a cable (or loopback) from an output to an input.");
         if (pingResult.isNotEmpty())
             text += "\n" + pingResult;
         latencyText.setText (text, juce::dontSendNotification);
@@ -1728,6 +2225,11 @@ private:
             case prefs::DriverKind::directSound:
                 return tr ("Old Windows audio path with high latency. Use it only when the others fail.");
             case prefs::DriverKind::asio:
+                // round 190zn (190zm finding 6): ASIO4ALL keeps its device choice per program (per exe path): a new install
+                // of LYNX SHARE starts on whatever it picks, often not the interface
+                if (device != nullptr && device->getName().containsIgnoreCase ("ASIO4ALL"))
+                    return tr ("ASIO4ALL works with any device, but it remembers its device for each program: if you hear nothing, open "
+                               "\"Driver settings...\" and switch your interface on there (and the others off).");
                 return tr ("Low-latency drivers. LYNX ASIO, FL Studio ASIO and ASIO4ALL work with any device; a manufacturer's ASIO driver works with its own device.");
             case prefs::DriverKind::lynxAsio:
                 if (platform::runningPackaged()) // the Store build: the package folder moves with every update
@@ -1756,6 +2258,8 @@ private:
     juce::String error;
     SectionTitle deviceTitle { tr ("Audio device") }, statusTitle { tr ("Status") }, recordTitle { tr ("Recording") };
     juce::Label driverLabel, driverNote, outputLabel, inputLabel, rateLabel, bufferLabel, bufferNote, status, load, outputChannels, realtime, recordNote, inputChannels;
+    juce::Label ioLatency; // round 190xr: input latency and the round trip, under the status
+    bool ioLatencyShown = false;
     bool realtimeDenied = false;
     juce::ComboBox driverBox, outputBox, inputBox, rateBox, bufferBox;
     juce::TextButton panelButton { tr ("Driver settings...") }, testButton { tr ("Play a test sound") };
@@ -1764,7 +2268,9 @@ private:
     SectionTitle latencyTitle { tr ("Recording latency compensation") };
     juce::Label formatLabel, latencyText, pingOutLabel, pingInLabel, pingNote, offsetLabel, offsetNote;
     juce::ComboBox formatBox, pingOutBox, pingInBox;
-    juce::ToggleButton takeNames, useMeasured;
+    juce::ToggleButton takeNames, useMeasured, measureOnOpen; // (measureOnOpen: round 190zn)
+    bool showingNoise = false;            // (round 190zn) the ping's noise is shown as playing
+    juce::uint32 pingAfterOpenSeen = 0;   // (round 190zn) the device-open ping last shown
     juce::TextButton measureButton { tr ("Measure the round trip") };
     juce::Slider offsetSlider;
     bool measuring = false;
@@ -1832,7 +2338,7 @@ public:
         {
             typeIds.push_back (p.controller);
             chosen = (int) typeIds.size() + 2;
-            type.addItem (juce::String::fromUTF8 (p.controller.c_str()), chosen);
+            type.addItem (lynx::utf8text::toJuce (p.controller), chosen);
         }
         type.setSelectedId (chosen, juce::dontSendNotification);
         type.setTooltip (tr ("A controller profile sets up the device's transport buttons, faders, knobs, pads, lights and display. "
@@ -1841,6 +2347,7 @@ public:
             const auto id = type.getSelectedId();
             prefsNow.controller = id <= 1 ? std::string() : id == 2 ? std::string (controller::genericChoice) : typeIds[(std::size_t) (id - 3)];
             update();
+            resized(); // (round 190wt: the box follows its text's width)
         };
         styleCombo (type);
         addAndMakeVisible (type);
@@ -1887,7 +2394,7 @@ public:
 
         plays.addItem (tr ("Plays the selected channels"), 1);
         for (int i = 0; i < (int) channels.size(); ++i)
-            plays.addItem (tr ("Plays {0}", { juce::String (i + 1) + "  " + juce::String::fromUTF8 (channels[(std::size_t) i].c_str()) }), i + 2);
+            plays.addItem (tr ("Plays {0}", { juce::String (i + 1) + "  " + lynx::utf8text::toJuce (channels[(std::size_t) i]) }), i + 2);
         if (p.target >= (int) channels.size()) // a channel this project doesn't have (kept)
             plays.addItem (tr ("Plays channel {0}", { juce::String (p.target + 1) }), p.target + 2);
         plays.setSelectedId (p.target + 2, juce::dontSendNotification);
@@ -1959,7 +2466,11 @@ public:
         auto bottom = r.removeFromTop (26);
         bottom.removeFromLeft (28); // (under the name, past the check box)
         typeLabel.setBounds (bottom.removeFromLeft (110));
-        type.setBounds (bottom.removeFromLeft (juce::jmin (260, bottom.getWidth())));
+        // (round 190wt: "Detect automatically (Mackie Control Uni..." was cut: the box takes its text's width, up to the
+        // room left by the port box; the status line gives the room up)
+        const auto typeWants = (int) std::ceil (juce::GlyphArrangement::getStringWidth (getLookAndFeel().getComboBoxFont (type), type.getText())) + 34;
+        const auto typeMin = juce::jmin (260, bottom.getWidth());
+        type.setBounds (bottom.removeFromLeft (juce::jlimit (typeMin, juce::jmax (typeMin, bottom.getWidth() - 110), typeWants)));
         bottom.removeFromLeft (10);
         port->setBounds (bottom.removeFromRight (48).reduced (0, 2));
         portLabel.setBounds (bottom.removeFromRight (44));
@@ -2199,6 +2710,7 @@ public:
             folder.revealToUser();
         };
         add (profilesFolder);
+        buildRawSection();
 
         styleLabel (velocityLabel, tr ("Velocity"));
         velocityBox.addItem (tr ("As played"), 1);
@@ -2211,6 +2723,23 @@ public:
             set (p);
         };
         styleCombo (velocityBox);
+        // round 190zb (audit F-midiLearn:4.5:a0b90c): FL's "Edit mapping curve" button beside the velocity link (DFM TMIDIForm
+        // NoteOnVelCurveBtn, 28 x 23 right of the link's list), opening FL's "Note on velocity mapping" window
+        add (velocityCurve);
+        velocityCurve.setTooltip (tr ("Edit mapping curve"));
+        velocityCurve.getProperties().set ("lynxSearchText", "velocity mapping curve note on");
+        velocityCurve.onClick = [this] {
+            juce::Component::SafePointer<MidiPage> self (this);
+            openMappingCurve (tr ("Note on velocity mapping"), velmap::fromPrefs (engine.getMidiPrefs().velocityMap),
+                              [self] (std::vector<velmap::Point> points) {
+                                  if (self == nullptr)
+                                      return;
+                                  auto p = self->engine.getMidiPrefs();
+                                  p.velocityMap = velmap::toPrefs (points);
+                                  self->set (p);
+                                  self->velocityCurve.repaint();
+                              });
+        };
         styleNote (velocityNote, tr ("For notes from MIDI devices (the typing keyboard always plays at the Piano Roll's velocity)."));
 
         // FL's "MIDI channel used for playlist live mode" (round 165m)
@@ -2251,7 +2780,7 @@ public:
 
         styleLabel (typeLabel, tr ("Controller type"));
         typeLabel.setJustificationType (juce::Justification::topLeft);
-        styleLabel (typeValue, tr ("Generic controller: link a knob or fader with a control's right-click menu > Link to MIDI controller."), false);
+        styleLabel (typeValue, tr ("Generic controller: link a knob or fader with a control's right-click menu > Quick link (LYNX)."), false);
         typeValue.setMinimumHorizontalScale (1.0f);
         typeValue.setJustificationType (juce::Justification::topLeft);
         styleToggle (pickup, tr ("Pickup (takeover mode)"));
@@ -2306,7 +2835,7 @@ public:
         // round 190qx: one-line tooltips where a control had neither a tooltip nor a note, and Settings' search words
         refresh.setTooltip (tr ("Looks for MIDI devices again and reads your controller profiles again"));
         refresh.getProperties().set ("lynxSearchText", "rescan MIDI devices reconnect keyboard not working");
-        links.setTooltip (tr ("Controller links: double-click one to open its settings"));
+        links.setTooltip (tr ("Controller links: double-click one to open its settings, right-click for its Min, Max and more"));
         links.getProperties().set ("lynxSearchText", "MIDI learn link controller mapping CC knob fader");
         removeLink.setTooltip (tr ("Removes the selected link"));
         removeAll.setTooltip (tr ("Removes every link of this project; the global links stay"));
@@ -2374,6 +2903,26 @@ private:
             buttons.removeFromLeft (8);
             profilesFolder.setBounds (buttons.removeFromLeft (210));
         }
+        if (rawShown) // issue #474: raw MIDI ports (Linux)
+        {
+            auto row = r.row (rawLabel, 0);
+            rawAdd.setBounds (row.removeFromRight (std::max (150, rawAdd.getBestWidthForHeight (row.getHeight()))));
+            row.removeFromRight (8);
+            rawField.setBounds (row.withWidth (std::min (row.getWidth(), 260)));
+            for (std::size_t i = 0; i < rawManualLabels.size(); ++i)
+            {
+                auto line = r.indented (26);
+                rawRemoveButtons[i]->setBounds (line.removeFromRight (90).reduced (0, 1));
+                line.removeFromRight (8);
+                rawManualLabels[i]->setBounds (line);
+            }
+            if (rawMessage.getText().isNotEmpty())
+                rawMessage.setBounds (r.indentedNote (rawMessage, 16));
+            else
+                rawMessage.setBounds ({});
+            rawAlways.setBounds (r.full (24));
+            rawNote.setBounds (r.note (rawNote, 32));
+        }
 
         r.section (outputsTitle);
         outputsNote.setBounds (r.note (outputsNote, 32, 4));
@@ -2392,6 +2941,7 @@ private:
 
         r.section (notesTitle);
         velocityBox.setBounds (r.row (velocityLabel, 300));
+        velocityCurve.setBounds (velocityBox.getBounds().withX (velocityBox.getRight() + 6).withWidth (36)); // (round 190zb)
         velocityNote.setBounds (r.indentedNote (velocityNote, 16).translated (0, -3));
         perfBox.setBounds (r.row (perfLabel, 300));
         perfNote.setBounds (r.indentedNote (perfNote, 32).translated (0, -3));
@@ -2473,10 +3023,14 @@ private:
         rows.clear();
         juce::StringArray names;
         if (persistent)
-            for (const auto& d : juce::MidiInput::getAvailableDevices())
-                names.add (d.name);
+            names = engine.getMidiInputNames(); // (issue #474: the system's devices, then the raw MIDI ports)
         else
+        {
             names = sampleDevices;
+            if (RawMidiInputs::stand().ports) // (the round 190xm check's stand-in raw ports)
+                for (const auto& port : engine.getRawMidiPorts())
+                    names.addIfNotAlreadyThere (lynx::utf8text::toJuce (port.name));
+        }
         if (persistent && demo::active()) // round 190pl: --demo's virtual input (midi.input plays it), listed as a device
             names.addIfNotAlreadyThere (demo::virtualKeyboardName());
 
@@ -2488,8 +3042,8 @@ private:
         const auto& controllers = engine.getControllers();
         MidiInputRow::Controllers types;
         for (const auto& profile : controllers.library().profiles)
-            types.profiles.push_back ({ profile->id, profile->user ? tr ("{0} (user)", { juce::String::fromUTF8 (profile->name.c_str()) })
-                                                                   : juce::String::fromUTF8 (profile->name.c_str()) });
+            types.profiles.push_back ({ profile->id, profile->user ? tr ("{0} (user)", { lynx::utf8text::toJuce (profile->name) })
+                                                                   : lynx::utf8text::toJuce (profile->name) });
         std::sort (types.profiles.begin(), types.profiles.end(),
                    [] (const auto& a, const auto& b) { return a.second.compareNatural (b.second) < 0; });
 
@@ -2499,13 +3053,16 @@ private:
             if (! persistent && name == sampleMpeDevice) // (the snapshot's sample row for an MPE controller)
                 settings.mpe = true;
             const auto detected = controllers.library().detect (name.toStdString());
-            types.detected = detected != nullptr ? juce::String::fromUTF8 (detected->name.c_str()) : juce::String();
+            types.detected = detected != nullptr ? lynx::utf8text::toJuce (detected->name) : juce::String();
             types.status = {};
             if (settings.enabled && controllers.library().resolve (settings.controller, name.toStdString()) != nullptr)
             {
                 const auto output = persistent ? controllers.outputOf (name.toStdString()) : sampleFeedback (name);
-                types.status = output.empty() ? tr ("No output port for its lights and display") : tr ("Feedback to {0}", { juce::String::fromUTF8 (output.c_str()) });
+                types.status = output.empty() ? tr ("No output port for its lights and display") : tr ("Feedback to {0}", { lynx::utf8text::toJuce (output) });
             }
+            // issue #474: a raw MIDI port that did not open says why (busy: another program holds it)
+            if (const auto why = rawErrorText (engine.getRawMidiError (name.toStdString())); settings.enabled && why.isNotEmpty())
+                types.status = why;
             auto row = std::make_unique<MidiInputRow> (name, settings, channels, types,
                                                        [this] (const prefs::MidiInputPrefs& in) {
                                                            auto p = engine.getMidiPrefs();
@@ -2526,10 +3083,11 @@ private:
             rows.push_back (std::move (row));
         }
         noDevices.setVisible (rows.empty());
+        rebuildRawList();
 
         // the clock input list: off, then the inputs (a saved one missing now stays listed)
         clockInputs = names;
-        if (const auto saved = juce::String::fromUTF8 (engine.getMidiPrefs().clockInput.c_str()); saved.isNotEmpty() && ! clockInputs.contains (saved))
+        if (const auto saved = lynx::utf8text::toJuce (engine.getMidiPrefs().clockInput); saved.isNotEmpty() && ! clockInputs.contains (saved))
             clockInputs.add (saved);
         clockBox.clear (juce::dontSendNotification);
         clockBox.addItem (tr ("Off"), 1);
@@ -2570,8 +3128,19 @@ private:
             text = tr ("Off");
         else if (! persistent)
             text = tr ("Running: beat {0}, {1} BPM", { "17", "120.0" }); // --snapshot
-        else if (! engine.getActiveMidiInputs().contains (juce::String::fromUTF8 (p.clockInput.c_str())))
-            text = tr ("Error: the input is not open");
+        else if (! engine.getActiveMidiInputs().contains (lynx::utf8text::toJuce (p.clockInput)))
+            text = tr ("Error: the input is not open (enable it in Settings › MIDI)");
+        else if (! sync.receiver().receiving (now) && sync.receiver().mtcRunning (now))
+        {
+            // round 190zz (F-midiSync a92e05, a LYNX extra): MIDI Time Code in, its position as hh:mm:ss:ff
+            const auto frame = juce::jmax (1.0e-3, sync.receiver().mtcFrameSeconds());
+            const auto frames = (juce::int64) std::floor (sync.receiver().mtcSecondsAt (now) / frame + 1.0e-6);
+            const auto perSecond = (juce::int64) std::lround (1.0 / frame);
+            const auto seconds = frames / juce::jmax ((juce::int64) 1, perSecond);
+            const auto two = [] (juce::int64 v) { return juce::String (v).paddedLeft ('0', 2); };
+            text = tr ("Following MIDI Time Code {0}", { two (seconds / 3600) + ":" + two (seconds / 60 % 60) + ":" + two (seconds % 60) + ":"
+                                                             + two (frames % juce::jmax ((juce::int64) 1, perSecond)) });
+        }
         else if (! sync.receiver().receiving (now))
             text = tr ("Ready, no clock");
         else if (sync.receiver().tooFast())
@@ -2650,7 +3219,7 @@ private:
         if (link.port >= 0)
             extras.add (tr ("Port") + " " + juce::String (link.port));
         if (! link.formula.empty())
-            extras.add (juce::String::fromUTF8 (link.formula.c_str()));
+            extras.add (lynx::utf8text::toJuce (link.formula));
         if (link.smooth)
             extras.add (tr ("Smoothing"));
         if (link.omni)
@@ -2660,9 +3229,123 @@ private:
             static const char* const modes[] { "Default", "Hold", "Latch", "Inc", "Stay" };
             extras.add (tr ("Mode") + " " + tr (modes[link.mode]));
         }
+        if (link.encoding != 0) // round 190zb (LYNX extra): a 14-bit pair or an endless encoder
+            extras.add (tr (midilearn::encodingName (midilearn::encodingFrom (link.encoding))));
+        // round 190zb (audit F-midiLearn:6.0:bbc00c): every link's Min and Max (the Mapping Browser's range, in the
+        // parameter's unit), right-click to change them
+        const auto rangeWidth = juce::jmin (170, width / 3);
+        {
+            const auto target = remotemap::Target::parameter (link.target);
+            g.setColour (link.min != 0.0f || link.max != 1.0f ? theme::colour::textPrimary : theme::colour::textSecondary);
+            g.drawText (mapmode::rangeText (engine, target, link.min) + juce::String::fromUTF8 (" \xe2\x80\x93 ") + mapmode::rangeText (engine, target, link.max),
+                        width - rangeWidth - 8, 0, rangeWidth, height, juce::Justification::centredRight, true);
+            g.setColour (theme::colour::textPrimary);
+        }
         g.drawText (describeAutomationTarget (engine, link.target) + (row >= projectLinks ? "  (" + tr ("global") + ")" : juce::String())
                         + (extras.isEmpty() ? juce::String() : juce::String::fromUTF8 ("  \xc2\xb7  ") + extras.joinIntoString (", ")),
-                    124, 0, width - 134, height, juce::Justification::centredLeft, true);
+                    124, 0, width - 134 - rangeWidth - 8, height, juce::Justification::centredLeft, true);
+    }
+
+    // round 190zb (audit F-midiLearn:6.0:bbc00c): a link's right-click menu: its window, Min / Max, Invert Range, the
+    // controller's kind (LYNX extra) and Remove link
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
+    {
+        if (! e.mods.isPopupMenu())
+            return;
+        links.selectRow (row);
+        const auto& project = engine.getSong().midiLinks;
+        const auto global = engine.getGlobalLinks();
+        const auto projectLinks = (int) project.size();
+        std::optional<MidiLink> link;
+        remotemap::Row r;
+        r.link = true;
+        if (juce::isPositiveAndBelow (row, projectLinks))
+        {
+            link = project[(std::size_t) row];
+            r.index = row;
+        }
+        else if (juce::isPositiveAndBelow (row - projectLinks, (int) global.size()))
+        {
+            link = global[(std::size_t) (row - projectLinks)];
+            r.index = row - projectLinks;
+            r.global = true;
+        }
+        if (! link)
+            return;
+        r.target = remotemap::Target::parameter (link->target);
+        r.channel = link->channel;
+        r.number = link->cc;
+        r.min = link->min;
+        r.max = link->max;
+        r.hasRange = true;
+        juce::Component::SafePointer<MidiPage> self (this);
+        const auto editRange = [self, r] (float min, float max) {
+            if (self == nullptr)
+                return;
+            if (r.global)
+                self->engine.editGlobalMappingRow (r, [&] (prefs::MidiPrefs& p) { return remotemap::setGlobalRange (p, r, min, max); });
+            else
+                self->engine.editSong ([r, min, max] (Song& s) { remotemap::setRange (s, r, min, max); });
+            self->load();
+        };
+        const auto typeRange = [self, r, editRange] (bool isMax) {
+            if (self == nullptr)
+                return;
+            auto* window = new juce::AlertWindow (isMax ? tr ("Max") : tr ("Min"), describeAutomationTarget (self->engine, r.target.param),
+                                                  juce::MessageBoxIconType::NoIcon, self.getComponent());
+            window->addTextEditor ("value", mapmode::rangeText (self->engine, r.target, isMax ? r.max : r.min));
+            window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+            window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+            window->enterModalState (true, juce::ModalCallbackFunction::create ([self, window, r, isMax, editRange] (int result) {
+                const std::unique_ptr<juce::AlertWindow> owned (window);
+                if (result != 1 || self == nullptr)
+                    return;
+                if (const auto v = mapmode::rangeValueOf (self->engine, r.target, owned->getTextEditorContents ("value")))
+                    editRange (isMax ? r.min : juce::jlimit (0.0f, 1.0f, *v), isMax ? juce::jlimit (0.0f, 1.0f, *v) : r.max);
+            }), false);
+        };
+        juce::PopupMenu menu;
+        menu.addItem (r.global ? tr ("Global link settings") + "..." : tr ("Remote control settings") + "...", [self, target = link->target, isGlobal = r.global] {
+            if (self != nullptr)
+                openRemoteControlSettings (self->engine, { target }, isGlobal);
+        });
+        menu.addSeparator();
+        menu.addItem (tr ("Min") + "...", [typeRange] { typeRange (false); });
+        menu.addItem (tr ("Max") + "...", [typeRange] { typeRange (true); });
+        menu.addItem (tr ("Invert Range"), [editRange, r] { editRange (r.max, r.min); });
+        if (! isNoteLink (link->cc))
+        {
+            juce::PopupMenu kinds;
+            for (int k = 0; k < midilearn::encodingCount; ++k)
+            {
+                if (k == (int) midilearn::Encoding::fourteenBit && link->cc >= 32)
+                    continue; // (only CC 0-31 have a fine part)
+                kinds.addItem (tr (midilearn::encodingName ((midilearn::Encoding) k)), true, link->encoding == k, [self, r, k] {
+                    if (self == nullptr)
+                        return;
+                    if (r.global)
+                        self->engine.editGlobalMappingRow (r, [&] (prefs::MidiPrefs& p) {
+                            if (r.index >= (int) p.globalLinks.size())
+                                return false;
+                            p.globalLinks[(std::size_t) r.index].encoding = k;
+                            return true;
+                        });
+                    else
+                        self->engine.editSong ([r, k] (Song& s) {
+                            if (r.index < (int) s.midiLinks.size())
+                                s.midiLinks[(std::size_t) r.index].encoding = k;
+                        });
+                    self->load();
+                });
+            }
+            menu.addSubMenu (tr ("Controller kind (LYNX)"), kinds);
+        }
+        menu.addSeparator();
+        menu.addItem (tr ("Remove link"), [self] {
+            if (self != nullptr && self->removeLink.onClick)
+                self->removeLink.onClick();
+        });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&links).withMousePosition());
     }
 
     void selectedRowsChanged (int) override { removeLink.setEnabled (links.getSelectedRow() >= 0 && linkRows() > 0); }
@@ -2700,9 +3383,152 @@ private:
     juce::TextButton refresh { tr ("Refresh device list") }, removeLink { tr ("Remove link") }, removeAll { tr ("Remove all") };
     juce::TextButton profilesFolder { tr ("Controller profiles folder") };
     juce::ComboBox velocityBox, perfBox, jumpBox;
+    // round 190zb: FL's "Edit mapping curve" button (a small picture of the curve; lit while it is not the straight line)
+    struct CurveButton final : public juce::Button
+    {
+        AudioEngine& engine;
+        explicit CurveButton (AudioEngine& e) : juce::Button ("Edit mapping curve"), engine (e) {}
+        void paintButton (juce::Graphics& g, bool over, bool down) override
+        {
+            const auto r = getLocalBounds().toFloat().reduced (0.5f);
+            g.setColour (down ? theme::colour::bg2 : theme::colour::bg0);
+            g.fillRoundedRectangle (r, theme::radius::sm);
+            g.setColour (over ? theme::colour::accent : theme::colour::borderStrong);
+            g.drawRoundedRectangle (r, theme::radius::sm, 1.0f);
+            const auto points = velmap::fromPrefs (engine.getMidiPrefs().velocityMap);
+            const auto box = r.reduced (8.0f, 5.0f);
+            juce::Path p;
+            for (int i = 0; i <= 16; ++i)
+            {
+                const auto x = (float) i / 16.0f;
+                const juce::Point<float> at { box.getX() + x * box.getWidth(), box.getBottom() - velmap::evaluate (points, x) * box.getHeight() };
+                if (i == 0)
+                    p.startNewSubPath (at);
+                else
+                    p.lineTo (at);
+            }
+            g.setColour (velmap::isStraight (points) ? theme::colour::textSecondary : theme::colour::accent);
+            g.strokePath (p, juce::PathStrokeType (1.4f));
+        }
+    } velocityCurve { engine };
     juce::ToggleButton pickup, footPedal, gamepadToggle;
     juce::Label gamepadNote;
     juce::ListBox links;
+
+    // ---- issue #474 (round 190xm): raw MIDI ports on Linux (engine/RawMidiInput.h). When ALSA's sequencer is missing
+    // (Armbian's kernel) the /dev/snd/midiC*D* ports are listed among the input devices by themselves; a port can be
+    // added by hand (hw:1,0 or /dev/snd/midiC1D0, as LMMS's "ALSA Raw-MIDI" device field), and "Always list" shows the
+    // raw ports beside the sequencer's devices too. LYNX's own addition: FL has no Linux build.
+    bool rawShown = RawMidiInputs::supported() || (bool) RawMidiInputs::stand().ports;
+    juce::Label rawLabel, rawNote, rawMessage;
+    juce::TextEditor rawField;
+    juce::TextButton rawAdd { tr ("Add raw device") };
+    juce::ToggleButton rawAlways;
+    std::vector<std::unique_ptr<juce::Label>> rawManualLabels;
+    std::vector<std::unique_ptr<juce::TextButton>> rawRemoveButtons;
+
+    static juce::String rawErrorText (rawmidi::Error e)
+    {
+        switch (e)
+        {
+            case rawmidi::Error::busy: return tr ("Busy: another program is using this port. Close it, then click Refresh device list.");
+            case rawmidi::Error::notFound: return tr ("Not found: check the card and device numbers (ls /dev/snd/midi*).");
+            case rawmidi::Error::permission: return tr ("No permission: add your user to the \"audio\" group, then log in again.");
+            case rawmidi::Error::other: return tr ("This port could not be opened.");
+            case rawmidi::Error::none: break;
+        }
+        return {};
+    }
+
+    void buildRawSection()
+    {
+        if (! rawShown)
+            return;
+        for (auto* c : std::initializer_list<juce::Component*> { &rawLabel, &rawNote, &rawMessage, &rawField, &rawAdd, &rawAlways })
+            add (*c);
+        styleLabel (rawLabel, tr ("Raw MIDI port"));
+        styleEditor (rawField);
+        rawField.setTextToShowWhenEmpty ("hw:1,0", theme::colour::textDisabled);
+        rawField.setTooltip (tr ("A raw MIDI port: hw:card,device (such as hw:1,0) or its device file (/dev/snd/midiC1D0)"));
+        rawField.onReturnKey = [this] { addRawPort(); };
+        rawField.setComponentID ("midi.raw.field");
+        rawAdd.setComponentID ("midi.raw.add");
+        rawAdd.setTooltip (rawField.getTooltip());
+        rawAdd.onClick = [this] { addRawPort(); };
+        styleNote (rawMessage, {});
+        styleToggle (rawAlways, tr ("Always list raw MIDI ports"));
+        rawAlways.setComponentID ("midi.raw.always");
+        rawAlways.setTooltip (tr ("On: the raw MIDI ports are listed even when ALSA's sequencer lists the same devices"));
+        rawAlways.onClick = [this] {
+            if (loading)
+                return;
+            auto p = engine.getMidiPrefs();
+            p.rawAlways = rawAlways.getToggleState();
+            set (p);
+            rebuildInputs();
+        };
+        styleNote (rawNote, tr ("Linux: without ALSA's sequencer (no /dev/snd/seq, as on some ARM boards) the raw ports are listed above by "
+                                "themselves. A raw port works in one program at a time: close the other program first."));
+        rawLabel.getProperties().set ("lynxSearchText", "raw MIDI ALSA rawmidi hw:1,0 /dev/snd/midi Armbian sequencer");
+    }
+
+    void addRawPort()
+    {
+        auto p = engine.getMidiPrefs();
+        const auto text = rawField.getText().trim().toStdString();
+        if (! rawmidi::parse (text))
+            rawMessage.setText (tr ("Not a raw MIDI port: type hw:1,0 or /dev/snd/midiC1D0."), juce::dontSendNotification);
+        else if (! rawmidi::addManual (p.rawInputs, text))
+            rawMessage.setText (tr ("{0} is listed already.", { juce::String (rawmidi::alsaName (*rawmidi::parse (text))) }), juce::dontSendNotification);
+        else
+        {
+            rawMessage.setText ({}, juce::dontSendNotification);
+            rawField.clear();
+            set (p);
+        }
+        rebuildInputs();
+    }
+
+    // the hand-added ports, each with its state and a Remove button
+    void rebuildRawList()
+    {
+        if (! rawShown)
+            return;
+        rawManualLabels.clear();
+        rawRemoveButtons.clear();
+        rawAlways.setToggleState (engine.getMidiPrefs().rawAlways, juce::dontSendNotification);
+        const auto ports = engine.getRawMidiPorts();
+        for (const auto& text : engine.getMidiPrefs().rawInputs)
+        {
+            const auto address = rawmidi::parse (text);
+            juce::String state = tr ("listed above");
+            for (const auto& port : ports)
+                if (address && port.address.card == address->card && port.address.device == address->device)
+                {
+                    if (! port.present)
+                        state = tr ("not connected");
+                    if (const auto why = rawErrorText (engine.getRawMidiError (port.name)); why.isNotEmpty())
+                        state = why;
+                }
+            auto label = std::make_unique<juce::Label>();
+            styleLabel (*label, lynx::utf8text::toJuce (text) + juce::String::fromUTF8 ("  \xc2\xb7  ") + state, false);
+            auto remove = std::make_unique<juce::TextButton> (tr ("Remove"));
+            remove->setComponentID ("midi.raw.remove." + juce::String ((int) rawRemoveButtons.size()));
+            remove->onClick = [this, text] {
+                auto p = engine.getMidiPrefs();
+                if (rawmidi::removeManual (p.rawInputs, text))
+                    set (p);
+                juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MidiPage> (this)] {
+                    if (safe != nullptr)
+                        safe->rebuildInputs();
+                });
+            };
+            add (*label);
+            add (*remove);
+            rawManualLabels.push_back (std::move (label));
+            rawRemoveButtons.push_back (std::move (remove));
+        }
+    }
 };
 
 // ================================================================================================================
@@ -2736,7 +3562,7 @@ public:
         const auto lit = on ? accent : textDisabled;
         const auto dim = textDisabled.withAlpha (0.55f);
         const auto line = [&g] (float x1, float y1, float x2, float y2, float t = 1.0f) { g.drawLine (x1, y1, x2, y2, t); };
-        if (id == "mixer.loudness")
+        if (id == "mixer.loudness" || id == "mixer.loudnessSimple")
         {
             for (int i = 0; i < 3; ++i) // three strips, then the loudness panel
             {
@@ -2750,6 +3576,20 @@ public:
             g.setColour (lit);
             for (int i = 0; i < 3; ++i)
                 g.fillRect (panel.getX() + 3.0f, panel.getY() + 4.0f + (float) i * 9.0f, panel.getWidth() * (0.8f - 0.2f * (float) i) - 6.0f, 3.0f);
+        }
+        else if (id == "mixer.phase") // round 190y1: a strip, then the panel with the goniometer and the correlation bar
+        {
+            g.setColour (dim);
+            g.fillRoundedRectangle (r.getX(), r.getY(), 8.0f, r.getHeight(), 1.5f);
+            auto panel = r.withTrimmedLeft (14.0f);
+            g.setColour (lit.withAlpha (0.25f));
+            g.fillRoundedRectangle (panel, 2.0f);
+            const auto side = juce::jmin (panel.getWidth() - 8.0f, panel.getHeight() - 12.0f);
+            const auto sq = juce::Rectangle<float> (panel.getCentreX() - side * 0.5f, panel.getY() + 3.0f, side, side);
+            g.setColour (lit);
+            g.drawLine (sq.getCentreX(), sq.getY(), sq.getCentreX(), sq.getBottom(), 1.0f);
+            g.drawLine (sq.getCentreX() - side * 0.12f, sq.getY() + side * 0.2f, sq.getCentreX() + side * 0.1f, sq.getBottom() - side * 0.2f, 1.5f);
+            g.fillRect (panel.getCentreX(), panel.getBottom() - 6.0f, panel.getWidth() * 0.3f, 3.0f);
         }
         else if (id == "mixer.stripInserts" || id == "playlist.trackInserts")
         {
@@ -2896,6 +3736,32 @@ public:
                 }
             }
         }
+        else if (id == "appearance.areaTones") // issue #422 (round 190xm): a top bar, a Browser column, a Mixer well
+        {
+            const auto top = r.withHeight (8.0f);
+            if (on)
+                g.setGradientFill (juce::ColourGradient::vertical (bg3.brighter (0.06f), top.getY(), bg3.darker (0.18f), top.getBottom()));
+            else
+                g.setColour (bg3);
+            g.fillRect (top);
+            const auto browser = juce::Rectangle<float> (r.getX(), top.getBottom() + 1.0f, 18.0f, r.getHeight() - 9.0f);
+            g.setColour (on ? bg2.interpolatedWith (info, 0.035f).darker (0.12f) : bg2);
+            g.fillRect (browser);
+            g.setColour (dim);
+            for (int i = 0; i < 4; ++i)
+                g.fillRect (browser.getX() + 3.0f, browser.getY() + 3.0f + (float) i * 6.0f, 11.0f, 2.0f);
+            const auto mixer = juce::Rectangle<float> (browser.getRight() + 2.0f, r.getBottom() - 13.0f, r.getRight() - browser.getRight() - 2.0f, 13.0f);
+            g.setColour (on ? bg1.darker (0.22f) : bg1);
+            g.fillRect (mixer);
+            if (on)
+            {
+                g.setColour (lit);
+                g.fillRect (mixer.withHeight (1.0f));
+            }
+            g.setColour (dim);
+            for (int i = 0; i < 5; ++i)
+                g.fillRect (mixer.getX() + 3.0f + (float) i * 9.0f, mixer.getY() + 4.0f, 6.0f, 7.0f);
+        }
         else if (id == "toolbar.grouped")
         {
             const float w[] = { 18.0f, 24.0f, 16.0f };
@@ -2938,12 +3804,20 @@ public:
     ExtrasPage (AudioEngine& e, SettingsHooks h, bool keep) : engine (e), hooks (std::move (h)), persistent (keep)
     {
         // (round 190qx, OPTIONS.md: since 190qk most visual extras stay off for their CPU, so the intro says "some")
-        styleNote (intro, tr ("LYNX's own improvements, grouped by area. The ones that change what a key, a click or a drag does are off, so "
-                              "LYNX SHARE works like FL Studio until you switch one on; some that only change what you see are on. Each switch "
-                              "is the same setting as in the place its line names, and the picture beside a visual one shows what it adds.")
-                              // round 190ro (EXTRAS-2.md § 7): the two on by default that change the sound, named
-                              + " " + tr ("Two that are on by default change the sound: stretched pattern clips loop their pattern, and in the Simple "
-                                          "layout a dropped loop takes the tempo and key found in its audio."));
+        // round 190yl (audit K-lynxExtras d81b3a / 427811): the intro said every gesture extra was off and named two sound
+        // changes; the gesture ones on by default now say so on their lines, and the sound ones are named from
+        // extras::soundOn (tests/Extras190ylTests.inc keeps the list true)
+        juce::StringArray soundTitles;
+        for (const auto id : extras::soundOn)
+            for (const auto& item : extras::items)
+                if (item.id == id)
+                    soundTitles.add (withoutLynxMark (tr (std::string (item.title).c_str())));
+        styleNote (intro, tr ("LYNX's own improvements, grouped by area. Most that change what a key, a click or a drag does are off, so "
+                              "LYNX SHARE works like FL Studio until you switch one on; the few on by default say so on their line. Some "
+                              "that only change what you see are on. Each switch is the same setting as in the place its line names, and "
+                              "the picture beside a visual one shows what it adds.")
+                              + " " + tr ("{0} that are on by default change the sound or its timing:", { juce::String (soundTitles.size()) }) + " "
+                              + soundTitles.joinIntoString ("; ") + ".");
         intro.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         addFixed (intro);
         // round 190qk (owner's policy 11-23): every extra off at once, or each back at its default (core/ExtrasDefaults.h)
@@ -2988,7 +3862,9 @@ public:
             // (round 190qx: the hint bar and the tooltip say it too, and whether it is FL's behaviour or LYNX's)
             // (round 190ro, EXTRAS-2.md § 7: every extra that is on by default says so on its line; three notes say it already)
             auto note = tr (std::string (item.note).c_str());
-            if (extras::defaultOn (item.id) && ! juce::String (std::string (item.note)).containsIgnoreCase ("on by default"))
+            if (extras::defaultOn (item.id) && extras::gestureDefault (item.id)) // (round 190yl, d81b3a)
+                note << " " << tr ("On by default, and it changes what a key, a click or a drag does: FL-exact turns it off.");
+            else if (extras::defaultOn (item.id) && ! juce::String (std::string (item.note)).containsIgnoreCase ("on by default"))
                 note << " " << tr ("On by default.");
             row.toggle.setTooltip (note);
             styleNote (row.note, note);
@@ -3272,6 +4148,8 @@ bool lynxExtraOn (AudioEngine& engine, const SettingsHooks& hooks, std::string_v
 {
     if (const auto own = workflowextras::extraOn (id)) return *own; // round 190iu (ui/WorkflowExtras.h)
     if (id == "mixer.loudness") return MixerStrips::showLoudness;
+    if (id == "mixer.loudnessSimple") return MixerStrips::showLoudnessSimple; // (round 190y1)
+    if (id == "mixer.phase") return MixerStrips::showPhase; // (round 190y1)
     if (id == "mixer.stripInserts") return MixerStrips::showStripInserts;
     if (id == "mixer.usedOnly") return MixerStrips::showUsedOnly;
     if (id == "mixer.keepLostLinks") return MixerStrips::keepLostLinks;
@@ -3279,6 +4157,8 @@ bool lynxExtraOn (AudioEngine& engine, const SettingsHooks& hooks, std::string_v
     if (id == "mixer.peakValues") return MixerStrips::showPeakValues;   // (round 190qh; rollup 0.1.32 step 2)
     if (id == "mixer.correlation") return MixerStrips::showCorrelation;
     if (id == "audioEditor.wheelScrolls") return audioEditorWheelScrollsLynx(); // (round 190ld)
+    if (id == "audioEditor.alternateUndo") return undokeys::audioEditorFollowsAlternate(); // (round 190zg, D6 of round 190zb)
+    if (id == "audioEditor.largeUndo") return audioEditorLargeUndoDefault();               // (round 190zg, D6 of round 190zb)
     if (id == "toolbar.grouped") return hooks.toolbarGrouped ? hooks.toolbarGrouped() : false; // (round 190qg)
     if (id == "toolbar.workTime") return hooks.toolbarWorkTime ? hooks.toolbarWorkTime() : false; // (round 190ss)
     if (id == "playlist.automationLanes") return autolanes::shown();
@@ -3301,6 +4181,8 @@ bool lynxExtraOn (AudioEngine& engine, const SettingsHooks& hooks, std::string_v
     if (id == "simple.projectName") return ui::simplelook::projectNameShown(); // round 190oo (O-4)
     if (id == "simple.touchMode") return ui::touchmode::enabled(); // round 190pm (P23)
     if (id == "midi.gamepad") return engine.getMidiPrefs().gamepad;
+    if (id == "midi.valueScaling") return engine.getMidiPrefs().valueScaling; // (round 190zb)
+    if (id == "midi.learnDetect") return engine.getMidiPrefs().learnDetect;
     if (id == "theme.softLook") return themeui::current().soft; // round 190qw (queue item 67)
     if (id == "theme.tracksFromAccent") return themeui::current().tracksFromAccent; // issue #238 (round 190qj; listed in rollup 0.1.32 step 3)
     return false;
@@ -3349,6 +4231,14 @@ void setLynxExtra (AudioEngine& engine, const SettingsHooks& hooks, std::string_
         audioEditorWheelScrollsLynx() = on;
         saved();
     }
+    else if (id == "audioEditor.alternateUndo" || id == "audioEditor.largeUndo") // round 190zg (D6 of round 190zb): every audio editor
+    {
+        if (id == "audioEditor.alternateUndo")
+            undokeys::audioEditorFollowsAlternate() = on;
+        else
+            setAudioEditorLargeUndoDefault (on);
+        saved();
+    }
     else if (id == "toolbar.grouped") // round 190qg (listed in rollup 0.1.32 step 2; the main window saves its layout)
     {
         if (hooks.setToolbarGrouped)
@@ -3365,6 +4255,22 @@ void setLynxExtra (AudioEngine& engine, const SettingsHooks& hooks, std::string_
             mixeroptions::setShowLoudness (on);
         else
             MixerStrips::showLoudness = on;
+        saved();
+    }
+    else if (id == "mixer.phase") // round 190y1
+    {
+        if (mixeroptions::setShowPhase)
+            mixeroptions::setShowPhase (on);
+        else
+            MixerStrips::showPhase = on;
+        saved();
+    }
+    else if (id == "mixer.loudnessSimple") // round 190y1
+    {
+        if (mixeroptions::setShowLoudnessSimple)
+            mixeroptions::setShowLoudnessSimple (on);
+        else
+            MixerStrips::showLoudnessSimple = on;
         saved();
     }
     else if (id == "mixer.stripInserts") // round 190io (issue #154 part 2)
@@ -3522,10 +4428,10 @@ void setLynxExtra (AudioEngine& engine, const SettingsHooks& hooks, std::string_
         (id == "detail.windowKey" ? DetailView::extraWindowKey : DetailView::extraSelectInMixer) = on;
         saved();
     }
-    else if (id == "midi.gamepad")
+    else if (id == "midi.gamepad" || id == "midi.valueScaling" || id == "midi.learnDetect") // (round 190zb: the two MIDI extras)
     {
         auto prefs = engine.getMidiPrefs();
-        prefs.gamepad = on;
+        (id == "midi.gamepad" ? prefs.gamepad : id == "midi.valueScaling" ? prefs.valueScaling : prefs.learnDetect) = on;
         engine.setMidiPrefs (prefs, persistent);
         if (hooks.midiChanged)
             hooks.midiChanged();

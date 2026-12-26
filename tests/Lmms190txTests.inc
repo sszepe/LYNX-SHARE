@@ -261,8 +261,10 @@ TEST (lmms190tx_audiofileprocessor_kicker_sf2_and_others)
     CHECK (a.useLoopPoints && a.loopStart == (std::int64_t) std::llround (0.5 * 22049) && a.loopEnd == (std::int64_t) std::llround (0.75 * 22049));
     CHECK (has (r.report.notReproduced, "stutter") && has (r.report.notReproduced, "DrumSynth"));
     CHECK (ch[1].instrument == InstrumentKind::sampler && ch[1].samplePath.empty() && r.report.missingSamples == 0);
-    CHECK (ch[2].instrument == InstrumentKind::kick && lynxdrums::value (ch[2], lynxdrums::param::maxFreq) == 200.0f
-           && lynxdrums::value (ch[2], lynxdrums::param::minFreq) == 50.0f && lynxdrums::value (ch[2], lynxdrums::param::ampDecay) <= 300.0f);
+    // (round 191h-B: the sweep and level fitted to Kicker's power laws, lmms::kickerOnKick; before: max 200, min 50 as saved)
+    const auto kickFit = lmms::kickerOnKick (200.0, 50.0, 300.0, 0.2, 0.1, false);
+    CHECK (ch[2].instrument == InstrumentKind::kick && lynxdrums::value (ch[2], lynxdrums::param::maxFreq) == (float) kickFit.maxHz
+           && lynxdrums::value (ch[2], lynxdrums::param::minFreq) == (float) kickFit.minHz && lynxdrums::value (ch[2], lynxdrums::param::ampDecay) == (float) kickFit.ampDecayMs);
     CHECK (ch[3].instrument == InstrumentKind::soundfont && ch[3].samplePath == "/fonts/gm.sf2" && ch[3].name == "Bass");
     CHECK (ch[4].instrument == InstrumentKind::sampler && ch[4].samplePath.empty() && ch[4].name == "Pad (ZynAddSubFX)" && has (r.report.notReproduced, "ZynAddSubFX"));
     CHECK (ch[5].instrument == InstrumentKind::plugin && ch[5].plugin.foreign.format == ForeignPlugin::Format::vst2 && ch[5].plugin.foreign.name == "Dexed");
@@ -285,13 +287,15 @@ TEST (lmms190tx_effects_and_instrument_chains)
     const auto& s = *r.song;
     // the track's own chain: an insert of its own in front of mixer channel 1
     CHECK (s.mixer.size() == 3 && s.channels[0].mixerTrack == 2 && ! s.mixer[2].toMaster && s.mixer[2].sends.size() == 1 && s.mixer[2].sends[0].target == 1);
-    CHECK (s.mixer[2].effects.size() == 2 && s.mixer[2].effects[0].kind == EffectKind::utility && s.mixer[2].effects[1].kind == EffectKind::utility);
+    // (round 190zz-b: caps Plate2x2 is no longer dropped: LYNX's Reverb, listed as approximated)
+    CHECK (s.mixer[2].effects.size() == 3 && s.mixer[2].effects[0].kind == EffectKind::utility && s.mixer[2].effects[1].kind == EffectKind::reverb
+           && s.mixer[2].effects[2].kind == EffectKind::utility);
     // Amplifier 200 %, pan −50: left ×2, right ×1 (LMMS's linear balance); the matrix swaps L / R, switched off, wet 50 %
     const auto& amp = s.mixer[2].effects[0].params;
     CHECK (std::abs (amp[2] - 1.0f) < 1.0e-6f && std::abs (amp[5] - 0.75f) < 1.0e-6f && std::abs (amp[3] - 0.5f) < 1.0e-6f);
-    const auto& m = s.mixer[2].effects[1];
+    const auto& m = s.mixer[2].effects[2];
     CHECK (! m.enabled && std::abs (m.mix - 0.5f) < 1.0e-6f && std::abs (m.params[2] - 0.5f) < 1.0e-6f && std::abs (m.params[3] - 0.75f) < 1.0e-6f);
-    CHECK (has (r.report.droppedEffects, "LADSPA Plate2x2 (caps)") && has (r.report.converted, "Amplifier"));
+    CHECK (has (r.report.approximated, "LADSPA Plate2x2 (caps)") && ! has (r.report.droppedEffects, "Plate2x2") && has (r.report.converted, "Amplifier"));
 }
 
 TEST (lmms190tx_automation_tempo_and_lmms13_names)

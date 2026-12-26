@@ -39,7 +39,7 @@ crashing plugin cannot take your session down.
 • Your projects: opens FL Studio projects (.flp, also zipped) with their patterns, notes, mixer, automation and samples; opens and
 saves Ableton Live 11/12 sets (.als), Session clips included; opens and saves DAWproject files (.dawproject) for
 Bitwig, Studio One, Cubase and other apps; exports .flp back to FL Studio, saves .flm copies for FL Studio Mobile and exports MIDI files; imports FL Studio Mobile projects (.flm,
-partial), GarageBand projects (.band, partial), BandLab projects (.blx, partial), LMMS projects (.mmp, .mmpz, partial) and MIDI files. DirectWave, SoundFont, GigaStudio (.gig) and unprotected Kontakt (.nki) instruments open as DirectWave channels, and a video file can go on the Playlist and be exported with the mix. LYNX SHARE does not open Bitwig's own .bwproject files: export a DAWproject from Bitwig.
+partial), GarageBand projects (.band, partial), BandLab projects (.blx, partial), LMMS projects (.mmp, .mmpz, partial) and MIDI files. DirectWave, SoundFont, GigaStudio (.gig), unprotected Kontakt (.nki), Decent Sampler (.dspreset) and Logic EXS24 (.exs) instruments open as DirectWave channels, and a video file can go on the Playlist and be exported with the mix. LYNX SHARE does not open Bitwig's own .bwproject files: export a DAWproject from Bitwig.
 • Tracker modules: .mod, .xm, .s3m and .it files open with their samples, patterns and tempo, and a built-in tracker
 edits the notes.
 • Arrange faster: a Sections lane for whole song parts, track clips with their own notes, hide or deactivate tracks to
@@ -49,10 +49,11 @@ save CPU, a command search for every action, and two projects open side by side 
 retunes single notes inside chords, and audio converts to MIDI.
 • Low latency: ASIO (including LYNX SHARE's own ASIO driver for any device), WASAPI shared and exclusive modes.
 • Record audio and MIDI (MPE too), edit audio, automate anything, render to WAV, FLAC, MP3, OGG, AIFF, M4A or stems.
+• Samples and presets: WAV (with its cue points), AIFF, FLAC, OGG, MP3, M4A and SFZ; plugin presets in .fst, .fxp, .fxb, .vstpreset and .lynxpreset.
 • Works offline: no account, and nothing goes online until you say so.
 • Interface in 15 languages: English, Portuguese (Brazil), Spanish, French, German, Italian, Dutch, Polish, Russian, Turkish, Indonesian, Japanese, Korean and Chinese (Simplified and Traditional).
 
-No account, no subscription, no ads and no telemetry. LYNX SHARE is free software (GNU AGPL-3.0); the source code is on
+No account, no subscription, no ads and no telemetry. An anonymous session counter exists only as an opt-in switch, off by default. LYNX SHARE is free software (GNU AGPL-3.0); the source code is on
 GitHub.
 
 LYNX SHARE is an independent project, not affiliated with or endorsed by Image-Line or Ableton. FL Studio and FL
@@ -63,9 +64,9 @@ LYNX SHARE is in beta: expect a few rough edges, and please report problems on G
 
 ## What's new
 
-LYNX SHARE 0.1.34, the first beta, opens LMMS projects (.mmp, .mmpz) and adds a Tools guide that explains every window, tool, instrument and effect, with a tour of the main windows. New: an Analyse sample panel (tempo, key with its Camelot code, length and loudness, used in the project in one click), Recent downloads in the Browser, Diptych, a stereo dimension chorus, and Morphine's Polyphony and Glide mode lists. Ableton Live sets keep their MIDI clip envelopes. Exporting to a folder whose name has letters such as ä, é or 例 now works, the Browser lists M4A and AAC files, and notes deleted during playback no longer keep sounding. Also new: FL Studio's Piano roll Chopper, a Live / Reaper style shortcut set, and a safe start if LYNX SHARE could not finish starting.
+Windows: LYNX SHARE 0.1.35.1 draws the toolbar, the Browser, the Playlist and the other panels at their right size again. 0.1.35 drew them 6 to 28 % too large, so clicks hit the wrong button.
 
-LYNX SHARE 0.1.33 is a feature release: FL Studio's native plugins play without FL Studio installed, the native effects get factory presets, and the Playlist gets pinned tracks and Master and return rows. Also: stretch markers, M4A and AAC samples, SoundFont, .gig and Kontakt .nki instruments in DirectWave, FL Studio's Save as window and effects switch, and less CPU while stopped.
+LYNX SHARE 0.1.35 is faster than 0.1.34 in every engine test (the 200-track test project needs 17 to 20 % fewer instructions per sample), and silence now costs almost nothing. FL Studio projects sound closer to FL: tempo automation lands within one sample of FL's render, and FL's native generators render as FL calls them. New: a surround Master (5.1, 7.1, 7.1.4) with a Surround Panner and multichannel export, REAPER-style razor edits, FL Studio's Infinite notes and Porta in the Piano roll, Delta listen per effect, step length per Channel rack row, pre-FX volume automation, Tame sibilance and Level the clip, new key, tempo and chord detectors, and an optional remote control for phones and OSC apps. Export to FL Studio writes FL's own effects with their automation. Decent Sampler and EXS24 instruments, Opus and WebM audio and Live's binary grooves open. Plugin windows open at once and paint with less work, and saving no longer freezes the window. Many fixes from your reports, among them Synth1 on Windows, track mute and solo while the song plays, and Sytrus without FL Studio installed.
 
 ## Features
 

@@ -1,4 +1,5 @@
 #include "ui/SaveProjectDialog.h"
+#include "engine/SafeText.h"
 
 #include "core/Templates.h"
 #include "engine/ProjectFile.h"
@@ -21,7 +22,7 @@ namespace
 {
 using namespace settingsui;
 
-juce::String fromStd (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String fromStd (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // FL's folded panel header ("Information..." / "Information"): a section title that opens and closes its panel
 class FoldHeader final : public juce::Button
@@ -276,6 +277,8 @@ private:
         createdFiles.setEnabled (inFolder);
         createdLabel.setEnabled (inFolder);
         save.setEnabled (legalName().isNotEmpty());
+        // round 190zc-W (C-newProject 038e7a, UX-newProject-D01): a greyed Save says why
+        save.setTooltip (legalName().isEmpty() ? tr ("Type a name for the project first.") : juce::String());
     }
 
     void setFolder (const juce::File& f)
@@ -320,8 +323,9 @@ private:
             safe->busy = false;
             if (! file.getParentDirectory().isDirectory() && ! file.getParentDirectory().createDirectory())
             {
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save"),
-                                                        tr ("Could not create the folder {0}", { file.getParentDirectory().getFullPathName() }));
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save: see the reason below, then try again"),
+                                                        tr ("Could not create the folder {0}", { file.getParentDirectory().getFullPathName() }) + "\n"
+                                                            + tr ("Check that the place exists and is not read-only (or choose another folder), then save again."));
                 return;
             }
             safe->finish (SaveProjectRequest::Kind::save, file);
@@ -338,7 +342,7 @@ private:
         };
         if (dir.existsAsFile() || file.isDirectory()) // (a file where the folder goes, or a folder named like the project file)
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save"),
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save: see the reason below, then try again"),
                                                     tr ("{0} already exists. Choose another name or folder.",
                                                         { (dir.existsAsFile() ? dir : file).getFullPathName() }));
             return;

@@ -11,6 +11,9 @@ removes its discovery record. Automated launches can explicitly set
 `LYNX_CONTROL_ENABLED=1`; setting a discovery path alone does not enable access.
 The ordinary update preference and automatic update check are unchanged.
 
+For TouchOSC, Lemur and other OSC apps, and for a phone or tablet on the same network, see
+[REMOTE_OSC.md](REMOTE_OSC.md) (OSC and the phone remote: separate switches, also off by default).
+
 `LYNX --demo` (a developer mode for scripted recordings, [DEMO_MODE.md](DEMO_MODE.md)) turns Remote Control on for
 that run, hides its status strip and adds view operations (`ui.*`, `session.*`) that find and click controls by
 component ID.
@@ -87,6 +90,10 @@ Errors have this form:
 ```
 
 Codes include `invalid`, `busy`, `changed`, `limit`, `failed` and `uncertain`.
+A request that needs playback and recording stopped is refused with `busy` while a recording or a held mouse
+gesture is active and for full project snapshots and edits. The typed pattern, instrument, plugin, Playlist and history
+operations answer `invalid` with the message "Stop playback ..." in the same situation, so a client should read the
+message as well as the code before it retries.
 An uncertain write may have committed. Inspect the project before deciding what
 to do; never automatically repeat it. Loss of a write response has the same
 ambiguity even when no structured error arrives. Authentication failures disclose

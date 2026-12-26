@@ -1,7 +1,9 @@
 #include "ui/FlMods.h"
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "ui/ReusedPaths.h" // round 190vf (QUEUE-0.1.34 #16)
 #include "ui/HintBar.h"
+#include "ui/WindowOwner.h" // (issue #541: appLeftFront)
 
 #include <cmath>
 
@@ -80,7 +82,7 @@ std::vector<Item> makeItems (const juce::String& text, const juce::Font& font, c
     {
         // macOS: FL-for-Mac key names (Ctrl -> ⌘, Alt -> ⌥) in the key caps and in the words: tr() writes them (issue #393, round
         // 190uv: knowing the English, so Turkish "Alt" = lower stays; core/KeyText.h)
-        const auto value = juce::String::fromUTF8 (segment.value.c_str());
+        const auto value = lynx::utf8text::toJuce (segment.value);
 
         if (segment.kind != hintmarkup::Segment::Kind::text)
         {
@@ -252,8 +254,19 @@ void postHint (const Hint& hint, int holdMs)
 
 void postNotice (const Hint& hint, int holdMs)
 {
+    // round 190yl (audit K-a11yScreenReader b1ace9): a notice (a refusal, an error, a warning) is also read out by a
+    // screen reader; the same text twice in a row is said once
+    static juce::String lastSaid;
+    static double lastSaidAt = 0.0;
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    if (const auto said = plainHint (hint.text).trim(); said.isNotEmpty() && (said != lastSaid || now - lastSaidAt > 3000.0))
+    {
+        juce::AccessibilityHandler::postAnnouncement (said, juce::AccessibilityHandler::AnnouncementPriority::high);
+        lastSaid = said;
+        lastSaidAt = now;
+    }
     notice().hint = hint;
-    notice().until = juce::Time::getMillisecondCounterHiRes() + holdMs;
+    notice().until = now + holdMs;
 }
 
 void clearPostedHint()
@@ -281,7 +294,7 @@ juce::String plainHint (const juce::String& markup)
 {
     const std::vector<std::string> words { tr ("click").toStdString(), tr ("double-click").toStdString(), tr ("right-click").toStdString(),
                                            tr ("middle-click").toStdString(), tr ("wheel").toStdString() };
-    return juce::String::fromUTF8 (hintmarkup::plain (markup.toStdString(), words).c_str()); // (the keys' names: tr(), issue #393)
+    return lynx::utf8text::toJuce (hintmarkup::plain (markup.toStdString(), words)); // (the keys' names: tr(), issue #393)
 }
 
 juce::String withMarkup (const juce::String& text)
@@ -352,7 +365,9 @@ void InfoView::paint (juce::Graphics& g)
     const auto area = r.withTrimmedTop (4).reduced (6, 0).toFloat();
     if (idle) // (one line from the text cache: a TextLayout draws its glyphs again every frame, +1.8 % of the clip grid's frame)
     {
-        textcache::drawText (g, tr ("Point at anything to read about it here."), area.withHeight (15.0f), juce::Justification::centredLeft, true);
+        // (round 190wt, audit W3: a translation longer than the view's width was cut: it wraps over up to three lines)
+        textcache::drawFittedText (g, tr ("Point at anything to read about it here."), area.withHeight (45.0f).toNearestInt(),
+                                   juce::Justification::topLeft, 3, 1.0f);
         return;
     }
     if (area.getWidth() != layoutWidth)
@@ -406,7 +421,7 @@ struct HintBar::LaidOut
 {
     juce::String text;
     float width = -1.0f;
-    juce::Font big { juce::FontOptions() }, bigKey { juce::FontOptions() }, small { juce::FontOptions() }, smallKey { juce::FontOptions() };
+    juce::Font big { theme::font (theme::type::body) }, bigKey { theme::font (theme::type::body) }, small { theme::font (theme::type::body) }, smallKey { theme::font (theme::type::body) }; // (placeholders, laid out before use)
     bool larger = false;
     bool oneLine = false, fits = false;
     bool tiny = false; // round 190nr: the two lines in the next smaller font (a long hint that the small font cut)
@@ -460,7 +475,11 @@ void HintBar::paint (juce::Graphics& g)
     if (current.value.isNotEmpty())
     {
         const juce::Font valueFont (font (type::small, true));
-        const auto w = juce::jmin (r.getWidth() / 3.0f, textcache::stringWidth (valueFont, current.value) + 18.0f);
+        // round 190wt (audit W3 C-toolbar A02 / C03, K-feedback): a readout with numbers ("1:01:00 for 1:04:00", "77:01:00 for
+        // 4:00:00") gets its text width first, up to 55 % of the bar (the hint text moves to two smaller lines); a name
+        // keeps the third, as before, and is the one shortened
+        const auto numeric = current.value.containsAnyOf ("0123456789");
+        const auto w = juce::jmin (r.getWidth() * (numeric ? 0.55f : 1.0f / 3.0f), textcache::stringWidth (valueFont, current.value) + 18.0f);
         const auto valueArea = r.removeFromRight (juce::jmax (44.0f, w)).reduced (0.0f, 3.0f);
         g.setColour (live ? colour::accentMuted : colour::bg3);
         g.fillRoundedRectangle (valueArea, radius::sm);
@@ -565,6 +584,25 @@ void setQuickTip (juce::Component& c, const juce::String& name, const juce::Stri
 {
     // (issue #393: a key written with Windows names as the platform writes it: "Alt+V" is ⌥V on a Mac)
     c.getProperties().set (quickTipProperty, shortcut.trim().isEmpty() ? name : name + "\t" + keytext::chordText (shortcut.trim()));
+    titleFromHint (c, name);
+}
+
+void titleFromHint (juce::Component& c, const juce::String& text)
+{
+    // (sliders keep theirs: ui::installSliderContract names the value controls, and checks find knobs by a title)
+    if (c.getTitle().isNotEmpty() || dynamic_cast<juce::Label*> (&c) != nullptr || dynamic_cast<juce::TextEditor*> (&c) != nullptr
+        || dynamic_cast<juce::Slider*> (&c) != nullptr)
+        return;
+    if (auto* b = dynamic_cast<juce::Button*> (&c); b != nullptr && b->getButtonText().isNotEmpty())
+        return;
+    auto title = plainHint (text).upToFirstOccurrenceOf ("\n", false, false).trim();
+    for (const auto* stop : { ": ", ". ", " (", "; " }) // (the name, not the explanation after it)
+        if (const auto at = title.indexOf (stop); at > 2)
+            title = title.substring (0, at);
+    if (title.length() > 80)
+        title = title.substring (0, 80).trimEnd() + "…";
+    if (title.isNotEmpty())
+        c.setTitle (title);
 }
 
 juce::String quickTipOf (const juce::Component& c)
@@ -705,6 +743,10 @@ QuickTipWindow::~QuickTipWindow()
 juce::String QuickTipWindow::getTipFor (juce::Component& c)
 {
     if (juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown() || c.isCurrentlyBlockedByAnotherModalComponent())
+        return {};
+    // issue #541 (round 191ab): no bubble once LYNX has left the front (it stayed over the other app while the pointer rested on
+    // a control; JUCE's own tooltips ask the same)
+    if (appLeftFront())
         return {};
 
     // the control itself or the component it is drawn in (a button's inner parts)

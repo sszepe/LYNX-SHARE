@@ -89,10 +89,30 @@ SideInput sideInputOf (const Element& device)
         if (end != rest.c_str())
         {
             s.trackId = (int) id;
-            s.otherTap = std::string_view (end) != "/PostMixerOut";
+            // round 190zu-C: Live 12 writes "TrackOut" for Post Mixer [DATA: luizen-WithPlugins.als, LowerDisplayString
+            // "Post Mixer"] (the check before looked for "PostMixerOut", which Live never writes)
+            const std::string_view tap (end);
+            if (tap == "/TrackOut" || tap == "/PostMixerOut")
+                s.tap = (std::uint8_t) EffectSlot::SideTap::postMixer;
+            else if (tap == "/PreFxOut")
+                s.tap = (std::uint8_t) EffectSlot::SideTap::preFx;
+            else if (tap == "/PostFxOut")
+                s.tap = (std::uint8_t) EffectSlot::SideTap::postFx;
+            else
+                s.otherTap = true;
         }
     }
     return s;
+}
+
+const char* liveSideTapName (std::uint8_t tap) noexcept
+{
+    return tap == (std::uint8_t) EffectSlot::SideTap::preFx ? "PreFxOut" : tap == (std::uint8_t) EffectSlot::SideTap::postFx ? "PostFxOut" : "TrackOut";
+}
+
+const char* liveSideTapText (std::uint8_t tap) noexcept
+{
+    return tap == (std::uint8_t) EffectSlot::SideTap::preFx ? "Pre FX" : tap == (std::uint8_t) EffectSlot::SideTap::postFx ? "Post FX" : "Post Mixer";
 }
 
 double dbOfGain (double linear) noexcept { return linear > 0.0 ? std::max (-200.0, 20.0 * std::log10 (linear)) : -200.0; }
@@ -268,6 +288,12 @@ double glueRatio (int index) noexcept
     static constexpr double r[3] { 2.0, 4.0, 10.0 };
     return r[std::clamp (index, 0, 2)];
 }
+GlueStatic glueStatic (int index) noexcept
+{
+    // [MEASURED 190cz z2 / z3, the 190xs triage's fit of a soft knee to Live's 1 kHz stair (peak dBFS), rms 0.02 … 0.22 dB]
+    static constexpr GlueStatic g[3] { { -6.5, 2.3, 30.0 }, { 1.25, 4.5, 10.0 }, { 3.9, 11.0, 3.5 } };
+    return g[std::clamp (index, 0, 2)];
+}
 double compressorLookaheadMs (int index) noexcept
 {
     static constexpr double ms[3] { 0.0, 1.0, 10.0 };
@@ -337,14 +363,26 @@ bool glueToCrest (const Element& device, EffectSlot& slot, Notes& notes, SideInp
     p[revision] = 0.0f; // round 190kw: this map was measured on the fitted laws (revision 0)
     p[style] = styleValue (Style::bus);
     p[voicing] = 0.0f;
-    p[threshold] = linValue (manual (device, "Threshold", 0.0), -60.0, 0.0); // [DATA: −40 … 0 dB]
-    p[ratio] = ratioValue (glueRatio ((int) manual (device, "Ratio", 1)));
+    // round 190xx: Glue's static curve per ratio button (glueStatic: Live's threshold offset, effective ratio and knee;
+    // before: the button's ratio, the set threshold and a hard knee: 2:1 up to 6.2 dB short of Live's reduction, 10:1
+    // 3.3 dB over). Crest's Bus style is that curve (Giannoulis' knee, no offset), so the values go in as they are
+    const auto glue = glueStatic ((int) manual (device, "Ratio", 1));
+    p[threshold] = linValue (manual (device, "Threshold", 0.0) + glue.thresholdOffsetDb, -60.0, 0.0); // [DATA: −40 … 0 dB]
+    p[ratio] = ratioValue (glue.ratio);
     p[attack] = attackValue (glueAttackMs ((int) manual (device, "Attack", 3)));
     const auto releaseIndex = (int) manual (device, "Release", 3);
     p[autoRelease] = releaseIndex >= 6 ? 1.0f : 0.0f;
     p[release] = releaseValue (releaseIndex >= 6 ? 600.0 : glueReleaseMs (releaseIndex));
     p[range] = linValue (glueRangeDb (manual (device, "Range", 70.0)), 0.0, 60.0);
-    p[knee] = 0.0f;
+    // round 190y3 (live-rows §8): Range >= 50 (Crest's Range at its top) has no limit, as in Live (78.6 dB of reduction
+    // measured on 190cz z3 where Crest stopped at 60); on for every Glue, so an automated Range crossing 50 opens too
+    p[rangeOpen] = 1.0f;
+    // round 190yu: Live's own clamp of the Glue's input at ±20 (+26 dBFS) and its deeper reduction past 11.5 dB (Crest's
+    // hidden liveGlue: 1). Range 50 … 60 keeps the clamp only (0.5): there Live's reduction stays 0.7 … 1.4 dB under Range
+    // >= 60's at 54 … 78 dB (190cz z3 d400 / d500), about what the deeper law adds
+    const auto liveRange = manual (device, "Range", 70.0);
+    p[liveGlue] = liveRange >= 50.0 && liveRange < 60.0 ? 0.5f : 1.0f;
+    p[knee] = linValue (glue.kneeDb, 0.0, 72.0);
     p[output] = linValue (manual (device, "Makeup", 0.0), -36.0, 36.0); // [DATA: 0 … 20 dB]
     p[autoGain] = 0.0f;
     p[mix] = unit (manual (device, "DryWet", 1.0));
@@ -413,7 +451,8 @@ StereoMatrix utilityMatrix (const LiveUtility& u) noexcept
 bool utilityIsExact (const LiveUtility& u) noexcept
 {
     const auto db = dbOfGain (u.gain);
-    const auto gainOk = u.mute || u.gain <= 0.0 || (db > -24.0 && db <= 24.0);
+    // (round 190ym: Live's whole range: −∞ … +35 dB, the part beyond ±24 dB in Utility's hidden parameter 6, ±72 dB)
+    const auto gainOk = u.mute || u.gain <= 0.0 || (db > -72.0 && db <= 72.0);
     // [MEASURED 190cw r13–r17, 190cz u00–u13]: width M + w·S, the mid/side balance, the balance law after the width /
     // mono / mid-side stage and phase before channel mode are Live's; the matrix (balance included) must fit LYNX's ±2
     // coefficients
@@ -438,11 +477,14 @@ LiveUtility readUtility (const Element& device)
     u.midSideOn = device.boolean ("MidSideBalanceOn", false);
     u.midSide = manual (device, "MidSideBalance", 1.0);
     u.balance = std::clamp (manual (device, "Balance", 0.0), -1.0, 1.0);
+    u.bassHz = std::clamp (manual (device, "BassMonoFrequency", 120.0), 50.0, 500.0);
     return u;
 }
 
-bool utilityToUtility (const Element& device, EffectSlot& slot, Notes& notes)
+bool utilityToUtility (const Element& device, EffectSlot& slot, Notes& notes, bool* stage)
 {
+    if (stage != nullptr)
+        *stage = false;
     if (! has (device, "Gain") && ! has (device, "LegacyGain"))
         return false;
     const auto u = readUtility (device);
@@ -455,22 +497,43 @@ bool utilityToUtility (const Element& device, EffectSlot& slot, Notes& notes)
     else
     {
         p[0] = std::max (1.0e-4f, linValue (db, -24.0, 24.0));
-        if (db > 24.0 || db <= -24.0)
-            notes.approximated.push_back (text ("gain %.1f dB (Utility: -24 … +24 dB)", db));
+        // round 190ym: beyond the knob's ±24 dB, the rest in the hidden parameter 6 (±48 dB more; before: held at the
+        // knob's end, so 190cz's +35 dB / −35 dB pairs around a Glue drove it 11 dB less and left it 10 dB louder)
+        const auto rest = db - ((double) p[0] - 0.5) * 48.0;
+        if (std::abs (rest) > 1.0e-6)
+            p[6] = utilityWideValue (std::clamp (rest, -48.0, 48.0));
+        if (std::abs (rest) > 48.0)
+            notes.approximated.push_back (text ("gain %.1f dB (Utility: -72 … +72 dB)", db));
     }
     // the balance is in the matrix (Live's constant-power law); LYNX's own balance stays centred
     p[1] = 0.5f;
     auto m = utilityMatrix (u);
     const auto fits = std::abs (m.ll) <= 2.0 && std::abs (m.rl) <= 2.0 && std::abs (m.lr) <= 2.0 && std::abs (m.rr) <= 2.0;
+    // round 190zj: Bass Mono, or a width / balance the matrix cannot hold, on the Utility's Live controls (see the header)
+    if (u.bassMono || ! fits)
+    {
+        auto front = u; // (phase, channel mode, Mono or the mid/side balance: Live's order, in the matrix)
+        const bool stageWidth = ! u.mono && ! u.midSideOn;
+        front.balance = 0.0;
+        if (stageWidth)
+            front.width = 1.0;
+        m = utilityMatrix (front); // (fits: at most |0.5| + |0.5| per coefficient)
+        if (stageWidth) // (also at 100 %: the stage's width is then a control of its own, linked to Live's Width)
+            p[(std::size_t) utilstage::width] = utilstage::storedOf ((float) (std::clamp (u.width, 0.0, 4.0) / 4.0));
+        p[1] = unit ((u.balance + 1.0) * 0.5);
+        p[(std::size_t) utilstage::liveBalance] = 1.0f;
+        if (u.bassMono)
+        {
+            p[(std::size_t) utilstage::bassMono] = 1.0f;
+            p[(std::size_t) utilstage::bassHz] = utilstage::storedOf (utilstage::bassKnobOfHz (u.bassHz));
+        }
+        if (stage != nullptr)
+            *stage = true;
+    }
     p[2] = linValue (m.ll, -2.0, 2.0);
     p[3] = linValue (m.rl, -2.0, 2.0);
     p[4] = linValue (m.lr, -2.0, 2.0);
     p[5] = linValue (m.rr, -2.0, 2.0);
-    if (! fits)
-        notes.approximated.push_back (std::abs (u.balance) > 1.0e-6 ? text ("width %.0f %% with a balance (Utility's matrix coefficients reach 2)", u.width * 100.0)
-                                                                    : text ("width %.0f %% (Utility's matrix reaches 300 %%)", u.width * 100.0));
-    if (u.bassMono)
-        notes.dropped.push_back (text ("Bass Mono (below %.0f Hz)", manual (device, "BassMonoFrequency", 120.0)));
     if (u.dcFilter)
         notes.dropped.push_back ("DC filter");
     return true;
@@ -482,7 +545,13 @@ std::optional<LiveUtility> liveUtilityOf (const EffectSlot& slot) noexcept
         return std::nullopt;
     const auto& p = slot.params;
     LiveUtility u;
-    if (std::abs (p[1] - 0.5f) > 1.0e-6f)
+    // round 190zj: the stage's width, Bass Mono and Live's balance law read back (they follow the matrix as Live's controls
+    // follow its phase / channel mode / Mono); the stage's own phase switches (after the matrix) and LYNX's balance law not
+    const bool stage = utilstage::stageUsed (p);
+    const bool liveBalance = stage && p[(std::size_t) utilstage::liveBalance] >= 0.5f;
+    if (stage && (p[(std::size_t) utilstage::phaseL] >= 0.5f || p[(std::size_t) utilstage::phaseR] >= 0.5f))
+        return std::nullopt;
+    if (! liveBalance && std::abs (p[1] - 0.5f) > 1.0e-6f)
         return std::nullopt;
     if (p[0] <= 0.0f)
     {
@@ -490,7 +559,7 @@ std::optional<LiveUtility> liveUtilityOf (const EffectSlot& slot) noexcept
         u.gain = 1.0;
     }
     else
-        u.gain = gainOfDb (((double) p[0] - 0.5) * 48.0);
+        u.gain = gainOfDb (((double) p[0] - 0.5) * 48.0 + utilityWideDb (p[6])); // (round 190ym: + the hidden rest)
     const auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-6; };
     const double ll = p[2] * 4.0 - 2.0, rl = p[3] * 4.0 - 2.0, lr = p[4] * 4.0 - 2.0, rr = p[5] * 4.0 - 2.0;
     for (int mode = 0; mode < 4; ++mode)
@@ -505,8 +574,21 @@ std::optional<LiveUtility> liveUtilityOf (const EffectSlot& slot) noexcept
                 if (! utilityIsExact (c))
                     continue;
                 const auto m = utilityMatrix (c);
-                if (near (m.ll, ll) && near (m.rl, rl) && near (m.lr, lr) && near (m.rr, rr))
-                    return c;
+                if (! near (m.ll, ll) || ! near (m.rl, rl) || ! near (m.lr, lr) || ! near (m.rr, rr))
+                    continue;
+                if (stage) // (round 190zj)
+                {
+                    if (p[(std::size_t) utilstage::width] != 0.0f)
+                    {
+                        if (c.mono)
+                            return std::nullopt; // (a width after Mono: Live's Width is off while Mono is on)
+                        c.width = utilstage::widthOf (p[(std::size_t) utilstage::width]);
+                    }
+                    c.bassMono = p[(std::size_t) utilstage::bassMono] >= 0.5f;
+                    c.bassHz = c.bassMono ? utilstage::bassHzOf (p[(std::size_t) utilstage::bassHz]) : 120.0;
+                    c.balance = liveBalance ? std::clamp ((double) p[1] * 2.0 - 1.0, -1.0, 1.0) : 0.0;
+                }
+                return c;
             }
     return std::nullopt;
 }
@@ -527,6 +609,10 @@ float atriumEarlyLateOf (double reflect, double diffuse) noexcept
 double reverbInputLowHz (double centre, double width) noexcept { return centre * std::pow (2.0, -0.5 * width); }
 double reverbInputHighHz (double centre, double width) noexcept { return centre * std::pow (2.0, 0.5 * width); }
 
+// Atrium's own delay before its first reflection, beyond the pre-delay (round 190ym, measured: Live Reverb renders z1
+// r00–r04 against the imports with taillab)
+constexpr double atriumPreDelayOffsetMs = 3.8;
+
 bool reverbToAtrium (const Element& device, EffectSlot& slot, Notes& notes)
 {
     if (! has (device, "DecayTime") || ! has (device, "PreDelay"))
@@ -535,7 +621,9 @@ bool reverbToAtrium (const Element& device, EffectSlot& slot, Notes& notes)
     auto& p = slot.params;
     p[(std::size_t) verbs::atrium::revision] = 0.0f; // round 190it: this map was measured on the 0.1.27 law (round 190cz)
     p[0] = unit (manual (device, "MixDirect", 0.55));                      // Dry/Wet
-    p[1] = linValue (manual (device, "PreDelay", 2.5), 0.0, 500.0);        // ms [DATA: 0.5 … 250]
+    // ms [DATA: 0.5 … 250]. Round 190ym (taillab, z1 r00–r04): Atrium's first arrival sits ~3.8 ms after its pre-delay
+    // (6.5 ms measured at 2.5 ms set, Live 2.7 ms), so the pre-delay is set that much shorter (0 at the least)
+    p[1] = linValue (std::max (0.0, manual (device, "PreDelay", 2.5) - atriumPreDelayOffsetMs), 0.0, 500.0);
     // Decay [DATA: 200 … 60000 ms; MEASURED 190cz r00–r04: Live's 1 kHz T30 ≈ 0.91 × the setting] → Atrium's decay
     // × 0.94 with the high damping below (a grid of Atrium decays and High mults against the T30 of Live's renders per
     // octave, 125 Hz … 8 kHz, at Decay 1 / 2.5 / 5 s: no octave further from Live than before, most 3 … 10 × closer)
@@ -573,9 +661,9 @@ bool reverbToAtrium (const Element& device, EffectSlot& slot, Notes& notes)
     if ((int) manual (device, "HighFilterType", 0) != 0)
         notes.approximated.push_back ("high filter as a low pass (Atrium damps with a decay multiplier)");
     // [MEASURED 190cz r00–r03: Live's tail energy grows with Decay, −16.7 / −11.5 / −8.3 dB at 1 / 2.5 / 5 s (fully
-    // wet); Atrium's stays at −3.7 dB; Atrium has no wet level of its own]
-    if (manual (device, "MixDirect", 0.55) > 0.0)
-        notes.approximated.push_back ("wet level (Atrium's fully wet tail is louder than Live's: measured +13 / +8 / +4.5 dB at Decay 1 / 2.5 / 5 s)");
+    // wet); Atrium's stays at −3.7 dB] → round 190xx: Atrium's Live law (hidden liveLaw) trims the wet level with Decay
+    // round 190yu: 2 = also Live's slow diffusion build, its C80 and its narrower side (LynxVerbs.cpp, AtriumFx)
+    p[(std::size_t) verbs::atrium::liveLaw] = 2.0f;
     return true;
 }
 
@@ -657,7 +745,9 @@ std::optional<Translated> effectFromLiveDevice (const Element& device, const Con
         t.approximate = true;
         ok = glueToCrest (device, t.slot, t.notes, t.side);
         t.sideParam = scExternal;
-        link ("Threshold", threshold, [] (double db) { return linValue (db, -60.0, 0.0); });
+        link ("Threshold", threshold, [offset = glueStatic ((int) manual (device, "Ratio", 1)).thresholdOffsetDb] (double db) {
+            return linValue (db + offset, -60.0, 0.0);
+        });
         link ("Makeup", output, [] (double db) { return linValue (db, -36.0, 36.0); });
         link ("Range", range, [] (double db) { return linValue (glueRangeDb (db), 0.0, 60.0); });
         link ("DryWet", mix, [] (double v) { return unit (v); });
@@ -666,11 +756,24 @@ std::optional<Translated> effectFromLiveDevice (const Element& device, const Con
     {
         t.from = "Utility";
         t.to = "Utility";
-        ok = utilityToUtility (device, t.slot, t.notes);
+        bool stage = false;
+        ok = utilityToUtility (device, t.slot, t.notes, &stage);
+        // (round 190ym: around the hidden rest of a gain beyond ±24 dB, which stays: the knob covers rest ± 24 dB)
+        const auto rest = (double) utilityWideDb (t.slot.params[6]);
         if (ok && ! device.boolean ("LegacyMode", false))
-            link ("Gain", 0, [] (double gain) { return gain <= 0.0 ? 0.0f : std::max (1.0e-4f, linValue (dbOfGain (gain), -24.0, 24.0)); });
+            link ("Gain", 0, [rest] (double gain) { return gain <= 0.0 ? 0.0f : std::max (1.0e-4f, linValue (dbOfGain (gain) - rest, -24.0, 24.0)); });
         // (190cx) no Balance link: Live's balance (constant power with a boost) sits in the Utility's matrix, which no
-        // single LYNX control moves — its automation / macros are listed as not carried instead of half-applied
+        // single LYNX control moves — its automation / macros are listed as not carried instead of half-applied.
+        // Round 190zj: on the Utility's Live controls (stage) the balance, the width and Bass Mono are controls of their
+        // own: linked (automation, macros, and the export writes LYNX's edits of them back)
+        if (ok && stage)
+        {
+            link ("Balance", 1, [] (double b) { return unit ((std::clamp (b, -1.0, 1.0) + 1.0) * 0.5); });
+            if (t.slot.params[(std::size_t) utilstage::width] != 0.0f)
+                link ("StereoWidth", utilstage::width, [] (double w) { return utilstage::storedOf ((float) (std::clamp (w, 0.0, 4.0) / 4.0)); });
+            link ("BassMono", utilstage::bassMono, [] (double on) { return on >= 0.5 ? 1.0f : 0.0f; });
+            link ("BassMonoFrequency", utilstage::bassHz, [] (double hz) { return utilstage::storedOf (utilstage::bassKnobOfHz (hz)); });
+        }
     }
     else if (tag == "Reverb")
     {
@@ -781,6 +884,14 @@ std::optional<Translated> effectFromLiveDevice (const Element& device, const Con
         t.to = "Auto-pan";
         t.approximate = true;
         ok = autoPanToAutoPan (device, context, t);
+        if (! ok) // (round 191h-A) its sides in phase: a tremolo
+        {
+            t = Translated {};
+            t.from = "Auto Pan";
+            t.to = "Fruity PanOMatic (volume LFO)";
+            t.approximate = true;
+            ok = autoPanTremoloTo (device, context, t);
+        }
     }
     else if (tag == "Redux2")
     {
@@ -788,6 +899,13 @@ std::optional<Translated> effectFromLiveDevice (const Element& device, const Con
         t.to = "Lo-fi";
         t.approximate = true;
         ok = reduxToLofi (device, t);
+    }
+    else if (tag == "Redux") // round 190zp (audit B-LiveReduxLegacy 7517b7, 190zc decision 12 a): Live's legacy Redux, as Redux2
+    {
+        t.from = "Redux Legacy";
+        t.to = "Lo-fi";
+        t.approximate = true;
+        ok = reduxLegacyToLofi (device, t);
     }
     // ---- lot 3 (round 190ed) ----
     else if (tag == "FilterEQ3")
@@ -878,8 +996,103 @@ std::optional<Translated> effectFromLiveDevice (const Element& device, const Con
         t.approximate = true;
         ok = spectralResonatorToHarmonia (device, t);
     }
+    // ---- lot 7 (round 190xe) ----
+    else if (tag == "Amp")
+    {
+        t.from = "Amp";
+        t.to = "Fret Channel";
+        t.approximate = true;
+        ok = ampToFret (device, t);
+    }
+    else if (tag == "Cabinet")
+    {
+        t.from = "Cabinet";
+        t.to = "Facet EQ";
+        t.approximate = true;
+        ok = cabinetToFacet (device, t);
+    }
+    else if (tag == "Pedal")
+    {
+        t.from = "Pedal";
+        t.to = "Ember Saturator";
+        t.approximate = true;
+        ok = pedalToEmber (device, t);
+    }
+    else if (tag == "Tube")
+    {
+        t.from = "Dynamic Tube";
+        t.to = "Ember Saturator";
+        t.approximate = true;
+        ok = tubeToEmber (device, t);
+    }
+    else if (tag == "AutoPan2")
+    {
+        t.from = "Auto Pan-Tremolo";
+        t.to = "Auto-pan";
+        t.approximate = true;
+        ok = autoPan2ToAutoPan (device, context.bpm, t);
+    }
+    else if (tag == "SpectrumAnalyzer")
+    {
+        t.from = "Spectrum";
+        t.to = "Wave Candy";
+        ok = spectrumToWaveCandy (device, t);
+    }
+    else if (tag == "PhaserNew")
+    {
+        const auto mode = (int) device.number ("Mode/Manual", 0.0);
+        t.from = "Phaser-Flanger";
+        t.to = mode == 1 ? "Fruity Flanger" : mode == 2 ? "Orbit (Doubler)" : "Fruity Phaser";
+        t.approximate = true;
+        ok = phaserFlangerTo (device, t);
+    }
+    // ---- lot 8 (round 191h-A) ----
+    else if (tag == "Shifter")
+    {
+        t.from = "Shifter";
+        t.approximate = true;
+        ok = shifterTo (device, context, t);
+    }
+    else if (tag == "FrequencyShifter")
+    {
+        t.from = "Frequency Shifter";
+        t.approximate = true;
+        ok = frequencyShifterTo (device, context, t);
+    }
+    else if (tag == "Phaser")
+    {
+        t.from = "Phaser";
+        t.to = "Fruity Phaser";
+        t.approximate = true;
+        ok = phaserLegacyTo (device, context, t);
+    }
+    else if (tag == "Flanger")
+    {
+        t.from = "Flanger";
+        t.to = "Fruity Flanger";
+        t.approximate = true;
+        ok = flangerLegacyTo (device, context, t);
+    }
+    else if (tag == "FilterDelay")
+    {
+        t.from = "Filter Delay";
+        t.to = "Filter Delay rack (Utility, Echoform)";
+        t.approximate = true;
+        ok = filterDelayToRack (device, context, t);
+    }
+    else if (tag == "AutoShift")
+    {
+        t.from = "Auto Shift";
+        t.to = "LYNX Tune";
+        t.approximate = true;
+        ok = autoShiftToTune (device, t);
+    }
     if (! ok)
         return std::nullopt;
+    // round 190xe: lot 7's laws are read from the presets, not yet measured against Live's sound: the report says so
+    if (tag == "Amp" || tag == "Cabinet" || tag == "Pedal" || tag == "Tube" || tag == "Shifter" || tag == "FrequencyShifter" || tag == "Phaser"
+        || tag == "Flanger" || tag == "FilterDelay" || tag == "AutoShift" || (tag == "AutoPan" && t.slot.kind == EffectKind::fruityPanOMatic) || tag == "AutoPan2")
+        t.notes.approximated.push_back ("approximated (its sound is not yet measured against Live's)");
     t.slot.enabled = device.boolean ("On/Manual", true);
     return t;
 }
@@ -1018,8 +1231,11 @@ SimplerResult applySimpler (const Element& device, ChannelDef& channel, double b
         notes.dropped.push_back ("Spread");
     if (manual (device, "VolumeAndPan/PanoramaRnd", 0.0) != 0.0)
         notes.dropped.push_back ("random pan");
-    // (velocity > volume is LYNX's own fixed law: listed once per device)
-    notes.approximated.push_back ("velocity sensitivity (LYNX's own velocity law)");
+    // round 190xx: Vel > Vol through the sampler's Live law (SamplerSettings::liveVelVol) [MEASURED 190ug s14 at 100 %;
+    // DOC at 0 %]; the amounts between follow the assumed form (listed)
+    s.liveVelVol = (float) std::clamp (manual (device, "VolumeAndPan/VolumeVelScale", 0.35), 0.0, 1.0);
+    if (s.liveVelVol > 0.001f && s.liveVelVol < 0.999f)
+        notes.approximated.push_back ("velocity sensitivity between 0 and 100 % (Live's law measured at 100 %)");
 
     // The part's region, as fractions of the file (a single sample only: zones play whole files)
     const auto partStart = part.number ("SampleStart", 0), partEnd = part.number ("SampleEnd", frames);

@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "core/Denormals.h"
+#include "core/FxSleep.h"
 #include "core/IldspMath.h"
 #include "core/Song.h"
 
@@ -37,7 +38,10 @@ inline float minss (float a, float b) noexcept { return a < b ? a : b; }
 inline bool below (float a, float b) noexcept { return ! (a >= b); }     // comiss + setb: true when unordered
 inline bool differ (float a, float b) noexcept { return a < b || a > b; } // ucomiss + setne: false when unordered
 inline int cvtt (float v) noexcept { return _mm_cvttss_si32 (_mm_set_ss (v)); }
-inline float fmodf_ (float x, float y) noexcept { return std::fmod (x, y); }
+// round 190zk (H1): fmod is exact, and returns x itself when 0 <= x < y (|x| < |y|, the sign of x): that case (most
+// calls: a phase or position below its length) skips the library call, with the same bits (NaN, 0, ±inf and negative
+// operands fail the test and go to std::fmod)
+inline float fmodf_ (float x, float y) noexcept { return x >= 0.0f && x < y ? x : std::fmod (x, y); }
 inline float wrap (float x, float len) noexcept { return fmodf_ (fmodf_ (x, len) + len, len); }
 // x − floor(x) the library's way (cvttss2si, one less below zero; large or integral values give 0)
 inline float frac (float x) noexcept
@@ -212,6 +216,13 @@ void Engine::clear() noexcept
     }
 }
 
+void Engine::transportFlush() noexcept
+{
+    clear();
+    fade[0] = fade[1] = 1.0f;
+    setParam (12, 1.0f);
+}
+
 int Engine::latency() const noexcept
 {
     if (lookahead == 0.0f)
@@ -323,6 +334,10 @@ void Engine::process (const float* inL, const float* inR, const float* detL, con
             flushZone = 1.0f;
             flushRequest = false;
         }
+        // round 190zk: the bands are skipped while their input is exact zeros and they are at rest (LYNX_FX_SLEEP=off
+        // runs them, for A/B)
+        bandsAtRest = fxsleep::enabled() && fxsleep::zeros (in[2].data(), in[3].data(), m)
+                      && detectorAtRest (kSmooth * ((1.5f - thrS) + (1.0f - sensitivity) * (1.0f - sensitivity) * 6.5f) + thrS);
         compute (m);
         for (int c = 0; c < 2; ++c)
         {
@@ -340,6 +355,80 @@ void Engine::process (const float* inL, const float* inR, const float* detL, con
             std::memcpy (sendR + done, out[3].data(), sizeof (float) * (std::size_t) m);
         done += m;
     }
+}
+
+// the detector's eight bands for one sample of its input x (the filter states f, the bands' followers bd): how many
+// rose (round 190zk: out of compute(), so detectorAtRest() can run it on a copy)
+inline int Engine::bands (float x, float thr, Svf* f, Band* bd) const noexcept
+{
+    auto sA = step (f[0], c2010, x - (c2010.gk * f[0].s1 + f[0].s2));
+    const float hiA = x - sA.bp * twoSqrt2;
+    auto sB = step (f[1], c2010, sA.lp - (f[1].s1 * c2010.gk + f[1].s2));
+    const float lowA = sB.lp;
+    auto sC = step (f[2], c355, lowA - (c355.gk * f[2].s1 + f[2].s2));
+    const float hiC = lowA - sC.bp * twoSqrt2;
+    auto sD = step (f[3], c355, sC.lp - (f[3].s1 * c355.gk + f[3].s2));
+    const float lowC = sD.lp;
+    auto sE = step (f[4], c149, lowC - (c149.gk * f[4].s1 + f[4].s2));
+    auto sF = step (f[5], c149, sE.lp - (f[5].s1 * c149.gk + f[5].s2));
+    const float b0 = sF.lp;
+    const float b1 = (lowC - sE.bp * twoSqrt2) - b0;
+
+    int count = (int) onset (bd[0], b0, thr);
+    count += (int) onset (bd[1], b1, thr);
+
+    auto sG = step (f[6], c845, hiC - ((c845.gk * f[6].s1 + lowC) + f[6].s2));
+    auto sH = step (f[7], c845, sG.lp - (f[7].s1 * c845.gk + f[7].s2));
+    const float b2 = sH.lp;
+    const float b3 = (hiC - (sG.bp * twoSqrt2 + lowC)) - b2;
+    count += (int) onset (bd[2], b2, thr);
+    count += (int) onset (bd[3], b3, thr);
+
+    auto sI = step (f[8], c11373, hiA - ((c11373.gk * f[8].s1 + lowA) + f[8].s2));
+    const float hiI = hiA - (sI.bp * twoSqrt2 + lowA);
+    auto sJ = step (f[9], c11373, sI.lp - (f[9].s1 * c11373.gk + f[9].s2));
+    const float lowI = sJ.lp;
+    auto sK = step (f[10], c4782, lowI - (c4782.gk * f[10].s1 + f[10].s2));
+    auto sL = step (f[11], c4782, sK.lp - (f[11].s1 * c4782.gk + f[11].s2));
+    const float b4 = sL.lp;
+    const float b5 = (lowI - sK.bp * twoSqrt2) - b4;
+    count += (int) onset (bd[4], b4, thr);
+    count += (int) onset (bd[5], b5, thr);
+
+    auto sM = step (f[12], c27051, hiI - ((c27051.gk * f[12].s1 + lowI) + f[12].s2));
+    const float hiM = sM.bp * twoSqrt2;
+    auto sN = step (f[13], c27051, sM.lp - (f[13].s1 * c27051.gk + f[13].s2));
+    const float b6 = sN.lp;
+    const float b7 = (hiI - (hiM + lowI)) - b6;
+    count += (int) onset (bd[6], b6, thr);
+    count += (int) onset (bd[7], b7, thr);
+    return count;
+}
+
+// Round 190zk (H1): the detector's eight bands at rest. compute() may skip them (count = 0) for a chunk whose detector
+// input is exact zeros when one sample of zeros, run by the same code on a copy, leaves every filter state and every
+// band's followers, magnitude and level bit for bit as they are and fires no band: the next sample then starts from
+// the same state with the same input, and so on (a fixed point). After sound the filter states often stop at tiny
+// values (under flush-to-zero their steps round to nothing) and stay there; the followers fall to +0. The followers
+// must be +0: then each band's slow output is 0, its ratio sits at the 0.001 floor (log −6.9) and the threshold, which
+// glides but never goes below 0, picks the same attack every sample, so the test does not depend on it. The loops, the
+// dry path, the triggers' counters, the generator and the pan still run every sample: they move with time and the
+// song position even in silence (a full sleep would have to replay all of it).
+bool Engine::detectorAtRest (float thr) const noexcept
+{
+    Svf f[16];
+    Band bd[8];
+    std::copy (std::begin (sv), std::end (sv), f);
+    std::copy (std::begin (band), std::end (band), bd);
+    if (bands (0.0f, thr, f, bd) != 0)
+        return false;
+    if (std::memcmp (f, sv, sizeof (f)) != 0 || std::memcmp (bd, band, sizeof (bd)) != 0)
+        return false;
+    for (const auto& b : band)
+        for (int k = 0; k < 4; ++k)
+            if (b.slow[k] != 0.0f || b.fast[k] != 0.0f)
+                return false;
+    return true;
 }
 
 void Engine::compute (int n) noexcept
@@ -383,56 +472,21 @@ void Engine::compute (int n) noexcept
         index = pos;
         const auto posF = (float) pos;
 
-        // the detector's input and its eight bands
-        float x = in[3][(std::size_t) i];
-        if (srcBoth)
-            x = (x + in[2][(std::size_t) i]) * sqrtHalf;
-        else if (! srcRight)
-            x = in[2][(std::size_t) i];
-        auto sA = step (sv[0], c2010, x - (c2010.gk * sv[0].s1 + sv[0].s2));
-        const float hiA = x - sA.bp * twoSqrt2;
-        auto sB = step (sv[1], c2010, sA.lp - (sv[1].s1 * c2010.gk + sv[1].s2));
-        const float lowA = sB.lp;
-        auto sC = step (sv[2], c355, lowA - (c355.gk * sv[2].s1 + sv[2].s2));
-        const float hiC = lowA - sC.bp * twoSqrt2;
-        auto sD = step (sv[3], c355, sC.lp - (sv[3].s1 * c355.gk + sv[3].s2));
-        const float lowC = sD.lp;
-        auto sE = step (sv[4], c149, lowC - (c149.gk * sv[4].s1 + sv[4].s2));
-        auto sF = step (sv[5], c149, sE.lp - (sv[5].s1 * c149.gk + sv[5].s2));
-        const float b0 = sF.lp;
-        const float b1 = (lowC - sE.bp * twoSqrt2) - b0;
-
+        // the band threshold's glide (round 190zk: moved up from between the bands; it reads none of their values)
         const float thrV = (1.5f - thrS) + threshold;
         const float thr = kSmooth * thrV + thrS;
         thrS = kSmooth2 * thrV + thrS;
-        int count = (int) onset (band[0], b0, thr);
-        count += (int) onset (band[1], b1, thr);
-
-        auto sG = step (sv[6], c845, hiC - ((c845.gk * sv[6].s1 + lowC) + sv[6].s2));
-        auto sH = step (sv[7], c845, sG.lp - (sv[7].s1 * c845.gk + sv[7].s2));
-        const float b2 = sH.lp;
-        const float b3 = (hiC - (sG.bp * twoSqrt2 + lowC)) - b2;
-        count += (int) onset (band[2], b2, thr);
-        count += (int) onset (band[3], b3, thr);
-
-        auto sI = step (sv[8], c11373, hiA - ((c11373.gk * sv[8].s1 + lowA) + sv[8].s2));
-        const float hiI = hiA - (sI.bp * twoSqrt2 + lowA);
-        auto sJ = step (sv[9], c11373, sI.lp - (sv[9].s1 * c11373.gk + sv[9].s2));
-        const float lowI = sJ.lp;
-        auto sK = step (sv[10], c4782, lowI - (c4782.gk * sv[10].s1 + sv[10].s2));
-        auto sL = step (sv[11], c4782, sK.lp - (sv[11].s1 * c4782.gk + sv[11].s2));
-        const float b4 = sL.lp;
-        const float b5 = (lowI - sK.bp * twoSqrt2) - b4;
-        count += (int) onset (band[4], b4, thr);
-        count += (int) onset (band[5], b5, thr);
-
-        auto sM = step (sv[12], c27051, hiI - ((c27051.gk * sv[12].s1 + lowI) + sv[12].s2));
-        const float hiM = sM.bp * twoSqrt2;
-        auto sN = step (sv[13], c27051, sM.lp - (sv[13].s1 * c27051.gk + sv[13].s2));
-        const float b6 = sN.lp;
-        const float b7 = (hiI - (hiM + lowI)) - b6;
-        count += (int) onset (band[6], b6, thr);
-        count += (int) onset (band[7], b7, thr);
+        int count = 0;
+        if (! bandsAtRest) // round 190zk: see detectorAtRest()
+        {
+            // the detector's input and its eight bands
+            float x = in[3][(std::size_t) i];
+            if (srcBoth)
+                x = (x + in[2][(std::size_t) i]) * sqrtHalf;
+            else if (! srcRight)
+                x = in[2][(std::size_t) i];
+            count = bands (x, thr, sv, band);
+        }
 
         // the trigger: an odd count of rising bands, at least 20 ms after the last one (the program's bitwise and)
         const int trig = count & (int) ((float) hold >= holdLen);
@@ -711,6 +765,19 @@ public:
     // the look-ahead the plug-in reports to FL's PDC: trunc(rate · 0.005)
     int latencySamples() const noexcept override { return (int) (rate * 0.005f); }
     void setSongPosition (double t) noexcept override { ticks = t; }
+    void setPlaying (bool on) noexcept override { playing = on; }
+    // round 190wp: from slot revision 5, FL's Flush when playback starts (FL sends it to every plug-in; Transporter
+    // fades its output out and back in: about 0.17 s of silence at the start of playback and of an export, as in FL's
+    // renders of its factory presets). Projects saved before keep playing through.
+    void setEngineRev (int rev) noexcept override { flushOnPlay = rev >= 5, flushAtEnd = rev >= 32; }
+    // round 191k-A (revision 32): FL's render flushes Transporter at the song's end too: its look-ahead's last 220 samples
+    // before the end come out as zeros, then the flushed engine's tail (FL 2026's renders of the six factory presets, audit
+    // fxbank B-Transporter: exact from 220 samples before the end in four of them)
+    void flRenderEnd() noexcept override
+    {
+        if (flushAtEnd && ready)
+            engine->transportFlush();
+    }
     void setSidechain (const float* l, const float* r) noexcept override
     {
         scL = l;
@@ -786,6 +853,9 @@ public:
             engine->setParam (22, (float) bpm);
             tempo = bpm;
         }
+        if (flushOnPlay && playing && ! wasPlaying)
+            engine->transportFlush();
+        wasPlaying = playing;
         for (int done = 0; done < n;)
         {
             const int m = std::min (blockSize, n - done);
@@ -837,7 +907,7 @@ private:
     float *sendL = nullptr, *sendR = nullptr;
     double ticks = 0.0, tempo = -1.0;
     float rate = 44100.0f;
-    bool ready = false, sidechained = false;
+    bool ready = false, sidechained = false, playing = false, wasPlaying = false, flushOnPlay = false, flushAtEnd = false;
 };
 } // namespace
 

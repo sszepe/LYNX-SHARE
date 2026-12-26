@@ -1,4 +1,5 @@
 #include "ui/NotesPanel.h"
+#include "engine/SafeText.h"
 
 #include "core/Lyrics.h"
 #include "engine/AudioEngine.h"
@@ -12,7 +13,7 @@ namespace
 constexpr double commitAfterMs = 700.0;
 
 juce::String normalised (juce::String text) { return text.replace ("\r\n", "\n").replace ("\r", "\n"); }
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // (own keys: "Notes" and "Clip" are musical notes and clipping in the tables)
 juce::String modeName (itemnotes::Kind k)
@@ -28,6 +29,35 @@ juce::String modeName (itemnotes::Kind k)
     return {};
 }
 } // namespace
+
+void NotesTextEditor::addPopupMenuItems (juce::PopupMenu& menu, const juce::MouseEvent* e)
+{
+    // round 190yv (notes 283d6c): JUCE's performPopupMenuAction runs these ids (Delete = remove the selection, no clipboard)
+    namespace ids = juce::StandardApplicationCommandIDs;
+    const auto writable = ! isReadOnly();
+    const auto selected = ! getHighlightedRegion().isEmpty();
+    // (whether the text's undo has a step: JUCE keeps its undo private, its own menu says it)
+    bool canUndo = false, canRedo = false;
+    {
+        juce::PopupMenu own;
+        juce::TextEditor::addPopupMenuItems (own, e);
+        for (juce::PopupMenu::MenuItemIterator it (own); it.next();)
+        {
+            const auto& item = it.getItem();
+            canUndo = canUndo || (item.itemID == ids::undo && item.isEnabled);
+            canRedo = canRedo || (item.itemID == ids::redo && item.isEnabled);
+        }
+    }
+    menu.addItem (ids::undo, tr ("Undo"), canUndo);
+    menu.addItem (ids::redo, tr ("Redo"), canRedo);
+    menu.addSeparator();
+    menu.addItem (ids::cut, tr ("Cut"), writable && selected);
+    menu.addItem (ids::copy, tr ("Copy"), selected);
+    menu.addItem (ids::paste, tr ("Paste"), writable && juce::SystemClipboard::getTextFromClipboard().isNotEmpty());
+    menu.addItem (ids::del, tr ("Delete"), writable && selected);
+    menu.addSeparator();
+    menu.addItem (ids::selectAll, tr ("Select all"), ! isEmpty());
+}
 
 NotesPanel::NotesPanel (AudioEngine& e, Hooks h) : engine (e), hooks (std::move (h))
 {
@@ -66,7 +96,7 @@ NotesPanel::NotesPanel (AudioEngine& e, Hooks h) : engine (e), hooks (std::move 
     editor.setMultiLine (true, true); // (word wrap)
     editor.setReturnKeyStartsNewLine (true);
     editor.setScrollbarsShown (true);
-    editor.setFont (theme::font (14.0f));
+    editor.setFont (theme::font (theme::px (14.0f)));
     editor.setLineSpacing (1.25f);
     editor.setIndents (8, 6);
     editor.setTitle (trc ("@notes window: Notes"));
@@ -294,7 +324,7 @@ void NotesPanel::commit()
     const auto text = shownText.toStdString(); // (as typed: the window reads it back every check, a trimmed end would move the caret)
     const auto t = editedTarget;
     if (itemnotes::valid (engine.getSong(), t) && text != itemnotes::get (engine.getSong(), t))
-        engine.editSong ([&text, t] (Song& s) { itemnotes::set (s, t, text); });
+        engine.editSong (undonames::Action::notesEdit, [&text, t] (Song& s) { itemnotes::set (s, t, text); });
 }
 
 void NotesPanel::timerCallback()

@@ -4,9 +4,13 @@
 // Buffers are allocated in the constructor already sized for 192 kHz, so prepare() and
 // process() never allocate and can run on the audio thread.
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "core/Song.h"
@@ -15,6 +19,30 @@ namespace lynx
 {
 struct LiveInput;
 struct HardwareOutput;
+
+// Round 190ys: does any of the first `count` parameters differ (`!=`, as std::array's operator!= and the loops it replaces
+// compare: a NaN differs from everything)? Sixteen at a time without an early exit inside (the compiler compares them
+// together), then a stop at the first group that differs: an effect that checks its parameters at every block (and at
+// every piece of a block split by a tempo automation) spent ~800 instructions on 192 equal ones one by one, and one
+// whose parameters move (automation) still stops in the first group.
+template <std::size_t N, std::size_t M>
+inline bool paramsDiffer (const std::array<float, N>& a, const std::array<float, M>& b, int count = (int) (N < M ? N : M)) noexcept
+{
+    constexpr int group = 16;
+    int i = 0;
+    for (; i + group <= count; i += group)
+    {
+        int differ = 0;
+        for (int j = 0; j < group; ++j)
+            differ |= a[(std::size_t) (i + j)] != b[(std::size_t) (i + j)] ? 1 : 0;
+        if (differ != 0)
+            return true;
+    }
+    for (; i < count; ++i)
+        if (a[(std::size_t) i] != b[(std::size_t) i])
+            return true;
+    return false;
+}
 
 // Parameter description for the UI (all values are 0..1 in the model).
 struct EffectParamInfo
@@ -30,6 +58,53 @@ struct EffectInfo
 };
 
 const EffectInfo& effectInfo (EffectKind kind);
+
+// Round 190ym: the Utility's hidden parameter 6 (no control, no text; saved while non-zero), set only by the Live
+// Utility translator: the part of Live's gain (−∞ … +35 dB) beyond the knob's ±24 dB, so Live's +35 / −35 dB pairs
+// around a device keep their level into it (190cz z1 / z3 Glue cases). 0 = none (every project before, bit for bit);
+// otherwise (v − 0.5) · 96 dB.
+inline float utilityWideDb (float v) noexcept { return v <= 0.0f ? 0.0f : (std::min (v, 1.0f) - 0.5f) * 96.0f; }
+inline float utilityWideValue (double db) noexcept
+{
+    return db == 0.0 ? 0.0f : (float) std::max (1.0e-6, std::min (1.0, db / 96.0 + 0.5));
+}
+
+// Round 190yz (rows B-Utility / B-LiveUtility): Live Utility's own controls on LYNX's Utility page, as hidden parameters
+// after 6 (each saved only while used; all 0 = the Utility as before, so every project before plays and saves bit for
+// bit). After the stereo matrix, in Live's order: Phase L / R (0 / 1), Width (Live's mid / side width 0 … 400 %), Bass
+// Mono (the side signal high-passed: mono below the frequency, Live's 50 … 500 Hz), then the Balance knob (parameter 1)
+// with Live's constant-power law when "Live balance" is on (0 = LYNX's own, the opposite side lowered), then the gain.
+// Width and the bass frequency keep 0 for Live's default (100 %, 120 Hz); a value is stored as 1 + the knob's 0 … 1.
+namespace utilstage
+{
+constexpr int phaseL = 7, phaseR = 8, bassMono = 9, liveBalance = 10, width = 11, bassHz = 12, lastParam = 12;
+constexpr float widthDefaultKnob = 0.25f;                 // 100 % of 0 … 400 %
+inline float knobOf (float stored, float defaultKnob) noexcept { return stored >= 1.0f ? std::min (stored - 1.0f, 1.0f) : defaultKnob; }
+inline float storedOf (float knob) noexcept { return 1.0f + (knob <= 0.0f ? 0.0f : knob >= 1.0f ? 1.0f : knob); }
+inline double widthOfKnob (float knob) noexcept { return 4.0 * (double) (knob <= 0.0f ? 0.0f : knob >= 1.0f ? 1.0f : knob); }
+inline double bassHzOfKnob (float knob) noexcept { return 50.0 * std::pow (10.0, (double) (knob <= 0.0f ? 0.0f : knob >= 1.0f ? 1.0f : knob)); }
+inline float bassKnobOfHz (double hz) noexcept { return (float) std::log10 (std::clamp (hz, 50.0, 500.0) / 50.0); }
+inline float bassDefaultKnob() noexcept { return bassKnobOfHz (120.0); } // Live's default
+inline double widthOf (float stored) noexcept { return widthOfKnob (knobOf (stored, widthDefaultKnob)); }
+inline double bassHzOf (float stored) noexcept { return bassHzOfKnob (knobOf (stored, bassDefaultKnob())); }
+// Live's balance law (constant power, +3 dB at the near side: alsdev::utilityBalanceGains, measured 190cw r15)
+inline std::pair<double, double> liveBalanceGains (double balance) noexcept
+{
+    const auto t = (std::clamp (balance, -1.0, 1.0) + 1.0) * 0.25 * 3.14159265358979323846;
+    return { 1.4142135623730951 * std::cos (t), 1.4142135623730951 * std::sin (t) };
+}
+// any of the controls above in use (else the Utility runs its matrix as before)
+template <class Params>
+inline bool stageUsed (const Params& p) noexcept
+{
+    // (branch-free, three 64-bit words for the six floats 7 … 12: the Utility asks once per block, Patchers hold dozens
+    // of them; -0 counts as 0, as != 0.0f)
+    static_assert (lastParam - phaseL == 5);
+    std::uint64_t w[3];
+    std::memcpy (w, p.data() + phaseL, sizeof (w));
+    return ((w[0] | w[1] | w[2]) & 0x7fffffff7fffffffull) != 0;
+}
+} // namespace utilstage
 
 // Text for a parameter value, converted to its real unit (dB, ms, %...).
 std::string formatEffectParam (EffectKind kind, int param, float value01, double bpm);
@@ -67,6 +142,9 @@ const char* hiddenEffectParamName (EffectKind kind, int index) noexcept;
 // round 190mg: Compressor's hidden law (after its named parameters; saved only while non-zero): 1 = the vintage voicing's
 // Renaissance law (core/VoiceMatch.h progcomp::Renaissance), set only by the Renaissance Compressor translator
 constexpr int compressorRenLaw = 20;
+// round 190xx: Filter's Live Auto Filter law (hidden after its named parameters, saved while non-zero; set only by the
+// Auto Filter translator): [5] 1 = on (Q 0.5 … 48, the band pass peaking at its Q, the output gain), [6] Output / 2
+constexpr int filterLiveLaw = 5, filterLiveGain = 6;
 // round 190mm (sub-round dyn): the one-knob vocal compressor's law (core/RenDynamics.h rendyn::Vox; 1 = on, set only by
 // the Renaissance Vox translator) and its own values, hidden and saved while non-zero: the gate (0 = off, else −80 … 0 dB),
 // the gate's release (10 … 250 ms) and the output gain (0 … −36 dB); its threshold knob is Threshold [0]
@@ -184,6 +262,9 @@ public:
     virtual void setSongPosition (double /*ticks*/) noexcept {}
     // Whether the song is playing during the next process() (effects that follow the host transport, like Newtone).
     virtual void setPlaying (bool /*playing*/) noexcept {}
+    // Round 191k-A (EffectSlot::engineRev 32): the end of the song in the whole-song render of an FL project (FL's render
+    // stops the transport there, between two of the effect's calls; Song::flRenderEnd). Only Transporter reacts.
+    virtual void flRenderEnd() noexcept {}
     // Sidechain input for the next process(): another track's output, or nullptr if that track is
     // silent. Only called when the slot has a sidechain.
     virtual void setSidechain (const float* /*left*/, const float* /*right*/) noexcept {}
@@ -235,6 +316,11 @@ public:
     // (1 s for built-ins), never later. −1 = not declared: the fixed hold. Audio thread; cheap (worked out when the
     // settings change).
     virtual int tailSamples() const noexcept { return -1; }
+    // Round 190yd (row 421): an effect that plays its own source whatever its input (Newtone / Newtime in slave mode) says,
+    // after setSongPosition / setPlaying, that its next block of n samples would leave the buffers exactly as they are
+    // (stopped, no sample, its sample over): it then makes the state changes process() would, and the renderer skips the
+    // slot's block (the output is bit-identical: the input passes unchanged). Audio thread; cheap.
+    virtual bool idleBlock (int /*n*/, const EffectParams& /*params*/, double /*bpm*/) noexcept { return false; }
     // Round 190ts: the live engine's renderer, before each block: the transport is stopped and silent units may sleep
     // (a Patcher's graph, patcher::Graph::setStoppedSleep). Never on for playing, exports or any offline render.
     virtual void setStoppedSleep (bool /*on*/) noexcept {}

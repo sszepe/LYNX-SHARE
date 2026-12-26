@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace lynx
 {
@@ -40,6 +41,9 @@ inline juce::Colour outline { 0xff747983 };      // outlines that must read at 3
 inline juce::Colour textPrimary { 0xffeceef2 };
 inline juce::Colour textSecondary { 0xffa1a6b0 };
 inline juce::Colour textDisabled { 0xff767b85 }; // round 190je: 3.6:1 on bg3 (was #60656F, 2.6:1)
+// round 190yl (audit C15, B7 "a disabled-alpha token"): one alpha for a disabled control's own colour (it was 0.35, 0.4,
+// 0.45 and 0.5 in places; 0.45 was the most used). textPrimary itself goes to textDisabled instead.
+inline constexpr float disabledAlpha = 0.45f;
 
 // the red accent
 inline juce::Colour accent { 0xffe5383b };
@@ -52,15 +56,15 @@ inline juce::Colour onAccent { 0xffffffff };     // text/icons drawn on the acce
 inline juce::Colour selection { 0xffe5383b }; // = accent: selected notes/clips outline
 inline juce::Colour selectionFill { 0x2ee5383b };               // selection rectangles
 inline juce::Colour playhead { 0xffe5383b }; // = accent
-inline juce::Colour record { 0xffff3b3f };
-inline juce::Colour automation { 0xff4cc9c0 };                   // automation curves and clips
-inline juce::Colour info { 0xff6ea8fe };                         // secondary values (pan, links)
-inline juce::Colour ledOn { 0xff3ddc84 };                        // "active/unmuted" LEDs
+inline juce::Colour record { themes::fixed::record };
+inline juce::Colour automation { themes::fixed::automation };                   // automation curves and clips
+inline juce::Colour info { themes::fixed::info };                         // secondary values (pan, links)
+inline juce::Colour ledOn { themes::fixed::ledOn };                        // "active/unmuted" LEDs
 inline juce::Colour ledOff { 0xff3a3e47 };
-inline juce::Colour warning { 0xfff5b942 };                      // markers, missing items
-inline juce::Colour meterLow { 0xff3ddc84 };
-inline juce::Colour meterMid { 0xfff5c542 };
-inline juce::Colour meterClip { 0xffff3b3f };
+inline juce::Colour warning { themes::fixed::warning };                      // markers, missing items
+inline juce::Colour meterLow { themes::fixed::meterLow };
+inline juce::Colour meterMid { themes::fixed::meterMid };
+inline juce::Colour meterClip { themes::fixed::meterClip };
 // Round 190qh (D2-MX7, Options › Theme › "Own meter thresholds", a LYNX extra): where the track meters turn yellow and red
 // (dBFS). Off = each meter keeps its own (the Mixer's FL gradient: green to -18, yellow at -6, red from 0).
 inline bool meterZonesOwn = false;
@@ -91,6 +95,118 @@ inline juce::Colour audioClip { 0xff5a87b8 };
 inline juce::Colour defaultTrack { 0xff485156 };
 } // namespace colour
 
+// Round 190zg-c (audit C10, K-consistency adb1b3 / K-theme 5a2caf): ONE scale of accent alphas, so a tint of the accent
+// is one of a few steps instead of 38 hand-picked values. accent.withAlpha (alpha::wash) etc.; the steps are variables
+// because the High contrast preset lifts the faint ones (setAlphaScaleFor). Each step sits within 0.05 of the values it
+// replaced (the default look moves by at most that much alpha where a value was not a step already).
+namespace alpha
+{
+namespace base
+{
+inline constexpr float faint = 0.10f, wash = 0.18f, tint = 0.25f, fill = 0.35f, half = 0.45f, line = 0.55f, bold = 0.70f,
+                       strong = 0.85f;
+}
+inline float faint = base::faint;   // hover tints, row washes, glows
+inline float wash = base::wash;     // a selected row's or a lit area's tint (= selectionFill's 0x2e)
+inline float tint = base::tint;     // a pressed / armed fill
+inline float fill = base::fill;     // a selected region, ghost notes, a range fill
+inline float half = base::half;     // a secondary mark
+inline float line = base::line;     // an outline or a line drawn in the accent, dimmed
+inline float bold = base::bold;     // a strong outline
+inline float strong = base::strong; // nearly the accent itself (a cursor, a current row)
+// the steps for a palette: base, or (a high-contrast background, ThemePalette's highContrastLuminance) the faint three
+// lifted so a tint still reads on pure black
+void setScaleFor (bool highContrast) noexcept;
+} // namespace alpha
+
+// Issue #454 (round 190wm, audit 190wd C1): a colour given to a control once (IconButton's on / icon colours) that may be
+// one of the accent family. Kept as its role (+ alpha) and resolved when painted, so a live change of the accent reaches
+// buttons built before it; any other colour stays as given. The default (red) look is the same.
+struct LiveColour
+{
+    enum class Role : std::uint8_t { fixed, accent, accentHover, accentPressed, accentMuted, onAccent };
+    Role role = Role::fixed;
+    juce::Colour fixed;
+    float alpha = 1.0f;
+
+    LiveColour() = default;
+    LiveColour (juce::Colour c) : LiveColour (of (c)) {} // (implicit: a member that was a juce::Colour takes one as before)
+    operator juce::Colour() const noexcept { return get(); }
+
+    // `c` as a role when its RGB is the accent family's now (onAccent only when `onAccentToo`: a white given as the
+    // text on the accent), else fixed
+    static LiveColour of (juce::Colour c, bool onAccentToo = false) noexcept
+    {
+        LiveColour l {};
+        l.fixed = c;
+        const auto rgb = c.getARGB() & 0x00ffffffu;
+        const auto same = [rgb] (juce::Colour token) { return (token.getARGB() & 0x00ffffffu) == rgb; };
+        if (c.isTransparent())
+            return l;
+        if (same (colour::accent))
+            l.role = Role::accent;
+        else if (same (colour::accentHover))
+            l.role = Role::accentHover;
+        else if (same (colour::accentPressed))
+            l.role = Role::accentPressed;
+        else if (same (colour::accentMuted))
+            l.role = Role::accentMuted;
+        else if (onAccentToo && same (colour::onAccent))
+            l.role = Role::onAccent;
+        if (l.role != Role::fixed)
+            l.alpha = c.getFloatAlpha();
+        return l;
+    }
+    juce::Colour get() const noexcept
+    {
+        switch (role)
+        {
+            case Role::accent: return colour::accent.withMultipliedAlpha (alpha);
+            case Role::accentHover: return colour::accentHover.withMultipliedAlpha (alpha);
+            case Role::accentPressed: return colour::accentPressed.withMultipliedAlpha (alpha);
+            case Role::accentMuted: return colour::accentMuted.withMultipliedAlpha (alpha);
+            case Role::onAccent: return colour::onAccent.withMultipliedAlpha (alpha);
+            case Role::fixed: break;
+        }
+        return fixed;
+    }
+    bool isPlain (Role r) const noexcept { return role == r && alpha >= 1.0f; } // the role itself, opaque
+
+    // A role given by name, with the colour it has in the default theme (round 190yn): for colours defined at namespace
+    // scope, which must not read another global colour while statics are initialised (that order is not fixed across
+    // translation units: the zig / MinGW Windows build initialised skin::colour::crimson before theme::colour::accent)
+    static LiveColour ofRole (Role r, juce::Colour defaultLook) noexcept
+    {
+        LiveColour l {};
+        l.role = r;
+        l.fixed = defaultLook;
+        return l;
+    }
+
+    // juce::Colour's own calls, on the colour now (a drop-in for a member that was a juce::Colour)
+    juce::Colour withAlpha (float a) const noexcept { return get().withAlpha (a); }
+    juce::Colour withMultipliedAlpha (float a) const noexcept { return get().withMultipliedAlpha (a); }
+    juce::Colour brighter (float amount = 0.4f) const noexcept { return get().brighter (amount); }
+    juce::Colour darker (float amount = 0.4f) const noexcept { return get().darker (amount); }
+    juce::Colour interpolatedWith (juce::Colour other, float p) const noexcept { return get().interpolatedWith (other, p); }
+    juce::Colour overlaidWith (juce::Colour other) const noexcept { return get().overlaidWith (other); }
+    juce::Colour withRotatedHue (float amount) const noexcept { return get().withRotatedHue (amount); }
+    juce::Colour withMultipliedSaturation (float amount) const noexcept { return get().withMultipliedSaturation (amount); }
+    juce::Colour withMultipliedBrightness (float amount) const noexcept { return get().withMultipliedBrightness (amount); }
+    juce::Colour withSaturation (float s) const noexcept { return get().withSaturation (s); }
+    juce::Colour withBrightness (float b) const noexcept { return get().withBrightness (b); }
+    juce::Colour contrasting (float amount = 1.0f) const noexcept { return get().contrasting (amount); }
+    juce::uint32 getARGB() const noexcept { return get().getARGB(); }
+    juce::uint8 getAlpha() const noexcept { return get().getAlpha(); }
+    float getFloatAlpha() const noexcept { return get().getFloatAlpha(); }
+    float getPerceivedBrightness() const noexcept { return get().getPerceivedBrightness(); }
+    float getHue() const noexcept { return get().getHue(); }
+    float getSaturation() const noexcept { return get().getSaturation(); }
+    float getBrightness() const noexcept { return get().getBrightness(); }
+    bool isTransparent() const noexcept { return get().isTransparent(); }
+    bool isOpaque() const noexcept { return get().isOpaque(); }
+};
+
 // --- Options › Theme › "Soft look" (round 190qw, queue item 67; Discord 11-23: the flatter 0.1.29 look as a switch) -------
 // A LYNX option, off by default (the FL-like look stays the default): flat steps and plates instead of FL's keycaps and
 // gradients, track / pattern / channel / mixer colours muted towards the panels, slimmer Channel rack rows and plugin
@@ -106,6 +222,86 @@ inline juce::Colour softened (juce::Colour c)
         return c;
     return c.withMultipliedSaturation (0.62f).withBrightness (juce::jmin (c.getBrightness(), 0.5f));
 }
+
+// Issue #422 (round 190xm, LYNX extra "appearance.areaTones", visual only, on by default): each big area keeps a tone
+// of its own, worked out from the theme's tokens (so every theme gets them): the top bar a baked-in band (lighter at its
+// top edge, darker at its foot), the Browser a cool, slightly deeper tint behind its names (more contrast for the text),
+// the Mixer a deeper well with a lit top edge, so it stands apart as a unit (Bitwig's areas). Off = one surface everywhere.
+// Round 191m (issue #422's rest): Settings › Theme's area dots (themes::Dot::topBar ... effects) set an area's colour of its
+// own (`own`, 0 = the tone worked out from the theme, as before), and the plugin windows' title strips get a tone too: an
+// instrument's cool (towards the automation teal), an effect's warm (towards the markers' amber), so the two kinds tell
+// apart at a glance (OCTAV3R: "Instrument window border could have a distinct color, FX plugin also").
+namespace colour::areas
+{
+inline bool tones = true;
+enum Area : int { topBar = 0, browserArea, mixerArea, instruments, effects, count };
+inline std::array<juce::uint32, (std::size_t) Area::count> own {};
+inline bool hasOwn (Area a) noexcept { return own[(std::size_t) a] != 0; }
+inline juce::Colour ownColour (Area a) noexcept { return juce::Colour (own[(std::size_t) a] | 0xff000000u); }
+inline juce::Colour browser()
+{
+    return hasOwn (browserArea) ? ownColour (browserArea) : tones ? bg2.interpolatedWith (info, 0.035f).darker (0.12f) : bg2;
+}
+inline juce::Colour toolbar() { return hasOwn (topBar) ? ownColour (topBar) : bg3; } // (the band's middle)
+inline juce::Colour toolbarTop() { return tones ? toolbar().brighter (0.06f) : toolbar(); }
+inline juce::Colour toolbarFoot() { return tones ? toolbar().darker (0.18f) : toolbar(); }
+inline juce::Colour mixer() { return hasOwn (mixerArea) ? ownColour (mixerArea) : tones ? bg1.darker (0.22f) : bg1; }
+inline juce::Colour mixerEdge() { return hasOwn (mixerArea) ? ownColour (mixerArea).brighter (0.35f) : bg5; } // (the lit top edge, drawn only with the tones)
+// a plugin window's title strip (the docked frame's): `instrument` = a Channel rack plugin, else a mixer effect
+inline juce::Colour pluginTitle (bool instrument)
+{
+    const auto a = instrument ? instruments : effects;
+    if (hasOwn (a))
+        return ownColour (a);
+    if (! tones)
+        return bg3;
+    return instrument ? bg3.interpolatedWith (automation, 0.16f) : bg3.interpolatedWith (warning, 0.12f);
+}
+// The top bar's band: a vertical gradient is one colour a row, and over the bar's height its 8-bit colours repeat, so it is
+// filled as a few solid runs of equal rows (cached per size and theme), not with JUCE's per-pixel gradient fill over the
+// full-width bar (the paint gate measured that at +5..13 % a frame), and only where the repaint is. Off: bg3.
+struct BandRun { int y0, y1; juce::Colour colour; };
+inline const std::vector<BandRun>& toolbarBandRuns (juce::Colour top, juce::Colour foot, int rows)
+{
+    static std::vector<BandRun> runs;
+    static juce::uint32 keyTop = 0, keyFoot = 0;
+    static int keyRows = -1;
+    if (keyTop != top.getARGB() || keyFoot != foot.getARGB() || keyRows != rows)
+    {
+        keyTop = top.getARGB(); keyFoot = foot.getARGB(); keyRows = rows;
+        runs.clear();
+        for (int y = 0; y < rows; ++y)
+        {
+            const auto c = top.interpolatedWith (foot, ((float) y + 0.5f) / (float) rows);
+            if (! runs.empty() && runs.back().colour == c)
+                runs.back().y1 = y + 1;
+            else
+                runs.push_back ({ y, y + 1, c });
+        }
+    }
+    return runs;
+}
+inline void fillToolbarBand (juce::Graphics& g, juce::Rectangle<int> bar)
+{
+    if (! tones || bar.getHeight() <= 1)
+    {
+        g.setColour (toolbar());
+        g.fillRect (bar);
+        return;
+    }
+    const auto shown = g.getClipBounds().getIntersection (bar);
+    if (shown.isEmpty())
+        return;
+    for (const auto& run : toolbarBandRuns (toolbarTop(), toolbarFoot(), bar.getHeight()))
+    {
+        const auto row = juce::Rectangle<int> (shown.getX(), bar.getY() + run.y0, shown.getWidth(), run.y1 - run.y0).getIntersection (shown);
+        if (row.isEmpty())
+            continue;
+        g.setColour (run.colour);
+        g.fillRect (row);
+    }
+}
+} // namespace colour::areas
 
 // User themes (round 162d): the tokens above hold LYNX's built-in look until a theme replaces them (ui/ThemeSettings.h
 // applies one live). Code reads the tokens when it paints, so never copy one into a member or a static.
@@ -169,6 +365,13 @@ void saveBoldText (int setting);
 // The cache empties when the interface font changes (clearFontCache) and with the image caches (ui/ImageCaches.h).
 // LYNX_PAINT_CACHE=0 (diagnostics) makes a new font on every call, as before.
 juce::Font font (float size, bool bold = false);
+// Round 190zg-c: a size written as a number (theme::font (theme::px (9.0f))) at Settings › General › Text size
+// (textsize::scaledLiteral: as the nearest role, fixed-box sizes stop at 125 %); the number itself at 100 %.
+float px (float size) noexcept;
+// Round 190zg: `base`, or a smaller size of it (quarter px steps, down to `floorPx`) that fits `text` into `room` px on one
+// line: the last step before a "…" for widgets that opt in with the "lynxFitFloor" property (px; labels, text buttons,
+// toggle buttons). Never narrower glyphs (issue #379).
+juce::Font fitToWidth (const juce::Font& base, const juce::String& text, float room, float floorPx);
 // font (size, bold).withHorizontalScale (horizontalScale) from the same cache (round 190vf: the clip grid's and the session
 // mixer's Live text, 1.12 wide, made a new JUCE font object per call: a heap block each, and JUCE's glyph cache and LYNX's
 // text cache then compared the whole font options, as the objects differed). The same font, so the same pixels.
@@ -290,6 +493,17 @@ inline juce::Colour muteLed (bool muted)
 inline juce::Colour noteColour (float velocity)
 {
     return colour::noteSoft.interpolatedWith (colour::noteHard, juce::jlimit (0.0f, 1.0f, velocity));
+}
+
+// A selected note (round 190wt, audit W3 C-pianoRoll A01 / K-feedback): FL replaces a selected note's colour with one
+// selection colour (its green notes turn salmon, no extra outline; FL-PROOF Q4, fl-213-pr-selected.png). LYNX's notes
+// are already red, so its selection colour is the note red lifted to a pale rose: apart from every note colour by
+// lightness, not by hue (a dark rose on a light theme).
+inline juce::Colour selectedNoteColour (bool muted = false)
+{
+    const auto lightTheme = colour::bg1.getPerceivedBrightness() > 0.5f;
+    const auto c = lightTheme ? colour::noteHard.darker (0.55f) : colour::noteHard.interpolatedWith (juce::Colours::white, 0.62f);
+    return muted ? c.interpolatedWith (colour::noteMuted, 0.6f) : c;
 }
 
 // Note colour groups (REA round 153): group 0 is LYNX's note colour, groups 1..15 LYNX's own hue wheel; the velocity
@@ -587,6 +801,9 @@ public:
     void fillTextEditorBackground (juce::Graphics&, int width, int height, juce::TextEditor&) override;
     void drawTextEditorOutline (juce::Graphics&, int width, int height, juce::TextEditor&) override;
     void drawLabel (juce::Graphics&, juce::Label&) override;
+    // round 190zg: a label with the property "lynxFitFloor" (px) takes a smaller size of its font, down to that floor,
+    // when its text is longer than its one line (translated captions of the channel window; never narrower glyphs)
+    juce::Font getLabelFont (juce::Label&) override;
 
     // tooltips, alerts, windows
     juce::Rectangle<int> getTooltipBounds (const juce::String& tipText, juce::Point<int> screenPos, juce::Rectangle<int> parentArea) override;

@@ -71,7 +71,8 @@ inline bool tabShowsRoot (Tab tab, browserview::RootKind kind) noexcept
         case Tab::presets: return kind == RootKind::flPresets || kind == RootKind::pluginPresets;
         case Tab::sounds:
             return kind == RootKind::flSamples || kind == RootKind::user || kind == RootKind::music || kind == RootKind::documents
-                   || kind == RootKind::desktop || kind == RootKind::downloads || kind == RootKind::clipboardFiles;
+                   || kind == RootKind::desktop || kind == RootKind::downloads || kind == RootKind::clipboardFiles
+                   || kind == RootKind::recorded || kind == RootKind::rendered;
         case Tab::project:
         case Tab::plugins:
         case Tab::starred: return false;
@@ -122,7 +123,8 @@ enum class Category
     folder,         // one of the folders the Browser shows (its path in Entry::path)
     addFolder,      // "Add Folder..."
     // Collections
-    collection // Entry::collection
+    collection, // Entry::collection
+    label       // round 190zp-B (1ef910): a user label (a saved search, core/BrowserLabels.h): Entry::collection = its index
 };
 
 struct Entry
@@ -158,7 +160,8 @@ inline const char* categoryLabel (Category c) noexcept
         case Category::currentProject: return "Current Project";
         case Category::folder: return "";
         case Category::addFolder: return "Add Folder...";
-        case Category::collection: return "";
+        case Category::collection:
+        case Category::label: return "";
     }
     return "";
 }
@@ -240,7 +243,8 @@ inline bool categoryShowsRoot (Category c, browserview::RootKind kind) noexcept
         case Category::drums:
         case Category::samples:
             return kind == RootKind::flSamples || kind == RootKind::user || kind == RootKind::music || kind == RootKind::documents
-                   || kind == RootKind::desktop || kind == RootKind::downloads || kind == RootKind::clipboardFiles;
+                   || kind == RootKind::desktop || kind == RootKind::downloads || kind == RootKind::clipboardFiles
+                   || kind == RootKind::recorded || kind == RootKind::rendered;
         case Category::clips: return kind == RootKind::flMidi;
         case Category::packs: return kind == RootKind::flSamples;
         case Category::userLibrary: return kind == RootKind::pluginPresets || kind == RootKind::speech || kind == RootKind::clipboardFiles;

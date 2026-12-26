@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include "core/SafeNumbers.h"
 
 namespace lynx::keys
 {
@@ -73,6 +74,8 @@ std::vector<Action> makeActions()
         { "view.sampleBrowser", TR_NOOP ("Sample browser (separate window)"), Context::global, {} },
         // round 190tj (issue #358, LYNX's own; FL has no Notes window, so no key by default)
         { "view.notes", TR_NOOP ("Show or hide the Notes window (project, track, insert, marker and clip notes)"), Context::global, {} },
+        // round 190zc-W (C-lyrics 6c6cf2): the Lyrics panel too, for a key of the user's (none by default; FL has none)
+        { "view.lyrics", TR_NOOP ("Show or hide the Lyrics panel (the song's words, beside the Playlist)"), Context::global, {} },
         // round 177d (an FL wishlist item): solo the selected channel from any window, no key by default (bind one in
         // the shortcut editor); again = every channel plays (FL's channel solo)
         { "channel.soloSelected", TR_NOOP ("Solo the selected channel (from any window)"), Context::global, {} },
@@ -159,6 +162,10 @@ std::vector<Action> makeActions()
         { "record.blend", TR_NOOP ("Blend recorded notes on/off (off: replace)"), Context::global, { chord ('B', ctrl) } },
         { "record.loop", TR_NOOP ("Loop record on/off"), Context::global, {} },
         { "record.stepEdit", TR_NOOP ("Step edit on/off"), Context::global, { chord ('E', ctrl) } },
+        // round 190xr: FL's step edit keys (manual "Step edit": Number pad * skips forward, / steps back); they act only
+        // while Step edit is on and the transport is stopped, and pass the key on otherwise
+        { "record.stepSkip", TR_NOOP ("Step edit: skip forward a step (a rest; held notes get longer)"), Context::global, { chord (numpadMultiply) } },
+        { "record.stepBack", TR_NOOP ("Step edit: step back"), Context::global, { chord (numpadDivide) } },
         { "record.punch", TR_NOOP ("Punch in/out on the loop region on/off"), Context::global, {} },
         { "record.quickAudio", TR_NOOP ("Record audio now: arm the selected insert and record (press again to stop)"), Context::global, { chord ('R', shift) } },
         { "record.captureMidi", TR_NOOP ("Capture MIDI: the notes just played without recording into the pattern"), Context::global, { chord ('R', ctrl | shift | alt) } },
@@ -188,7 +195,10 @@ std::vector<Action> makeActions()
         { "file.recent8", TR_NOOP ("Open recent project 8"), Context::global, { chord ('8', alt) } },
         { "file.recent9", TR_NOOP ("Open recent project 9"), Context::global, { chord ('9', alt) } },
         { "file.recent10", TR_NOOP ("Open recent project 10"), Context::global, { chord ('0', alt) } },
-        { "file.export", TR_NOOP ("Export audio"), Context::global, { chord ('R', ctrl) } },
+        // round 190xt (audit UX-exportDialog-A23): FL's Ctrl+R renders a Wave file (File › Export › Wave file...);
+        // "Last exported format(s)..." (file.export) has no key in FL (REA_rodada139 B1, REA_rodada167j-gaps)
+        { "file.export", TR_NOOP ("Export audio"), Context::global, {} },
+        { "file.exportWav", TR_NOOP ("Export a Wave file"), Context::global, { chord ('R', ctrl) } },
         { "file.exportMp3", TR_NOOP ("Export an MP3 file"), Context::global, { chord ('R', ctrl | shift) } },
         { "file.exportMidi", TR_NOOP ("Export a MIDI file"), Context::global, { chord ('M', ctrl | shift) } },
         // FL's File › Export › Master... (FileExportMasterAction, Ctrl+Alt+M; REA round 168e)
@@ -216,7 +226,16 @@ std::vector<Action> makeActions()
         // round 190vg (LYNX's own): the Tools guide, every window, tool, instrument and effect with Show me; no key of its own
         { "help.toolsGuide", TR_NOOP ("Tools guide: every window, tool, instrument and effect, with Show me"), Context::global, {} },
         // round 190vj (LYNX's own): Tools › Analyse sample... (tempo, key, Camelot, length, loudness; Use in project); no key
-        { "tools.analyseSample", TR_NOOP ("Analyse sample: the tempo, key and loudness of an audio file, and use them in the project"), Context::global, {} },
+        { "tools.analyseSample", TR_NOOP ("Analyze sample: the tempo, key and loudness of an audio file, and use them in the project"), Context::global, {} },
+        // round 190wr (audit W2 X5: the audio clip menu's smart tools were found only there): the same on the selected
+        // audio clip, for the command palette and the Tools guide; no keys of their own
+        { "tools.extractStems", TR_NOOP ("Extract stems from the selected audio clip: drums, bass, instruments and vocals on new tracks"), Context::global, {} },
+        { "tools.convertToMidi", TR_NOOP ("Convert the selected audio clip to MIDI notes"), Context::global, {} },
+        { "tools.sliceToMidiTrack", TR_NOOP ("Slice the selected audio clip to a new MIDI track"), Context::global, {} },
+        { "tools.detectTempo", TR_NOOP ("Detect the tempo of the selected audio clip"), Context::global, {} },
+        { "tools.detectKey", TR_NOOP ("Detect the key of the selected audio clip (Analyze sample)"), Context::global, {} },
+        { "tools.detectChords", TR_NOOP ("Detect the chords of the selected audio clip to the Chord lane"), Context::global, {} },
+        { "tools.autoWarp", TR_NOOP ("Auto-warp the selected audio clip to the project's tempo"), Context::global, {} },
         // round 190on (research190oe P2, owner decision O-2): the command palette — the same box with the menus, the LYNX
         // extras, the Settings pages and the recent projects. O-2's keys are all taken: Ctrl+Shift+P is FL's "Open in
         // project browser" (its Patterns menu; live check 190on), Ctrl+Shift+Space starts FL's playback (live check) and
@@ -224,6 +243,12 @@ std::vector<Action> makeActions()
         // first free one: Ctrl+Shift+Y — in no list of Live 12's (its manual's chapter 42), nothing in FL 2026 with the
         // Playlist, Channel rack, Piano roll, Mixer or Browser focused (live check 190on), free in LYNX
         { "view.commandPalette", TR_NOOP ("Command palette: find and run any command, menu item, LYNX extra or setting"), Context::global, { chord ('Y', ctrl | shift) } },
+        // round 190xm (LYNX's own, no default keys): #449 File › Start page... and #453 Options › Manage shortcuts... as actions
+        // to bind and pin (again: closes them), #458 the pin pages
+        { "view.startPage", TR_NOOP ("Start page: the recent projects and templates (press again to close)"), Context::global, {} },
+        { "view.shortcutManager", TR_NOOP ("Manage shortcuts (press again to close)"), Context::global, {} },
+        { "view.pinPageNext", TR_NOOP ("Pinned actions: next page"), Context::global, {} },
+        { "view.pinPagePrevious", TR_NOOP ("Pinned actions: previous page"), Context::global, {} },
         { "browser.search", TR_NOOP ("Search the Browser"), Context::global, { chord ('F', ctrl) } },
 
         // Channel Rack (focused)
@@ -271,7 +296,7 @@ std::vector<Action> makeActions()
         { "pianoRoll.arpeggiate", TR_NOOP ("Arpeggiate..."), Context::pianoRoll, { chord ('A', alt) } },
         { "pianoRoll.strum", TR_NOOP ("Strum..."), Context::pianoRoll, { chord ('S', alt) } },
         { "pianoRoll.flip", TR_NOOP ("Flip..."), Context::pianoRoll, { chord ('Y', alt) } },
-        { "pianoRoll.randomise", TR_NOOP ("Randomise..."), Context::pianoRoll, { chord ('R', alt) } },
+        { "pianoRoll.randomise", TR_NOOP ("Randomize..."), Context::pianoRoll, { chord ('R', alt) } },
         { "pianoRoll.scaleLevels", TR_NOOP ("Scale levels..."), Context::pianoRoll, { chord ('X', alt) } },
         { "pianoRoll.limit", TR_NOOP ("Limit to a range..."), Context::pianoRoll, { chord ('K', alt) } },
         // the other tools with FL's keys (REA round 143: the piano roll Tools menu)
@@ -296,8 +321,8 @@ std::vector<Action> makeActions()
         // FL's "Run last script again" (Piano roll scripts, round 190as)
         { "pianoRoll.runLastScript", TR_NOOP ("Run last script again"), Context::pianoRoll, { chord ('Y', ctrl | alt) } },
         // note colours and the Select menu (REA round 153: FL's keys from its piano roll manual)
-        { "pianoRoll.colourSelected", TR_NOOP ("Colour the selected notes with the note colour"), Context::pianoRoll, { chord ('C', alt) } },
-        { "pianoRoll.selectByColour", TR_NOOP ("Select the notes of the same colour"), Context::pianoRoll, { chord ('C', shift) } },
+        { "pianoRoll.colourSelected", TR_NOOP ("Color the selected notes with the note color"), Context::pianoRoll, { chord ('C', alt) } },
+        { "pianoRoll.selectByColour", TR_NOOP ("Select the notes of the same color"), Context::pianoRoll, { chord ('C', shift) } },
         { "pianoRoll.invertSelection", TR_NOOP ("Invert the note selection"), Context::pianoRoll, { chord ('I', shift) } },
         // round 190ta (the 0.1.33 REA gap-hunt): FL's editor-wide EESelAroundSelAction / EESelPrevAction / EESelNextAction
         // (ShortCut 0x400D Ctrl+Enter, 0x4025 Ctrl+Left, 0x4027 Ctrl+Right; the Piano roll's Select menu, pianoroll-0227..0229),
@@ -316,7 +341,7 @@ std::vector<Action> makeActions()
         { "pianoRoll.zoomSelection", TR_NOOP ("Zoom to the selection"), Context::pianoRoll, { chord ('5', shift) }, true },
         { "pianoRoll.previousView", TR_NOOP ("Previous view (before the zoom to the selection)"), Context::pianoRoll, {} }, // round 190qe
         { "pianoRoll.restoreSelection", TR_NOOP ("Restore selection"), Context::pianoRoll, {} },
-        { "pianoRoll.centrePlayhead", TR_NOOP ("Centre the view on the playhead"), Context::pianoRoll, { chord ('0', shift) }, true },
+        { "pianoRoll.centrePlayhead", TR_NOOP ("Center the view on the playhead"), Context::pianoRoll, { chord ('0', shift) }, true },
         // quick quantize (round 162, issue #9): FL's Ctrl+Q / Shift+Q, plus a 50% one to give a key of your own
         { "pianoRoll.quickQuantize", TR_NOOP ("Quick quantize (starts and lengths)"), Context::pianoRoll, { chord ('Q', ctrl) } },
         { "pianoRoll.quantizeStarts", TR_NOOP ("Quantize starts"), Context::pianoRoll, { chord ('Q', shift) }, true },
@@ -372,6 +397,8 @@ std::vector<Action> makeActions()
         { "pianoRoll.tool.zoom", TR_NOOP ("Tool: Zoom"), Context::pianoRoll, { chord ('Z') } },
         { "pianoRoll.tool.listen", TR_NOOP ("Tool: Playback"), Context::pianoRoll, { chord ('Y') } },
         { "pianoRoll.slide", TR_NOOP ("Slide notes on/off (new notes)"), Context::pianoRoll, { chord ('S') } },
+        // issue #523 (round 190zs-B): FL's Porta toggle beside Slide (FL 2026: key O toggles PortaBtn, S SlideBtn)
+        { "pianoRoll.porta", TR_NOOP ("Porta notes on/off (new notes)"), Context::pianoRoll, { chord ('O') } },
         // round 190an (LYNX's own option; FL has none, so no key by default): the Piano roll's Snap to scale switch
         { "pianoRoll.scaleSnap", TR_NOOP ("Snap notes to the scale on/off"), Context::pianoRoll, {} },
         { "pianoRoll.previousChannel", TR_NOOP ("Previous channel"), Context::pianoRoll, { chord ('G') } },
@@ -391,6 +418,27 @@ std::vector<Action> makeActions()
         { "pianoRoll.duplicate", TR_NOOP ("Duplicate the selected notes (to the right)"), Context::pianoRoll, { chord ('B', ctrl) } },
         { "pianoRoll.portamento", TR_NOOP ("Portamento on/off (the selected notes)"), Context::pianoRoll, { chord ('P', ctrl) } },
         { "pianoRoll.deselect", TR_NOOP ("Deselect (notes and time)"), Context::pianoRoll, { chord ('D', ctrl) } },
+        // round 190zp-c (K-consistency ea7f32): keys the Piano roll caught itself, in the key map now (FL's Del, Ctrl+G Glue,
+        // Ctrl+L Legato, Ctrl+Shift+Left / Right rotate, Alt+V ghost notes, Ctrl+Alt+V editable ghosts, Ctrl+Alt+Home "Allow
+        // resizing from left"), so Manage shortcuts lists them and the menus show their current keys
+        { "pianoRoll.delete", TR_NOOP ("Delete the selected notes"), Context::pianoRoll, { chord (del) } },
+        // round 190zp-c (C-palette 3a8b63, core/CustomActions.h): the user's Custom actions, no keys until one is bound
+        { "custom.1", TR_NOOP ("Custom action 1"), Context::global, {} },
+        { "custom.2", TR_NOOP ("Custom action 2"), Context::global, {} },
+        { "custom.3", TR_NOOP ("Custom action 3"), Context::global, {} },
+        { "custom.4", TR_NOOP ("Custom action 4"), Context::global, {} },
+        { "custom.5", TR_NOOP ("Custom action 5"), Context::global, {} },
+        { "custom.6", TR_NOOP ("Custom action 6"), Context::global, {} },
+        { "custom.7", TR_NOOP ("Custom action 7"), Context::global, {} },
+        { "custom.8", TR_NOOP ("Custom action 8"), Context::global, {} },
+        { "custom.9", TR_NOOP ("Custom action 9"), Context::global, {} },
+        { "pianoRoll.glue", TR_NOOP ("Join touching notes (the selected notes, all when none is selected)"), Context::pianoRoll, { chord ('G', ctrl) } },
+        { "pianoRoll.legato", TR_NOOP ("Make legato (the selected notes, all when none is selected)"), Context::pianoRoll, { chord ('L', ctrl) } },
+        { "pianoRoll.rotateLeft", TR_NOOP ("Rotate the notes left within the bar"), Context::pianoRoll, { chord (left, ctrl | shift) } },
+        { "pianoRoll.rotateRight", TR_NOOP ("Rotate the notes right within the bar"), Context::pianoRoll, { chord (right, ctrl | shift) } },
+        { "pianoRoll.ghostNotes", TR_NOOP ("Show ghost notes on/off"), Context::pianoRoll, { chord ('V', alt) } },
+        { "pianoRoll.ghostEditable", TR_NOOP ("Ghost notes are editable on/off"), Context::pianoRoll, { chord ('V', ctrl | alt) } },
+        { "pianoRoll.resizeFromLeft", TR_NOOP ("Allow resizing notes from the left on/off"), Context::pianoRoll, { chord (home, ctrl | alt) } },
         { "pianoRoll.muteNotes", TR_NOOP ("Mute the selected notes (all when none is selected)"), Context::pianoRoll, { chord ('M', alt) } },
         { "pianoRoll.unmuteNotes", TR_NOOP ("Unmute the selected notes (all when none is selected)"), Context::pianoRoll, { chord ('M', shift | alt) } },
         { "pianoRoll.transposeUp", TR_NOOP ("Transpose up (the selected notes, a semitone)"), Context::pianoRoll, { chord (up, shift) } },
@@ -422,7 +470,7 @@ std::vector<Action> makeActions()
         // again already goes back from a zoom to the selection
         { "playlist.previousView", TR_NOOP ("Previous view (before the zoom to the selection)"), Context::playlist, {} },
         { "playlist.restoreSelection", TR_NOOP ("Restore selection"), Context::playlist, {} },
-        { "playlist.centrePlayhead", TR_NOOP ("Centre the view on the playhead"), Context::playlist, { chord ('0', shift) }, true },
+        { "playlist.centrePlayhead", TR_NOOP ("Center the view on the playhead"), Context::playlist, { chord ('0', shift) }, true },
         { "playlist.rippleDelete", TR_NOOP ("Delete the selected clips and close the gaps"), Context::playlist, { chord (del, shift) } },
         { "playlist.ripple", TR_NOOP ("Ripple editing on/off"), Context::playlist, { chord ('S', shift) } },
         // FL's Playlist › Edit › "Automatic crossfades (current project)" (round 166e)
@@ -478,6 +526,104 @@ std::vector<Action> makeActions()
         { "audioEditor.prevTransient", TR_NOOP ("Audio editor / Clip View: cursor to the previous transient"), Context::global, {} },
         { "audioEditor.extendToNextTransient", TR_NOOP ("Audio editor / Clip View: extend the selection to the next transient"), Context::global, {} },
         { "audioEditor.extendToPrevTransient", TR_NOOP ("Audio editor / Clip View: extend the selection to the previous transient"), Context::global, {} },
+        // round 190zg-b (ledger C-audioEditor 39ca92): the Audio editor's own keys, while it has the keyboard focus (its window,
+        // an Edison slot's window or the Clip View's sample panel). FL Edison's keys where Edison has one: Edison_x64.dll's
+        // WAVOptionsMenu items' ShortCut values and its buttons' hint keys (Delphi form data, read in round 190zg-b; e.g.
+        // FadeInMenu 16454 = Ctrl+F, WRPasteMenu 32854 = Alt+V, ZoomOutFullMenu 36 = Home, RecBtn '^^R ^Record'). LYNX's
+        // earlier keys stay where Edison has none (Backspace, Esc, E, F, +/-). Home / End are Edison's zoom keys, so the
+        // cursor jumps have none. Undo / Redo stay the editor's own fixed keys (round 190zb's Edit menu work).
+        { "audioEditor.open", TR_NOOP ("Open audio file..."), Context::audioEditor, { chord ('O', ctrl) } },
+        { "audioEditor.saveAs", TR_NOOP ("Save as WAV"), Context::audioEditor, { chord ('S', ctrl) } },
+        { "audioEditor.properties", TR_NOOP ("Edit properties..."), Context::audioEditor, { chord (f2) } },
+        { "audioEditor.cut", TR_NOOP ("Cut"), Context::audioEditor, { chord ('X', ctrl) } },
+        { "audioEditor.copy", TR_NOOP ("Copy"), Context::audioEditor, { chord ('C', ctrl) } },
+        { "audioEditor.pasteInsert", TR_NOOP ("Paste insert"), Context::audioEditor, { chord ('V', ctrl) } },
+        { "audioEditor.pasteReplace", TR_NOOP ("Paste replace"), Context::audioEditor, { chord ('V', alt) } },
+        { "audioEditor.pasteMix", TR_NOOP ("Paste mix"), Context::audioEditor, { chord ('V', shift) } },
+        { "audioEditor.pasteMixEnvelope", TR_NOOP ("Paste mix (envelope)"), Context::audioEditor, { chord ('V', ctrl | shift) } },
+        { "audioEditor.pasteMixSpectral", TR_NOOP ("Paste mix (spectral)..."), Context::audioEditor, { chord ('V', ctrl | alt) } },
+        { "audioEditor.pasteStretch", TR_NOOP ("Paste stretch"), Context::audioEditor, { chord ('T', ctrl | shift) } },
+        { "audioEditor.pasteDrum", TR_NOOP ("Paste replace (drum)"), Context::audioEditor, { chord ('T', shift) } },
+        { "audioEditor.delete", TR_NOOP ("Delete"), Context::audioEditor, { chord (del), chord (backspace) } },
+        { "audioEditor.clear", TR_NOOP ("Clear (silence)"), Context::audioEditor, { chord (del, shift) } },
+        { "audioEditor.trim", TR_NOOP ("Trim (keep the selection)"), Context::audioEditor, { chord (del, ctrl) } },
+        { "audioEditor.deleteAfterLoop", TR_NOOP ("Delete the part after the loop"), Context::audioEditor, { chord (del, alt) } },
+        { "audioEditor.insertSilence", TR_NOOP ("Insert silence..."), Context::audioEditor, { chord (insert) } },
+        { "audioEditor.clickFree", TR_NOOP ("Click-free (smooth) editing"), Context::audioEditor, { chord ('C') } },
+        { "audioEditor.selectAll", TR_NOOP ("Select all"), Context::audioEditor, {} }, // (Edison's Ctrl+A selects the zoomed part)
+        { "audioEditor.selectZoomed", TR_NOOP ("Select zoomed part"), Context::audioEditor, { chord ('A', ctrl) } },
+        { "audioEditor.deselect", TR_NOOP ("Deselect"), Context::audioEditor, { chord (up), chord (escape) } },
+        { "audioEditor.selectPreviousRegion", TR_NOOP ("Select previous region"), Context::audioEditor, { chord (left) } },
+        { "audioEditor.selectNextRegion", TR_NOOP ("Select next region"), Context::audioEditor, { chord (right) } },
+        { "audioEditor.cancelEnvelopes", TR_NOOP ("Cancel all envelopes"), Context::audioEditor, { chord ('E', alt) } },
+        { "audioEditor.addPoints", TR_NOOP ("Add points at selection"), Context::audioEditor, { chord ('P') } },
+        { "audioEditor.mixdownEnvelopes", TR_NOOP ("Mixdown amp envelopes"), Context::audioEditor, { chord ('E', ctrl) } },
+        { "audioEditor.amp", TR_NOOP ("Amp..."), Context::audioEditor, { chord ('A', alt) } },
+        { "audioEditor.normalize", TR_NOOP ("Normalize"), Context::audioEditor, { chord ('N', ctrl) } },
+        { "audioEditor.fadeIn", TR_NOOP ("Fade in"), Context::audioEditor, { chord ('F', ctrl) } },
+        { "audioEditor.fadeOut", TR_NOOP ("Fade out"), Context::audioEditor, { chord ('F', alt) } },
+        { "audioEditor.reverse", TR_NOOP ("Reverse"), Context::audioEditor, { chord (left, alt) } },
+        { "audioEditor.stretch", TR_NOOP ("Time stretch / pitch shift..."), Context::audioEditor, { chord ('T', alt) } },
+        { "audioEditor.drumStretch", TR_NOOP ("Drum(loop) stretch..."), Context::audioEditor, { chord ('T', ctrl) } },
+        { "audioEditor.claw", TR_NOOP ("Claw machine..."), Context::audioEditor, { chord ('W', alt) } },
+        { "audioEditor.acquireThreshold", TR_NOOP ("Acquire noise threshold"), Context::audioEditor, { chord ('N', alt) } },
+        { "audioEditor.reverb", TR_NOOP ("Convolution reverb..."), Context::audioEditor, { chord ('R', ctrl) } },
+        { "audioEditor.blur", TR_NOOP ("Blur..."), Context::audioEditor, { chord ('B', ctrl) } },
+        { "audioEditor.equalize", TR_NOOP ("Equalize..."), Context::audioEditor, { chord ('Q', ctrl) } },
+        { "audioEditor.acquireNoiseProfile", TR_NOOP ("Acquire noise profile"), Context::audioEditor, { chord ('U', alt) } },
+        { "audioEditor.denoise", TR_NOOP ("Clean up (denoise)..."), Context::audioEditor, { chord ('U', ctrl) } },
+        { "audioEditor.matchSpectrum", TR_NOOP ("Match spectrum..."), Context::audioEditor, { chord ('M', ctrl) } },
+        { "audioEditor.tuneLoop", TR_NOOP ("Tune loop..."), Context::audioEditor, { chord ('L', ctrl) } },
+        { "audioEditor.addMarker", TR_NOOP ("Add marker"), Context::audioEditor, { chord ('M') } },
+        { "audioEditor.addRegion", TR_NOOP ("Add region"), Context::audioEditor, { chord ('M', alt) } },
+        { "audioEditor.setLoop", TR_NOOP ("Set loop"), Context::audioEditor, { chord ('L', alt) } },
+        { "audioEditor.deleteMarkers", TR_NOOP ("Delete markers in the selection"), Context::audioEditor, { chord (del, ctrl | shift) } },
+        { "audioEditor.renameAll", TR_NOOP ("Rename all..."), Context::audioEditor, { chord (f2, ctrl) } },
+        { "audioEditor.autoSlice", TR_NOOP ("Medium auto-slicing"), Context::audioEditor, { chord ('S', alt) } },
+        { "audioEditor.spectrum", TR_NOOP ("Spectrogram"), Context::audioEditor, { chord ('S') } },
+        { "audioEditor.zoomIn", TR_NOOP ("Zoom in"), Context::audioEditor, { chord (pageUp), chord ('=', shift), chord ('='), chord (numpadPlus) } },
+        { "audioEditor.zoomOut", TR_NOOP ("Zoom out"), Context::audioEditor, { chord (pageDown), chord ('-'), chord (numpadMinus) } },
+        { "audioEditor.zoomOutFull", TR_NOOP ("Zoom out full"), Context::audioEditor, { chord (home), chord ('F') } },
+        { "audioEditor.zoomSelection", TR_NOOP ("Zoom on the selection"), Context::audioEditor, { chord (end) } },
+        { "audioEditor.zoomLeft", TR_NOOP ("Zoom on left of selection"), Context::audioEditor, { chord (left, ctrl) } },
+        { "audioEditor.zoomRight", TR_NOOP ("Zoom on right of selection"), Context::audioEditor, { chord (right, ctrl) } },
+        { "audioEditor.snapGrid", TR_NOOP ("Snap to grid"), Context::audioEditor, { chord ('1') } },
+        { "audioEditor.snapRegions", TR_NOOP ("Snap to regions"), Context::audioEditor, { chord ('2') } },
+        { "audioEditor.snapSamples", TR_NOOP ("Snap to samples"), Context::audioEditor, { chord ('3') } },
+        { "audioEditor.snapZeroCrossing", TR_NOOP ("Snap to zero-crossing"), Context::audioEditor, { chord ('4') } },
+        { "audioEditor.snapPitchPeriod", TR_NOOP ("Snap to pitch period"), Context::audioEditor, { chord ('5') } },
+        { "audioEditor.playStop", TR_NOOP ("Play / stop"), Context::audioEditor, { chord (space) } },
+        { "audioEditor.record", TR_NOOP ("Record"), Context::audioEditor, { chord ('R') } },
+        { "audioEditor.loop", TR_NOOP ("Loop"), Context::audioEditor, { chord ('L') } },
+        { "audioEditor.follow", TR_NOOP ("Follow"), Context::audioEditor, { chord ('A') } },
+        { "audioEditor.slave", TR_NOOP ("Slave playback to host"), Context::audioEditor, { chord ('H') } },
+        { "audioEditor.muteInput", TR_NOOP ("Mute input"), Context::audioEditor, { chord ('I') } },
+        { "audioEditor.nextEnvelope", TR_NOOP ("Edit the next envelope (wave, volume, panning, stereo separation)"), Context::audioEditor, { chord ('E') } },
+        { "audioEditor.cursorStart", TR_NOOP ("Cursor to the start"), Context::audioEditor, {} },
+        { "audioEditor.cursorEnd", TR_NOOP ("Cursor to the end"), Context::audioEditor, {} },
+        // round 190zg-b (ledger C-tracker 0ab5c1): the Tracker's command keys (the ones its legend and menus name). Moving
+        // the cursor (arrows, Page Up / Down, Home / End, Shift to select) and typing notes / values stay its own keys.
+        { "tracker.edit", TR_NOOP ("Edit mode on / off (the typing keys write notes at the cursor)"), Context::tracker, { chord ('E', ctrl) } },
+        { "tracker.octaveUp", TR_NOOP ("Octave up"), Context::tracker, { chord (numpadMultiply) } },
+        { "tracker.octaveDown", TR_NOOP ("Octave down"), Context::tracker, { chord (numpadDivide) } },
+        { "tracker.editStepUp", TR_NOOP ("Edit step up"), Context::tracker, { chord (numpadMultiply, ctrl) } },
+        { "tracker.editStepDown", TR_NOOP ("Edit step down"), Context::tracker, { chord (numpadDivide, ctrl) } },
+        { "tracker.transposeUp", TR_NOOP ("Transpose up"), Context::tracker, { chord (up, ctrl) } },
+        { "tracker.transposeDown", TR_NOOP ("Transpose down"), Context::tracker, { chord (down, ctrl) } },
+        { "tracker.transposeOctaveUp", TR_NOOP ("Transpose up an octave"), Context::tracker, { chord (up, ctrl | shift) } },
+        { "tracker.transposeOctaveDown", TR_NOOP ("Transpose down an octave"), Context::tracker, { chord (down, ctrl | shift) } },
+        { "tracker.addColumn", TR_NOOP ("Add a note column"), Context::tracker, { chord (right, alt) } },
+        { "tracker.removeColumn", TR_NOOP ("Remove a note column"), Context::tracker, { chord (left, alt) } },
+        { "tracker.nextTrack", TR_NOOP ("Next track"), Context::tracker, { chord (tab) } },
+        { "tracker.previousTrack", TR_NOOP ("Previous track"), Context::tracker, { chord (tab, shift) } },
+        { "tracker.selectAll", TR_NOOP ("Select all"), Context::tracker, { chord ('A', ctrl) } },
+        { "tracker.copy", TR_NOOP ("Copy"), Context::tracker, { chord ('C', ctrl) } },
+        { "tracker.cut", TR_NOOP ("Cut"), Context::tracker, { chord ('X', ctrl) } },
+        { "tracker.paste", TR_NOOP ("Paste"), Context::tracker, { chord ('V', ctrl) } },
+        { "tracker.interpolate", TR_NOOP ("Interpolate the volumes of the selection"), Context::tracker, { chord ('I', ctrl) } },
+        { "tracker.clear", TR_NOOP ("Clear"), Context::tracker, { chord (del) } },
+        { "tracker.insertRow", TR_NOOP ("Insert a row"), Context::tracker, { chord (insert) } },
+        { "tracker.deleteRow", TR_NOOP ("Delete the row above"), Context::tracker, { chord (backspace) } },
         // FL 2026's Playlist › Time markers (round 167k: EEMarkerAdd2Menu 32852, EEMarkerAddAutoMenu 16468,
         // EEMarkerAddTSChangeMenu 41044, EEMarkerAddSongLoopMenu 8276); Ctrl+T stays the typing piano elsewhere
         { "playlist.markerAdd", TR_NOOP ("Time markers: Add one..."), Context::playlist, { chord ('T', alt) } },
@@ -530,6 +676,10 @@ std::vector<Action> makeActions()
         // free for the user to bind in the Shortcut manager
         { "playlist.muteTracks", TR_NOOP ("Mute / unmute the selected playlist track(s)"), Context::playlist, {} },
         { "playlist.soloTrack", TR_NOOP ("Solo / unsolo the selected playlist track"), Context::playlist, {} },
+        // round 190zp-c (K-consistency ea7f32): keys the Playlist caught itself (FL's Ctrl+Ins / Ctrl+Del / Del)
+        { "playlist.insertSpace", TR_NOOP ("Insert space (the time selection's length, across all tracks)"), Context::playlist, { chord (insert, ctrl) } },
+        { "playlist.deleteSpace", TR_NOOP ("Delete space (the time selection, across all tracks)"), Context::playlist, { chord (del, ctrl) } },
+        { "playlist.delete", TR_NOOP ("Delete the selected clips"), Context::playlist, { chord (del) } },
         { "playlist.makeUnique", TR_NOOP ("Make the selected clips unique"), Context::playlist, { chord ('V', ctrl | shift) } },
         // FL's Alt+M / Shift+Alt+M (EEMuteAction / EEUnmuteAction, issue #53): the selected clips, or all of them
         { "playlist.muteClips", TR_NOOP ("Mute the selected clips (all when none is selected)"), Context::playlist, { chord ('M', alt) } },
@@ -565,6 +715,10 @@ std::vector<Action> makeActions()
         // issue #285 (round 190rc, LYNX extra): FL slices with the Slice tool only (no command, no key); Live's Split is
         // Ctrl+E in the Clip-launch layout. No default key, so FL's list stays as it is
         { "playlist.splitAtPlayhead", TR_NOOP ("Cut clips at the song position (the selected ones, else every clip there)"), Context::playlist, {} },
+        // issue #424 (round 190xm, LYNX's own: FL has the gain handle's menu only): its Type in value... and Reset gain as actions
+        // on the selected audio clips; no default keys
+        { "playlist.clipGainSet", TR_NOOP ("Set clip gain... (the selected audio clips: type a value in dB)"), Context::playlist, {} },
+        { "playlist.clipGainReset", TR_NOOP ("Reset clip gain (the selected audio clips back to 0 dB)"), Context::playlist, {} },
         // round 190cg: Live's arrangement commands on the time selection (no default keys: FL's stay as they are)
         { "playlist.loopSwitch", TR_NOOP ("Loop the time selection on/off (the range stays)"), Context::playlist, {} },
         { "playlist.loopHalve", TR_NOOP ("Halve the time selection"), Context::playlist, {} },
@@ -619,6 +773,8 @@ std::vector<Action> makeActions()
         { "browser.historyForward", TR_NOOP ("Next location"), Context::browser, { chord (backspace, shift), chord (']', ctrl) } },
         // round 190ta (the 0.1.33 REA gap-hunt): FL's Browser collapse button, hint "Ctrl+Up Collapse structure" (SBCollapseBtn)
         { "browser.collapseAll", TR_NOOP ("Collapse structure (close every folder)"), Context::browser, { chord (up, ctrl) } },
+        // issue #440 (round 190xm): FL's Browser menu "Reread structure", Ctrl+R (REA_rodada165z-a 9.1); Shift+F5 as asked
+        { "browser.reread", TR_NOOP ("Reread structure (list the open folders again)"), Context::browser, { chord ('R', ctrl), chord (f5, shift) } },
         // issue #366 (round 190tp, LYNX's own; FL 2026's Browser pastes nothing): files copied in the file manager are copied
         // into the selected folder, as a drop there; with nothing such on the clipboard Ctrl+V does what it did before
         { "browser.paste", TR_NOOP ("Paste files copied in the file manager into the selected folder"), Context::browser, { chord ('V', ctrl) } },
@@ -820,7 +976,8 @@ std::optional<Chord> parseChord (const std::string& text)
 
     if (name.size() >= 2 && name[0] == 'f' && std::all_of (name.begin() + 1, name.end(), [] (char ch) { return std::isdigit ((unsigned char) ch); }))
     {
-        const auto n = std::stoi (name.substr (1));
+        // round 190xd (W6-L-4: "F99999999999" in keys.json threw std::out_of_range and stopped every start)
+        const auto n = safenum::readInt (name.substr (1)).value_or (0);
         if (n < 1 || n > 12)
             return std::nullopt;
         c.key = f1 + n - 1;
@@ -1211,7 +1368,7 @@ bool typingpiano::parseScr (const std::string& text, std::array<TypingKey, 47>& 
             p = q + 1;
             int n = -1;
             if (! part.empty() && std::isdigit ((unsigned char) part[0]))
-                n = std::atoi (part.c_str());
+                n = (int) std::clamp (safenum::toLongLong (part, -1), -1LL, 128LL); // (round 190xd: no overflow on long digits)
             else if (! part.empty() && part[0] >= 'A' && part[0] <= 'G')
             {
                 static const int pcs[] = { 9, 11, 0, 2, 4, 5, 7 }; // A B C D E F G
@@ -1221,8 +1378,16 @@ bool typingpiano::parseScr (const std::string& text, std::array<TypingKey, 47>& 
                     ++pc, ++j;
                 else if (j < part.size() && part[j] == 'B')
                     --pc, ++j;
+                // (round 190xd, UBSan: a long octave number overflowed 12 * octave; any octave outside -2..12 is no MIDI note)
                 if (j < part.size() && (std::isdigit ((unsigned char) part[j]) || part[j] == '-'))
-                    n = 12 * std::atoi (part.c_str() + j) + pc;
+                {
+                    // (as std::atoi: no digits after the sign reads 0; a number too long for 64 bits is no octave)
+                    const auto rest = part.substr (j);
+                    const auto digits = rest.find_first_of ("0123456789") != std::string::npos;
+                    const auto octave = digits ? safenum::toLongLong (rest, 1000) : 0LL;
+                    if (octave >= -2 && octave <= 12)
+                        n = 12 * (int) octave + pc;
+                }
             }
             if (n < 0 || n > 127)
                 ok = false;
@@ -1890,7 +2055,7 @@ const std::vector<Row>& rows()
         { S::general, "", { "edit.undo", "edit.redo" }, TR_NOOP ("Undo / redo") },
         { S::general, "", { "file.new", "file.open" }, TR_NOOP ("New project / open") },
         { S::general, "", { "file.save", "file.saveAs" }, TR_NOOP ("Save / save as") },
-        { S::general, "", { "file.export" }, TR_NOOP ("Export audio") },
+        { S::general, "", { "file.exportWav" }, TR_NOOP ("Export a Wave file") }, // (round 190xt: FL's Ctrl+R)
         { S::general, "", { "panel.maximisePlaylist" }, TR_NOOP ("Maximize or restore the Playlist") },
         { S::general, "", { "transport.toggleMode" }, TR_NOOP ("Pattern / song mode") },
         { S::general, "", { "view.typingPiano" }, TR_NOOP ("Typing keyboard to piano on/off") },
@@ -1938,6 +2103,10 @@ const std::vector<Row>& rows()
         { S::playlist, TR_NOOP ("Track LED"), {}, TR_NOOP ("Mute the track") },
         { S::playlist, TR_NOOP ("Drag a track header"), { "playlist.moveTrackUp", "playlist.moveTrackDown" }, TR_NOOP ("Move the track (also with the keys)") }, // (round 190tp)
         { S::playlist, "", { "playlist.selectAll", "playlist.copy", "playlist.cut", "playlist.paste", "playlist.duplicate" }, TR_NOOP ("Edit and duplicate") },
+        // round 190y9: FL's Shift+Alt+wheel nudge (FL 2026 checked live: the selected clips move, wheel down = later; with
+        // nothing selected the content of the clip under the mouse shifts; Shift+wheel too while Edit › "Nudge clips with
+        // mouse wheel" is on)
+        { S::playlist, TR_NOOP ("Shift+Alt+wheel"), {}, TR_NOOP ("Nudge the selected clips, or the content of the clip under the mouse") },
     };
     return list;
 }

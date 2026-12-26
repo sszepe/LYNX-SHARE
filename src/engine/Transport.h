@@ -28,6 +28,10 @@ struct Transport
     std::atomic<float> metronomeVolume { 1.0f };
     // FL's Settings › Audio › Mixer › "Metronome track": 0 = "---" (the Master), n = insert n
     std::atomic<int> metronomeTrack { 0 };
+    // The metronome track's PDC input alignment, set by AudioEngine from the published plan; the Metronome shifts its
+    // beat grid by this many samples. A target that skips compensation when recording/stopped gets no shift then.
+    std::atomic<int> metronomeOffsetSamples { 0 };
+    std::atomic<bool> metronomeOffsetBypassWhenRecording { false };
     // FL's Settings › Audio › Mixer (REA_rodada167j §2–§3): "Play truncated notes on transport" (FL's default: on) and
     // "Reset plugins on transport" (FL's default: off)
     std::atomic<bool> playTruncatedOnTransport { true };
@@ -143,6 +147,11 @@ struct Transport
     // Render-ahead (round 190gq, core/RenderAhead.h): while part of the rack renders ahead, the tempo the position moves
     // with is the one both parts render with (> 0); a tempo edit takes over when it reaches both. Audio thread only.
     std::atomic<double> pinnedBpm { 0.0 };
+    // Round 191p: the tempo the rack rendered the last block with (RackRenderer::currentBpm, Half speed included; a block
+    // whose tempo moved tick by tick: its average, round 190wv), 0 = the rack did not run. The position moves on with it,
+    // as an export's does: moved with the tempo read before the block, the first block after a tempo jump ended elsewhere
+    // than the rack had rendered to, and the rack took that for a seek and cut every held note. Audio thread only.
+    std::atomic<double> renderedBpm { 0.0 };
     // The device callback's block (samples) and where its current sub-block starts, while the callback runs the rack
     // (inDeviceCallback); an offline render through the graph leaves them unset. Audio thread only.
     std::atomic<int> callbackSamples { 0 }, callbackOffset { 0 };
@@ -163,6 +172,14 @@ struct Transport
         const auto pinned = pinnedBpm.load (std::memory_order_relaxed);
         const auto speed = playSpeed.load (std::memory_order_relaxed);
         return (over > 0.0 ? over * speed : pinned > 0.0 ? pinned : bpm.load (std::memory_order_relaxed) * speed) * ppq / (60.0 * sampleRate.load (std::memory_order_relaxed));
+    }
+
+    // What one sample moved the position in the block the rack just rendered (`before`: ticksPerSample() before it; the same
+    // operations in the same order, so a tempo that holds gives the very same number)
+    double renderedTicksPerSample (double before) const noexcept
+    {
+        const auto rendered = renderedBpm.load (std::memory_order_relaxed);
+        return rendered > 0.0 ? rendered * ppq / (60.0 * sampleRate.load (std::memory_order_relaxed)) : before;
     }
 
     double positionInBeats() const noexcept

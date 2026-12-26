@@ -27,6 +27,7 @@
 
 #include <functional>
 #include <memory>
+#include <string> // (round 190yv: shortcutText)
 #include <vector>
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -166,6 +167,15 @@ public:
     void padsRecordingLookForSnapshot (bool on);
     juce::PopupMenu padMenuForSnapshot (int pad);
     juce::PopupMenu kitMenuForSnapshot();
+    // round 190zg-A (9b5d05): the Sampler's starter kits (FL Studio's packs; none without FL Studio)
+    // round 190zg-A (K-scaling d811da): the shown tabs sit side by side between the close button and the right-hand
+    // text / Follow button, none cut; `iconsOnly` = they show only their icons
+    bool tabsFitForCheck (bool& iconsOnly) const;
+    int starterKitCountForCheck() const;
+    juce::String firstStarterKitForCheck() const;
+    int fillStarterKitForCheck (const juce::String& genreId);
+    // round 190zp-B (20e675): the starter kits (genre id, label) the Kit menu offers; empty without FL's packs
+    static std::vector<std::pair<std::string, juce::String>> starterKitList();
     bool saveKitForCheck (const juce::String& name);
     bool openKitForCheck (const juce::File& file);
     static bool renameKitForCheck (const juce::File& file, const juce::String& name);
@@ -213,6 +223,24 @@ public:
     void stepsVelocityToolForSnapshot (bool on);
     // a typing key while the Drum Machine tab shows: the row's channel (lit), −1 when the key plays no row
     int stepsChannelForKey (int keyCode);
+    // round 190yv (audit C-simpleDrumMachine 23729a / 029115 / b3735c, C-simpleSampler 34d1f8; tests): a pattern letter's
+    // menu, a key to the step grid / the pads (true: used), the grid's cursor (row, step; -1, -1 hidden), the pads' focus
+    // ring (-1 hidden), the kit picker (its name, its ‹ ›, how many kits, its list)
+    juce::PopupMenu stepsLetterMenuForCheck (int letter);
+    bool stepsKeyForCheck (const juce::KeyPress& key);
+    juce::Point<int> stepsCursorForCheck() const;
+    juce::String stepsKitNameForCheck() const;
+    void stepsKitForCheck (int delta);
+    int stepsKitCountForCheck() const;
+    juce::PopupMenu stepsKitMenuForCheck();
+    bool padsKeyForCheck (const juce::KeyPress& key);
+    int padsRingForCheck() const;
+
+    // Round 190yv (audit C-simpleDock aca108): "\t" + the key map's key of an action id, for a dock menu row or a tooltip,
+    // as ChannelRackComponent::shortcutText (MainComponent may set it; unset: the live key map, ui/KeyText.h); "" when
+    // the action has no key
+    static inline std::function<juce::String (const std::string& id)> shortcutText;
+    static juce::String menuKey (const std::string& id);
 
     // round 190ke (tests, --simplegb190keshot): the Controls tab's knobs
     bool hasControlsTabForCheck() const noexcept { return controlsTab; }
@@ -244,6 +272,8 @@ private:
     public:
         int glyph = -1;    // ui::simplelook::Glyph of a tab; -1: the round close X
         bool lone = false; // the only tab: drawn as a section title
+        bool iconOnly = false; // round 190zg-A (K-scaling d811da): a narrow dock shows the tabs' icons, the name as tooltip
+        juce::String wideTip;  // (its own tooltip, given back when the labels return)
         void paintButton (juce::Graphics& g, bool over, bool down) override;
     };
     StripButton instrumentButton, keyboardButton, editorButton, effectsButton, padsButton, controlsButton, stepsButton, trackerButton, hideButton;

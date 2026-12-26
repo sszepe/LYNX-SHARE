@@ -98,6 +98,7 @@ struct LayoutItem
     int colour = -1;                   // ≥ 0: one of the editor's band colours (EQ bands, multiband bands)
     int columns = 0;                   // radio: options in a grid of this many columns (0 = one column)
     const char* param2 = nullptr;      // display "xy": the parameter on the vertical axis (`param` is the horizontal one)
+    float captionW = 0;                // round 190yo: knob: its caption's (and value's) width, centred under it (0 = the knob's)
 };
 
 struct Layout
@@ -135,6 +136,8 @@ const Layout* transistorBassFlmLayout();
 
 // Soundgoodizer slots (EffectKind::maximus with the Soundgoodizer build): its own page, edited in the slot's state.
 const Layout& soundgoodizerLayout();
+// Round 190zj: Live's EQ Three face of a Prism Multiband slot imported from an .als EQ Three (dyn::prism::eqThreeFace)
+const Layout& eqThreeLayout();
 
 // Parameter index of `name`: first the effect's own parameters (effectInfo (kind)), then, for kinds with controls in
 // the slot's state (core/StateParams.h: Maximus, Fruity Delay Bank, Multiband Delay, EQUO, Fruity Convolver), those

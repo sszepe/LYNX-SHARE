@@ -2,6 +2,7 @@
 title: Piano roll
 summary: Edit the notes of one channel in the current pattern.
 status: full
+glyph: win.pianoRoll
 ---
 ![The Piano roll](/assets/img/pianoroll.webp)
 
@@ -69,6 +70,30 @@ Click the ruler to set the position. `Ctrl`+drag, right-drag or double-click-dra
 | Follow | The view scrolls with the playhead while the pattern plays. |
 | Lane box | Chooses what the bottom lane edits: Velocity, Pan, Fine pitch, Release, Mod X, Mod Y, Chance or Velocity range. |
 
+## Step edit: enter notes one by one
+
+Step edit lets you write a line note by note from a MIDI keyboard, with no pressure on your timing. It is good for bass lines and chords.
+
+1. Select a channel and the pattern you want to write in.
+2. Turn on `Step edit`, with `Ctrl+E`, the toolbar button or the record button's right-click menu. The transport must be stopped.
+3. Play a key. The note is written at the position, one step long.
+4. Release the key. The position moves on by one step, and the playhead in the Piano roll shows where the next note will go.
+
+To write a chord, hold the keys together. All of them land on the same step, and the position moves on once every key is released.
+
+Playing the same key again on the same step replaces the note, so a wrong note is easy to fix. While the song plays, step edit steps aside and normal recording takes over.
+
+### How long is a step?
+
+A step is the main snap of the toolbar, as in FL Studio. Choose `1/16` and each note is a sixteenth long, and the position moves a sixteenth at a time. If the main snap has no size of its own (for example none), the Piano roll's grid is used instead.
+
+### What is not there yet
+
+- You cannot enter a rest. FL Studio's numpad keys that skip a step or go back one are not in LYNX SHARE yet. To leave a gap, switch step edit off, click the ruler to move the position, and switch it back on.
+- There are no keys for note length or ties. Change a note's length afterwards in the Piano roll.
+
+See also [Recording notes](/wiki/recording/#recording-notes).
+
 ## Chance and velocity range
 
 Every note has a Chance and a Velocity range. Chance is how likely the note is to play each time it comes round. Velocity range lets its velocity vary between the note's velocity and that velocity plus the range. Pick `Chance` or `Velocity range (LYNX)` in the lane box to edit them. `Tools › Chance (LYNX)` in the Piano roll's menu groups the selected notes so that all of them or only one of them plays, and has `Reset chance and velocity range`.
@@ -86,6 +111,12 @@ The `Tools` menu of the Piano roll opens FL Studio's note tools as dialogs. They
 | LFO | `Alt+O` | Writes an LFO shape into a note level. Right-click a `Period` slider for a list from 1 step to 512 steps |
 
 ![The Chopper of the Piano roll: a chop pattern, Time mul and the levels it sets on the new notes](/assets/img/wiki/chopper.webp)
+
+## Chords
+
+- **Chord stamp.** The `Chord stamp` box in the toolbar picks a chord. Each click of the Pencil then writes the whole chord on the clicked key. `Chord stamp: the clicked key is the top note`, in the Piano roll's menu, builds it downwards instead. `Shift+N` goes back to single notes.
+- **Chord helper (LYNX).** Select a chord and choose `Tools › Chord helper...` in the Piano roll's menu. The window shows the key the chord implies, the related keys and the chords they lend, from common to uncommon. Point at a chord to hear the move, and click it to add it after the selection.
+- **Chord lane (LYNX).** `Chord lane (LYNX)` in the Playlist's `View` menu shows the song's chords above the tracks. Double-click the lane to add a chord, or right-click it for `Detect chords from the notes` and `Detect chords from the selected audio clip`. An audio clip's own menu has `Detect chords to the Chord lane` too.
 
 ## MIDI tools and scripts
 

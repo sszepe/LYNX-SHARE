@@ -62,8 +62,14 @@ enum class DitherMode : int
 {
     none,
     tpdf,   // ±1 LSB triangular noise
-    shaped  // the same with 2nd-order noise shaping (pushes the noise to the highs)
+    shaped, // the same with 2nd-order noise shaping (pushes the noise to the highs) = FL's "Dithering" box
+    // round 190zu-C (E-dither ce698a; export-only, saved in the export settings, never in .lynx): Live's Rectangular, and a
+    // psychoacoustic shaper (Wannamaker's F-weighted filter, core/Dither.h; not POW-r)
+    rectangular,
+    psycho
 };
+// the core dither kind of a mode other than none (core/Dither.h DitherKind: tpdf 0, shaped 1, rectangular 2, psycho 3)
+constexpr int ditherKindOf (DitherMode m) noexcept { return m == DitherMode::none ? -1 : (int) m - 1; }
 
 enum class Channels : int
 {
@@ -74,7 +80,11 @@ enum class Channels : int
     // Issue #289 (round 190sw, a LYNX extra; FL Studio renders stereo only): one file with a channel per device output, as
     // the inserts' hardware output targets (Mixer › output box) and the Master's own target fill them; WAV, FLAC or AIFF
     // (core/HardwareOutput.h hardwareExportLayout). Stems stay stereo.
-    hardwareOutputs
+    hardwareOutputs,
+    // Issue #289 (round 190ya, a LYNX extra): the N-channel Master's channels as one file (Song::masterChannels; a stereo
+    // Master: the stereo mix). WAV: WAVE_FORMAT_EXTENSIBLE with the layout's speaker mask (core/Surround.h channelMask, the
+    // channels in the mask's order); FLAC (up to 8) and AIFF: the Master's own order. Stems stay stereo.
+    masterChannels
 };
 
 struct Options
@@ -84,13 +94,30 @@ struct Options
     int flacBits = 24;         // 16 or 24
     int flacLevel = 5;         // compression 0 (fastest) .. 8 (smallest)
     int mp3Kbps = 320;         // constant bitrate
+    // Round 190yw (audit G-audioExport:3.0 "no MP3 VBR"): −1 = constant bitrate (mp3Kbps, as before); 0..9 = LAME's
+    // variable bitrate (lame_set_VBR vbr_default) at that quality (0 best / biggest, 9 smallest; LAME's -V0..-V9). Saved
+    // ("mp3Vbr") only when it is on, so settings saved before read and write the same.
+    int mp3Vbr = -1;
     int oggKbps = 256;         // nominal bitrate
     int aiffBits = 24;         // 16 or 24 (integer; JUCE's AIFF writer has no float)
     int aacKbps = 192;         // M4A (AAC-LC): 96, 128, 160 or 192 (what Windows' AAC encoder takes)
     double sampleRate = 44100.0;
-    DitherMode dither = DitherMode::shaped;
+    // Round 190zb_c (G-audioExport a89d48): off by default, as FL. FL's render window has one "Dithering" box, hint
+    // "Dithered 16Bit output", unticked in its form (TRenderForm QualityDitherBox, no Checked); FLEngine FUN_00ee7d90
+    // builds the saved "Dither" bit from that box and FUN_00eec630 reads it back with the box's state as the default.
+    // Before, LYNX used TPDF + noise shaping at 16 and 24 bits. Settings saved before (no "ditherV") that still hold that
+    // old default are read as off; a dither chosen in the window stays.
+    DitherMode dither = DitherMode::none;
+    // Round 190zb_c (G-audioExport e3c13c): FL's Quality › "Resampling" (QualityInterpolationCombo, hint "Interpolation
+    // method for sampler channels"; saved as "Interpolation"): the sampler channels' interpolation for the render, FL's
+    // index 1 linear, 2 Hermite, 3..9 sinc 16..512 points (core/FlResampler.h). Default 5 = 32-point sinc, what the
+    // render always used. Saved ("resampling") only when changed.
+    int resampling = 5;
     TailMode tail = TailMode::leave;
     double maxTailSeconds = 12.0; // leave / wrap: the tail stops earlier when the sound ends
+    // Issue #508 (round 190yr, LYNX's own; REAPER's negative render start, FL has none): seconds of digital silence written
+    // before the music in every file (0 = none, FL's way). Saved ("leadSilence", only when set).
+    double leadSeconds = 0.0;
     Range range = Range::song;
     int loops = 1;                 // how many times the range plays (1..16)
     Stems stems = Stems::none;
@@ -120,6 +147,12 @@ struct Options
     // more formats written from the same render (FL's WAV / MP3 / OGG / FLAC / M4A boxes can be ticked together, LYNX adds
     // AIFF): a mask of `1 << Format`, besides `format` (whose settings window shows); 0 = only `format`
     std::uint32_t moreFormats = 0;
+    // Round 190zz-b (G-audioExport e3c13c): FL 2026's MID box in the render form's Output format row (between FLAC and M4A;
+    // File › Export › "MIDI file..." opens the same form with it ticked; LastExportedFormats bit 7, flMidiBit): the song's
+    // notes as a Standard MIDI File (engine/MidiFileIo saveSong / savePattern, File › Export › MIDI file's writer).
+    // 0 = no MIDI file (as before), 1 = MID alone (the notes only, nothing rendered: `format` is kept for next time),
+    // 2 = a .mid as well, beside the audio file(s), same name. Saved ("midiFile") only when set.
+    int midiFile = 0;
     Channels channels = Channels::stereo;
     // FL's "Extra data" (WAVRenderForm AcidBox / LoopMarkersBox / PlaylistMarkersBox, REA_rodada167l §3), WAV files
     // only: "Tempo information" (an acid chunk: tempo, beats, meter; off by default), "Loop markers" (a smpl chunk
@@ -141,6 +174,11 @@ struct Options
     bool songSections = false;
     // Issue #215 (round 190ng): the file name's template with wildcards (core/ExportNaming.h; "$project" = as before)
     std::string nameTemplate = "$project";
+    // Issue #483 (round 191m; not saved, set by the Export window as it starts a render): with several formats, what in
+    // the main file's name becomes what in another format's (the wildcards that depend on the format, $bitdepth /
+    // $bitdepthunit / $format, filled for that format: exportnaming::formatRename), by Format. Empty: the same name, as
+    // before.
+    std::vector<std::pair<std::string, std::string>> formatRenames;
 
     bool operator== (const Options&) const = default;
 };
@@ -149,7 +187,11 @@ struct Options
 const std::vector<int>& mp3Bitrates();  // kbps
 const std::vector<int>& oggBitrates();  // kbps (JUCE's Vorbis encoder's settings)
 const std::vector<int>& aacBitrates();  // kbps (Media Foundation's AAC encoder: 96, 128, 160, 192)
+// Round 190yw (G-audioExport:3.0): 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000 Hz (22.05 / 32 / 176.4 added)
 const std::vector<double>& sampleRates();
+// Round 190yw: the average bitrate (kbps) LAME's VBR quality `q` (0..9) gives a typical mix (LAME's own -V table:
+// 245, 225, 190, 175, 165, 130, 115, 100, 85, 65) — the window's size estimate; −1 / out of range: 0
+int mp3VbrKbps (int q) noexcept;
 
 // ".wav", ".mp3", ".ogg", ".flac", ".aif", ".m4a"
 const char* extension (Format format);
@@ -169,9 +211,13 @@ constexpr std::uint32_t flFormatBit (Format f) noexcept
 {
     return f == Format::wav ? 0x8u : f == Format::mp3 ? 0x10u : f == Format::ogg ? 0x20u : f == Format::flac ? 0x40u : f == Format::aac ? 0x200u : 0u;
 }
+constexpr std::uint32_t flMidiBit = 0x80u; // (round 190zz-b: FL's MID box; Options::midiFile)
 std::uint32_t flLastExportedMask (const Options& o) noexcept; // the mask of the formats `o` writes
 Options withFlLastExported (Options o, std::uint32_t mask);    // `o` with the formats of an FL mask (invalid → WAV)
 Options withSingleFormat (Options o, Format f);                // what an FL File › Export › "<format> file..." entry opens
+Options withMidiOnly (Options o);                              // FL's File › Export › "MIDI file...": MID alone (round 190zz-b)
+// The main file's extension: ".mid" for MID alone (midiFile 1), else extension (format) (round 190zz-b).
+const char* fileExtension (const Options& o);
 
 // Bits per sample written to the file (32 = float WAV; MP3/OGG/M4A encode from floats or 16 bits and report 16).
 int fileBits (const Options& o) noexcept;
@@ -204,10 +250,42 @@ std::int64_t estimatedBytes (const Options& o, double seconds) noexcept;
 // issue #158, as playback), sorted; in pattern mode or with no pattern clip, the current pattern's notes.
 std::vector<Note> midiExportNotes (const Song& song);
 
+// Round 190yh (audit G-midiExport: "automation, note slides / pan / fine pitch and channel volume / pan left out of the
+// .mid with an empty report"): what the MIDI file export leaves out of `song`, as the other exports list it: an English
+// text with a {0} for the count, and the count. Empty when the file holds everything that plays.
+struct MidiExportLoss
+{
+    std::string text;
+    int count = 0;
+};
+std::vector<MidiExportLoss> midiExportLosses (const Song& song);
+
+// Round 190yw (audit G-midiExport f96c3d: "no CC / pitch-bend export of automation"): the controller events File › Export ›
+// MIDI file writes beside each channel's notes. Channel volume / pan as CC 7 / 10 on FL's MIDI import law turned round
+// (FL's import sets the channel's 0…12800 to CC × 100, REA_rodada167i §1.6, so CC = round (value × 128), at most 127): the
+// channel's own level at tick 0 when it is not FL's default (or when it is automated), then its automation clips (song
+// mode, sampled every 1/32 note, a change written when the CC value changes) and its pattern events. A channel's MIDI
+// controller parameters (core/MidiControls.h: CC n, the pitch bend of a MIDI channel) go out as that CC / pitch bend.
+// `midiChannel` 1…16, or 0 = the MIDI channels the channel's notes use (their colours). Keyed by LYNX channel; each list
+// sorted by tick. `patternIndex` < 0: what saveSong writes (the arrangement in song mode, else the current pattern).
+struct MidiControllerEvent
+{
+    std::int64_t tick = 0;
+    int cc = 0;          // 0…127, or −1 = pitch bend
+    int value = 0;       // 0…127 (pitch bend 0…16383)
+    int midiChannel = 0; // 1…16, 0 = the notes' channels
+    bool operator== (const MidiControllerEvent&) const = default;
+};
+std::map<int, std::vector<MidiControllerEvent>> midiExportControllers (const Song& song, int patternIndex = -1);
+// Whether the MIDI export writes automation of `t` (channel volume / pan, a channel's MIDI CC or pitch bend parameter).
+bool midiExportWrites (const AutomationTarget& t) noexcept;
+
 // Remembered between sessions as "key=value" lines; unknown or bad values fall back to the defaults (clamped).
 std::string toText (const Options& o);
 Options fromText (const std::string& text);
 Options clamped (Options o);
+// Issue #508 (round 190yr): the frames of silence written before the music (Options::leadSeconds at this rate; 0 = none)
+std::int64_t leadFrames (const Options& o, double sampleRate) noexcept;
 
 // --- the song that is rendered ------------------------------------------------------------------------------------
 
@@ -379,7 +457,10 @@ float normalizeGain (float peak) noexcept;
 
 // Mono choices: the result goes to `left` (right is left untouched for stereo).
 void toChannels (float* left, const float* right, int n, Channels mode) noexcept;
-inline int channelCount (Channels mode) noexcept { return mode == Channels::stereo || mode == Channels::hardwareOutputs ? 2 : 1; }
+inline int channelCount (Channels mode) noexcept
+{
+    return mode == Channels::stereo || mode == Channels::hardwareOutputs || mode == Channels::masterChannels ? 2 : 1;
+}
 
 // "m:ss" (or "h:mm:ss") for the total time line.
 std::string formatDuration (double seconds);
@@ -390,6 +471,7 @@ struct WavExtras
 {
     bool loop = false;              // smpl: one loop over the music
     std::int64_t musicFrames = 0;   // the music's length (no tail): the loop is [0, musicFrames − 1]
+    std::int64_t leadFrames = 0;    // issue #508: the silence before the music (the loop and the markers start after it)
     bool acid = false;              // acid: tempo information
     float tempo = 120.0f;
     int numerator = 4, denominator = 4;
@@ -399,13 +481,24 @@ struct WavExtras
         std::string name;           // empty: FL's "Marker <index>"
     };
     std::vector<Cue> markers;       // cue + LIST adtl labl + tlst
+    // Round 190yw (audit G-audioExport:6.0 "no WAV metadata", owner option a): a RIFF LIST/INFO chunk with the song's
+    // Project info — INAM title, IART artist, ICMT comments, ISFT the program ("LYNX SHARE <version>"), each UTF-8, ending
+    // in a 0 and padded to an even size. Written only when title, artist or comment is set (ISFT alone never), so a song
+    // without them exports the same bytes as before. LYNX's own; FL writes no INFO chunk.
+    struct Info
+    {
+        std::string title, artist, comment, software;
+        bool any() const noexcept { return ! title.empty() || ! artist.empty() || ! comment.empty(); }
+    };
+    Info info;
 };
 
 // What `o` asks for, for the export of `song` (the range the export plays: the selection's markers move to its start)
 // at `sampleRate`. Plain Playlist markers only (the actions and the time signatures are not cue points).
 WavExtras wavExtras (const Song& song, const Options& o, double sampleRate);
 
-// The chunks FL writes after "data", in its order: smpl, acid, cue , LIST adtl (labl), tlst. Empty when nothing is on.
+// The chunks FL writes after "data", in its order: smpl, acid, cue , LIST adtl (labl), tlst, then (round 190yw) LYNX's
+// LIST INFO when `x.info` has a title, artist or comment. Empty when nothing is on.
 // `dataFrames` = the frames in the file (the acid's beat count). Byte layout from FL 2026's renders (§3).
 std::vector<std::uint8_t> wavExtraChunks (const WavExtras& x, double sampleRate, std::int64_t dataFrames);
 
@@ -416,4 +509,6 @@ bool appendWavChunks (const std::string& path, const std::vector<std::uint8_t>& 
 std::int64_t wavDataFrames (const std::string& path);
 // What the export does after writing a WAV file: the chunks of `x` appended (nothing to do = true).
 bool appendWavExtras (const std::string& path, const WavExtras& x, double sampleRate);
+// Round 190yw: the LIST/INFO chunk of `info` (header included), empty when it has no title, artist or comment.
+std::vector<std::uint8_t> wavInfoChunk (const WavExtras::Info& info);
 } // namespace lynx::exportopts

@@ -1,4 +1,6 @@
 #include "core/SampleFiles.h"
+#include "ui/BrowserFileDrop.h" // (round 190zx, issue #526)
+#include "engine/SafeText.h"
 #include "ui/FruitySlicerEditor.h"
 #include "engine/SafeWrite.h"
 
@@ -24,6 +26,7 @@
 #include "ui/I18n.h"
 #include "ui/Theme.h"
 #include "ui/ValueControl.h"
+#include "ui/SmartJob.h" // round 190wr (audit W2 X3)
 
 namespace lynx
 {
@@ -46,7 +49,7 @@ juce::String keyName (int key)
 
 juce::String fileName (const std::string& path)
 {
-    return juce::String::fromUTF8 (path.c_str()).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
+    return lynx::utf8text::toJuce (path).fromLastOccurrenceOf ("\\", false, false).fromLastOccurrenceOf ("/", false, false);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -280,6 +283,7 @@ public:
 // ---------------------------------------------------------------------------------------------------------------
 class FruitySlicerEditor final : public juce::Component,
                                  public juce::FileDragAndDropTarget,
+                                 public ui::BrowserFileDropTarget, // (round 190zx, issue #526: the Browser's own drag too)
                                  private juce::ChangeListener
 {
     struct Wheel
@@ -579,7 +583,7 @@ private:
             state = *s;
         else
             state = fslicer::fresh (samplePath, 44100);
-        original = samplePath.empty() ? nullptr : engine.getSampleLibrary().load (juce::String::fromUTF8 (samplePath.c_str()));
+        original = samplePath.empty() ? nullptr : engine.getSampleLibrary().load (lynx::utf8text::toJuce (samplePath));
         reprocess();
         refresh();
     }
@@ -602,7 +606,7 @@ private:
         const auto has = ! state.slices.empty();
         reverse.setToggleState (has && state.slices[(std::size_t) selected].reversed(), juce::dontSendNotification);
         sliceName.setText (has ? (state.slices[(std::size_t) selected].name.empty() ? tr ("Slice #{0}", { juce::String (selected + 1) })
-                                                                                  : juce::String::fromUTF8 (state.slices[(std::size_t) selected].name.c_str()))
+                                                                                  : lynx::utf8text::toJuce (state.slices[(std::size_t) selected].name))
                                : juce::String(),
                            juce::dontSendNotification);
         sliceKey.setText (has ? keyName (fslicer::sliceKey (state, selected)) : juce::String(), juce::dontSendNotification);
@@ -722,6 +726,29 @@ private:
         const auto sample = engine.getSampleLibrary().load (path);
         if (sample == nullptr || sample->frames() == 0)
             return;
+        // round 190wr (audit W2 X3): a sample without its own slicing is auto-sliced on a worker behind a progress window
+        auto found = std::make_shared<std::vector<std::int32_t>>();
+        if (! sample->markerStarts.empty())
+        {
+            for (const auto m : sample->markerStarts)
+                found->push_back ((std::int32_t) m);
+            loadSampleWith (path, sample, *found);
+            return;
+        }
+        juce::Component::SafePointer<FruitySlicerEditor> safe (this);
+        ui::runSmartJob (tr ("Fruity Slicer"), tr ("Finding the slices..."),
+                         [sample, found] (const ui::SmartJobContext&) {
+                             for (const auto f : detectSlices (*sample, 0.5f))
+                                 found->push_back ((std::int32_t) std::llround ((double) f * (double) sample->frames()));
+                         },
+                         [safe, path, sample, found] {
+                             if (safe != nullptr)
+                                 safe->loadSampleWith (path, sample, *found);
+                         });
+    }
+
+    void loadSampleWith (const juce::String& path, std::shared_ptr<const SampleData> sample, const std::vector<std::int32_t>& starts)
+    {
         const auto p = path.toStdString();
         auto s = state;
         s.path = p;
@@ -739,13 +766,6 @@ private:
         }
         s.bpm = (float) (s.lengthBeats * 60.0 / seconds);
         s.slices.clear();
-        std::vector<std::int32_t> starts;
-        if (! sample->markerStarts.empty())
-            for (const auto m : sample->markerStarts)
-                starts.push_back ((std::int32_t) m);
-        else
-            for (const auto f : detectSlices (*sample, 0.5f))
-                starts.push_back ((std::int32_t) std::llround ((double) f * (double) sample->frames()));
         setStarts (s, starts);
         if (s.autoFit != 0)
             s.stretch = autoFitValue (s, seconds);
@@ -824,7 +844,7 @@ private:
                     stream.release();
                     return writer->writeFromFloatArrays (chans, channels, (int) data->frames());
                 }, why))
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save"),
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not save: see the reason below, then try again"),
                                                         tr ("Not written: {0}. {1} was not changed.", { tr (why), file.getFileName() }));
         });
     }
@@ -898,8 +918,19 @@ private:
             // the LOW / HIGH wheels
             const auto base = tag == 20 ? 0.3f : tag == 21 ? 0.5f : 0.7f;
             const auto nudge = (float) ((autoLow.getValue() + autoHigh.getValue()) / 400.0 - 0.5) * 0.4f;
-            for (const auto f : detectSlices (*original, std::clamp (base + nudge, 0.05f, 0.95f)))
-                starts.push_back ((std::int32_t) std::llround ((double) f * (double) frames));
+            // round 190wr (audit W2 X3): on a worker behind a progress window
+            auto found = std::make_shared<std::vector<std::int32_t>>();
+            juce::Component::SafePointer<FruitySlicerEditor> safe (this);
+            ui::runSmartJob (tr ("Fruity Slicer"), tr ("Finding the slices..."),
+                             [sample = original, found, frames, sensitivity = std::clamp (base + nudge, 0.05f, 0.95f)] (const ui::SmartJobContext&) {
+                                 for (const auto f : detectSlices (*sample, sensitivity))
+                                     found->push_back ((std::int32_t) std::llround ((double) f * (double) frames));
+                             },
+                             [safe, found, sample = original] {
+                                 if (safe != nullptr && safe->original == sample)
+                                     safe->edit ([found] (State& s) { setStarts (s, *found); });
+                             });
+            return;
         }
         else if (tag >= 101 && tag <= 106)
         {
@@ -1032,7 +1063,7 @@ private:
         if (state.slices.empty())
             return;
         auto* w = new juce::AlertWindow (tr ("Rename..."), {}, juce::MessageBoxIconType::NoIcon);
-        w->addTextEditor ("name", juce::String::fromUTF8 (state.slices[(std::size_t) selected].name.c_str()));
+        w->addTextEditor ("name", lynx::utf8text::toJuce (state.slices[(std::size_t) selected].name));
         w->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         w->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<FruitySlicerEditor> self (this);

@@ -1,20 +1,22 @@
 ---
-source: e954a3440f
+source: 3d9fec6199
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ## Başlamadan önce
 
 - Bir mikrofon veya kulaklık takın ve `Seçenekler › Ses ayarları...` içinde giriş aygıtı olarak seçin.
 - Mikrofon çalan sesi almasın diye kulaklık takın.
+- Önce akort edin. Üst çubukta `Akort aleti` düğmesine tıklayın ve bir nota söyleyin ya da tek bir tel çalın. İbre, notadan ne kadar uzakta olduğunuzu gösterir ve 3 sent içindeyken yeşile döner. Referans sayısını 440 Hz'den değiştirmek için sürükleyin, geri dönmek için çift tıklayın.
 
 ## Bir Voice izi ekleyin
 
 ![Voice / audio'nun ilk sırada olduğu New track seçici](/assets/img/learn/record-voice-1.webp)
 
-1. Basit yerleşimde `+ Parça ekle` düğmesine tıklayın.
+1. Basit yerleşimde `+ İz ekle` düğmesine tıklayın.
 2. `Ses / audio` düğmesine tıklayın. Diğerlerinin altında, ses aygıtınızın ilk girişinden kayda hazır bir Voice izi görünür.
 3. Zaman çizelgesinin altındaki panel izi gösterir; sağında `Giriş seviyesi` göstergesi vardır. Bir nota söyleyin ve hareketini izleyin.
 
-`Sıradaki: denemeniz gereken 3 şey` kartındaki `+ Ses parçası` düğmesi aynı işi yapar.
+`Sıradaki: denemeniz gereken 3 şey` kartındaki `+ Ses izi` düğmesi aynı işi yapar.
 
 ## Bir take kaydedin
 
@@ -43,6 +45,6 @@ source: e954a3440f
 - Ses gelmiyor mu? `Seçenekler › Ses ayarları...` içindeki giriş aygıtını kontrol edin. Bir Voice izi aygıtın ilk girişinden kaydeder.
 - Efektlerin üstündeki `Preset`, ses için hazır bir efekt zinciri yükler.
 - İzin menüsündeki `Temiz ses` arka plan gürültüsünü azaltır.
-- Pattern veya Klip başlatma yerleşiminde girişi bir Mixer izinin giriş kutusunda seçin ve o izi kayda hazırlayın ya da `Araçlar › Tek tıkla ses kaydı › Ses klibi olarak çalma listesine` seçeneğini kullanın. Bkz. [Kayıt](/wiki/recording/).
+- Pattern veya Clip-launch yerleşiminde girişi bir Mixer izinin giriş kutusunda seçin ve o izi kayda hazırlayın ya da `Araçlar › Tek tıkla ses kaydı › Ses klibi olarak Playlist'e` seçeneğini kullanın. Bkz. [Kayıt](/wiki/recording/).
 
 Ayrıca bkz. [Kayıt](/wiki/recording/) ve [Basit yerleşim](/wiki/simple-layout/).

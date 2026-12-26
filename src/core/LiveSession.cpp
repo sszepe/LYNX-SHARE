@@ -1,4 +1,5 @@
 #include "core/LiveSession.h"
+#include "core/SongBytes.h"
 #include "core/ProjectSafety.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include "core/PatternBlocks.h"
 #include "core/SessionIds.h"
 #include "core/StandIns.h"
+#include "core/SafeNumbers.h"
 
 #ifndef TR_NOOP
  #define TR_NOOP(text) text // marks a literal for translation (tools/i18n_keys.py scans core too)
@@ -249,7 +251,7 @@ bool sameGlobals (const Song& a, const Song& b)
     return a.bpm == b.bpm && a.beatsPerBar == b.beatsPerBar && a.beatUnit == b.beatUnit && a.swing == b.swing && a.channelGroups == b.channelGroups && a.masterPitch == b.masterPitch
            && a.info == b.info && a.projectId == b.projectId && a.performanceMode == b.performanceMode && a.substitutesBypassed == b.substitutesBypassed
            && a.cleanMixer == b.cleanMixer && a.autoCrossfades == b.autoCrossfades && a.linkTracksToMixer == b.linkTracksToMixer && a.compCrossfadeMs == b.compCrossfadeMs && a.playTruncatedNotes == b.playTruncatedNotes && a.muteRunsEffects == b.muteRunsEffects && a.slideNoteProps == b.slideNoteProps && a.exportMarkers == b.exportMarkers && a.patternClipTakeover == b.patternClipTakeover && a.mutedInsertsSkip == b.mutedInsertsSkip
-           && a.fastDeclick == b.fastDeclick && a.panTriangular == b.panTriangular && a.flPluginLevels == b.flPluginLevels && a.flTrialSaved == b.flTrialSaved && a.autoPdc == b.autoPdc
+           && a.fastDeclick == b.fastDeclick && a.panTriangular == b.panTriangular && a.panLawDb == b.panLawDb && a.flPluginLevels == b.flPluginLevels && a.flTrialSaved == b.flTrialSaved && a.autoPdc == b.autoPdc
            && a.compensateAutomations == b.compensateAutomations && a.compensateMixerLevels == b.compensateMixerLevels && a.timeSignatureMode == b.timeSignatureMode && a.scaleHighlight == b.scaleHighlight
            && a.dataFolder == b.dataFolder && a.patternBlocksOn == b.patternBlocksOn;
 }
@@ -281,6 +283,7 @@ void copyGlobals (const Song& from, Song& to)
     to.mutedInsertsSkip = from.mutedInsertsSkip;
     to.fastDeclick = from.fastDeclick;
     to.panTriangular = from.panTriangular;
+    to.panLawDb = from.panLawDb; // (round 190zu-C)
     to.flPluginLevels = from.flPluginLevels;
     to.flTrialSaved = from.flTrialSaved; // (round 190qt: the host's project came from an FL trial save)
     to.autoPdc = from.autoPdc;
@@ -542,7 +545,7 @@ std::optional<Key> keyFromString (const std::string& s)
     auto number = [] (const std::string& n) -> std::optional<std::uint64_t> {
         if (n.empty() || n.size() > 6 || ! std::all_of (n.begin(), n.end(), [] (char c) { return c >= '0' && c <= '9'; }))
             return std::nullopt;
-        return (std::uint64_t) std::stoul (n);
+        return (std::uint64_t) safenum::toULongLong (n);
     };
     std::optional<std::uint64_t> v;
     switch (s[0])
@@ -1095,6 +1098,16 @@ std::uint32_t ownerOf (const Key& key, const Song& song)
 
 // --- Authority -------------------------------------------------------------------------------------------------------
 
+namespace
+{
+// about how many heap bytes a kept commit holds (its carrier as SongBytes counts a song, plus the fixed parts)
+std::size_t commitBytes (const Commit& c)
+{
+    return sizeof (Commit) + songbytes::song (c.patch.carrier) + (c.patch.changed.size() + c.patch.removed.size() + c.rejected.size()) * sizeof (Key)
+           + c.reason.size();
+}
+} // namespace
+
 Authority::Authority (Song initial, Codec c, std::uint64_t startRev, std::uint64_t e)
     : state (std::move (initial)), rev (startRev), startRevision (startRev), epochId (e), codec (std::move (c))
 {
@@ -1122,8 +1135,15 @@ Commit Authority::commitPatch (std::uint32_t origin, std::uint32_t seq, Patch pa
         for (const auto& k : c.patch.keys())
             lastChange[k] = { rev, origin };
         log.push_back (c);
-        if (log.size() > replayLimit)
+        logSizes.push_back (commitBytes (log.back()));
+        logBytes += logSizes.back();
+        // (round 190xf: by count and by bytes; the newest always stays)
+        while (log.size() > 1 && (log.size() > replayLimit || logBytes > replayBytesLimit))
+        {
+            logBytes -= logSizes.front();
             log.pop_front();
+            logSizes.pop_front();
+        }
     }
     return c;
 }

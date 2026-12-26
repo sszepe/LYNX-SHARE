@@ -1,4 +1,6 @@
+#include "core/NoteFinePitch.h"
 #include "core/LayoutStyle.h"
+#include "engine/SafeText.h"
 #include "ui/Motion.h"
 #include "ui/FlMods.h"
 #include "ui/EditorTools.h"
@@ -6,9 +8,11 @@
 #include <algorithm>
 
 #include "core/NoteEdit.h"
+#include "core/NoLength.h" // (issue #531: "Infinite")
 #include "core/NoteTools.h"
 #include "core/NoteRepeat.h"
 #include "core/NoteConditions.h"
+#include "core/PlaylistMouseExtras.h" // round 190xm (#477)
 #include "ui/PianoRollComponent.h"
 #include "ui/HintBar.h"
 #include "ui/I18n.h"
@@ -98,8 +102,13 @@ constexpr int toolGroupGap = 6;
 
 void ToolStrip::refreshKeys (const std::function<juce::String (EditTool)>& keyOf)
 {
+    keyCaptions.clear();
     for (std::size_t i = 0; i < tools.size() && i < buttons.size(); ++i)
-        setKeyTip (*buttons[i], editToolInfo (tools[i]), keyOf (tools[i]));
+    {
+        const auto key = keyOf (tools[i]);
+        setKeyTip (*buttons[i], editToolInfo (tools[i]), key);
+        keyCaptions[tools[i]] = key; // (round 190xw: the "More tools" menu's key column)
+    }
 }
 
 ToolStrip::ToolStrip (bool includeSlip)
@@ -119,7 +128,7 @@ ToolStrip::ToolStrip (bool includeSlip)
         button->setFlat (true);
         button->setWantsKeyboardFocus (false);
         button->setMouseClickGrabsKeyboardFocus (false);
-        button->setOnColour (theme::colour::accent.withAlpha (0.3f)); // round 170e3: the tool in use reads at once
+        button->setOnColour (theme::colour::accent.withAlpha (theme::alpha::fill)); // round 170e3: the tool in use reads at once
         button->setIconColourWhenOn (theme::colour::accentHover);
         setKeyTip (*button, info, juce::String::charToString ((juce::juce_wchar) info.key));
         button->setToggleState (info.tool == tool, juce::dontSendNotification);
@@ -140,6 +149,98 @@ ToolStrip::ToolStrip (bool includeSlip)
         buttons.push_back (std::move (button));
         tools.push_back (info.tool);
     }
+    // round 190xw: the compact strip's "More tools" button (hidden while every tool shows)
+    moreButton.setFlat (true);
+    moreButton.setWantsKeyboardFocus (false);
+    moreButton.setMouseClickGrabsKeyboardFocus (false);
+    moreButton.setOnColour (theme::colour::accent.withAlpha (theme::alpha::fill));
+    moreButton.setIconColourWhenOn (theme::colour::accentHover);
+    moreButton.setTooltip (tr ("More tools"));
+    moreButton.setComponentID ("moreTools"); // (rollup 190yj: the Tools guide's Show me rings it for a tool the short set hides)
+    moreButton.onClick = [this] {
+        moreButton.setToggleState (! toolShown (tool), juce::dontSendNotification);
+        moreToolsMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&moreButton));
+    };
+    addChildComponent (moreButton);
+    // round 190y0 (issue #426): the Razor switch (hidden until offered)
+    razorButton.setFlat (true);
+    razorButton.setClickingTogglesState (true);
+    razorButton.setWantsKeyboardFocus (false);
+    razorButton.setMouseClickGrabsKeyboardFocus (false);
+    razorButton.setOnColour (theme::colour::accent.withAlpha (theme::alpha::fill));
+    razorButton.setIconColourWhenOn (theme::colour::accentHover);
+    razorButton.setTooltip (tr ("Razor edits") + "\n" + tr ("On: a drag over the tracks draws a range (clips and automation), whatever the tool; drag inside it to move it, Ctrl+drag to copy it, Delete to clear it"));
+    ui::setQuickTip (razorButton, tr ("Razor edits"), {});
+    razorButton.onClick = [this] {
+        if (onRazorChange)
+            onRazorChange (razorButton.getToggleState());
+    };
+    addChildComponent (razorButton);
+}
+
+void ToolStrip::setRazorOffered (bool offered)
+{
+    if (offered == razorOffered)
+        return;
+    razorOffered = offered;
+    razorButton.setVisible (offered);
+    resized();
+    repaint();
+}
+
+void ToolStrip::setRazorOn (bool on)
+{
+    razorButton.setToggleState (on, juce::dontSendNotification);
+}
+
+void ToolStrip::setShownTools (std::vector<EditTool> shown)
+{
+    if (shown == shownTools)
+        return;
+    shownTools = std::move (shown);
+    moreButton.setVisible (isCompact());
+    refreshMoreButton();
+    resized();
+    repaint();
+}
+
+void ToolStrip::refreshMoreButton()
+{
+    // a hidden tool in use: the button lights with its icon (the strip's other buttons are all off then)
+    const auto hiddenInUse = isCompact() && ! toolShown (tool);
+    moreButton.setIcon (hiddenInUse ? editToolInfo (tool).icon : Icon::more);
+    moreButton.setToggleState (hiddenInUse, juce::dontSendNotification);
+    moreButton.setTooltip (hiddenInUse ? tr ("More tools") + " (" + tr (editToolInfo (tool).name) + ")" : tr ("More tools"));
+}
+
+juce::PopupMenu ToolStrip::moreToolsMenu()
+{
+    juce::PopupMenu menu;
+    menu.addSectionHeader (tr ("Tools"));
+    for (const auto t : tools)
+    {
+        const auto& info = editToolInfo (t);
+        const auto key = keyCaptions.find (t);
+        menu.addItem (tr (info.name) + (key != keyCaptions.end() && key->second.isNotEmpty() ? "\t" + key->second : juce::String()), true, t == tool,
+                      [safe = juce::Component::SafePointer<ToolStrip> (this), t] {
+                          if (safe != nullptr)
+                              safe->setTool (t);
+                      });
+    }
+    if (razorOffered) // (round 190y0, issue #426)
+    {
+        menu.addSeparator();
+        menu.addItem (tr ("Razor edits"), true, razorButton.getToggleState(), [safe = juce::Component::SafePointer<ToolStrip> (this)] {
+            if (safe != nullptr && safe->onRazorChange != nullptr)
+                safe->onRazorChange (! safe->razorButton.getToggleState());
+        });
+    }
+    menu.addSeparator();
+    menu.addItem (tr ("Show every tool on the toolbar"), true, ! isCompact(), [safe = juce::Component::SafePointer<ToolStrip> (this), all = isCompact()] {
+        if (safe != nullptr && safe->onShowAll != nullptr)
+            safe->onShowAll (all);
+    });
+    return menu;
 }
 
 void ToolStrip::setFlPlaylistLook (bool on)
@@ -172,6 +273,7 @@ void ToolStrip::setTool (EditTool newTool)
             for (std::size_t j = 0; j < buttons.size(); ++j)
                 if (j != i)
                     buttons[j]->setToggleState (false, juce::dontSendNotification);
+            refreshMoreButton(); // (round 190xw)
 
             if (onChange)
                 onChange (tool);
@@ -182,10 +284,25 @@ void ToolStrip::setTool (EditTool newTool)
 
 int ToolStrip::getIdealWidth (int height) const
 {
-    int groups = 0;
+    int groups = 0, shown = 0, lastGroup = -1;
     for (std::size_t i = 0; i < tools.size(); ++i)
-        groups += (i == 0 || toolGroup (tools[i]) != toolGroup (tools[i - 1])) ? 1 : 0;
-    return (int) buttons.size() * toolbarlayout::toolButtonWidth (iconSize, height) + juce::jmax (0, groups - 1) * toolGroupGap;
+        if (toolShown (tools[i]))
+        {
+            groups += toolGroup (tools[i]) != lastGroup ? 1 : 0;
+            lastGroup = toolGroup (tools[i]);
+            ++shown;
+        }
+    if (isCompact()) // (round 190xw: the "More tools" button, a group of its own)
+    {
+        ++shown;
+        ++groups;
+    }
+    if (razorOffered) // (round 190y0: the Razor switch, a group of its own)
+    {
+        ++shown;
+        ++groups;
+    }
+    return shown * toolbarlayout::toolButtonWidth (iconSize, height) + juce::jmax (0, groups - 1) * toolGroupGap;
 }
 
 void ToolStrip::resized()
@@ -195,14 +312,23 @@ void ToolStrip::resized()
     const auto icon = toolbarlayout::toolIconPx (iconSize);
 
     wells.clear();
-    int x = 0;
+    int x = 0, lastGroup = -1;
+    // (round 190xw: a compact strip keeps room for its "More tools" button at the end; round 190y0: and the Razor switch)
+    const auto end = getWidth() - (isCompact() ? width + toolGroupGap : 0) - (razorOffered ? width + toolGroupGap : 0);
     for (std::size_t i = 0; i < buttons.size(); ++i)
     {
-        if (i > 0 && toolGroup (tools[i]) != toolGroup (tools[i - 1]))
+        if (! toolShown (tools[i]))
+        {
+            buttons[i]->setVisible (false);
+            continue;
+        }
+        const auto newGroup = toolGroup (tools[i]) != lastGroup;
+        if (newGroup && lastGroup >= 0)
             x += toolGroupGap;
+        lastGroup = toolGroup (tools[i]);
         // (narrower than its ideal width: a button that does not fit whole goes)
-        const auto fits = x + width <= getWidth();
-        if (fits && (i == 0 || toolGroup (tools[i]) != toolGroup (tools[i - 1])))
+        const auto fits = x + width <= end;
+        if (fits && (newGroup || wells.empty()))
             wells.push_back ({ x, 0, 0, size });
         buttons[i]->setIconSizing (1.0f, icon);
         buttons[i]->setBounds (x, 0, width, size);
@@ -210,6 +336,30 @@ void ToolStrip::resized()
         x += width;
         if (fits)
             wells.back().setRight (x);
+    }
+    if (razorOffered) // (round 190y0: the Razor switch in its own well, after the tools)
+    {
+        if (lastGroup >= 0)
+            x += toolGroupGap;
+        lastGroup = 99;
+        razorButton.setIconSizing (1.0f, icon);
+        razorButton.setBounds (x, 0, width, size);
+        const auto fits = x + width <= getWidth();
+        razorButton.setVisible (fits);
+        if (fits)
+            wells.push_back ({ x, 0, width, size });
+        x += width;
+    }
+    if (isCompact())
+    {
+        if (lastGroup >= 0)
+            x += toolGroupGap;
+        moreButton.setIconSizing (1.0f, icon);
+        moreButton.setBounds (x, 0, width, size);
+        const auto fits = x + width <= getWidth();
+        moreButton.setVisible (fits);
+        if (fits)
+            wells.push_back ({ x, 0, width, size });
     }
 }
 
@@ -237,10 +387,18 @@ void ToolStrip::step (int direction)
 {
     if (tools.empty() || direction == 0)
         return;
-    const auto at = (int) (std::find (tools.begin(), tools.end(), tool) - tools.begin());
-    const auto next = juce::jlimit (0, (int) tools.size() - 1, at + (direction > 0 ? 1 : -1));
-    if (tools[(std::size_t) next] != tool)
-        setTool (tools[(std::size_t) next]);
+    // (round 190xw: a compact strip steps through the tools it shows)
+    std::vector<EditTool> order;
+    for (const auto t : tools)
+        if (toolShown (t))
+            order.push_back (t);
+    if (order.empty())
+        return;
+    const auto found = std::find (order.begin(), order.end(), tool);
+    const auto at = found == order.end() ? (direction > 0 ? -1 : (int) order.size()) : (int) (found - order.begin());
+    const auto next = juce::jlimit (0, (int) order.size() - 1, at + (direction > 0 ? 1 : -1));
+    if (order[(std::size_t) next] != tool)
+        setTool (order[(std::size_t) next]);
 }
 
 juce::PopupMenu quickZoomMenu (const std::string& prefix, const std::function<bool (const std::string&)>& run,
@@ -380,8 +538,10 @@ juce::String actionHint (gesture::Action action, bool playlist)
                    + "  " + common;
         case A::move:
             // (round 190rw: in the Clip-launch and Simple layouts a right-click on a clip opens its menu, as Live and BandLab)
-            return (playlist ? (layoutstyle::current() == layoutstyle::Style::pattern ? tr ("Clip: [LMB] drag moves  [Shift][LMB] copies  [2xLMB] opens  [RMB] deletes")
-                                                                                      : tr ("Clip: [LMB] drag moves  [Shift][LMB] copies  [2xLMB] opens  [RMB] menu"))
+            // (#477, round 190xm: the LYNX extra "Right-click deletes Playlist clips in every layout")
+            return (playlist ? (layoutstyle::current() == layoutstyle::Style::pattern || plmouse::rightClickDeletesEverywhere
+                                    ? tr ("Clip: [LMB] drag moves  [Shift][LMB] copies  [2xLMB] opens  [RMB] deletes")
+                                    : tr ("Clip: [LMB] drag moves  [Shift][LMB] copies  [2xLMB] opens  [RMB] menu"))
                              : tr ("Note: [LMB] drag moves  [Shift][LMB] copies  [2xLMB] properties  [RMB] deletes  [Alt][Wheel] velocity"));
         case A::copyMove: return playlist ? tr ("[Shift][LMB] drags a copy of the clip (selection)") : tr ("[Shift][LMB] drags a copy of the note (selection)");
         case A::resizeRight:
@@ -434,10 +594,46 @@ const std::vector<Option>& options()
     return list;
 }
 
+juce::String shortName (const juce::String& translatedName)
+{
+    auto cut = translatedName.length();
+    for (const auto* open : { " (", "(", "\xef\xbc\x88" /* U+FF08 fullwidth ( */ })
+        if (const auto at = translatedName.indexOf (lynx::utf8text::toJuce (open)); at > 0)
+            cut = juce::jmin (cut, at);
+    return translatedName.substring (0, cut).trimEnd();
+}
+
 juce::String mainText()
 {
     const auto& option = options()[(std::size_t) juce::jlimit (0, (int) options().size() - 1, EditorGlobals::get().getGridOption())];
-    return tr ("Main: {0}", { tr (option.name).upToFirstOccurrenceOf (" (", false, false) });
+    const auto name = shortName (tr (option.name)); // (round 190wt: the short label that fits in KO / ZH too)
+    // round 190xw (B8): only FL's Pattern layout has a main toolbar snap to follow; the Simple and Clip-launch layouts
+    // name the entry by what it does
+    if (layoutstyle::current() != layoutstyle::Style::pattern)
+        return tr ("Snap: {0}", { name });
+    return tr ("Main: {0}", { name });
+}
+
+int comboWidthFor (juce::ComboBox& box, int minWidth, int maxWidth, bool widestItem)
+{
+    juce::Label* label = nullptr;
+    for (auto* child : box.getChildren())
+        if (auto* l = dynamic_cast<juce::Label*> (child))
+            label = l;
+    if (label == nullptr || box.getWidth() <= 0 || label->getWidth() <= 0)
+        return minWidth;
+    const auto font = label->getFont();
+    auto textWidth = juce::GlyphArrangement::getStringWidth (font, box.getText());
+    if (widestItem)
+        for (int i = 0; i < box.getNumItems(); ++i)
+            textWidth = juce::jmax (textWidth, juce::GlyphArrangement::getStringWidth (font, box.getItemText (i)));
+    const auto around = box.getWidth() - label->getWidth() + label->getBorderSize().getLeftAndRight();
+    return juce::jlimit (minWidth, juce::jmax (minWidth, maxWidth), (int) std::ceil (textWidth) + around + 2);
+}
+
+int editorBoxWidth (juce::ComboBox& box)
+{
+    return comboWidthFor (box, 128, 190);
 }
 
 void fillEditorBox (juce::ComboBox& box)
@@ -552,8 +748,10 @@ void SnapBox::refreshMainText()
 {
     if (! editor || getNumItems() == 0)
         return;
+    // (round 190xw: read the pick first; JUCE's getSelectedId() is 0 once the label no longer matches the item's text)
+    const auto following = getSelectedId() == grid::followId;
     changeItemText (grid::followId, grid::mainText());
-    if (getSelectedId() == grid::followId) // the label shows the new name
+    if (following) // the label shows the new name
         setSelectedId (grid::followId, juce::dontSendNotification);
     repaint();
 }
@@ -575,7 +773,7 @@ ui::Hint SnapBox::hintAt (juce::Point<int>)
     const auto what = followsMain ? tr ("Main: follows the toolbar snap, now {0}", { tr (option.name) }) + " - " + grid::describe (option)
                                   : tr (option.name) + ": " + grid::describe (option);
     h.text = h.text.isEmpty() ? what : what + "  |  " + h.text;
-    h.value = tr (option.name).upToFirstOccurrenceOf (" (", false, false);
+    h.value = grid::shortName (tr (option.name));
     return h;
 }
 
@@ -934,7 +1132,7 @@ public:
         addRow (velocity, TR_NOOP ("Velocity"), 0.0, 100.0, "%");
         addRow (pan, TR_NOOP ("Pan"), -100.0, 100.0, "");
         addRow (release, TR_NOOP ("Release"), 0.0, 100.0, "%");
-        addRow (finePitch, TR_NOOP ("Fine pitch"), -120.0, 120.0, " ct");
+        addRow (finePitch, TR_NOOP ("Fine pitch"), -(double) finepitch::maxCents, (double) finepitch::maxCents, " ct"); // (FL's ±1200, issue #540)
         addRow (modX, TR_NOOP ("Mod X"), 0.0, 100.0, "%");
         addRow (modY, TR_NOOP ("Mod Y"), 0.0, 100.0, "%");
         // FL's Note properties' REPEAT (issue #208, core/NoteRepeat.h): the note struck again at one of FL's rates
@@ -947,7 +1145,7 @@ public:
         };
         repeat.slider.setTextBoxStyle (juce::Slider::TextBoxRight, true, 110, 20);
         // FL's Note properties also have the colour group (its "Color group / MIDI channel" button, 1..16; round 168g)
-        addRow (colour, TR_NOOP ("Colour group"), 1.0, (double) noteColourCount, "");
+        addRow (colour, TR_NOOP ("Color group"), 1.0, (double) noteColourCount, "");
         // Live 12's note Chance and Velocity Range (round 187c, LYNX additions)
         addRow (chance, TR_NOOP ("Chance"), 0.0, 100.0, "%");
         addRow (velocityRange, TR_NOOP ("Vel. range"), -100.0, 100.0, "%");
@@ -1003,6 +1201,22 @@ public:
         }
         slide.setButtonText (tr ("Slide"));
         porta.setButtonText (tr ("Porta"));
+        // issue #531 (round 191j, core/NoLength.h setInfinite): FL's "Infinite" duration (its Duration wheel at 0, also typed
+        // here as 0 or "Infinite" in Length) as a button of its own, as asked: the note gets no length
+        infinite.setButtonText (tr ("Infinite"));
+        infinite.setTooltip (tr ("A note of no length, as FL Studio's \"Infinite\" duration (Duration at 0): it has no end of its own, like a Channel rack step. Good for slide and porta notes"));
+        infinite.setColour (juce::ToggleButton::tickColourId, theme::colour::accent);
+        infinite.onClick = [this] {
+            infiniteTouched = true;
+            if (single) // (the Length row follows the button)
+            {
+                length.editor.setText (infinite.getToggleState() ? tr ("Infinite")
+                                                                 : juce::String (noteedit::formatTime (nolength::is (shown) ? (std::int64_t) ticksPerStep : shown.length, engine.getSong().meter(), true)),
+                                       juce::dontSendNotification);
+                length.touched = true;
+            }
+        };
+        addAndMakeVisible (infinite);
 
         single = indices.size() == 1;
         for (auto* row : { &time, &length })
@@ -1019,11 +1233,14 @@ public:
         }
         time.label.setText (tr ("Time (bar:step:tick)"), juce::dontSendNotification);
         length.label.setText (tr ("Length (bars:steps:ticks)"), juce::dontSendNotification);
+        length.editor.setComponentID ("noteInspector.length"); // (issue #531: found by --selftest "round191j")
+        infinite.setComponentID ("noteInspector.infinite");
 
         applyButton.setButtonText (tr ("Apply"));
         revertButton.setButtonText (tr ("Revert"));
         applyButton.setColour (juce::TextButton::buttonColourId, theme::colour::accent);
         applyButton.onClick = [this] { apply(); };
+        applyButton.setComponentID ("noteInspector.apply");
         revertButton.onClick = [this] { load(); };
         // FL's Reset (TPRNotePropForm ResetBtn): the levels back to their defaults (FL's wheel defaults VEL 100/128,
         // PAN / REL 64, MOD 128, PITCH 120 = LYNX's note defaults)
@@ -1062,8 +1279,10 @@ public:
         }
 
         auto toggles = area.removeFromTop (rowHeight);
-        slide.setBounds (toggles.removeFromLeft (toggles.getWidth() / 2));
-        porta.setBounds (toggles);
+        const auto third = toggles.getWidth() / 3;
+        slide.setBounds (toggles.removeFromLeft (third));
+        porta.setBounds (toggles.removeFromLeft (third));
+        infinite.setBounds (toggles); // (issue #531)
 
         if (single)
             for (auto* row : { &time, &length })
@@ -1159,9 +1378,11 @@ private:
         slide.setToggleState (shown.slide, juce::dontSendNotification);
         porta.setToggleState (shown.porta, juce::dontSendNotification);
         slideTouched = portaTouched = false;
+        infinite.setToggleState (nolength::is (shown), juce::dontSendNotification); // (issue #531: FL's Duration "Infinite")
+        infiniteTouched = false;
         const auto bpb = engine.getSong().meter();
         time.editor.setText (noteedit::formatTime (shown.start, bpb), juce::dontSendNotification);
-        length.editor.setText (noteedit::formatTime (shown.length, bpb, true), juce::dontSendNotification);
+        length.editor.setText (nolength::is (shown) ? tr ("Infinite") : juce::String (noteedit::formatTime (shown.length, bpb, true)), juce::dontSendNotification);
         time.touched = length.touched = false;
         time.editor.setColour (juce::TextEditor::outlineColourId, theme::colour::borderStrong);
         length.editor.setColour (juce::TextEditor::outlineColourId, theme::colour::borderStrong);
@@ -1179,10 +1400,21 @@ private:
             ok = false;
         }
 
-        if (single && length.touched && (! noteedit::parseTime (length.editor.getText().toStdString(), bpb, len, true) || len <= 0))
+        // issue #531: "Infinite" (or a length of 0, FL's Duration wheel at 0) makes a note of no length
+        auto makeInfinite = ! single && infiniteTouched && infinite.getToggleState();
+        auto makeFinite = ! single && infiniteTouched && ! infinite.getToggleState();
+        if (single && length.touched)
         {
-            length.editor.setColour (juce::TextEditor::outlineColourId, theme::colour::warning);
-            ok = false;
+            const auto typed = length.editor.getText().trim();
+            if (typed.equalsIgnoreCase ("Infinite") || typed.equalsIgnoreCase (tr ("Infinite")))
+                makeInfinite = true;
+            else if (! noteedit::parseTime (typed.toStdString(), bpb, len, true) || len < 0)
+            {
+                length.editor.setColour (juce::TextEditor::outlineColourId, theme::colour::warning);
+                ok = false;
+            }
+            else
+                makeInfinite = len == 0;
         }
 
         std::uint8_t cycleLength = 0;
@@ -1233,12 +1465,26 @@ private:
                     n.cycle = cycleLength;
                     n.cycleMask = cycleLength > 1 ? cycleMask : 0;
                 }
+                const auto wasInfinite = nolength::is (n); // (issue #531: a note of no length stays one when only Slide changes)
                 if (slideTouched) n.slide = slide.getToggleState();
                 if (portaTouched) n.porta = porta.getToggleState();
+                auto finite = makeFinite;
                 if (single)
                 {
                     n.start = start;
-                    n.length = len;
+                    if (length.touched && ! makeInfinite) // a length typed (or the Infinite button switched off): an ordinary note
+                    {
+                        n.length = len;
+                        n.held = false;
+                        finite = true;
+                    }
+                }
+                if (finite)
+                    nolength::setInfinite (n, false);
+                else if (makeInfinite || wasInfinite) // (issue #531; a slide switched on or off: its no-length form, core/StepSlide.h)
+                {
+                    n.held = false;
+                    nolength::make (n);
                 }
             }
 
@@ -1257,10 +1503,10 @@ private:
     std::vector<Note> originals;
     int focus = 0, patternIndex = 0;
     Note shown;
-    bool single = false, slideTouched = false, portaTouched = false;
+    bool single = false, slideTouched = false, portaTouched = false, infiniteTouched = false;
     juce::Label title;
     SliderRow velocity, pan, release, finePitch, modX, modY, repeat, colour, chance, velocityRange, ratchets, ratchetVelocity, condition;
-    juce::ToggleButton slide, porta;
+    juce::ToggleButton slide, porta, infinite; // (issue #531: infinite = FL's "Infinite" duration, a note of no length)
     TextRow time, length, cycle;
     juce::TextButton applyButton, revertButton, resetButton;
 };

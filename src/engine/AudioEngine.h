@@ -6,6 +6,9 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
+#include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <functional>
@@ -15,6 +18,7 @@
 #include "core/UndoNames.h"
 #include "core/StretchDefer.h" // round 190un
 #include "core/LinkFormula.h"
+#include "core/MidiLearnDetect.h" // round 190zb
 #include "core/Multilink.h"
 #include "core/RemoteMap.h"
 #include "core/AutomationDisplay.h"
@@ -23,8 +27,10 @@
 #include "core/RecordLoop.h"
 #include "core/StepEdit.h"
 #include "core/Preferences.h"
+#include "core/RawMidi.h"
 #include "core/LiveEventQueue.h"
 #include "core/LiveInput.h"
+#include "core/MidiInputTime.h" // round 190zn
 #include "core/VisualFx.h"
 #include "core/HardwareOutput.h"
 #include "core/LiveRecordView.h"
@@ -57,10 +63,18 @@
 #include "engine/SampleLibrary.h"
 #include "engine/StreamPrefetcher.h"
 #include "engine/Transport.h"
+#include "core/OutputGuard.h" // issue #468 (round 190wm)
+#include "core/LoopGuard.h"   // issue #468 (round 191m)
 
 namespace lynx
 {
+struct AlsImportOptions;
+// Round 190xe (G-presets): import options for a Live device / rack preset file: its own library (the ancestor holding
+// "Ableton Folder Info"), then Live's installed / configured libraries (Library.cfg) for its samples' RelativePath.
+AlsImportOptions livePresetImportOptions (const juce::File& preset);
+
 class AudioLogger;
+class RawMidiInputs;
 
 // Owns the audio device, the processing graph and the document (Song).
 // Sits between the driver and the AudioProcessorPlayer to advance the transport
@@ -263,6 +277,9 @@ public:
     void stampWorkTime();
     double workSecondsNow() const;
     void resetWorkTime();  // Project info › "Reset working time": created = now, working time 0, the clock restarts
+    // Issue #498 (round 190xm, LYNX extra core/WorkClock.h): the clock paused (the time so far added) or running again
+    void setWorkClockRunning (bool running);
+    bool isWorkClockRunning() const noexcept { return ! workPaused; }
     void markCreatedNow(); // a new project: Project info › created = now (when it has no date yet)
     // issue #231 (round 190ns): a project without a date takes `file`'s creation date (platform::fileBirthSeconds), when the
     // file system keeps one; nothing changes otherwise
@@ -391,6 +408,13 @@ public:
         // FL's Mixer › Disk recording › "Latency compensation" (round 190dx; checked by default in FL's form): off, takes
         // are placed with no latency compensation at all (takes::compensation)
         bool latencyCompensation = true;
+        // FL's Mixer › Disk recording › "Auto name playlist tracks" and "Group loop recorded takes" (round 190xr; both on
+        // in FL 2026's globals and its menu, enabled only while "Auto-create audio clip" is on, REA FUN_0129d440): a loop
+        // record's later passes take the first pass's track name and colour / join its track group
+        // (takes::TakeOptions). Saved in the UI settings as FL names them in its own (AutoNamePLTracksFromRec,
+        // AutoGroupLoopRecordedTakes).
+        bool autoNameTracks = true;
+        bool groupLoopTakes = true;
         // FL's record menu "Quantize" section (REA round 139); `quantise` is the grid. quantiseStarts = "Note start
         // time", noteEnd = "Note end time" (quantize) / "Leave note duration" (keepLength) / neither (keepEnd),
         // toStepSequencer = "Record to step sequencer"
@@ -462,6 +486,8 @@ public:
     // Record › Capture MIDI (round 170d, LYNX's own): the last phrase played without recording into the current pattern
     // (core/Recorder.h captureMidi), one undo step. UI thread.
     CaptureResult captureMidi();
+    // Round 190zb (core/CaptureCue.h): Capture MIDI has notes to take (the Record button's dot). UI thread.
+    bool captureReady() const;
     // Round 190ef / 190em (the Clip-launch layout with the clip grid shown, as Live 12.4.16 captures into its Session
     // view, live check 190ei): the same phrase on `track` (the caller passes the armed track), one undo step.
     //   - `track` plays a MIDI clip while the transport runs: the notes go INTO that clip; its loop content is unrolled up
@@ -517,12 +543,20 @@ public:
         previewtempo::Source source = previewtempo::Source::none;
         double prepareMs = 0.0;     // from previewFile to the sample handed to the player (tempo + stretch; 0 = cached)
         std::size_t frames = 0;     // the played sample's length
+        bool loading = false;       // round 191c: the file is being decoded off the message thread: nothing sounds yet
     };
     const PreviewTiming& getPreviewTiming() const noexcept { return previewTiming; }
     // An in-time preview's progress 0..1 (0 while it is prepared or waits for its beat), −1 when none plays.
     double getPreviewInTimeProgress() const noexcept;
     // Waits for the preview being prepared and starts it (tests and tools: no message loop needed). UI thread.
     void finishPreviewJobs();
+    // Round 191c (monkey stalls of 2-8 s: a Browser click decoded the file on the message thread): `path` decoded on the
+    // preview's worker, after any decode a preview asked for before (one decode serves both: the library's cache shares
+    // it), then `done` on the message thread with the sample (nullptr: unreadable). The decode is skipped, and `done` not
+    // called, when `wanted` no longer holds `serial` by the time the worker gets to it (a newer file was asked for).
+    // A file something already holds is handed back at once (no worker). UI thread.
+    void loadSampleLater (const juce::String& path, std::shared_ptr<const std::atomic<std::uint64_t>> wanted, std::uint64_t serial,
+                          std::function<void (std::shared_ptr<const SampleData>)> done);
     // How long the last prepared preview took (tempo detection + stretch), in ms (diagnostics).
     double getLastPreviewPrepareMs() const noexcept { return lastPreviewPrepareMs; }
     // How many previews started on a beat (diagnostics, tests).
@@ -597,6 +631,19 @@ public:
     // FUN_011c8a40 (1, 1, 1) → FUN_012b5210): all notes off on every channel and MIDI out, and every effect and
     // plugin reset — the tails of delays and reverbs stop too. UI thread.
     void stopSound();
+    // Issue #468 (round 190wm): how many times the output guard muted the device output (core/OutputGuard.h). The main
+    // window compares it with what it has seen, resets the effects (stopSound) and shows a notice. Any thread.
+    std::uint32_t outputGuardTrips() const noexcept { return outputGuard.trips(); }
+    bool outputGuardMuted() const noexcept { return outputGuard.isMuted(); } // (audio thread's state: a hint for the UI and checks)
+    // Issue #468 (round 191m): the input loop guard (core/LoopGuard.h). The main window's timer calls loopGuardTick about ten
+    // times a second (message thread): true when the guard tripped now, i.e. a monitored input brings back what LYNX plays
+    // (a monitor of the output as the default input, a loopback, a microphone at the speakers). From then on no insert
+    // hears a device input until resumeInputMonitoring() (the notice's button) or the device starts again.
+    bool loopGuardTick (bool now = false); // (`now`: checks step the audio faster than real time)
+    bool loopGuardHeld() const noexcept { return loopGuard.isHeld(); }
+    std::uint32_t loopGuardTrips() const noexcept { return loopGuard.tripCount(); }
+    loopguard::Verdict loopGuardVerdict() const { return loopGuard.lastVerdict(); } // (checks: the last analysis)
+    void resumeInputMonitoring();
 
     // Note recording (MIDI and PC keyboard) into the current pattern while playing. UI thread.
     void setRecording (bool shouldRecord);
@@ -605,6 +652,17 @@ public:
     // turns off, the armed inserts stay armed and playback goes on. false: not recording. UI thread.
     bool cancelRecording();
     bool isRecording() const noexcept { return transport.recording.load(); }
+    // Issue #538 (round 191n): the Playlist track a note take recorded now goes into, as a new clip (the Clip-launch and
+    // Simple layouts: the armed track playing the channel the keys play, else that channel's instrument track); -1: FL's
+    // take into the current pattern. The take that is running keeps the track it began with.
+    int noteRecordTrack() const { return noteTakeTrack >= 0 ? noteTakeTrack : noteTakeTarget(); }
+    // The last such take that ended (its track and its clip's pattern; -1 / -1: none since the last call), once: the main
+    // window says where the notes went.
+    struct TrackTake
+    {
+        int track = -1, pattern = -1;
+    };
+    TrackTake takeEndedTrackTake() noexcept { return std::exchange (lastTrackTake, TrackTake {}); }
     // Pattern mode, a take with Loop record off (round 170e5): the transport tick the pattern plays once from, < 0: none
     double patternLinearOrigin() const noexcept { return liveInput.patternOrigin.load (std::memory_order_relaxed); }
 
@@ -653,6 +711,9 @@ public:
     // Round 190pl (--demo midi.input): the same as from an input device with this name ("LYNX demo keyboard"), so the
     // device's MIDI settings (on / off, MIDI channel, what it plays) apply as to hardware. Message thread.
     void injectMidiInput (const juce::MidiMessage& message, const juce::String& deviceName) { handleMidiInput (nullptr, deviceName.toStdString(), message); }
+    // Round 190zm (--midiintiming --port): a message from a MidiInput the caller opened, through the device callback
+    // itself (AudioDeviceManager's MIDI callbacks call the same function). MIDI thread.
+    void midiFromDevice (juce::MidiInput* source, const juce::MidiMessage& message) { handleIncomingMidiMessage (source, message); }
     static juce::File defaultRecordingFolder();
     // The take files written since LYNX started (or since forgetRecordings), oldest first. UI thread.
     const std::vector<juce::File>& getSessionRecordings() const noexcept { return sessionRecordings; }
@@ -668,6 +729,10 @@ public:
         bool useMeasured = true;     // a ping measured for this device setup replaces the driver's figures
         std::map<std::string, int> measured; // setupKey -> round trip (samples)
         int pingOutput = 0, pingInput = 0;   // device channels the ping uses (output pair's first, input)
+        // round 190zn (190zm finding 5: the round trip moves from one device open to the next, ASIO4ALL by 141 samples
+        // in 1 of 6): the ping runs again by itself each time the device opens (a LYNX extra, off by default: it plays
+        // its clicks, and the noise when they do not come back, on the ping output)
+        bool measureOnOpen = false;
     };
     const RecordingSettings& getRecordingSettings() const noexcept { return recordingSettings; }
     void setRecordingSettings (const RecordingSettings& settings); // saves
@@ -676,11 +741,21 @@ public:
     takes::Latency currentLatency() const;
     // The latency ping: clicks on output channel pair `pingOutput` (and the next), listened for on input channel
     // `pingInput` through a loopback. Needs the transport stopped and the input open. Returns an error (empty: started).
-    juce::String startLatencyPing();
+    juce::String startLatencyPing (float clickLevel = 0.5f); // (round 190zm: --rectest --level; the app keeps 0.5)
     bool isPinging() const noexcept { return ping.isRunning(); }
+    // round 190zn: the clicks did not come back and the ping's noise plays (measured by correlation)
+    bool isPingPlayingNoise() const noexcept { return ping.playingNoise(); }
+    // round 190zn: the ping "Measure again whenever the device opens" started (finished by the engine's timer)
+    bool isPingingAfterOpen() const noexcept { return autoPing; }
+    // the last of those: when it ended (getMillisecondCounter, 0 = none yet) and its result
+    juce::uint32 lastPingAfterOpenMs() const noexcept { return autoPingEndedMs; }
+    const takes::LatencyPing::Result& lastPingAfterOpen() const noexcept { return autoPingResult; }
     void cancelLatencyPing() noexcept { ping.cancel(); }
     // After isPinging() turned false: the result (stored for this setup when ok).
     takes::LatencyPing::Result finishLatencyPing();
+private:
+    void pingAfterDeviceOpen(); // (round 190zn)
+public:
     // Record safe (round 163): a safe insert can't be armed (undoable, saved with the project).
     void setInsertRecordSafe (int track, bool safe);
     bool isInsertRecordSafe (int track) const noexcept
@@ -714,13 +789,17 @@ public:
         lowDisk,           // little room left on the recordings drive (detail = minutes)
         recordSafe,        // the insert (track) is record safe: not armed
         framesLost,        // the disk could not keep up: frames became silence (detail = how many)
-        failed             // the driver refused (detail = its message) or a file could not be written
+        failed             // the driver refused (detail = its message) or a file could not be written (then `file`)
     };
     struct RecordingNotice
     {
         InputIssue issue = InputIssue::none;
         int track = 0;
         juce::String detail;
+        // round 191s: a take's file that could not be created or written, and the system's code of the failed call (0: none
+        // kept): the UI explains a refused folder (ui/WriteBlockedDialog.h)
+        juce::File file;
+        writeblock::OsError osError;
     };
     // Opens the input of the current driver: `deviceName` (separate-input drivers; empty = the one chosen in
     // Settings, else the default), all of its channels. UI thread.
@@ -752,6 +831,20 @@ public:
     void setTrackOutput (int track, int channel, OutputMode mode);
     // Opens the device output channels the song's targets need (that the device has). UI thread.
     void openTargetedOutputs();
+    // --- issue #289 (round 190ya, core/Surround.h): the N-channel Master ---
+    // The Master's channels (2, 6, 8 or 12; undoable): opens the device outputs they need.
+    void setMasterChannels (int channels);
+    // "Fold down to stereo for monitoring" (undoable, saved with the project).
+    void setMasterFoldDown (bool on);
+    // Insert `track`'s route to the Master: −1 = the Master's pair as always, else Master channel `channel` (0-based) with
+    // `mode` (mono sum / left / right, or stereo = channels k, k + 1). Undoable.
+    void setTrackMasterChannel (int track, int channel, OutputMode mode);
+    // The 5.1 / 7.1 helper: the inserts `inserts` (in order) go to Master channels 1, 2, … alone (mono sum), named and
+    // coloured after the layout's speakers, the Master takes the layout if it has fewer channels. One undo step.
+    // Returns how many inserts were set.
+    int setupSurroundBed (const std::vector<int>& inserts, int channels);
+    // Whether the Master's channels 3… play folded into its pair right now (the switch, or a device without the outputs).
+    bool masterFoldsNow() const noexcept { return hwOutput.masterFold.load (std::memory_order_relaxed); }
     // Round 190nc (DL-110, Live's Solo/Cue, core/SessionMixer.h): the Main strip's Cue Out (outputDefault = as Main Out;
     // opens its channels), Solo/Cue Mode switch and Cue Volume (0..1, Live's volume taper; `undoable` false while dragged).
     // Undoable edits of the clip grid's SessionCue (made with the grid). UI thread.
@@ -850,6 +943,14 @@ public:
     // A MIDI mapping of a clip slot, a scene, a track's stop button, Stop all clips or a transport switch fired (its
     // press or release); the main window acts on it. Message thread (from applyControllers).
     std::function<void (const remotemap::Fire&)> onRemoteFire;
+    // Round 190yw (J-saveSafety:2153cf): FL's backup before a risky edit or a deletion (prefs::editBackup); the main
+    // window writes it. Message thread, called before the edit.
+    std::function<void (bool riskyEdit)> onBeforeRiskyEdit;
+    void backupBeforeEdit (bool riskyEdit) const
+    {
+        if (onBeforeRiskyEdit != nullptr)
+            onBeforeRiskyEdit (riskyEdit);
+    }
     // Round 190hp (slice B9): the Mapping Browser's "In every project (LYNX)" — a MIDI mapping moves from the project
     // (one undo step) into the settings, or back (core/RemoteMap.h). The app's engine saves the settings. False = nothing
     // moved. The global rows' Delete and Min / Max edit the settings (not undoable, as FL's global links).
@@ -897,6 +998,19 @@ public:
     float currentTargetValue (const AutomationTarget& target) const;
     // Parameter `param` of a hosted plugin (a channel's instrument or a slot's effect) as an automation target.
     std::optional<AutomationTarget> targetOfPlugin (const juce::AudioPluginInstance& plugin, int param) const;
+    // Round 191c (H-pluginState, 190zz decision D1): what the user changes in a hosted plugin's own editor is one undo step
+    // per gesture. pluginEditBegin / pluginEditEnd bracket a gesture of `plugin` (a channel's or a mixer slot's; not one
+    // inside a Patcher); gestures of several parameters that overlap join one step. `real`: the plugin's own begin / end of
+    // a gesture (its state is captured at the begin and the step taken at the end); else a move its window saw without
+    // one (the step starts from the state the song holds and joins the moves that follow within pluginEditQuietMs). The
+    // song keeps the state from before in the step and the new one now; the running instance is not made again. Undo /
+    // redo (and a jump in the history) set the state back on the running instance. Nothing in a live session (its history
+    // is per user). UI thread.
+    void pluginEditBegin (const juce::AudioPluginInstance& plugin, bool real);
+    void pluginEditEnd (const juce::AudioPluginInstance& plugin, bool real);
+    // the steps of the gestures that have ended, without the quiet gap (before undo / redo; tests). UI thread.
+    void flushPluginEdits();
+    static constexpr int pluginEditQuietMs = 400;
     // Number of points recorded as automation since recording started (tests, hint bar).
     int getRecordedAutomationPoints() const noexcept { return recordedAutomationPoints; }
     // Names a new recorded automation (the UI sets it to its readable target names).
@@ -905,6 +1019,16 @@ public:
     // MIDI inputs: every device is enabled and plays the selected channels unless the MIDI settings say otherwise
     // (Settings › MIDI: device off, one MIDI channel only, a fixed Channel Rack channel; velocity curve; pickup).
     juce::StringArray getActiveMidiInputs() const;
+    // Issue #474 (round 190xm, Linux): the raw MIDI ports listed beside the system's devices (engine/RawMidiInput.h: the
+    // /dev/snd/midiC*D* ports when ALSA's sequencer is missing, or always with MidiPrefs::rawAlways, and the ones added
+    // by hand), why one did not open (none = fine), and every input device name the MIDI settings list (the system's,
+    // then the raw ports)
+    std::vector<rawmidi::Port> getRawMidiPorts() const;
+    rawmidi::Error getRawMidiError (const std::string& name) const;
+    juce::StringArray getMidiInputNames() const;
+    // (the round 190xm check: stand-in system raw ports with their card names, and whether the sequencer exists; empty
+    // functions = the system's again)
+    static void standInRawMidi (std::function<std::vector<std::pair<rawmidi::Address, std::string>>()> ports, std::function<bool()> sequencer);
     // Counts the messages received from the enabled MIDI inputs (the toolbar's MIDI activity light).
     std::uint32_t getMidiActivity() const noexcept { return midiActivity.load (std::memory_order_relaxed); }
     // round 190ld (Simple › Finish, details DS-44): a gain on what the device plays only (never in a render or an
@@ -952,10 +1076,18 @@ public:
     // onAudioDeviceBack gets its name. Checked twice a second from the engine's timer. UI thread.
     std::function<void (const juce::String& device, bool recordingStopped)> onAudioDeviceLost;
     std::function<void (const juce::String& device)> onAudioDeviceBack;
+    // Round 190xr (audit F-pipewire, row 633): the PipeWire device opened but asked for no audio in 1.5 s (no session
+    // manager linked its streams: nothing plays and nothing records). Once per opening, with the device's name. UI thread.
+    std::function<void (const juce::String& device)> onAudioDeviceNoCallbacks;
     // Round 190rp (crash group G1, engine/DeviceGuard.h): the saved device's driver did not answer within the time limit
     // at start ("<type>: <name>"); the default device is open instead. retryHungAudioDevice: one more bounded attempt
     // with the saved setup ("" = it opened; else why not, and the default device is open again). Message thread.
     std::function<void (const juce::String& device)> onAudioDeviceHung;
+    // Round 190yd (ledger B12): an ARA plugin's analysis progress (AraHost::onAnalysisProgress; an empty list when done)
+    std::function<void (const std::vector<AraHost::Progress>&)> onAraProgress;
+    // Round 190yd (B12, shared undo): an ARA plugin's document into the song (AraHost::onDocumentChanged): `undoable` =
+    // one undo step (the user edited in the plugin's window; the project is modified), else only what the song keeps
+    void takeAraArchive (const AraDocumentArchive& archive, bool undoable);
     juce::String retryHungAudioDevice();
     // --selftest "device_lost" (engine/DeviceChangeTest.cpp): the stand-in device in use unplugged while recording,
     // while playing, and while stopped, then plugged in again; and a device chosen while the lost one is away.
@@ -989,6 +1121,11 @@ public:
     void setLinkStartStopSync (bool on);
     // The tempo the toolbar shows: the Link session's while Link is on, else the project's.
     double shownTempo() const noexcept;
+    // Round 191p: what the tempo display shows: the tempo playing now while a tempo clip or tempo event moves it. FL's
+    // automation sets the project's tempo itself, as its knob does (REA_rodada178a.md, FUN_01046a70), so its display follows
+    // and keeps the last tempo when playback stops; LYNX keeps the project's own tempo, which is what an edit starts from
+    // (shownTempo): the kept one goes with an edit of it, the next Play or another project. UI thread.
+    double displayedTempo() noexcept;
     // FL's Channel rack "Restretch all" (round 190mp, DE-38; FLEngine FUN_00fe7510): every channel that plays a copy stretched
     // ahead of time (pitch kept, a length in beats) is stretched again from its file now. Returns how many channels.
     int restretchAll();
@@ -997,6 +1134,13 @@ public:
     // whose plugin keeps the audio it read itself. Message thread. Round 190tm: also Channel settings › Reload (FL's: the
     // file read from disk again, the channels' settings kept).
     int reloadSampleEverywhere (const juce::String& path, bool& araKept);
+    // Round 190xe: the samples read after the open (lazySamplesOf): how many are still being read (0: none left). Any thread.
+    int lazySamplesLeft() const;
+    // the sample paths an opened project reads after its open: the audio-clip channels' files that only the clip grid
+    // plays (no Playlist clip, no other channel), when there are at least `lazySampleMinimum` of them (Live's Sample
+    // Reference.als: 2,677). Their channels start silent and get their sample as it is read (from the disk cache, mapped)
+    static constexpr std::size_t lazySampleMinimum = 256;
+    static std::vector<std::string> lazySamplesOf (const Song& song);
     // FL's tempo menu "Half speed" (round 190mp, DF-16; capture 190mp A4): playback at half the tempo, the tempo shown and
     // saved unchanged; a temporary state (not saved, exports play at the normal speed)
     void setHalfSpeed (bool on) noexcept { transport.playSpeed.store (on ? 0.5 : 1.0, std::memory_order_relaxed); }
@@ -1020,6 +1164,7 @@ public:
     // round 190rn: the history's memory cap (1 GB; core/SongBytes.h's estimate of each step), another one for checks
     void setUndoBytesForTest (std::size_t bytes) { maxUndoBytes = bytes; trimUndoHistory(); }
     std::size_t getUndoBytes() const noexcept;
+    std::size_t getUndoStepCount() const noexcept { return undoStack.size() + redoStack.size(); } // (round 190zo-C: the RAM view)
 
     // Document (UI thread)
     const Song& getSong() const noexcept { return song; }
@@ -1036,6 +1181,35 @@ public:
     // missing there (the full originals of stretched clips, which the racks never keep) was decoded again only to be
     // dropped after the rack build: +60-120 MB of peak memory on Windows (Future House, Stroll Up).
     void setParallelSampleDecode (bool on) noexcept { parallelSampleDecode = on; }
+    // Round 190zo-D (owner decision 2 of 190zo-C: an asynchronous .lynx open). The app reads a project's samples on a
+    // background thread before the project reaches the engine (ui/ProjectLoading: openLynxWithProgress), so the window
+    // keeps answering while a cold or busy disk reads them; setSong then finds them decoded. What the reading shares:
+    struct SamplePreload
+    {
+        std::atomic<int> done { 0 }, total { 0 }; // files read so far / to read
+        std::atomic<bool> cancel { false };       // asked to stop: no further file is started
+        std::mutex lock;
+        std::vector<std::shared_ptr<const SampleData>> held; // the decoded samples, kept until the song is published
+        std::string last;                                     // the file read last (under `lock`)
+    };
+    // The files of `song` setSong would decode (the paths its rack asks for), already loaded ones left out. Any thread.
+    static std::vector<std::string> samplesToPreload (SampleLibrary& library, const Song& song);
+    // Reads them as setSong's parallel decode does (the same threads), counting into `p`. Blocks; any thread except the
+    // audio thread. Cancel: between files. Call noteClipOnlySamplesOf (song) first (message thread), as setSong does
+    // before it reads: the RAM budget then makes the same choice for each file.
+    static void preloadSongSamples (SampleLibrary& library, const Song& song, SamplePreload& p);
+    static void noteClipOnlySamplesOf (const Song& song);
+    // a test hook (the --selftest check): each preloaded file waits this long first, as a slow disk would
+    static std::atomic<int> preloadDelayMsForTest;
+    // the same for prepareFlpImport's sample reads (round 191d, B19: the cancel check of --selftest round191dB)
+    static std::atomic<int> prepareDelayMsForTest;
+    // The RAM budget's clip-only samples back to this engine's song (an open that was cancelled noted another one's)
+    void restoreClipOnlySamples();
+    // While a project opens behind the panel: Play (startPlayback, from any source) is remembered instead of playing the
+    // project being replaced, and the open starts it once the new one is in (takePlayAfterOpen). Message thread.
+    void setOpeningProject (bool opening) noexcept;
+    bool isOpeningProject() const noexcept { return openingProject.load(); }
+    bool takePlayAfterOpen() noexcept { return playAfterOpen.exchange (false); }
     // "Open without third-party plugins" (round 190ap, core/PluginHold.h): the project opens with every hosted plugin
     // switched off (none is created; each slot keeps its saved settings untouched, also through a save). The next
     // project this engine opens the plain way (setSong, an import) ends the mode.
@@ -1184,6 +1358,9 @@ public:
     int getHistoryPosition() const noexcept { return sessionHistory ? (int) sessionUndo.size() : (int) undoStack.size(); }
     ChangeLabel getHistoryLabel (int index) const; // index 0 = the oldest state kept
     void jumpToHistory (int index);
+    // Round 190wt: FL's History › "Reset history" (it asks first, ui/HistoryPanel.cpp): the undo and redo steps go, the
+    // song stays as it is (the first row is FL's "Last reset" again)
+    void resetHistory();
 
     // Channel selected in the Channel Rack (target of the Piano Roll and keyboard). UI thread.
     int getSelectedChannel() const noexcept { return selectedChannel; }
@@ -1224,6 +1401,8 @@ public:
         Song song;
         FlpImportReport report;
         std::vector<std::shared_ptr<const SampleData>> decoded; // kept alive until the rack is built
+        // round 190xe: samples read after the open (a project with hundreds of samples only its Session clips play)
+        std::vector<std::string> lazySamples;
         std::vector<PluginRef> pluginQueue;                     // hosted plugins to create, in rack order
         std::size_t pluginsDone = 0;
         bool adopted = false;
@@ -1237,8 +1416,11 @@ public:
     };
     // Settings › General: a Live set's Session clips go to the clip grid (false, the default) or the Playlist (round 181c)
     static inline std::atomic<bool> alsSessionOnPlaylist { false };
+    // `cancel` (round 191d, B19; may be null): set from another thread when the open is cancelled; the reading stops at
+    // its next step (between the read, the parse, the import's sample probes and the sample files, never inside one
+    // file's decode) and returns with ok == false and error "cancelled"
     static void prepareFlpImport (const juce::File& file, const std::map<std::string, std::string>& relocations, SampleLibrary& library,
-                                  PreparedFlp& out);
+                                  PreparedFlp& out, const std::atomic<bool>* cancel = nullptr);
     // one hosted plugin of the queue (message thread); false when the queue is done
     bool preloadNextPlugin (PreparedFlp& prepared);
     // Before importing the open project again: leaves out of `prepared`'s plugin queue those the song already runs
@@ -1275,8 +1457,11 @@ public:
         int trimSamples = 0;  // PDC: discards this much from the start and renders the same amount extra at the end
         int ditherBits = 0;   // > 0: TPDF dither (with noise shaping unless ditherShaping is false) for this bit depth
         bool ditherShaping = true;
+        int ditherKind = -1;  // round 190zu-C: ≥ 0 = a DitherKind (core/Dither.h: rectangular, psycho…); −1 = by ditherShaping
         // FL's "HQ for all plugins": render qualities and HQ switches on (off: the playback quality)
         bool hqAllPlugins = true;
+        // round 190zb_c: FL's Quality › Resampling, the sampler channels' interpolation (core/FlResampler.h index 1..9)
+        int interpolation = 5;
         // receives every rendered block after the PDC trim (left, right, frames), like `output` does
         std::function<void (const float*, const float*, int)> capture;
         // trim the delay compensation's latency as the plugins report it after the warm-up (adds to trimSamples)
@@ -1322,6 +1507,13 @@ public:
     // project's live plugins never run next to their export copies (plugins that share state between instances cut
     // notes in the file) and no CPU goes to them (the glitches heard until the progress bar ended).
     static std::atomic<int>& offlineRendersRunning() noexcept;
+    // Round 190zn (issue #517 check, --exportfreeze190zn --oldsetup): the plugins set up for a render on the render's own
+    // thread, as before 0.1.35 (the "before" leg of the freeze check). Tests only.
+    static std::atomic<bool>& setUpOnRenderThreadForTest() noexcept
+    {
+        static std::atomic<bool> on { false };
+        return on;
+    }
 
     // timings of the last renderOffline (diagnostics): the audio graph and the file writing
     struct RenderStats
@@ -1436,6 +1628,16 @@ public:
     // Round 190ub (issue #371): armed inserts record the audio routed into them with no input device, each take equal to its
     // insert's export and placed to the sample (src/engine/InsertRecord190ubTest.cpp; --round190ubtest, --selftest "round190ub")
     static juce::String insertRecord190ubSelfTest (const std::function<void (const juce::String&)>& log = {});
+    // Issue #468 (round 191m): the armed Voice / audio track's loop through the live engine on a stand-in device whose input
+    // is its own output a round trip later, with the input loop guard off (reproduced) and on (src/engine/LoopGuard191mTest.cpp;
+    // --round191mtest, --selftest "round191m")
+    static juce::String loopGuard191mSelfTest (const std::function<void (const juce::String&)>& log = {});
+    // Issue #538 (round 191n): MIDI recorded with the transport's Record in the Clip-launch and Simple layouts goes into a clip
+    // of the armed (Simple: selected) track and plays through the instrument heard while recording; the Pattern layout keeps
+    // FL's take into the current pattern (src/engine/MidiRec191nTest.cpp; --round191ntest, --selftest "round191n")
+    // (`pluginPath`: an instrument plugin file dropped instead of LYNX's synth, e.g. the report's Surge XT CLAP)
+    static juce::String midiRec191nSelfTest (const std::function<void (const juce::String&)>& log = {}, const juce::String& pluginPath = {});
+    static inline std::vector<std::pair<juce::String, Song>>* midiRec191nSongs = nullptr; // (--round191nshot: each run's song after the take)
     // Round 190ud (issue #375): the channel's PITCH reaches what already sounds — Sampler notes, audio clips, keep-length
     // notes on their shifter — offline (an automation step) and live (the knobs, on a stand-in device)
     // (src/engine/SamplerPitch190udTest.cpp; --round190udtest, --selftest "round190ud")
@@ -1454,6 +1656,10 @@ public:
     // (`plugins`: VST3 / CLAP files, e.g. the LYNX Test Synth with LYNX_TEST_SYNTH_SEED=1, Surge XT) exports what
     // playback played; playback after the export plays as before it; the plugins get their state and rate back.
     static juce::String exportLiveSelfTest (const std::function<void (const juce::String&)>& log = {}, const juce::StringArray& plugins = {});
+    // round 190yb (Discord: "the VST's key changes on export"): the plugin file's instrument plays a note, is prepared at
+    // another rate (as the export's hold does, 48 → 44.1 kHz and 44.1 → 48 kHz) and plays it again, in this process and
+    // in a separate one: the pitch in Hz must stay. "OK …" or "ERROR …"
+    static juce::String rateChangeSelfTest (const juce::String& pluginFile, const std::function<void (const juce::String&)>& log = {});
     // Self-tests (round 190hn, engine/ShortExportTest.cpp): an engine made without a device plays through a stand-in one
     // (engine/StandInAudioDevice.h: callbacks of `blockSize` from its own thread, faster than real time). Message thread;
     // empty = opened. `tap` (round 190uc): receives each callback's output on the device thread (what a device would play).
@@ -1472,14 +1678,33 @@ public:
     void setRenderTaps (RackRenderer::RenderTaps* taps) noexcept;
     // The last published PDC plan (per-track latencies: outLat, inAlign). Message thread.
     const PdcPlan& getPdcPlan() const noexcept { return lastPublishedShape.pdc; }
+    // The metronome's mixer track changed outside a publish: keep its PDC shift in step with the current plan.
+    void setMetronomeTrack (int track) noexcept;
     // "Low latency while recording" (round 190aq): whether slot `slot` of insert `track` is bypassed for it now, the
     // latency it would add (samples, 0 = not bypassed), and how many slots are bypassed in all. Message thread.
     bool isSlotLowLatencyBypassed (int track, int slot) const noexcept { return lowlatency::bypassed (lastPublishedShape.lowLatencySlots, track, slot); }
     int lowLatencyBypassedLatency (int track, int slot) const noexcept;
     int lowLatencyBypassedCount() const noexcept;
+    // Round 190zs (issue #524, LYNX extra, core/DeltaListen.h): Delta listen. Insert `track`'s slot `slot` (its running unit)
+    // plays only what it changes. A monitoring switch of this engine, as a solo: never in the song, a project file, an
+    // export or a render; another project clears it. Message thread; a change republishes the rack.
+    bool slotDelta (int track, int slot) const;
+    void setSlotDelta (int track, int slot, bool on);
+    int slotDeltaCount() const;
 
 private:
     bool detachNewPluginsOn = false;
+    // round 190xe: the lazily read samples (see lazySamplesOf), the reader thread, and the batch the message thread adopts
+    mutable std::mutex lazyLock;
+    std::set<std::string> lazyPending; // read or not, not adopted by the rack yet (the rack only looks them up)
+    std::thread lazyReader;
+    std::atomic<bool> lazyStop { false };
+    std::atomic<int> lazyGeneration { 0 }; // (a batch from an earlier project's reader is not adopted)
+    bool keepLazyOnce = false;
+    void startLazySamples (std::vector<std::string> paths, const Song& song);
+    void stopLazySamples();
+    void adoptLazySamples (const std::vector<std::string>& paths);
+    bool isLazySample (const std::string& path) const;
     void audioDeviceIOCallbackWithContext (const float* const* inputChannelData,
                                            int numInputChannels,
                                            float* const* outputChannelData,
@@ -1491,7 +1716,8 @@ private:
     void timerCallback() override;
     void handleIncomingMidiMessage (juce::MidiInput* source, const juce::MidiMessage& message) override;
     // the input's handling; `deviceName` is the source's name (an injected message: given, or none)
-    void handleMidiInput (juce::MidiInput* source, const std::string& deviceName, const juce::MidiMessage& message);
+    // `rawPort`: from one of LYNX's raw MIDI ports (issue #474: the external clock follows it too)
+    void handleMidiInput (juce::MidiInput* source, const std::string& deviceName, const juce::MidiMessage& message, bool rawPort = false);
     void enableAllMidiInputs();
     void saveAudioDeviceState();
     void updateRecording();
@@ -1551,6 +1777,11 @@ private:
     void setPreviewRange (const SampleData* sample); // (before each playBrowser of a real sample)
     PreviewTiming previewTiming;
     std::uint64_t previewSerial = 0;                              // raised by every previewFile: a stale job's result is dropped
+    std::atomic<std::uint64_t> previewSerialNow { 0 };            // round 191c: previewSerial for the worker (a stale decode is skipped)
+    std::shared_ptr<const SampleData> previewHeld;                // round 191c: the last previewed file, decoded (a click on it again
+                                                                  // plays at once, not after another decode); dropped by a stop
+    // round 191c: previewFile once the file is decoded (at once when it was, else on the message thread after the worker)
+    void previewLoaded (const juce::String& path, std::shared_ptr<const SampleData> sample);
     double previewHandedAtMs = 0.0;                               // when the sample went to the player
     std::shared_ptr<std::atomic<bool>> previewAlive = std::make_shared<std::atomic<bool>> (true);
     std::map<juce::String, previewtempo::Found> previewTempos;    // by path (the file's tempo, found once)
@@ -1570,6 +1801,7 @@ private:
         PreviewTiming timing;
         previewtempo::Found found;
         bool detected = false; // the tempo was read from the audio now: kept for the next click
+        bool decodedOnly = false; // round 191c: only the file was decoded (previewLoaded goes on with it)
     };
     std::mutex previewResultLock;
     std::vector<PreviewResult> previewResults; // worker → message thread
@@ -1586,11 +1818,16 @@ private:
     juce::AudioProcessorGraph graph;
     juce::AudioProcessorPlayer player;
     Transport transport;
-    MidiSyncIo midiSync; // (before the MIDI callbacks and the audio callback use it)
+    // Round 190xd (audit W6 L-sanitizers): the five largest members live on the heap, so an AudioEngine is 0.3 MB, not
+    // 1.5 MB (the self-test and the command-line tests keep engines on the main thread's stack: frames of 3 to 8 MB).
+    // Each reference keeps every use as it was.
+    std::unique_ptr<MidiSyncIo> midiSyncStore = std::make_unique<MidiSyncIo>();
+    MidiSyncIo& midiSync = *midiSyncStore; // (before the MIDI callbacks and the audio callback use it)
     AbletonLink abletonLink; // (round 190gl; before the audio callback uses it)
     ControllerIo controllerIo; // (before the MIDI callbacks use it)
     SampleLibrary samples;
     LiveEventQueue liveEvents;   // UI -> audio
+    LiveBacklog liveBacklog;     // (message thread, round 190yb) played note-offs waiting for room in liveEvents
     LiveEventQueue midiEvents;   // MIDI thread -> audio
     InputHeldNotes midiHeld;     // MIDI thread: what each held MIDI key started
     // issue #108 (MIDI thread): the MPE controller's zone — its member channels' bend / CC 74 / pressure per note
@@ -1606,10 +1843,12 @@ private:
     std::atomic<std::uint32_t> liveNote { 0 };                  // (lastLiveNote)
     std::array<std::atomic<std::uint8_t>, 128> liveNoteVelocities {}; // each key's last note-on velocity
     KeyLedger playedKeys;        // UI thread: the keys the typing piano started (after the scale snap)
-    SpscQueue<RecordedEvent, 4096> midiRecordQueue; // MIDI thread -> UI (recording)
+    std::unique_ptr<SpscQueue<RecordedEvent, 4096>> midiRecordStore = std::make_unique<SpscQueue<RecordedEvent, 4096>>();
+    SpscQueue<RecordedEvent, 4096>& midiRecordQueue = *midiRecordStore; // MIDI thread -> UI (recording)
     // a controller's pitch wheel while recording (MIDI thread -> UI): key = its MIDI channel 0…15, velocity = 0..1;
     // written as the channel's pitch bend automation like a moved knob (issue #12: the bend was heard, not recorded)
-    SpscQueue<RecordedEvent, 2048> bendRecordQueue;
+    std::unique_ptr<SpscQueue<RecordedEvent, 2048>> bendRecordStore = std::make_unique<SpscQueue<RecordedEvent, 2048>>();
+    SpscQueue<RecordedEvent, 2048>& bendRecordQueue = *bendRecordStore;
     std::map<int, float> liveBends; // UI thread: the last recorded bend of each channel (its "current value")
     void takeRecordedBends();
 
@@ -1689,6 +1928,14 @@ private:
     bool automationLinear = false;
     // the same for the whole of a take (FL: Song mode plays on while recording; round 168k)
     bool noteTakeLinear = false;
+    // Issue #538 (round 191n): in the Clip-launch and Simple layouts a note take goes into a NEW clip of this Playlist track
+    // (Live's Arrangement Record: the armed track; else the instrument track of the channel played), in Song mode, and
+    // plays through that track's instrument; -1: FL's take into the current pattern (the Pattern layout, or no such track).
+    // noteTakePattern is that clip's pattern, made with the take's first notes (-1 until then).
+    int noteTakeTrack = -1, noteTakePattern = -1;
+    int noteTakeTarget() const;
+    TrackTake lastTrackTake;
+    static inline bool trackTakes = true; // (off only in midiRec191nSelfTest's "before" pass: 0.1.34's take, reproduced)
     std::int64_t lastAutomationTick = -1; // the song position of the take's last update (song mode)
     std::vector<AutomationWrite> takeWrites; // per target: where this take writes (its own clip grows)
     bool takeHasUndoStep = false;
@@ -1736,7 +1983,8 @@ private:
     bool sessionOverdub = false, overdubHasUndoStep = false;
     std::vector<std::pair<int, RecordedEvent>> overdubEvents; // (track, event) not yet written
     int slotRecordBars = 0;
-    SpscQueue<RecordedEvent, 1024> slotRecordQueue; // MIDI thread -> UI: notes while a slot records (tick: song position)
+    std::unique_ptr<SpscQueue<RecordedEvent, 1024>> slotRecordStore = std::make_unique<SpscQueue<RecordedEvent, 1024>>();
+    SpscQueue<RecordedEvent, 1024>& slotRecordQueue = *slotRecordStore; // MIDI thread -> UI: notes while a slot records (tick: song position)
     std::vector<RecordedEvent> uiSlotRecorded;
     std::atomic<bool> slotTaking { false };       // a slot records or overdubs MIDI: the played notes are queued
     bool slotAudioWanted = false;                 // a slot records audio: the armed inserts' takes run
@@ -1766,6 +2014,9 @@ private:
     std::vector<int> armedInserts;
     // round 190aq: the inserts "Low latency while recording" bypasses latency-adding slots on, as last published
     std::vector<char> publishedLowLatency;
+    // round 190zs (#524): the units Delta listen plays as their delta (weak: a removed effect drops out by itself)
+    std::vector<std::weak_ptr<Effect>> deltaListened;
+    std::vector<const Effect*> deltaUnitsNow(); // (the ones still running; the others are forgotten)
     std::vector<char> lowLatencyTracksNow() const; // what it should be for the song, the armed inserts and the option
     void refreshLowLatency();                      // republishes when that changed (an insert armed or disarmed, the option)
     juce::String releasedInputDevice; // the input device releaseAudioInputIfUnused closed (reopened by name)
@@ -1802,6 +2053,13 @@ private:
     // the live clock (round 170d): the musical position of the next block (count-in included), its tempo, and whether
     // it runs; the output latency the played notes are moved back by
     std::atomic<double> clockTick { 0.0 }, clockTicksPerMs { 0.0 }, outputCompensationMs { 0.0 };
+    std::atomic<double> clockTimeMs { 0.0 }; // round 190xd: when the callback that set clockTick started (the live clock's time)
+    midiin::SteadyClock steadyClock;         // round 190zn: the audio thread's own (its device's pace, core/MidiInputTime.h)
+    // round 190zq-B: each MIDI input's own distance from its whole-millisecond stamps (Windows; core/MidiInputTime.h),
+    // MIDI threads under the lock
+    midiin::CoarseStampPorts coarseStampPorts;
+    juce::SpinLock coarseStampLock;
+    double midiEventTimeMs (const std::string& deviceName, const juce::MidiMessage& m) noexcept;
     // round 190hq (B13): the PDC plan's latency at the Master output (samples) of the last published rack
     std::atomic<int> masterPdcSamples { 0 };
     // what is heard comes out this long after the rack rendered it: the output buffer + the driver's output latency
@@ -1810,6 +2068,7 @@ private:
     std::atomic<bool> clockRunning { false }, compensatePlayed { true };
     CountInCatch takeCatch; // UI thread
     double lastCaptureMs = -1.0; // UI thread: the newest note Capture MIDI took
+    std::atomic<double> lastUncapturedMs { -1.0 }; // round 190zb: the newest note-on played without recording (MIDI thread writes)
     captureauto::Buffer automationCapture; // (round 190op) UI thread: the moves made while playing, not recording
     double lastAutomationCaptureMs = -1.0; // UI thread: the newest move Capture automation took
     // round 190op: the grid clip a control's track plays now (its pattern, its own position and end), for the capture
@@ -1819,6 +2078,10 @@ private:
     std::atomic<int> scopeWrite { 0 };
     std::array<std::atomic<float>, 2> outputPeak {}; // (round 190kn) raised by audio, taken by the toolbar
     juce::MidiDeviceListConnection midiDevicesChanged;
+    // issue #474 (round 190xm): LYNX's raw MIDI inputs (Linux) and the lock that keeps one MIDI thread at a time in
+    // handleMidiInput (its queues have one producer; JUCE's inputs and each raw port's reader take it)
+    std::unique_ptr<RawMidiInputs> rawMidi;
+    juce::SpinLock midiInputLock;
     std::vector<std::string> lastMidiInputIds;       // the MIDI inputs available at the last check (UI thread)
     std::vector<prefs::MidiPort> lastMidiPorts;       // inputs and outputs at the last check (ids "in:" / "out:"; UI thread)
     bool midiPortsKnown = false;                     // lastMidiPorts was filled once (no hint for the start-up list)
@@ -1827,6 +2090,7 @@ private:
     // round 190rp: the audio device in use going away and coming back (watchAudioDevice, from the timer)
     void watchAudioDevice();
     deviceloss::Watch deviceWatch;
+    deviceloss::SilenceWatch silenceWatch; // round 190xr: PipeWire opened but never called back
     juce::AudioDeviceManager::AudioDeviceSetup runningDeviceSetup, lostDeviceSetup;
     juce::String hungDeviceSetup; // (round 190rp: the saved setup whose open hung, for retryHungAudioDevice)
     int deviceWatchTicks = 0, deviceReopenTries = 0;
@@ -1837,9 +2101,16 @@ private:
     std::atomic<float> mainVolumeGain { 1.0f }; // (round 190oa: faderGain (song.mainVolume), set by the message thread)
     std::atomic<double> muteTicksLeft { 0.0 }, muteTicksTotal { 0.0 }; // (round 190my: muteOutputForTicks; the audio thread counts down)
     float listenGainNow = 1.0f; // (audio thread: the gain the last block ended at)
+    bool loopGuardFed = false;  // (audio thread, issue #468 round 191m: the last block fed the loop guard)
+    double loopGuardAtMs = 0.0; // (message thread: the last analysis)
+    outputguard::Guard outputGuard; // issue #468 (round 190wm): the device output's guard (audio thread; trips() any thread)
+    loopguard::Guard loopGuard;     // issue #468 (round 191m): the input loop guard (push: audio thread; update: message thread)
     prefs::MidiPrefs midiPrefs;                      // UI thread
     juce::SpinLock midiPrefsLock;                    // guards midiPrefsShared (UI writes, MIDI thread reads)
     prefs::MidiPrefs midiPrefsShared;
+    // round 190zb (FL's "Note on velocity mapping", core/VelocityMap.h): the curve as a table, guarded by midiPrefsLock
+    std::array<float, 128> velocityTable {};
+    bool velocityTableOn = false;
     // Round 190jl: the MIDI inputs by source number (NoteEvent::source − 1; names only added, so a number stays its
     // device's), under midiPrefsLock; and the hardware MIDI output ports (MidiSyncIo) the rack sends to
     std::vector<std::string> midiSourceNames;
@@ -1857,7 +2128,8 @@ private:
         RecordedEvent event;
         bool take = false, slot = false;
     };
-    SpscQueue<PluginRecorded, 1024> pluginRecordQueue; // audio thread -> UI
+    std::unique_ptr<SpscQueue<PluginRecorded, 1024>> pluginRecordStore = std::make_unique<SpscQueue<PluginRecorded, 1024>>();
+    SpscQueue<PluginRecorded, 1024>& pluginRecordQueue = *pluginRecordStore; // audio thread -> UI
     std::array<RackRenderer::OwnNoteEvent, RackRenderer::ownNoteCapacity> ownNotesTaken {}; // audio thread
     std::array<std::uint64_t, RackRenderer::ownNoteWords> ownNoteChannels {};             // UI thread (last published)
     void publishOwnNoteChannels();
@@ -1892,7 +2164,22 @@ private:
     scorelog::Log scoreLog;
     std::atomic<bool> stepEditOn { false };
     std::vector<stepedit::Played> stepEditQueue;     // under scoreLogLock
+    std::atomic<bool> stepPedalDown { false };       // round 190xr: the sustain pedal's last state while step editing
     std::map<std::tuple<int, int, int, int, int, int>, prefs::PickupState> pickups; // (cc, channel, target) -> takeover
+    // round 190zb (LYNX extra "midi.learnDetect", core/MidiLearnDetect.h): the controller MIDI learn just linked, watched
+    // for a while for a 14-bit pair or an endless encoder; and the coarse / fine parts last seen of 14-bit links
+    struct LearnWatch
+    {
+        AutomationTarget target;
+        bool global = false;
+        int port = -1, channel = -1, cc = -1;
+        double untilMs = 0.0;
+        midilearn::Detector detector;
+    };
+    std::optional<LearnWatch> learnWatch;
+    void watchLearnedController (const AutomationTarget& target, bool global, int port, int channel, int cc, int value);
+    void applyLearnWatch();
+    std::map<std::tuple<int, int, int>, std::pair<int, int>> fourteenBitParts; // (port, channel, coarse cc) -> (coarse, fine)
     // settings / log files written off the message thread (issue #13's freezes); declared before the saver so it
     // outlives it, and its destructor writes what is still queued
     SerialJobs fileJobs;
@@ -1909,6 +2196,7 @@ private:
     juce::TimeSliceThread recordThread { "LYNX recording" };
     RecordingNotice recordingNotice;
     void notify (InputIssue issue, int track = 0, const juce::String& detail = {});
+    void notifyFileFailed (int track, const juce::String& detail, const juce::File& file, writeblock::OsError error); // (round 191s)
     // One take being recorded (round 163): the audio thread pushes into `stream`, the recording thread drains it
     // into `writer` (crash-safe WAV). Shared by the UI (start/finish), the audio thread (raw pointer under
     // takeLock) and the recording thread (drainer list under drainLock).
@@ -1959,6 +2247,11 @@ private:
     std::array<int, HardwareOutput::maxChannels> outputSlot {}; // device output channel -> callback output index (-1: closed)
     std::atomic<int> masterOutChannel { outputDefault };  // the Master's target (UI -> audio)
     std::atomic<int> masterOutMode { 0 };
+    // (round 190ya) the Master's layout / fold switch as published, for the device thread's fold check
+    std::atomic<int> masterLayoutNow { 2 };
+    std::atomic<bool> masterFoldWanted { false };
+    std::atomic<bool> hardwareRenderRunning { false };
+    void refreshMasterFold (juce::AudioIODevice* device) noexcept;
     std::vector<float> masterScratch = std::vector<float> (2 * HardwareOutput::capacity, 0.0f);
     void routeOutputs (float* const* outputs, int numOutputs, int n) noexcept; // audio thread
     std::array<float, maxMixerTracks * 2> lastInputPeaks {};
@@ -2004,6 +2297,12 @@ private:
     }
     bool songRunsOnPastEnd() const noexcept;
     takes::LatencyPing ping;                       // audio thread while running (UI starts it, reads the result)
+    // round 190zn (RecordingSettings::measureOnOpen): the device opened at (getMillisecondCounter; 0 = nothing pending),
+    // the ping the engine's timer started, and how its last one went
+    std::atomic<juce::uint32> deviceOpenedMs { 0 };
+    bool autoPing = false;
+    juce::uint32 autoPingEndedMs = 0;
+    takes::LatencyPing::Result autoPingResult;
     juce::int64 lostFrames = 0;
     std::array<int, 2> pingOutputs { -1, -1 };     // callback output slots the click goes to
     int pingInput = -1;                            // callback input slot listened to
@@ -2029,6 +2328,7 @@ private:
     std::vector<int> selectedChannels { 0 };
     bool modified = false;
     double workSince = 0.0; // wall clock (ms since 1970) when the working time was last added
+    bool workPaused = false; // (issue #498: workSince stays 0 while paused)
     std::unique_ptr<StreamPrefetcher> prefetcher; // only with an audio device (playing live)
 
     std::size_t maxUndoSteps = prefs::defaultUndoLevels;
@@ -2037,13 +2337,18 @@ private:
     std::size_t maxUndoBytes = std::size_t (1) << 30; // (1 GB; setUndoBytesForTest)
     // `action`: the name its code gave the step from this state to the next (redo: from the one before to this one;
     // round 190td, item 72; none = named from the diff)
-    struct HistoryEntry { Song song; bool remote = false; juce::String deviceHash; std::size_t bytes = 0; undonames::Action action = undonames::Action::none; };
+    // `fenceSkip` (round 190zs, follow-up 5d): the hosted instances a remote edit left as they were (not captured, not in
+    // its fence: remoteFenceOf); nullptr = every device is in the fence
+    struct HistoryEntry { Song song; bool remote = false; juce::String deviceHash; std::size_t bytes = 0; undonames::Action action = undonames::Action::none;
+                          std::shared_ptr<const std::unordered_set<std::uint64_t>> fenceSkip;
+                          std::uint64_t pluginInstance = 0; }; // (round 191c: the step of a plugin editor's gesture: this hosted plugin's state)
     std::deque<HistoryEntry> undoStack, redoStack;
     void trimUndoHistory(); // to maxUndoSteps and maxUndoBytes (the oldest undo steps go)
     // undo per user (round 169b): each local step as (before, after); `sessionAfterOpen` = the last step's "after" is
     // still the song (it is taken when the next step starts, a remote change comes in, or undo is used)
     bool sessionHistory = false, sessionAfterOpen = false;
-    struct SessionHistoryEntry { Song first, second; bool remote = false; juce::String deviceHash; undonames::Action action = undonames::Action::none; };
+    struct SessionHistoryEntry { Song first, second; bool remote = false; juce::String deviceHash; undonames::Action action = undonames::Action::none;
+                                 std::shared_ptr<const std::unordered_set<std::uint64_t>> fenceSkip; };
     undonames::Action pendingAction = undonames::Action::none, scopedAction = undonames::Action::none; // (round 190td)
     undonames::Action takeStepName() noexcept
     {
@@ -2068,6 +2373,34 @@ private:
     juce::Time tweakPress, lastPushPress;
     double tweakMs = -1.0e9, lastPushMs = -1.0e9;
     std::size_t lastPushSize = 0;
+    std::uint64_t undoPushes = 0; // (round 191c: steps saveUndoStep pushed)
+    // round 191c: the plugin editor gestures in progress (or ended, within the quiet gap), by the plugin they belong to
+    struct PluginEdit
+    {
+        std::uint64_t instance = 0; // the slot's instance tag
+        std::string before;         // its state before the first gesture
+        int open = 0;               // real gestures begun and not ended
+        std::uint64_t serial = 0;   // raised by every begin / end (a quiet-gap timer of an older one does nothing)
+    };
+    std::map<const juce::AudioPluginInstance*, PluginEdit> pluginEdits;
+    double playedTempo = 0.0, playedTempoBase = 0.0; // round 191p: displayedTempo's (0 = none; the project's tempo it goes with)
+    void finishPluginEdit (const juce::AudioPluginInstance* plugin);
+    // where the top-level plugin `plugin` runs or, when it is null, the one tagged `instance`: a channel's (channel >= 0) or
+    // a mixer slot's (track, slot), with its running adapter (PluginInstrument / PluginEffect, held while this is)
+    struct PluginPlace
+    {
+        int channel = -1, track = -1, slot = -1;
+        std::uint64_t instance = 0;
+        std::shared_ptr<void> unit;
+        PluginInstrument* instrument = nullptr;
+        PluginEffect* effect = nullptr;
+        std::optional<std::string> capture() const;
+        bool restore (const std::string& state) const;
+    };
+    std::optional<PluginPlace> placeOfPlugin (const juce::AudioPluginInstance* plugin, std::uint64_t instance);
+    const CowString& savedStateOf (const PluginPlace& place) const;
+    void setSavedState (const PluginPlace& place, const std::string& state); // (the song only: no publish, no step)
+    void restorePluginEditStates (const std::set<std::uint64_t>& instances);
     // round 190tv: the control the next edit's wheel notch belongs to (set just before it), and the last wheel step's
     std::uint64_t pendingWheelControl = 0, lastWheelControl = 0;
     double pendingWheelMs = -1.0e9, lastWheelMs = -1.0e9;
@@ -2095,15 +2428,29 @@ private:
     std::atomic<bool> exportHold { false }, callbackBusy { false };
     LiveInstrumentSource liveInstrumentSource; // (the export engine's side: setLiveUnits)
     bool parallelSampleDecode = true; // (round 190la: setParallelSampleDecode)
+    std::atomic<bool> openingProject { false }, playAfterOpen { false }; // (round 190zo-D: setOpeningProject)
     LiveEffectSource liveEffectSource;
     std::vector<const void*> lentUnits; // the units the sources gave this engine (the export engine; warmUpPlugins)
     void capturePluginStatesInto (Song& target, bool requireAll, int onlyTrack = -1, int onlySlot = -1);
-    void syncRemotePluginStates (const Song& before);
+    void syncRemotePluginStates (const Song& before, std::unordered_set<const void*>* restored = nullptr);
+    // Round 190zo-A (audit 190zl finding 2): within one Remote API edit, the hosted instances (wrapper addresses) whose
+    // live state the edit's "before" snapshot captured and that nothing touched since: the edit's second capture keeps
+    // those states instead of asking the plugin again (a sonible smartEQ4 takes about half a second per capture, and
+    // every instance was captured twice per edit). Set only inside editSongRemoteTransaction.
+    std::unordered_set<const void*>* remoteCaptureRecord = nullptr;
+    const std::unordered_set<const void*>* remoteCaptureSkip = nullptr;
     juce::String finishRemoteHistory (const std::optional<Song>& before);
-    bool checkRemoteHistory (const juce::String& expected, const Song& current);
+    bool checkRemoteHistory (const juce::String& expected, const Song& current, const std::unordered_set<std::uint64_t>* skip = nullptr);
+    // round 190zs (5d): remoteDeviceStateHashOf with the saved states of the instances in `skip` left out
+    static juce::String remoteFenceOf (const Song&, const std::unordered_set<std::uint64_t>& skip);
     void failRemoteHistory (bool uncertain);
     static juce::String remoteDeviceStateHashOf (const Song&);
     RackState lastPublishedShape; // channels + instruments of the last snapshot, to reuse voices
+    // round 190yt (D6): the snapshot's Gross Beat slots (pumpGrossBeatPicks), listed for this serial / mixer size
+    std::vector<std::pair<int, int>> grossBeatSlots;
+    std::uint64_t grossBeatSlotsSerial = ~std::uint64_t { 0 };
+    std::size_t grossBeatSlotsMixer = 0;
+    int latencyPollTicks = 0; // (round 190yt, D6: stopped, the latency walk runs every 6th tick)
     bool liveDevice = false; // (round 190qh) an engine made to play on an audio device (the app's); exports have none
     // Round 190un (issue #381, core/StretchDefer.h): the stretches of keep-pitch channels are rendered off the message
     // thread (a new tempo, other warp markers) while the channel's running instrument plays on; the engine's timer builds

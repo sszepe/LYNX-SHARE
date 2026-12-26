@@ -1,4 +1,6 @@
 #include "core/Offline.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "engine/SafeWrite.h"
 #include "engine/FileSort.h"
 #include "ui/CrashReporter.h"
@@ -6,7 +8,9 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <optional>
 
+#include "core/SandboxOffer.h"
 #include "platform/CrashGuard.h"
 #include "platform/Paths.h"
 #include "engine/PluginHost.h"
@@ -17,6 +21,7 @@
 #include "ui/ImageReadback.h"
 #include "ui/SettingsPages.h"
 #include "ui/Theme.h"
+#include "ui/Updater.h"
 #include "ui/WindowOwner.h"
 
 #if __has_include("lynx_build.h")
@@ -222,6 +227,12 @@ cr::ReportInput makeInput (const Session& session, const juce::String& kind, juc
    #endif
     in.commit = LYNX_GIT_COMMIT;
     in.language = utf8 (i18n::current());
+    // round 190xd: how this install is updated (the reports could not tell a Store install from a portable zip, nor
+    // whether the user had skipped the version that fixed the crash)
+    in.flavour = update::flavourId (updater::flavour());
+    in.updateCheck = ! updater::offered() ? "store" : updater::automatic() ? "auto" : "off";
+    in.updateSkipped = utf8 (updater::skippedVersion());
+    in.startMode = utf8 (session.info["startMode"]); // (round 190yi, S9; empty for an older LYNX's session)
     in.os = utf8 (juce::SystemStats::getOperatingSystemName());
     in.osVersion = utf8 (osVersion());
     in.cpu = utf8 (juce::SystemStats::getCpuModel().trim());
@@ -342,8 +353,19 @@ juce::String githubUrl (const cr::ReportInput& in)
 // ================================================================================================================
 // sending
 // ================================================================================================================
+juce::String& endpointForCheck() // (round 191m: --selftest's endpoint that never answers; empty = none)
+{
+    static juce::String url;
+    return url;
+}
+
+// offline mode (nothing leaves this computer); the check's endpoint on 127.0.0.1 is not the network
+bool offlineNow() { return offline::enabled() && endpointForCheck().isEmpty(); }
+
 juce::String endpoint()
 {
+    if (endpointForCheck().isNotEmpty())
+        return endpointForCheck();
     const auto custom = juce::SystemStats::getEnvironmentVariable ("LYNX_CRASH_ENDPOINT", {});
     return custom.isNotEmpty() ? custom : juce::String ("https://lynx-share.com/api/crash.php");
 }
@@ -364,54 +386,97 @@ juce::MemoryBlock gzip (const juce::String& json)
 enum class Outcome
 {
     sent,
-    retry,  // offline, timeout, server busy: try again later
-    reject  // the server refused it (4xx): never again
+    retry,   // offline, timeout, server busy: try again later
+    reject,  // the server refused it (4xx): never again
+    stopped  // issue #517 (round 191m): LYNX is closing: left as it was, for the next start (no try counted)
 };
 
-Outcome post (const juce::MemoryBlock& body, juce::String& message)
+// Issue #517 (round 191m): the upload in flight can be stopped from another thread. yannikthegenius's crash file of
+// 12-15 20:51 was LYNX closing while a report was being sent: shutdown() waited 3 s, then left the thread blocked in
+// curl's output, and the static uploader's destructor at exit killed it (JUCE's stopThread (1000) -> pthread_cancel);
+// the forced unwind went through a noexcept frame and std::terminate aborted LYNX (which is also why that report never
+// arrived). Now the wait for the server polls `stop` (Linux: curl is killed; elsewhere the request is cancelled), the
+// thread ends by itself, and nothing is ever killed.
+std::mutex inFlightLock;
+juce::WebInputStream* inFlight = nullptr; // (not Linux: the request being sent, for cancelRequest)
+
+void cancelRequest()
 {
-    if (offline::enabled()) // (the uploader never gets here in offline mode: the last line)
+    const std::lock_guard<std::mutex> lock (inFlightLock);
+    if (inFlight != nullptr)
+        inFlight->cancel();
+}
+
+Outcome post (const juce::MemoryBlock& body, juce::String& message, const std::function<bool()>& stop = {})
+{
+    if (offlineNow()) // (the uploader never gets here in offline mode: the last line)
     {
         message = "offline mode";
         return Outcome::retry;
     }
+    const auto stopping = [&stop] { return stop != nullptr && stop(); };
    #if JUCE_LINUX || JUCE_BSD
-    // (LYNX is built without libcurl, JUCE_USE_CURL=0: the curl program sends it)
+    // (LYNX is built without libcurl, JUCE_USE_CURL=0: the curl program sends it; the reply goes to a file, so curl never
+    // waits on a full pipe while LYNX polls it)
     const auto file = juce::File::createTempFile (".json.gz");
+    const auto reply = juce::File::createTempFile (".reply");
     safewrite::replaceWithData (file, body.getData(), body.getSize());
     juce::ChildProcess curl;
     juce::StringArray args { "curl", "-sS", "-m", "20", "-X", "POST", "-H", "Content-Type: application/json", "-H", "Content-Encoding: gzip",
-                             "--data-binary", "@" + file.getFullPathName(), "-w", "\n%{http_code}", endpoint() };
+                             "--data-binary", "@" + file.getFullPathName(), "-o", reply.getFullPathName(), "-w", "%{http_code}", endpoint() };
     if (! curl.start (args, juce::ChildProcess::wantStdOut))
     {
         file.deleteFile();
         message = "curl not found";
         return Outcome::retry;
     }
-    const auto output = curl.readAllProcessOutput();
-    curl.waitForProcessToFinish (25000);
+    const auto started = juce::Time::getMillisecondCounter();
+    while (curl.isRunning())
+    {
+        if (stopping() || juce::Time::getMillisecondCounter() - started > 25000)
+        {
+            curl.kill();
+            curl.waitForProcessToFinish (2000);
+            file.deleteFile();
+            reply.deleteFile();
+            message = stopping() ? juce::String ("stopped: LYNX is closing") : juce::String ("no connection");
+            return stopping() ? Outcome::stopped : Outcome::retry;
+        }
+        juce::Thread::sleep (30);
+    }
+    const auto status = curl.readAllProcessOutput().trim().getIntValue();
+    const auto text = reply.loadFileAsString();
     file.deleteFile();
-    const auto status = output.fromLastOccurrenceOf ("\n", false, false).trim().getIntValue();
-    const auto text = output.upToLastOccurrenceOf ("\n", false, false);
+    reply.deleteFile();
    #else
     int status = 0;
-    juce::StringPairArray headers;
-    auto stream = juce::URL (endpoint())
-                      .withPOSTData (body)
-                      .createInputStream (juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inPostData)
-                                              .withExtraHeaders ("Content-Type: application/json\r\nContent-Encoding: gzip")
-                                              .withConnectionTimeoutMs (20000)
-                                              .withNumRedirectsToFollow (2)
-                                              .withStatusCode (&status));
-    const auto text = stream != nullptr ? stream->readEntireStreamAsString() : juce::String();
-   #endif
-    const auto reply = juce::JSON::parse (text);
-    if (status == 200 && (bool) reply.getProperty ("ok", false))
+    juce::String text;
     {
-        message = reply.getProperty ("id", {}).toString();
+        juce::WebInputStream stream (juce::URL (endpoint()).withPOSTData (body), true);
+        stream.withExtraHeaders ("Content-Type: application/json\r\nContent-Encoding: gzip").withConnectionTimeout (20000).withNumRedirectsToFollow (2);
+        {
+            const std::lock_guard<std::mutex> lock (inFlightLock);
+            inFlight = &stream;
+        }
+        if (! stopping() && stream.connect (nullptr))
+            text = stream.readEntireStreamAsString();
+        status = stream.getStatusCode();
+        const std::lock_guard<std::mutex> lock (inFlightLock);
+        inFlight = nullptr;
+    }
+    if (stopping())
+    {
+        message = "stopped: LYNX is closing";
+        return Outcome::stopped;
+    }
+   #endif
+    const auto parsed = lynx::safejson::parse (text);
+    if (status == 200 && (bool) parsed.getProperty ("ok", false))
+    {
+        message = parsed.getProperty ("id", {}).toString();
         return Outcome::sent;
     }
-    message = status == 0 ? juce::String ("no connection") : "HTTP " + juce::String (status) + " " + reply.getProperty ("error", {}).toString();
+    message = status == 0 ? juce::String ("no connection") : "HTTP " + juce::String (status) + " " + parsed.getProperty ("error", {}).toString();
     return status == 0 || status == 408 || status == 429 || status >= 500 ? Outcome::retry : Outcome::reject;
 }
 
@@ -426,7 +491,8 @@ class Uploader final : private juce::Thread
 {
 public:
     Uploader() : juce::Thread ("LYNX crash report upload") {}
-    ~Uploader() override { stopThread (1000); }
+    // (issue #517: made and deleted by shutdown() only, once the thread has ended: never a stopThread that kills it)
+    ~Uploader() override { jassert (! isThreadRunning()); }
 
     void wake (std::function<void (bool, const juce::String&)> done, const juce::String& id)
     {
@@ -435,13 +501,21 @@ public:
             if (done)
                 callbacks.emplace_back (id, std::move (done));
         }
-        if (! isThreadRunning())
+        if (! isThreadRunning() && ! threadShouldExit())
             startThread (juce::Thread::Priority::low);
         notify();
     }
 
     bool busy() const { return isThreadRunning() && working.load(); }
-    void finish() { signalThreadShouldExit(); notify(); }
+    bool running() const { return isThreadRunning(); }
+    // the thread is asked to end and the request in flight is stopped (issue #517); true once it has ended
+    bool finish (int waitMs)
+    {
+        signalThreadShouldExit();
+        notify();
+        cancelRequest();
+        return waitForThreadToExit (waitMs);
+    }
 
 private:
     void run() override
@@ -459,7 +533,7 @@ private:
                 if (handled.contains (id))
                     continue; // tried in this run already: the next start retries it
                 handled.add (id);
-                if (offline::enabled())
+                if (offlineNow())
                 {
                     // LYNX_OFFLINE=1 / --offline: nothing leaves this computer. The report stays in the pending folder
                     // (no "tries" mark: it is sent once the mode is off and the person agrees)
@@ -469,7 +543,9 @@ private:
                 juce::MemoryBlock body;
                 file.loadFileAsData (body);
                 juce::String message;
-                const auto outcome = post (body, message);
+                const auto outcome = post (body, message, [this] { return threadShouldExit(); });
+                if (outcome == Outcome::stopped)
+                    break; // (issue #517: closing; the report is sent at the next start, no try counted)
                 const auto tries = file.withFileExtension ("").withFileExtension ("tries");
                 if (outcome == Outcome::sent)
                 {
@@ -515,10 +591,21 @@ private:
     std::atomic<bool> working { false };
 };
 
+// Issue #517 (round 191m): no static Uploader (its destructor ran at exit and killed a thread still sending). Made when
+// first needed; shutdown() deletes it once its thread has ended. A thread that has not ended in time (a system call that
+// ignores the stop) is left to the process's end, never killed: the pointer is trivially destructible.
+Uploader*& uploaderSlot()
+{
+    static Uploader* instance = nullptr;
+    return instance;
+}
+
 Uploader& uploader()
 {
-    static Uploader instance;
-    return instance;
+    auto& slot = uploaderSlot();
+    if (slot == nullptr)
+        slot = new Uploader();
+    return *slot;
 }
 } // namespace
 
@@ -541,9 +628,95 @@ void retryPending()
 
 void shutdown()
 {
-    for (int i = 0; i < 30 && uploader().busy(); ++i) // up to 3 s for an upload in flight
+    auto& slot = uploaderSlot();
+    if (slot == nullptr)
+        return;
+    for (int i = 0; i < 30 && slot->busy(); ++i) // up to 3 s for an upload in flight
         juce::Thread::sleep (100);
-    uploader().finish();
+    if (slot->finish (3000)) // (issue #517: the upload stops; the thread ends by itself)
+    {
+        delete slot;
+        slot = nullptr;
+    }
+}
+
+bool uploadThreadRunning()
+{
+    return uploaderSlot() != nullptr && uploaderSlot()->running();
+}
+
+juce::String shutdownCheck191m()
+{
+    // a local endpoint that takes the connection and never answers (a server that hangs, a captive portal)
+    struct Silent final : juce::Thread
+    {
+        Silent() : juce::Thread ("LYNX 191m silent endpoint") {}
+        ~Silent() override
+        {
+            stopThread (4000);
+            listener.close(); // (after the thread: closing a listener wakes a blocked accept with a connection JUCE never closes)
+        }
+        void run() override
+        {
+            std::vector<std::unique_ptr<juce::StreamingSocket>> held;
+            while (! threadShouldExit())
+                if (listener.waitUntilReady (true, 50) == 1) // (polled: accept never blocks, the thread ends on its own)
+                    if (auto* c = listener.waitForNextConnection())
+                        held.emplace_back (c); // (kept open, never read or answered; closed when the thread ends)
+        }
+        juce::StreamingSocket listener;
+    };
+    // (Linux: the process's open sockets, before and after: the check leaves none behind for a child to inherit)
+    auto openSockets = []
+    {
+        int n = 0;
+       #if JUCE_LINUX
+        for (const auto& f : juce::File ("/proc/self/fd").findChildFiles (juce::File::findFilesAndDirectories, false))
+            n += f.getNativeLinkedTarget().startsWith ("socket:") ? 1 : 0;
+       #endif
+        return n;
+    };
+    const auto socketsBefore = openSockets();
+    auto server = std::make_unique<Silent>();
+    int port = 0;
+    for (int p = 47191; p < 47291 && port == 0; ++p)
+        if (server->listener.createListener (p, "127.0.0.1"))
+            port = p;
+    if (port == 0)
+        return "SKIPPED no local port to listen on";
+    server->startThread();
+    endpointForCheck() = "http://127.0.0.1:" + juce::String (port) + "/api/crash.php";
+    shutdown(); // (an uploader of an earlier part: ended first)
+    const auto id = "check191m-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64());
+    send ("{\"kind\":\"check\"}", id);
+    const auto report = pendingFolder().getChildFile (id + ".json.gz");
+    const auto since = juce::Time::getMillisecondCounter();
+    while (! uploader().busy() && juce::Time::getMillisecondCounter() - since < 3000)
+        juce::Thread::sleep (10);
+    juce::Thread::sleep (400); // (the request is out, waiting for the answer)
+    const auto wasBusy = uploaderSlot() != nullptr && uploaderSlot()->busy();
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    shutdown();
+    const auto took = juce::Time::getMillisecondCounterHiRes() - t0;
+    const auto ended = ! uploadThreadRunning() && uploaderSlot() == nullptr;
+    const auto kept = report.existsAsFile() && ! report.withFileExtension ("").withFileExtension ("tries").existsAsFile();
+    report.deleteFile();
+    report.withFileExtension ("").withFileExtension ("tries").deleteFile();
+    endpointForCheck() = {};
+    server.reset();
+    const auto socketsAfter = openSockets();
+    juce::StringArray errors;
+    if (socketsAfter > socketsBefore)
+        errors.add (juce::String (socketsAfter - socketsBefore) + " socket(s) left open");
+    if (! wasBusy)
+        errors.add ("the upload was not in flight");
+    if (! ended)
+        errors.add ("the upload thread still runs after shutdown");
+    if (took > 3000.0 + 3000.0 + 500.0)
+        errors.add ("shutdown took " + juce::String (took, 0) + " ms");
+    if (! kept)
+        errors.add ("the report was not kept for the next start (or a try was counted)");
+    return errors.isEmpty() ? juce::String ("OK") : errors.joinIntoString ("; ") + " (shutdown " + juce::String (took, 0) + " ms)";
 }
 
 juce::String sendNow (const juce::String& json)
@@ -578,10 +751,12 @@ void watchAudioDevice (juce::AudioDeviceManager& devices)
 // ================================================================================================================
 namespace
 {
-class ReportPanel final : public juce::Component
+class ReportPanel final : public juce::Component,
+                          private juce::ChangeListener
 {
 public:
-    ReportPanel (Session s, juce::String notice, juce::String plugin, std::function<void()> separateFn, juce::AudioDeviceManager* d, bool isManual)
+    ReportPanel (Session s, juce::String notice, juce::String plugin, std::function<void()> separateFn, juce::AudioDeviceManager* d, bool isManual,
+                 std::optional<updater::CrashOffer> offerForShot = std::nullopt)
         : session (std::move (s)), separatePlugin (std::move (plugin)), onSeparate (std::move (separateFn)), devices (d), manual (isManual)
     {
         input = makeInput (session, manual ? juce::String ("manual") : session.kind(), devices);
@@ -650,7 +825,7 @@ public:
             resizeToFit();
         };
         githubButton.onClick = [this] {
-            juce::Process::openDocument (githubUrl (input), {});
+            lynx::openAddressWithSystem (githubUrl (input));
             reveal();
             applyLocalChoices();
             if (! manual)
@@ -664,9 +839,37 @@ public:
         preview.setFont (juce::Font (theme::monoFont (theme::type::small)));
         preview.setColour (juce::TextEditor::backgroundColourId, theme::colour::bg0);
         addChildComponent (preview);
+
+        // round 190xd (audit W6: 27 machines still ran a crashing 0.1.33 two days after 0.1.34): after a crash, the update
+        // when a newer version is known, and "Fixed in ..." when that release names this crash (UpdateCheck.h fixesCrash)
+        updateText.setColour (juce::Label::textColourId, theme::colour::textPrimary);
+        updateText.setFont (theme::font (theme::type::body));
+        updateText.setMinimumHorizontalScale (1.0f);
+        addChildComponent (updateText);
+        updateNow.setButtonText (tr ("Update now"));
+        ui::dialog::styleButton (updateNow, true);
+        addChildComponent (updateNow);
+        updateNow.onClick = [this] {
+            updater::updateAfterCrash();
+            updateNow.setEnabled (false);
+            updateNow.setButtonText (tr ("Updating..."));
+        };
+        if (! manual)
+        {
+            if (offerForShot.has_value())
+                showOffer (*offerForShot);
+            else
+            {
+                refreshOffer();
+                updater::addListener (this);
+                updater::refreshReleaseList(); // (an old cached list: a quiet check, heard in changeListenerCallback)
+            }
+        }
         setSize (640, 10);
         resizeToFit();
     }
+
+    ~ReportPanel() override { updater::removeListener (this); }
 
     void resized() override
     {
@@ -674,6 +877,15 @@ public:
         auto r = ui::dialog::bodyOf (getLocalBounds()).reduced (16);
         message.setBounds (r.removeFromTop (messageHeight()));
         r.removeFromTop (8);
+        if (offerShown)
+        {
+            updateStrip = r.removeFromTop (updateStripHeight);
+            auto inner = updateStrip.reduced (0, 5).withTrimmedLeft (12).withTrimmedRight (5);
+            updateNow.setBounds (inner.removeFromRight (juce::jmax (110, updateNow.getBestWidthForHeight (inner.getHeight()) + 16)));
+            inner.removeFromRight (8);
+            updateText.setBounds (inner);
+            r.removeFromTop (8);
+        }
         if (manual)
         {
             descriptionLabel.setBounds (r.removeFromTop (20));
@@ -686,6 +898,8 @@ public:
         }
         if (separatePlugin.isNotEmpty())
             separate.setBounds (r.removeFromTop (24));
+        if (everyShown) // (round 190zb_b)
+            every.setBounds (r.removeFromTop (24));
         fileNames.setBounds (r.removeFromTop (24));
         if (! manual)
             always.setBounds (r.removeFromTop (24));
@@ -709,9 +923,74 @@ public:
         }
     }
 
-    void paint (juce::Graphics& g) override { ui::dialog::paintFrame (g, getLocalBounds().toFloat(), ui::dialog::Kind::window); }
+    void paint (juce::Graphics& g) override
+    {
+        ui::dialog::paintFrame (g, getLocalBounds().toFloat(), ui::dialog::Kind::window);
+        if (offerShown) // (the update bar's look: a bg3 strip with the accent edge)
+        {
+            theme::fillRoundRect (g, updateStrip.toFloat(), 4.0f, theme::colour::bg3);
+            g.setColour (theme::colour::accent);
+            g.fillRect (updateStrip.withWidth (3).reduced (0, 3));
+        }
+    }
+
+    // round 190zb_b: the one-time "every plugin in a separate process" choice (not ticked)
+    void offerEvery (std::function<void()> apply)
+    {
+        onEvery = std::move (apply);
+        everyShown = onEvery != nullptr;
+        every.setButtonText (tr ("Run every plugin in a separate process from now on (safest; uses more memory)"));
+        every.setToggleState (false, juce::dontSendNotification);
+        every.setColour (juce::ToggleButton::textColourId, theme::colour::textPrimary);
+        every.setColour (juce::ToggleButton::tickColourId, theme::colour::accent);
+        addChildComponent (every);
+        every.setVisible (everyShown);
+        if (getWidth() > 0)
+            resizeToFit();
+        resized();
+    }
+
+    // round 190zb_b (tests, shots): "plugin", "every", "plugin+every" or ""
+    juce::String separateChoicesForTest() const
+    {
+        juce::StringArray out;
+        if (separatePlugin.isNotEmpty())
+            out.add ("plugin");
+        if (everyShown)
+            out.add ("every");
+        return out.joinIntoString ("+");
+    }
+
+    // round 190xd (tests): what the update strip says now ("" when it is hidden)
+    juce::String offerTextForTest() const { return offerShown ? updateText.getText() : juce::String(); }
 
 private:
+    static constexpr int updateStripHeight = 40;
+
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { refreshOffer(); }
+
+    void refreshOffer()
+    {
+        const auto text = input.crashText.empty() ? input.hangText : input.crashText;
+        showOffer (updater::offerForCrash (fromUtf8 (text)));
+    }
+
+    void showOffer (const updater::CrashOffer& offer)
+    {
+        const auto was = offerShown;
+        offerShown = offer.available;
+        updateText.setText (! offer.available ? juce::String()
+                            : offer.named     ? tr ("Fixed in LYNX SHARE {0}. Update now to get the fix.", { offer.version })
+                                              : tr ("LYNX SHARE {0} is available. Updating may fix this crash.", { offer.version }),
+                            juce::dontSendNotification);
+        updateText.setVisible (offerShown);
+        updateNow.setVisible (offerShown);
+        if (was != offerShown && getWidth() > 0)
+            resizeToFit();
+        resized();
+        repaint();
+    }
+
     int messageHeight() const
     {
         juce::AttributedString text;
@@ -726,8 +1005,9 @@ private:
 
     void resizeToFit()
     {
-        const int rows = (manual ? 20 + 90 + 6 + 20 + 26 + 8 + 24 : 0) + (separatePlugin.isNotEmpty() ? 24 : 0) + 24 + (manual ? 0 : 24);
-        const int height = ui::dialog::titleRowHeight + 1 + 16 + messageHeight() + 8 + rows + 10 + 30 + 8 + 26 + (previewShown ? 10 + 320 : 0) + 16;
+        const int rows = (manual ? 20 + 90 + 6 + 20 + 26 + 8 + 24 : 0) + (separatePlugin.isNotEmpty() ? 24 : 0) + (everyShown ? 24 : 0) + 24 + (manual ? 0 : 24);
+        const int height = ui::dialog::titleRowHeight + 1 + 16 + messageHeight() + 8 + (offerShown ? updateStripHeight + 8 : 0) + rows + 10 + 30 + 8 + 26
+                           + (previewShown ? 10 + 320 : 0) + 16;
         setSize (getWidth(), height);
         preview.setVisible (previewShown);
         if (auto* w = findParentComponentOfClass<juce::DialogWindow>())
@@ -774,7 +1054,7 @@ private:
         if (file.existsAsFile())
             file.revealToUser();
         else
-            platform::settingsFile ("autosave").startAsProcess();
+            lynx::openWithSystem (platform::settingsFile ("autosave"));
     }
 
     // what the dialog decides besides sending (the separate-process offer, "always send")
@@ -783,6 +1063,9 @@ private:
         if (separatePlugin.isNotEmpty() && separate.getToggleState() && onSeparate)
             onSeparate();
         separatePlugin.clear();
+        if (everyShown && every.getToggleState() && onEvery) // (round 190zb_b)
+            onEvery();
+        onEvery = nullptr;
     }
 
     void finish (bool sendIt)
@@ -813,14 +1096,17 @@ private:
 
     Session session;
     juce::String separatePlugin;
-    std::function<void()> onSeparate;
+    std::function<void()> onSeparate, onEvery;
     juce::AudioDeviceManager* devices;
-    bool manual, previewShown = false;
+    bool manual, previewShown = false, offerShown = false, everyShown = false;
+    juce::Rectangle<int> updateStrip;
+    juce::Label updateText;
+    juce::TextButton updateNow;
     cr::ReportInput input;
     juce::String json;
     juce::Label titleLabel, message, descriptionLabel, emailLabel;
     juce::TextEditor description, email, preview;
-    juce::ToggleButton separate, fileNames, always, attach;
+    juce::ToggleButton separate, every, fileNames, always, attach;
     juce::TextButton sendButton, showButton, cancelButton, githubButton, folderButton;
 };
 
@@ -844,12 +1130,126 @@ void showStartupDialog (const Session& session, const juce::String& notice, cons
     launch (std::make_unique<ReportPanel> (session, notice, separatePlugin, std::move (onSeparate), devices, false), tr ("LYNX SHARE closed unexpectedly"));
 }
 
+// ================================================================================================================
+// round 190zb_b: the separate-process offer after a crash in a plugin
+// ================================================================================================================
+namespace
+{
+juce::File offerMadeFile() { return PluginHost::settingsFolder().getChildFile (sandboxoffer::offerMadeFile); }
+} // namespace
+
+SeparateOffer separateOfferAfterCrash (const Session& session, const juce::String& editorPlugin, const juce::String& crashedPlugin)
+{
+    sandboxoffer::Facts facts;
+    facts.editorPlugin = utf8 (editorPlugin.trim());
+    facts.crashedPlugin = utf8 (crashedPlugin.trim());
+    const auto name = editorPlugin.trim().isNotEmpty() ? editorPlugin.trim() : crashedPlugin.trim();
+    std::vector<std::string> lines;
+    for (const auto& line : session.plugins)
+        lines.push_back (utf8 (line));
+    facts.format = sandboxoffer::formatOf (lines, utf8 (name));
+    facts.sandboxOn = pluginSandboxEnabled();
+    facts.crashProneOn = crashProneSeparate();
+    facts.alwaysSeparate = pluginAlwaysSeparate (name);
+    facts.everyOfferMade = offerMadeFile().exists();
+    const auto decided = sandboxoffer::decide (facts);
+    SeparateOffer offer;
+    offer.plugin = fromUtf8 (decided.plugin);
+    offer.offerPlugin = decided.offerPlugin;
+    offer.offerEvery = decided.offerEvery;
+    offer.vst2 = decided.vst2;
+    offer.separateAnyway = decided.separateAnyway;
+    if (offer.offerEvery) // (once per profile: made now, whatever the answer)
+        safewrite::replaceWithText (offerMadeFile(), "offered " + juce::Time::getCurrentTime().toISO8601 (true) + " after a crash in " + offer.plugin + "\n");
+    return offer;
+}
+
+juce::String separateOfferNote (const SeparateOffer& offer)
+{
+    if (! offer.vst2 || offer.plugin.isEmpty())
+        return {};
+    return tr ("{0} is a VST2 plugin: the format has no safe way for a plugin to fail, so it may crash again. In a separate process "
+               "only the plugin stops.",
+               { offer.plugin });
+}
+
+void applySeparateOffer (const SeparateOffer& offer, bool plugin, bool every)
+{
+    if (plugin && offer.offerPlugin && offer.plugin.isNotEmpty())
+        setPluginAlwaysSeparate (offer.plugin, true);
+    if (every && offer.offerEvery && ! pluginSandboxEnabled())
+        setPluginSandboxMode (SandboxMode::perPluginType);
+}
+
+void showStartupDialog (const Session& session, const juce::String& notice, const SeparateOffer& offer, juce::AudioDeviceManager* devices)
+{
+    auto panel = std::make_unique<ReportPanel> (session, notice, offer.offerPlugin ? offer.plugin : juce::String(),
+                                                [offer] { applySeparateOffer (offer, true, false); }, devices, false);
+    if (offer.offerEvery)
+        panel->offerEvery ([offer] { applySeparateOffer (offer, false, true); });
+    launch (std::move (panel), tr ("LYNX SHARE closed unexpectedly"));
+}
+
+void showSeparateOfferBox (const juce::String& notice, const SeparateOffer& offer)
+{
+    auto options = juce::MessageBoxOptions()
+                       .withIconType (juce::MessageBoxIconType::WarningIcon)
+                       .withTitle (tr ("LYNX SHARE closed unexpectedly"))
+                       .withMessage (notice + "\n\n"
+                                     + (offer.offerPlugin ? tr ("Run {0} in a separate process from now on? If it crashes again, only the plugin "
+                                                                "stops and LYNX SHARE keeps running.",
+                                                                { offer.plugin })
+                                                          : tr ("Run every plugin in a separate process from now on? A crash then stops only "
+                                                                "the plugin; it uses more memory.")));
+    // (JUCE: the first button is 1, the last one 0)
+    if (offer.offerPlugin)
+        options = options.withButton (tr ("Run separately"));
+    if (offer.offerEvery)
+        options = options.withButton (tr ("Every plugin separately"));
+    options = options.withButton (tr ("No"));
+    juce::AlertWindow::showAsync (options, [offer] (int result) {
+        if (result == 0)
+            return;
+        const bool plugin = offer.offerPlugin && result == 1;
+        const bool every = offer.offerEvery && result == (offer.offerPlugin ? 2 : 1);
+        applySeparateOffer (offer, plugin, every);
+    });
+}
+
+juce::String separateChoicesOf (juce::Component& dialog)
+{
+    if (auto* panel = dynamic_cast<ReportPanel*> (&dialog))
+        return panel->separateChoicesForTest();
+    for (auto* child : dialog.getChildren())
+        if (auto text = separateChoicesOf (*child); text.isNotEmpty())
+            return text;
+    return {};
+}
+
+std::unique_ptr<juce::Component> makeSeparateOfferDialogForSnapshot()
+{
+    Session s;
+    s.version = JUCE_APPLICATION_VERSION_STRING;
+    s.steps = { "00:05:37 loaded plugin Example", "00:08:00 crashed: backtrace in autosave\\crash example.txt" };
+    s.plugins = { "Example|Example Audio|VST|1.0" };
+    SeparateOffer offer;
+    offer.plugin = "Example";
+    offer.offerPlugin = offer.offerEvery = offer.vst2 = true;
+    auto notice = tr ("The last session ended without closing normally. Last step: {0}. Backup copies of your project are in "
+                      "LYNX SHARE's autosave folder; details in crash-history.log.",
+                      { "loaded plugin Example" })
+                  + "\n\n" + tr ("The crash was inside the plugin {0}.", { offer.plugin }) + " " + separateOfferNote (offer);
+    auto panel = std::make_unique<ReportPanel> (s, notice, offer.plugin, nullptr, nullptr, false, updater::CrashOffer {});
+    panel->offerEvery ([] {});
+    return panel;
+}
+
 void showManualReport (juce::AudioDeviceManager* devices)
 {
     launch (std::make_unique<ReportPanel> (Session {}, juce::String(), juce::String(), nullptr, devices, true), tr ("Report a problem"));
 }
 
-std::unique_ptr<juce::Component> makeDialogForSnapshot (bool manual)
+std::unique_ptr<juce::Component> makeDialogForSnapshot (bool manual, int updateOffer)
 {
     Session s;
     s.version = JUCE_APPLICATION_VERSION_STRING;
@@ -859,6 +1259,18 @@ std::unique_ptr<juce::Component> makeDialogForSnapshot (bool manual)
     return std::make_unique<ReportPanel> (s, tr ("The last session ended without closing normally. Last step: {0}. Backup copies of your project are in "
                                                  "LYNX SHARE's autosave folder; details in crash-history.log.",
                                                  { "opening the editor of Example" }),
-                                          "Example", nullptr, nullptr, false);
+                                          "Example", nullptr, nullptr, false,
+                                          // (0: no newer release; a shot never reads the cached list or starts a check)
+                                          updater::CrashOffer { updateOffer != 0, updateOffer == 2, updateOffer != 0 ? "0.1.35" : "" });
+}
+
+juce::String updateOfferTextOf (juce::Component& dialog)
+{
+    if (auto* panel = dynamic_cast<ReportPanel*> (&dialog))
+        return panel->offerTextForTest();
+    for (auto* child : dialog.getChildren())
+        if (auto text = updateOfferTextOf (*child); text.isNotEmpty())
+            return text;
+    return {};
 }
 } // namespace lynx::crashreporter

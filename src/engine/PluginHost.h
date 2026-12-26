@@ -249,6 +249,7 @@ public:
     int auxOutputCount() const noexcept override { return anyAux.load (std::memory_order_acquire) ? (int) outs.size() : 0; }
     int auxOutputTrack (int k) const noexcept override;
     const float* auxOutputData (int k, int side) const noexcept override;
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     // Round 190ok (owner decision D2): FL's generator smart disable (core/GeneratorSmartDisable.h). With the channel's
     // "Smart disable" on (ChannelDef::smartDisable, taken by configure), the wrapper's "Allow smart disable" and the
     // global switch, the plugin sleeps after 4 s of silent output with nothing sent to it: idle() then tells the rack not
@@ -522,7 +523,12 @@ public:
         juce::String file;  // being examined
         int found = 0;      // new plugins of the last (or current) background scan
         int finished = 0;   // how many background scans finished since start (changes when one ends)
+        bool waitingForWindow = false; // round 190wx: the plugin being examined shows a window (a licence box): the scan waits for the user
     };
+    // Round 190wx (C14): why the scan could not use a plugin file ("Failed to load" rows), empty when not known
+    juce::String scanFailureReason (const juce::String& file) const;
+    // round 190wx (C13): the plugin being examined shows a window: stop waiting for it (it is listed as failed)
+    void skipScanWindow() noexcept { skipScanFile = true; }
     void startBackgroundScan (const juce::FileSearchPath& paths);
     void startBackgroundScan() { startBackgroundScan (pluginFolders()); }
     ScanState backgroundScan() const;
@@ -530,6 +536,22 @@ public:
 
     // Background scan of these files only (Plugin manager: "Try again", "Add plugin file").
     void startBackgroundScanOfFiles (const juce::StringArray& files);
+
+    // Round 190zb_c (H-scan ac4ab4): FL's fast scan ("Find installed plugins" with "Verify plugins" off, "Refresh plugin
+    // list (fast scan)"): the folders' new plugin files without running any of them. VST3 bundles with a
+    // moduleinfo.json and JSFX scripts are described from their data (core/PluginScanPolicy.h fastScanKind); the other
+    // files are kept as "Not verified" (plugins-unverified.txt) until a verifying scan examines them. Returns how many
+    // files it found (described + not verified). Any thread (as the scans).
+    int fastScan (const juce::FileSearchPath& paths, const std::function<bool (float, const juce::String&)>& progress);
+    void startBackgroundFastScan (const juce::FileSearchPath& paths);
+    void startBackgroundFastScan() { startBackgroundFastScan (pluginFolders()); }
+    // the files a fast scan listed that no scan has described or marked as failed since
+    juce::StringArray unverifiedFiles() const;
+    // round 191k-B (191h D3): the plugin files the latest fast scan found (described or not): FL's Installed › New folders
+    juce::StringArray newPluginFiles() const;
+    // FL's "Verify plugins" check box (on by default; plugin-scan.txt "verify=0" when off). UI thread.
+    bool verifyPlugins() const;
+    void setVerifyPlugins (bool on);
 
     // Plugin manager: forgets a plugin file (its plugins and its failed-scan mark, so a later scan examines it
     // again), or everything (before a full rescan). UI thread, not while a scan runs.
@@ -730,6 +752,11 @@ private:
     std::map<juce::String, bool> existsCache;
     std::mutex existsLock;
     void rememberEmptyScan (const juce::String& file);
+    void rememberScanReason (const juce::String& file, const juce::String& reason); // (round 190wx)
+    mutable std::mutex reasonsLock;
+    mutable juce::StringPairArray reasons { false };
+    mutable bool reasonsRead = false;
+    std::atomic<bool> scanWaitsForWindow { false }, skipScanFile { false };
     bool describeLv2 (const juce::FileSearchPath& paths, const std::function<bool (float, const juce::String&)>& progress);
     void save();
     bool scanOne (juce::AudioPluginFormat& format, const juce::String& file, const std::function<bool()>& keepGoing = {});
@@ -752,6 +779,7 @@ private:
     std::map<std::string, std::string> userNames;
     plugincatalog::Folders userFolders;
 
+    mutable std::mutex unverifiedLock; // (round 190zb_c: plugins-unverified.txt)
     class BackgroundScan;
     std::unique_ptr<BackgroundScan> background;
     // reads FL's plugin database a few seconds after start, off the message thread: it took 2 s (hundreds of small
@@ -784,12 +812,21 @@ void setPluginSubstitutesEnabled (bool enabled);
 std::unique_ptr<juce::AudioPluginInstance> createRightInstance (juce::AudioPluginFormatManager& formats, const juce::PluginDescription& description,
                                                                 double sampleRate, int blockSize, juce::String& error);
 
+// Round 190zo: createRightInstance under the crash guard, for a creation outside PluginHost::createInstance (an ARA
+// plugin's document controller, engine/AraHost.cpp). A plugin that faults or throws while it is made is switched off:
+// never called again (not even to delete it), the crash recorded as createInstance records it (pluginCrashes(), on
+// load: the app's prompt, crashed-plugins.txt), nullptr and `error` saying so.
+std::unique_ptr<juce::AudioPluginInstance> createRightInstanceGuarded (juce::AudioPluginFormatManager& formats, const juce::PluginDescription& description,
+                                                                       double sampleRate, int blockSize, juce::String& error);
+
 // Stereo layout (if the plugin accepts it), rate and block size; calls prepareToPlay.
 // `sideInput`: the second input bus (a sidechain input) on; off by default (issue #109).
 void preparePlugin (juce::AudioPluginInstance& plugin, double sampleRate, int blockSize, bool sideInput = false);
 
 // Current plugin state as base64 (for saving in the project).
 std::string capturePluginState (juce::AudioPluginInstance& plugin);
+// Round 192a: captureState() gave nullopt because the plugin's last save gave nothing (it failed): the state known stays
+bool pluginSavedNothing (const juce::AudioPluginInstance& plugin);
 
 // Round 190kx (engine/AraHost.cpp, ARA playback renderers): the song's play head as hosted generators see it (without
 // the loop), and one processBlock call under the plugin crash guard (non-zero: it crashed; `crashed` is then set and

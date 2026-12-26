@@ -2,13 +2,15 @@
 
 // Supporting LYNX SHARE (round 190fq, LYNX's own; FL has nothing like it): an optional, low-key way to donate.
 // - Help › "Support LYNX SHARE..." and the About window's "Support LYNX SHARE" button open the Support window: why
-//   donations help, "Donate on Ko-fi" (the page of core/Links.h in the browser) and "Close".
+//   donations help, "Donate once" / "Donate monthly" (the page of core/Links.h in the browser; round 190zz-C) and "Close".
 // - The start-up note (core/SupportNote.h): after the 10th start, once, a small card in the main window's bottom-right
 //   corner, never over a dialog and never while playing or recording; Settings › General › "Show the support note".
 // Donating is optional and never unlocks anything.
 
 #include <functional>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -18,9 +20,13 @@ namespace lynx::support
 {
 void openDonatePage(); // core/Links.h's page in the default browser
 
-// The Support window: result 1 = "Donate on Ko-fi", 0 = "Close" (Escape).
+// The Support window: result 1 = "Donate once", 2 = "Donate monthly" (round 190zz-C, audit I-support:1.0:7887d2; both
+// open the Ko-fi page, where "Make this monthly" is ticked for a monthly donation), 3 = "Liberapay", 4 = "GitHub Sponsors"
+// (0.1.35: those pages), 0 = "Close" (Escape). After the page
+// was opened from it once, the window starts with a thank-you line (`thankYou`; the no-argument one reads the state).
 std::unique_ptr<juce::AlertWindow> makeSupportWindow();
-void showSupportWindow(); // modal, above the main window; "Donate on Ko-fi" opens the page
+std::unique_ptr<juce::AlertWindow> makeSupportWindow (bool thankYou);
+void showSupportWindow(); // modal, above the main window; either Donate button opens the page
 
 // The note's state, in support-note.txt in the settings folder.
 supportnote::State loadState();
@@ -41,6 +47,7 @@ public:
 private:
     std::function<void (supportnote::Choice)> choice;
     juce::TextButton supportButton, laterButton, neverButton;
+    std::vector<std::pair<juce::Component*, int>> buttonRow(); // (round 190zp-a: the buttons and their widths, left to right)
 };
 
 // The start-up note in the main window: counts the start, waits for a quiet moment (up to two minutes after the

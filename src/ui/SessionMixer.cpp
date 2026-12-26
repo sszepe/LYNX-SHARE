@@ -1,5 +1,7 @@
 #include "ui/TextCache.h"
+#include "engine/SafeText.h"
 #include "ui/SessionMixer.h"
+#include "core/PlaylistOps.h"
 #include "ui/PaintAB.h"
 #include "ui/ReusedPaths.h" // round 190vf
 
@@ -11,6 +13,7 @@
 #include "core/TrackStates.h"
 #include "engine/AudioEngine.h"
 #include "ui/ClipGridComponent.h"
+#include "ui/HintBar.h"
 #include "ui/I18n.h"
 #include "ui/Theme.h"
 #include "ui/LiveLook.h"
@@ -28,7 +31,7 @@ using Part = SessionMixerComponent::Part;
 constexpr int pad = 5;
 constexpr int maxSendRows = 6; // (more sends stay reachable in the Mixer)
 
-juce::String utf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // The reference's dB labels beside a Session meter: 0, 12 ... 60 below 0 dB [SHOT session1.png]; drawn on LYNX's own
 // meter scale (-60 dB at the bottom, +6 dB at the top: core/MeterBallistics.h).
@@ -103,6 +106,23 @@ void drawLabel (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& t
 // 2 px column separator is the strip's last 2 px; Main: its first 2 px) or from the section's top.
 namespace lv = theme::livelook;
 bool liveLook() noexcept { return lv::active(); }
+
+// Round 190y4 (audit row 295, P2): one meter's display step, `elapsedMs` of display time since the last one, with the
+// ballistics of the host the layout follows: FL's Mixer (PeakHold::advanceFl, the Mixer's own, round 190jd) or Live's
+// track meters. Live 12 (Patience, Session mixer filmed at ~59 frames a second across Stop, round 190y4, measured on
+// its own dB scale): the bar falls ~20 dB a second, straight in dB (tracks 19.7-24.9, Main 19.3); the peak mark holds
+// ~2.0 s after its peak (1.84-2.05 s on four tracks), then falls ~80 dB a second (78-81) and never below the bar.
+// Before, the 30 Hz defaults (39 dB/s, 1.5 s hold, 22 dB/s): the meters now also rest ~1 s sooner after Stop.
+constexpr float liveBarDecay = 0.9261f;   // 10^(-20 dB/s / 30 / 20) per 1/30 s
+constexpr int liveHoldTicks = 60;         // 2.0 s
+constexpr float livePeakFall = 0.7356f;   // 10^(-80 dB/s / 30 / 20) per 1/30 s
+void advanceMeter (meters::PeakHold& meter, float blockPeak, double elapsedMs) noexcept
+{
+    if (liveLook())
+        meter.advance (blockPeak, elapsedMs, liveBarDecay, liveHoldTicks, livePeakFall);
+    else
+        meter.advanceFl (blockPeak, elapsedMs);
+}
 // a 2 px separator over the first section; each section ends in its own 2 px separator; a 6 px track-colour stripe
 // closes the strip (live-session.png y 575..576, 632..633, 790..791; stripe 792..797)
 constexpr int liveTop = 2, liveSeparator = 2, liveStripe = 6;
@@ -224,6 +244,18 @@ juce::String livePeakText (float gain)
     return juce::String (db, std::abs (db) >= 9.995f ? 1 : 2);
 }
 
+} // namespace
+namespace sessionmixer
+{
+// Round 190zp-B (287434): Live's split pan value text, -1..1 as 50L..50R ("C" at the centre)
+juce::String splitPanText (float value)
+{
+    const auto n = juce::roundToInt (std::abs (value) * 50.0f);
+    return n == 0 ? juce::String ("C") : juce::String (n) + (value < 0.0f ? "L" : "R");
+}
+} // namespace sessionmixer
+namespace
+{
 // a field with Live's 1 px #111111 rim: #242424 (volume, peak) or #1E1E1E (buttons)
 void liveWell (juce::Graphics& g, juce::Rectangle<int> r, juce::Colour fill)
 {
@@ -231,6 +263,20 @@ void liveWell (juce::Graphics& g, juce::Rectangle<int> r, juce::Colour fill)
     g.fillRect (r);
     g.setColour (fill);
     g.fillRect (r.reduced (1));
+}
+
+// Round 190zp-B (287434; lv-splitpan-strip-x4.png): Live's Split Stereo Pan box: the well, a teal bar from the centre to the
+// value (50L: the left half, 50R: the right half) and the value ("50L", "C", "42R") over it
+void paintSplitPanBox (juce::Graphics& g, juce::Rectangle<int> r, float value, bool hot)
+{
+    liveWell (g, r, hot ? lv::raised : lv::separator);
+    const auto inner = r.reduced (1).toFloat();
+    const auto centre = inner.getCentreX(), at = inner.getX() + (value + 1.0f) * 0.5f * inner.getWidth();
+    g.setColour (theme::liveShade (lv::clipMarker, 0.6f));
+    g.fillRect (juce::Rectangle<float>::leftTopRightBottom (std::min (centre, at), inner.getY(), std::max (centre, at), inner.getBottom()));
+    g.setColour (lv::text);
+    g.setFont (theme::font (theme::type::small));
+    textcache::drawText (g, sessionmixer::splitPanText (value), r, juce::Justification::centred, false);
 }
 
 // Live's knob (live-session.png x 403..429 y 581..605): an open ring 27 px across, 3 px thick in #111111, open at the
@@ -298,11 +344,17 @@ int SessionMixerComponent::returnColumnsFor (const Song& song)
     return (int) sessionmixer::returnsOf (song).size();
 }
 
-void SessionMixerComponent::setColumns (int count, int width, int scrollX, int tracks, int main, int returns, const std::vector<int>& trackOfColumn)
+void SessionMixerComponent::setColumns (int count, int width, int scrollX, int tracks, int main, int returns, const std::vector<int>& trackOfColumn,
+                                        int divider, const std::vector<int>& widths)
 {
     if (count == columns && width == columnWidth && scrollX == scroll && tracks == tracksWidth && main == mainWidth && returns == returnColumns
-        && trackOfColumn == columnTracks)
+        && trackOfColumn == columnTracks && divider == returnsDivider && widths == columnWidths)
         return;
+    columnWidths = widths; // round 190zp-B (b98e4f)
+    columnLefts.assign (1, 0);
+    for (int c = 0; c < (int) columnWidths.size(); ++c)
+        columnLefts.push_back (columnLefts.back() + columnWidths[(std::size_t) c]);
+    returnsDivider = divider; // round 190yv (5701b1)
     if (count != columns || returns != returnColumns || trackOfColumn != columnTracks)
         cacheStamp = ~std::uint64_t (0);
     columnTracks = trackOfColumn;
@@ -394,9 +446,31 @@ int SessionMixerComponent::insertFor (int column) const
 
 int SessionMixerComponent::stripX (int column) const noexcept
 {
-    if (column >= returnBase) // round 190kc: the return strips right of the tracks
-        return tracksWidth + (column - returnBase) * columnWidth;
-    return column == mainColumn ? tracksWidth + returnColumns * columnWidth : column * columnWidth - scroll;
+    if (column >= returnBase) // round 190kc: the return strips right of the tracks (round 190yv: after Live's divider)
+        return tracksWidth + returnsDivider + (column - returnBase) * columnWidth;
+    return column == mainColumn ? tracksWidth + returnsDivider + returnColumns * columnWidth : columnLeft (column) - scroll;
+}
+
+int SessionMixerComponent::columnLeft (int column) const noexcept
+{
+    if (columnLefts.size() < 2 || column <= 0)
+        return column * columnWidth;
+    if (column < (int) columnLefts.size())
+        return columnLefts[(std::size_t) column];
+    return columnLefts.back() + (column - ((int) columnLefts.size() - 1)) * columnWidth;
+}
+
+int SessionMixerComponent::columnAtContentX (int x) const noexcept
+{
+    if (x < 0)
+        return -1;
+    if (columnLefts.size() < 2 || x >= columnLefts.back())
+    {
+        const auto base = columnLefts.size() < 2 ? 0 : columnLefts.back();
+        const auto first = columnLefts.size() < 2 ? 0 : (int) columnLefts.size() - 1;
+        return first + (x - base) / std::max (1, columnWidth);
+    }
+    return (int) (std::upper_bound (columnLefts.begin(), columnLefts.end(), x) - columnLefts.begin()) - 1;
 }
 
 namespace
@@ -453,6 +527,14 @@ bool SessionMixerComponent::tick()
     auto& meterBank = engine.getMeters();
     std::vector<bool> seen ((std::size_t) maxMixerTracks, false), movedInsert ((std::size_t) maxMixerTracks, false);
     auto moved = false;
+    // round 190y4 (audit row 295, P2): the grid steps this at the display's rate while the song plays and at the tickers'
+    // 20 Hz idle poll otherwise (round 190sz), so the meters fall per second of display time (PeakHold::advance, as the
+    // Mixer's since round 174e), not per step: per step, the bar, the hold and the RMS fell ~5x too fast at 144 Hz and
+    // 1.5x too slowly after a stop (the grid repainted their tail for ~6 s)
+    const auto nowMs = juce::Time::getMillisecondCounterHiRes();
+    const auto elapsedMs = lastTickMs > 0.0 ? juce::jlimit (0.0, 1000.0, nowMs - lastTickMs) : 1000.0 / 30.0;
+    lastTickMs = nowMs;
+    const auto rmsKeep = (float) std::pow (0.9, elapsedMs / (1000.0 / 30.0)); // (0.9 a step at 30 Hz: ~300 ms)
     // round 190lr (DL-108): Live's meter shows the RMS level under the peak; the sums are asked for only while it shows
     const auto withRms = liveLook() && sections.volume > 0;
     if (withRms)
@@ -469,7 +551,7 @@ bool SessionMixerComponent::tick()
             auto& meter = levels[(std::size_t) insert * 2 + (std::size_t) ch];
             const auto before = meter;
             const auto blockPeak = meterBank.takeSessionPeak (insert, ch);
-            meter.tick (blockPeak);
+            advanceMeter (meter, blockPeak, elapsedMs);
             if (meter.level != before.level || meter.peak != before.peak || meter.clipped != before.clipped)
                 moved = true, movedInsert[(std::size_t) insert] = true;
             // round 190jn (DL-107): Live's peak pill holds the loudest peak until it is clicked
@@ -478,7 +560,7 @@ bool SessionMixerComponent::tick()
         }
         if (withRms)
         {
-            // an RMS over ~300 ms (an exponential average of the mean squares, 30 ticks a second), never above the peak bar
+            // an RMS over ~300 ms (an exponential average of the mean squares, per second of display time), never above the peak bar
             float l = 0.0f, r = 0.0f;
             const auto got = meterBank.takeSessionPower (insert, l, r);
             for (int ch = 0; ch < 2; ++ch)
@@ -486,7 +568,7 @@ bool SessionMixerComponent::tick()
                 auto& shown = rms[(std::size_t) insert * 2 + (std::size_t) ch];
                 const auto before = shown;
                 const auto meanSquare = got ? (ch == 0 ? l : r) : 0.0f;
-                auto power = 0.9f * shown * shown + 0.1f * meanSquare;
+                auto power = rmsKeep * shown * shown + (1.0f - rmsKeep) * meanSquare;
                 shown = juce::jmin (std::sqrt (power), levels[(std::size_t) insert * 2 + (std::size_t) ch].level);
                 if (shown < 0.001f)
                     shown = 0.0f;
@@ -498,37 +580,38 @@ bool SessionMixerComponent::tick()
     if (sections.volume > 0)
     {
         take (0);
-        for (int t = std::max (0, scroll / std::max (1, columnWidth)); t < columns && stripX (t) < tracksWidth; ++t)
+        for (int t = firstShownColumn(); t < columns && stripX (t) < tracksWidth; ++t)
             take (insertFor (t));
         for (int k = 0; k < returnColumns; ++k) // (round 190kc)
             take (insertFor (returnColumn (k)));
         // round 190ge: only the meters that moved are repainted (their fader part: bars, scale and handle), not the
         // whole mixer — it was repainted whole 30 times a second while the song played (most of the message thread)
+        // round 190xz (audit row 295): each moved strip's own meter, not one box joining them (the Main strip, the returns
+        // and every track between: the falling meters after Stop repainted the mixer's whole width each step)
         if (moved && ui::paintSavings())
         {
-            juce::Rectangle<int> dirty;
             const auto add = [&] (int column) {
                 if (const auto insert = insertFor (column); insert >= 0 && insert < maxMixerTracks && movedInsert[(std::size_t) insert])
                 {
-                    dirty = dirty.getUnion (partBounds (column, Part::fader).expanded (1));
+                    auto dirty = partBounds (column, Part::fader).expanded (1);
                     if (const auto pill = partBounds (column, Part::peak); ! pill.isEmpty()) // (Live's look: the peak pill)
                         dirty = dirty.getUnion (pill);
+                    if (! dirty.isEmpty())
+                        repaint (dirty);
                 }
             };
             add (mainColumn);
             for (int k = 0; k < returnColumns; ++k)
                 add (returnColumn (k));
-            for (int t = std::max (0, scroll / std::max (1, columnWidth)); t < columns && stripX (t) < tracksWidth; ++t)
+            for (int t = firstShownColumn(); t < columns && stripX (t) < tracksWidth; ++t)
                 add (t);
-            if (! dirty.isEmpty())
-                repaint (dirty);
         }
     }
     // (the arm buttons follow the grid's arms, which can change without a song edit: the mixer is repainted then)
     if (ui::paintSavings())
     {
         std::uint64_t arms = 1469598103934665603ull;
-        for (int t = std::max (0, scroll / std::max (1, columnWidth)); t < columns && stripX (t) < tracksWidth; ++t)
+        for (int t = firstShownColumn(); t < columns && stripX (t) < tracksWidth; ++t)
             arms = (arms ^ (engine.isGridTrackArmed (trackOf (t)) ? 2u : 1u)) * 1099511628211ull;
         if (arms != armsShownState)
         {
@@ -543,7 +626,7 @@ bool SessionMixerComponent::tick()
             {
                 for (const auto track : { selectedShown, selected })
                     if (const auto t = columnOf (track); t >= 0 && t < columns)
-                        repaint (stripX (t), 0, columnWidth, getHeight());
+                        repaint (stripX (t), 0, stripWidth (t), getHeight());
                 selectedShown = selected;
             }
     // the song may have changed (a send, a routing): the rows follow
@@ -641,6 +724,8 @@ juce::Rectangle<int> SessionMixerComponent::partBounds (int column, Part part, i
         case Part::volume:
             return sections.volume > 0 && strip.insert >= 0 ? juce::Rectangle<int> (x0 + pad, volumeY + 9, 44, 16) : juce::Rectangle<int>();
         case Part::pan:
+            if (sections.volume > 0 && strip.insert >= 0 && splitPanOf (column)) // (round 190zp-B: Live's two L / R boxes)
+                return { x0 + pad, volumeY + 30 + row * 15, 44, 13 };
             return sections.volume > 0 && strip.insert >= 0 ? juce::Rectangle<int> (x0 + pad + 8, volumeY + 29, 28, 28) : juce::Rectangle<int>();
         case Part::activator:
             return sections.volume > 0 && ! main && strip.insert > 0 ? juce::Rectangle<int> (x0 + pad + 8, volumeY + 61, 28, 20) : juce::Rectangle<int>();
@@ -721,6 +806,8 @@ juce::Rectangle<int> SessionMixerComponent::livePartBounds (int column, Part par
         case Part::fader: // the handle (x 43..53), the ticks (50..52) and the meter (55..67), y 640..783
             return volume ? R (meterX - 12, volumeY + 6, 25, liveMeterHeight) : R();
         case Part::pan: // the ring y 700..726 (its centre mark from y 694)
+            if (volume && splitPanOf (column)) // (round 190zp-B, lv-splitpan-strip-x4: two 35 x 12 boxes under the volume field)
+                return R (fieldX, volumeY + 62 + row * 16, 35, 13);
             return volume ? R (centreX - 13, volumeY + 66, 27, 27) : R();
         case Part::activator: // 23 x 23 with its 1 px rim, y 727..749
             return trackButtons ? R (centreX - 11, volumeY + 93, 23, 23) : R();
@@ -759,10 +846,12 @@ juce::Rectangle<int> SessionMixerComponent::livePartBounds (int column, Part par
 SessionMixerComponent::Hit SessionMixerComponent::hitAt (juce::Point<int> p) const
 {
     // (round 190kc: the return strips between the tracks and the Main strip)
-    const auto returnsRight = tracksWidth + returnColumns * columnWidth;
+    // (round 190yv, 5701b1: Live's divider between the tracks and the returns takes no click)
+    const auto returnsLeft = tracksWidth + returnsDivider, returnsRight = returnsLeft + returnColumns * columnWidth;
     const auto column = p.x >= returnsRight ? (p.x < returnsRight + mainWidth ? mainColumn : -1)
-                      : p.x >= tracksWidth  ? returnColumn ((p.x - tracksWidth) / std::max (1, columnWidth))
-                                            : (p.x + scroll) / std::max (1, columnWidth);
+                      : p.x >= returnsLeft  ? returnColumn ((p.x - returnsLeft) / std::max (1, columnWidth))
+                      : p.x >= tracksWidth  ? -1
+                                            : columnAtContentX (p.x + scroll);
     if (column != mainColumn && ! isReturn (column) && (column < 0 || column >= columns))
         return {};
     for (auto part : { Part::inType, Part::inChannel, Part::monIn, Part::monAuto, Part::monOff, Part::output, Part::delay, Part::volume, Part::pan,
@@ -770,6 +859,8 @@ SessionMixerComponent::Hit SessionMixerComponent::hitAt (juce::Point<int> p) con
                        Part::mainOut, Part::soloCue, Part::cueVolume })
         if (partBounds (column, part).contains (p))
             return { column, part, 0 };
+        else if (part == Part::pan && partBounds (column, part, 1).contains (p)) // (round 190zp-B: the split R box)
+            return { column, part, 1 };
     for (int r = 0; r < (int) rows.size(); ++r)
     {
         if (partBounds (column, Part::send, r).expanded (2).contains (p))
@@ -864,6 +955,13 @@ ui::ValueSpec SessionMixerComponent::specFor (const Hit& hit) const
         }
         case Part::pan:
         {
+            if (splitPanOf (hit.column)) // round 190zp-B (287434): Live's L / R boxes, 50L..50R, double-click 50L / 50R
+            {
+                auto s = ui::panSpec (name + " - " + (hit.row == 0 ? tr ("Left Pan") : tr ("Right Pan")));
+                s.defaultValue = hit.row == 0 ? -1.0 : 1.0;
+                s.toText = [] (double v) { return sessionmixer::splitPanText ((float) v); };
+                return s;
+            }
             auto s = ui::panSpec (name + " - " + tr ("Pan"));
             s.target = AutomationTarget { AutomationTargetKind::mixerPan, insert, 0, 0 };
             return s;
@@ -910,7 +1008,7 @@ double SessionMixerComponent::valueFor (const Hit& hit) const
     {
         case Part::volume:
         case Part::fader: return m.volume;
-        case Part::pan: return m.pan;
+        case Part::pan: return m.splitPan ? (hit.row == 0 ? m.panLeft : m.panRight) : m.pan;
         case Part::send: return std::max (0.0f, sessionmixer::sendPosition (song, insert, hit.row < (int) rows.size() ? rows[(std::size_t) hit.row] : 0));
         case Part::delay: return sessionmixer::trackDelayMs (song, insert) + 0.0; // (+ 0.0: no "-0.00")
         case Part::crossfader: return song.crossfader; // (round 190kc)
@@ -959,6 +1057,14 @@ void SessionMixerComponent::setValue (const Hit& hit, double v)
             });
             break;
         case Part::pan:
+            if (splitPanOf (hit.column)) // round 190zp-B: the full publish follows on release (editLevels)
+            {
+                engine.editLevels ([insert, left = hit.row == 0, v = (float) juce::jlimit (-1.0, 1.0, v)] (Song& s) {
+                    if (insert < (int) s.mixer.size())
+                        (left ? s.mixer[(std::size_t) insert].panLeft : s.mixer[(std::size_t) insert].panRight) = v;
+                });
+                break;
+            }
             engine.editLevels ([insert, others, v = (float) juce::jlimit (-1.0, 1.0, v)] (Song& s) {
                 if (insert >= (int) s.mixer.size())
                     return;
@@ -1000,6 +1106,35 @@ bool SessionMixerComponent::stripInClip (const juce::Graphics& g, int column) co
     return g.clipRegionIntersects (juce::Rectangle<int> (stripX (column), 0, stripWidth (column), getHeight()).expanded (16, 0));
 }
 
+void SessionMixerComponent::setDropTrack (int track)
+{
+    if (track == dropTrack)
+        return;
+    for (const auto t : { dropTrack, track })
+        if (const auto column = columnOf (t); t >= 0 && column >= 0 && column < columns)
+            repaint (stripX (column), 0, stripWidth (column), getHeight());
+    dropTrack = track;
+}
+
+void SessionMixerComponent::paintOverChildren (juce::Graphics& g)
+{
+    if (pressed.part != Part::none) // (round 190zc, 8461b7: a held button sinks: darker, as a pressed key)
+        if (const auto box = partBounds (pressed.column, pressed.part, pressed.row); ! box.isEmpty())
+        {
+            g.setColour (juce::Colours::black.withAlpha (0.28f));
+            g.fillRect (box);
+        }
+    if (dropTrack < 0)
+        return;
+    const auto column = columnOf (dropTrack);
+    if (column < 0 || column >= columns)
+        return;
+    juce::Graphics::ScopedSaveState save (g);
+    g.reduceClipRegion (0, 0, tracksWidth, getHeight());
+    g.setColour (c::accent);
+    g.drawRect (juce::Rectangle<int> (stripX (column), 0, stripWidth (column), getHeight()).reduced (1), 2);
+}
+
 void SessionMixerComponent::paint (juce::Graphics& g)
 {
     if (liveLook())
@@ -1009,6 +1144,13 @@ void SessionMixerComponent::paint (juce::Graphics& g)
         cueChannels = engine.outputChannelCount(); // (round 190nc: the device's outputs, once per paint)
         if (sections.total() == 0)
             return;
+        // round 190yv (5701b1): Live's empty area right of the last track goes on under the slots, flat #363636 down to
+        // the mixer's bottom (raw/v03.png x 389..1329, y 497..797), then the divider before the returns
+        if (const auto emptyFrom = std::max (0, stripX (columns)); emptyFrom < tracksWidth)
+        {
+            g.setColour (lv::surface);
+            g.fillRect (emptyFrom, 0, tracksWidth - emptyFrom, getHeight());
+        }
         auto* parent = getParentComponent();
         const auto selected = parent != nullptr ? clipGridSelection (*parent).first : -1;
         paintGroup = parent != nullptr ? clipGridSelectedTracks (*parent) : std::vector<int> {}; // (round 190lr, DL-109)
@@ -1016,7 +1158,7 @@ void SessionMixerComponent::paint (juce::Graphics& g)
             juce::Graphics::ScopedSaveState save (g);
             g.reduceClipRegion (juce::Rectangle<int> (0, 0, tracksWidth, getHeight()));
             const auto veil = deactivate::anyMarked (engine.getSong()); // (round 190ou: nothing looked up while none is)
-            for (int t = std::max (0, scroll / std::max (1, columnWidth)); t < columns && stripX (t) < tracksWidth; ++t)
+            for (int t = firstShownColumn(); t < columns && stripX (t) < tracksWidth; ++t)
             {
                 if (! stripInClip (g, t))
                     continue;
@@ -1039,7 +1181,7 @@ void SessionMixerComponent::paint (juce::Graphics& g)
         juce::Graphics::ScopedSaveState save (g);
         g.reduceClipRegion (juce::Rectangle<int> (0, 0, tracksWidth, getHeight()));
         const auto veil = deactivate::anyMarked (engine.getSong()); // (round 190ou: nothing looked up while none is)
-        for (int t = std::max (0, scroll / std::max (1, columnWidth)); t < columns && stripX (t) < tracksWidth; ++t)
+        for (int t = firstShownColumn(); t < columns && stripX (t) < tracksWidth; ++t)
         {
             if (! stripInClip (g, t))
                 continue;
@@ -1175,8 +1317,14 @@ void SessionMixerComponent::paintStrip (juce::Graphics& g, int column)
         {
             drawBox (g, partBounds (column, Part::volume), utf8 (sessionmixer::volumeText (m->volume)), false, hot (Part::volume));
             const auto pan = partBounds (column, Part::pan).toFloat();
-            theme::drawKnob (g, pan, (m->pan + 1.0f) * 0.5f, true, c::knobArc, hot (Part::pan));
-            if (isAutomated ({ AutomationTargetKind::mixerPan, strip.insert, 0, 0 })) // round 190lx (DL-59)
+            if (splitPanOf (column)) // round 190zp-B (287434)
+            {
+                paintSplitPanBox (g, partBounds (column, Part::pan, 0), m->panLeft, hot (Part::pan));
+                paintSplitPanBox (g, partBounds (column, Part::pan, 1), m->panRight, hot (Part::pan));
+            }
+            else
+                theme::drawKnob (g, pan, (m->pan + 1.0f) * 0.5f, true, c::knobArc, hot (Part::pan));
+            if (! splitPanOf (column) && isAutomated ({ AutomationTargetKind::mixerPan, strip.insert, 0, 0 })) // round 190lx (DL-59)
                 theme::drawLiveKnobAutomationLed (g, pan);
             if (! main)
             {
@@ -1307,7 +1455,7 @@ void SessionMixerComponent::paintMeter (juce::Graphics& g, int insert, juce::Rec
         }
     }
     // the scale: 0 ... 60 dB below 0, with ticks
-    g.setFont (theme::font (9.0f));
+    g.setFont (theme::font (theme::px (9.0f))); // (round 191i, K-a11yVision 224258: Text size reaches it; 9 px at 100 %)
     for (const auto db : scaleLabels)
     {
         const auto y = yOf ((float) -db);
@@ -1415,9 +1563,12 @@ void SessionMixerComponent::paintStripLive (juce::Graphics& g, int column, int s
                 box (Part::inChannel, utf8 (sessionmixer::inputChannelText (m->inputChannel, m->inputStereo)), true, m->inputChannel >= (int) names.size());
             label (y0 + 51, tr ("Monitor"));
             const auto mode = sessionmixer::monitorOf (m->monitor);
-            toggle (Part::monIn, tr ("In"), mode == sessionmixer::Monitor::in);
-            toggle (Part::monAuto, tr ("Auto"), mode == sessionmixer::Monitor::autoMode);
-            toggle (Part::monOff, tr ("Off"), mode == sessionmixer::Monitor::off);
+            // round 190yn (text-fit gate): Live's switch keeps its short In / Auto / Off in its translated interfaces; the
+            // full words (ru "Вход", pt-BR "Desligado"...) can't fit its ~16-24 px parts. Own keys, so the words elsewhere
+            // stay translated; the tooltips say what each does in the language in use
+            toggle (Part::monIn, trc ("@Live monitor switch: In"), mode == sessionmixer::Monitor::in);
+            toggle (Part::monAuto, trc ("@Live monitor switch: Auto"), mode == sessionmixer::Monitor::autoMode);
+            toggle (Part::monOff, trc ("@Live monitor switch: Off"), mode == sessionmixer::Monitor::off);
         }
         if (m != nullptr)
         {
@@ -1498,11 +1649,19 @@ void SessionMixerComponent::paintStripLive (juce::Graphics& g, int column, int s
         text (liveVolumeText (m->volume), field, juce::Justification::centred);
 
         // pan: the knob with Live's centre mark over it (x 414..420 y 694..698)
+        if (splitPanOf (column)) // round 190zp-B (287434): Live's Split Stereo Pan Mode, two boxes
+        {
+            paintSplitPanBox (g, partBounds (column, Part::pan, 0), m->panLeft, hot (Part::pan));
+            paintSplitPanBox (g, partBounds (column, Part::pan, 1), m->panRight, hot (Part::pan));
+        }
+        else
+        {
         const auto pan = partBounds (column, Part::pan).toFloat();
         lv::fillDownMark (g, pan.getCentreX(), pan.getY() - 6.0f, 7, lv::knobRing);
         drawLiveKnob (g, pan, (m->pan + 1.0f) * 0.5f);
         if (isAutomated ({ AutomationTargetKind::mixerPan, strip.insert, 0, 0 })) // round 190lx (DL-59)
             theme::drawLiveKnobAutomationLed (g, pan);
+        }
 
         if (! main)
         {
@@ -1664,12 +1823,39 @@ void SessionMixerComponent::setMeterForSnapshot (int insert, float left, float r
 
 // --- mouse ------------------------------------------------------------------------------------------------------------
 
+bool SessionMixerComponent::isButtonPart (Part part) noexcept
+{
+    switch (part)
+    {
+        case Part::monIn: case Part::monAuto: case Part::monOff: case Part::activator: case Part::solo: case Part::arm:
+        case Part::post: case Part::xfadeA: case Part::xfadeB: case Part::soloCue:
+            return true; // (the I/O choosers open a menu at once: the menu is their pressed state)
+        default:
+            return false;
+    }
+}
+
 void SessionMixerComponent::mouseDown (const juce::MouseEvent& e)
 {
     const auto hit = hitAt (e.getPosition());
     dragging = {};
+    if (isButtonPart (hit.part) && ! e.mods.isPopupMenu()) // (round 190zc, 8461b7: drawn pressed until mouseUp)
+    {
+        pressed = hit;
+        repaint (partBounds (hit.column, hit.part, hit.row).expanded (1));
+    }
     if (hit.part == Part::none)
+    {
+        // round 190ye (ledger C-sessionMixer bb677d): a click on an empty track's "No mixer track" gives it one (FL's Track
+        // mode › Audio track: a mixer track nothing uses, named after the track), so the strip is no dead end
+        if (emptyStrip (hit.column) && e.mods.isLeftButtonDown() && ! e.mods.isPopupMenu())
+            engine.editSong ([track = trackOf (hit.column)] (Song& s) { trackmodes::makeAudioTrack (s, track); });
+        // round 190zc (bb677d): a right-click gives the strip a menu, the Playlist's own Track mode › Audio track list
+        // (FL's "New mixer track(s)", then every insert as "N. name", one linked to another track greyed)
+        else if (emptyStrip (hit.column) && e.mods.isPopupMenu())
+            emptyStripMenu (trackOf (hit.column)).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
         return;
+    }
     const auto& song = engine.getSong();
     const auto insert = insertFor (hit.column);
     const auto popup = e.mods.isPopupMenu();
@@ -1691,6 +1877,11 @@ void SessionMixerComponent::mouseDown (const juce::MouseEvent& e)
             if (popup && hit.part == Part::crossfader) // (round 190kc: the seven curves)
             {
                 showCrossfaderMenu();
+                return;
+            }
+            if (popup && hit.part == Part::pan && liveLook() && hit.column != mainColumn) // (round 190zp-B: Live's pan mode item first)
+            {
+                showPanMenu (hit);
                 return;
             }
             if (hit.part == Part::send && hit.row < (int) rows.size() && ! sessionmixer::sendEnabled (song, insert, rows[(std::size_t) hit.row]))
@@ -1829,6 +2020,11 @@ void SessionMixerComponent::mouseDrag (const juce::MouseEvent& e)
 
 void SessionMixerComponent::mouseUp (const juce::MouseEvent&)
 {
+    if (pressed.part != Part::none)
+    {
+        repaint (partBounds (pressed.column, pressed.part, pressed.row).expanded (1));
+        pressed = {};
+    }
     if (dragging.part != Part::none)
     {
         drag.end();
@@ -1896,8 +2092,44 @@ void SessionMixerComponent::mouseExit (const juce::MouseEvent&)
 
 juce::String SessionMixerComponent::getTooltip() { return tipFor (hover); }
 
+juce::PopupMenu SessionMixerComponent::emptyStripMenu (int track)
+{
+    juce::PopupMenu menu;
+    const auto& song = engine.getSong();
+    if (track < 0 || track >= (int) song.playlistTracks.size())
+        return menu;
+    const auto assign = [this, track] (int mixer) {
+        int linked = 0;
+        engine.editSong ([track, mixer, &linked] (Song& s) { linked = trackmodes::assignAudioTracks (s, { track }, mixer); });
+        if (linked == 0 && mixer == trackmodes::newMixerTrack)
+            ui::postNotice ({ tr ("There are no available mixer tracks."), {} }, 4000); // (no modal: the strip stays as it was)
+        repaint();
+    };
+    const auto items = trackmodes::audioTrackMenu (song, track);
+    menu.addSectionHeader (tr ("Audio track"));
+    menu.addItem (tr ("New mixer track(s)"), items.canAddMixerTrack, false, [assign] { assign (trackmodes::newMixerTrack); });
+    menu.addSeparator();
+    for (const auto& item : items.inserts)
+        menu.addItem (juce::String (item.mixer) + ". " + (item.name.empty() ? tr ("Insert {0}", { juce::String (item.mixer) }) : lynx::utf8text::toJuce (item.name)),
+                      item.enabled, item.ticked, [assign, m = item.mixer] { assign (m); });
+    return menu;
+}
+
+bool SessionMixerComponent::emptyStrip (int column) const
+{
+    if (column < 0 || column == mainColumn || isReturn (column) || column >= columns)
+        return false;
+    const auto& song = engine.getSong();
+    const auto track = trackOf (column);
+    const auto strip = sessionmixer::stripOf (song, track);
+    return strip.insert < 0 && strip.insertCount == 0 && track >= 0
+           && (track >= (int) song.playlistTracks.size() || song.playlistTracks[(std::size_t) track].mode == PlaylistTrackMode::unassigned);
+}
+
 juce::String SessionMixerComponent::tipFor (const Hit& hit) const
 {
+    if (hit.part == Part::none && emptyStrip (hit.column)) // (round 190ye)
+        return tr ("No mixer track: click to give this track a new one, right-click to pick a mixer track");
     switch (hit.part)
     {
         case Part::inType: return tr ("Audio From: the track's audio input (an insert takes one device input)");
@@ -2008,6 +2240,43 @@ juce::PopupMenu SessionMixerComponent::sendMenu (const Hit& hit)
 }
 
 // Round 190kc: the crossfader's context menu, Live's seven curves in Live's order (its manual's CrossfaderCurvesContextMenu)
+// Round 190zp-B (287434; Live 12 captures lv-splitpan-menu.png / lv-splitpan-menu-back.png): the pan knob's right-click menu
+// starts with "Select Split Stereo Pan Mode" (in Split mode "Select Stereo Pan Mode"), Live's parameter items after it
+bool SessionMixerComponent::splitPanOf (int column) const
+{
+    if (column == mainColumn || isReturn (column))
+        return false;
+    const auto insert = insertFor (column);
+    const auto& song = engine.getSong();
+    return insert > 0 && insert < (int) song.mixer.size() && song.mixer[(std::size_t) insert].splitPan;
+}
+
+juce::PopupMenu SessionMixerComponent::panMenu (const Hit& hit)
+{
+    juce::PopupMenu menu;
+    const auto insert = insertFor (hit.column);
+    const auto split = splitPanOf (hit.column);
+    menu.addItem (split ? tr ("Select Stereo Pan Mode") : tr ("Select Split Stereo Pan Mode"), insert > 0, false, [this, insert, split] {
+        engine.editSong ([insert, split] (Song& s) {
+            if (insert <= 0 || insert >= (int) s.mixer.size())
+                return;
+            auto& m = s.mixer[(std::size_t) insert];
+            m.splitPan = ! split;
+            if (! split) // (Live opens the mode at 50L / 50R: the input as it is)
+                m.panLeft = -1.0f, m.panRight = 1.0f;
+        });
+        repaint();
+    });
+    menu.addSeparator();
+    ui::addLiveValueItems (menu, *this, &engine, specFor (hit), valueFor (hit), [this, hit] (double v) { setValue (hit, v); });
+    return menu;
+}
+
+void SessionMixerComponent::showPanMenu (const Hit& hit)
+{
+    panMenu (hit).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+}
+
 void SessionMixerComponent::showCrossfaderMenu()
 {
     crossfaderMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());

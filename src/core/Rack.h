@@ -94,6 +94,12 @@ void compile (PatcherDoc& doc);
 int addChain (PatcherDoc& doc, const std::string& name = {});
 bool removeChain (PatcherDoc& doc, int chain);
 int duplicateChain (PatcherDoc& doc, int chain);
+// Paste (round 190yo, Live's chain Cut / Copy then Paste): chain `chain` of the rack in `from` (another rack's document,
+// or a copy of this one) copied into the rack in `to` after its chain `after` (-1 = at the end): its devices, name, colour,
+// activator, volume, pan, zones and a Drum Rack pad's Receive / Play notes and choke group. Its audio goes to the rack's
+// output with no sends (the return chains were the source rack's); macro mappings stay behind. Only between racks of the
+// same kind (an Audio Effect chain into an Audio Effect Rack, a pad into a Drum Rack...): -1 otherwise. Returns its index.
+int pasteChain (const PatcherDoc& from, int chain, PatcherDoc& to, int after = -1);
 bool moveChain (PatcherDoc& doc, int from, int to);
 // A device into chain `chain` at `position` (−1 = last; an Instrument Rack keeps MIDI effects, the instrument, then
 // audio effects in that order: the node goes to the first place that keeps it). Returns its node index, or −1.
@@ -185,6 +191,40 @@ bool deleteVariation (PatcherDoc& doc, int index);
 std::array<float, rackMacroCount> morphValues (const RackDoc& rack, float amount) noexcept;
 void setMorph (PatcherDoc& doc, float amount);
 
+// Round 190yz (ledger A-InstrumentRack:6.0:e1d1f5): Live 12's variation commands a MIDI controller or a computer key can
+// be mapped to (MIDI / Key Map Mode; RemoteAction::rackVariation…) [SHOT rest035_190yo/raw/l15z.png, raw/hall.png]:
+//  - launch: the selected (highlighted) variation;
+//  - up / down: the highlight moves one variation up / down (from none: down picks the first, up the last), nothing
+//    launches;
+//  - select: a controller value 0…127 highlights the variation at that place of the list (127 / n per variation);
+//  - latest: the variation saved or recalled last (RackDoc::latestVariation; the one selected when there is none);
+//  - store: Live's "New".
+// Returns the variation the command launches (the caller launches it: launchVariation, or LYNX's glide), else −1.
+enum class VariationCommand : std::uint8_t { launch, up, down, select, latest, store };
+int variationCommand (PatcherDoc& doc, VariationCommand command, int value = -1);
+// The command of a mapped RemoteAction (nullopt: not a rack command)
+std::optional<VariationCommand> variationCommandOf (RemoteAction action) noexcept;
+// The variation a controller value (0…127) highlights in a list of `count`
+int variationAtValue (int value, int count) noexcept;
+// The rack a variation command's target addresses (channelParam: a channel's rack, effectParam: a mixer slot's), or null
+PatcherDoc* rackAt (Song& song, const AutomationTarget& rack);
+const PatcherDoc* rackAt (const Song& song, const AutomationTarget& rack) noexcept;
+
+// Round 190yz (ledger A-InstrumentRack:4.5:c9d4e6, B-AudioEffectRack:4.5:c30590, A-DrumRack:4.5:a19567; Live's chain and
+// pad drag onto the track area): chain `chain` of the rack in `from` alone in a new rack of the same kind (its devices,
+// name, colour, activator, volume, pan, zones; a Drum Rack pad its Receive / Play notes and choke group, its sends go
+// with the return chains), the macros and variations left behind (they belong to the source rack). The rack is named
+// after the chain. Null: no such chain.
+std::optional<PatcherDoc> extractChain (const PatcherDoc& from, int chain);
+// Every chain of Drum Rack pad `key` (a pad may layer chains on one note), in a new Drum Rack. Null: an empty pad.
+std::optional<PatcherDoc> extractPad (const PatcherDoc& from, int key);
+// What the extracted rack goes onto a track as: an Instrument / Drum / MIDI Effect Rack a channel of its own (Live: a new
+// MIDI track), an Audio Effect Rack a mixer slot (Live: a new audio track holding it). `name`: the channel's.
+ChannelDef extractedChannel (PatcherDoc rack, const std::string& name);
+EffectSlot extractedSlot (PatcherDoc rack);
+// The chain's / pad's name for the new track (a chain without a name: "Chain N"; a pad: its pad name)
+std::string extractName (const PatcherDoc& from, int chain);
+
 // ---------------------------------------------------------------------------------------------------------------
 // Drum Rack (round 190ec, docs/analise/REA_rodada190ec.md; Live's DrumGroupDevice): an Instrument Rack whose chains are
 // pads. A pad's chain gets the notes of one key (its Receive note, or every note), turned into its Play note, so a
@@ -237,6 +277,9 @@ int addPad (PatcherDoc& doc, int key, const std::string& name, std::optional<Pat
 int copyPad (const PatcherDoc& from, int chain, PatcherDoc& to, int key, const std::string& samplePath = {});
 // Live's drag of a pad onto another: the chains of the two keys trade their Receive notes (also onto an empty pad)
 bool swapPads (PatcherDoc& doc, int fromKey, int toKey);
+// Live's Ctrl-drag of a pad onto another (round 190yo, Live 12 checked): the chains of pad `fromKey` copied onto pad
+// `toKey`, whose own chains go (on toKey's note). False when the source pad has no chain or both are the same pad.
+bool copyPadOnto (PatcherDoc& doc, int fromKey, int toKey);
 // The I/O section (each recompiles): Receive (0…127, −1 all notes), Play (0…127), Choke (0 none, 1…16), Audio To
 // (−1 the rack's output, k return chain k), a send (return k: linear gain and on)
 void setReceive (PatcherDoc& doc, int chain, int key);

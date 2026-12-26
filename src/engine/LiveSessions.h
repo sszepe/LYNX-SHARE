@@ -80,6 +80,10 @@ public:
         bool inlineWork = false;              // command-line runs without a message loop: stand-ins render in pump()
         // tests: whether a plugin is missing on this computer (default: the plugin host's own list)
         std::function<bool (const PluginRef&)> missing;
+        // tests (round 190xf): a guest that sends no key exchange, like a copy before 0.1.35
+        bool noExchange = false;
+        // round 190zz-C: where kept chats go (default: chatFolder(); tests: their own)
+        juce::File chatFolder;
     };
 
     // What a host's journal says (the start-up question "resume the session?").
@@ -116,6 +120,9 @@ public:
         double position = 0.0; // the playhead (ticks)
         live::Permissions permissions; // (host: what this guest may do; guests: their own)
         bool keepFull = false;
+        // round 190zz-C (I-onlineSessions:1.0:83cbad, the presence list): since when (this computer's clock, ms since
+        // 1970) the person is here (online) or away, as this computer saw it
+        juce::int64 since = 0;
     };
 
     struct ChatLine
@@ -125,6 +132,10 @@ public:
         std::uint32_t colour = 0;
         juce::int64 at = 0; // ms since 1970 (the host's clock)
         bool mine = false;
+        // round 190zz-C (presence cues, core/LiveChatLog.h): the host's number of the line (0: not numbered — an older
+        // host, or not passed on yet); `pending`: typed here by a guest, not yet passed on by the host ("Sending...")
+        std::uint32_t id = 0;
+        bool pending = false;
     };
 
     // The host: opens a room on the relay (background) and waits for guests; the invite code is ready when the state is
@@ -148,6 +159,30 @@ public:
     const std::deque<ChatLine>& getChat() const noexcept { return chat; }
     int unreadChat() const noexcept { return unread; }
     void markChatRead();
+    // Round 190zz-C (audit I-liveChat:1.0:676e6d, presence cues; core/LiveChatLog.h): this person is typing (the chat's
+    // text box calls it on every change; it is sent at most every 2.5 s); who is typing now (not this person); who has
+    // read a line (its writer and this person aside).
+    void chatTyping();
+    juce::StringArray typingNames() const;
+    juce::StringArray readBy (const ChatLine& line) const;
+    // Round 190zz-C (audit I-liveChat:1.5:c5fa7c; 190zb decision, recommended: local-only, opt-in, per room): keep this
+    // room's chat on this computer (off by default; the file stays after the session: savedChats()). Joining a room
+    // whose chat is kept turns it on again and shows its earlier lines (getChatHistory()).
+    void setKeepChat (bool on);
+    bool keepsChat() const noexcept { return keepChat; }
+    const std::deque<ChatLine>& getChatHistory() const noexcept { return chatHistory; }
+    juce::String getRoomId() const { return roomId; }
+    std::int64_t barTicksForChat() const; // (the presence list's "playing, bar N")
+    static juce::File defaultChatFolder();
+    struct SavedChat
+    {
+        juce::File file;
+        juce::String title;
+        juce::Time saved;
+        int lines = 0;
+    };
+    static std::vector<SavedChat> savedChats (const juce::File& folder = {}); // newest first
+    static std::vector<ChatLine> readSavedChat (const juce::File& file);
     // Follow the host's transport (guests): play, stop and jump with the host.
     void setFollowTransport (bool on);
     bool isFollowingTransport() const noexcept { return following; }
@@ -166,6 +201,8 @@ public:
     // What the session's confirmed song is, as a hash every computer in it computes the same way (sample paths as
     // their content hashes): two computers that print the same digest at the same revision hold the same song.
     juce::String digest();
+    // the session's confirmed song (the host's authority, a guest's replica); nothing outside a session (the soak's check)
+    std::optional<Song> sharedSong() const;
 
     // --- P5-A1, remote plugins (round 190ai; core/RemotePlugins.h, engine/LiveRemotePlugins.cpp) ---------------------
     // The host shares one of its plugins with the session (opt-in per plugin, off by default, gone when the session
@@ -199,7 +236,7 @@ public:
 
     // tests: the connection drops as if the network went away (the manager reconnects by itself); abandon() stops
     // everything without a word to anyone, keeping the journal (what a crash of LYNX SHARE does)
-    void dropConnection();
+    void dropConnection (bool relayRestarting = false); // (round 190xf: true = as the relay's close 4004 "restarting")
     void abandon();
 
     State getState() const noexcept { return state; }
@@ -248,8 +285,13 @@ public:
         int mediaRefused = 0, rejoined = 0;
         int mediaResumed = 0; // round 190oh: transfers that went on from a piece after a drop (sender side)
         int hostedRendered = 0, valueEditsRefused = 0; // P5-A1: parts rendered for their owners, proposals over the rate limit
+        // round 190xf: frames dropped before they were read (a peer not let in, or outside its channel: anything but a
+        // small control message), forward-secret channels opened, guests / a host without them (before 0.1.35)
+        int droppedUnadmitted = 0, channelsOpened = 0, legacyPeers = 0;
     };
     Stats getStats() const noexcept { return stats; }
+    // host: the commits kept to replay to someone who comes back, and their bytes (about; round 190xf, the soak's curve)
+    std::pair<std::size_t, std::size_t> replayLog() const noexcept { return authority != nullptr ? std::make_pair (authority->replayCount(), authority->replayBytes()) : std::make_pair (std::size_t {}, std::size_t {}); }
     // Does what the timer does (network events, local edits, presence, media): command-line runs without a message
     // loop call it themselves.
     void pump();
@@ -260,6 +302,17 @@ public:
     static live::Patch roundTrip (const live::Patch& patch);
     static juce::var patchToVar (const live::Patch& patch);
     static live::Patch patchFromVar (const juce::var& v);
+    // round 190wx (W6-I-1, W6-I-2): the JSON message of an opened frame ('J' text, 'Z' gzipped text): a void var when the
+    // body is not canonical UTF-8, inflates past the size limit or nests past saferead::maxNesting (one frame of 20,000
+    // '[' overflowed the stack of the host and of every guest). handleFrame reads through it; also used by the checks.
+    static juce::var frameMessage (std::uint8_t type, const std::uint8_t* body, std::size_t size);
+    // round 190xf (rest of W6-I-1): what a peer that is not let in yet may send (and what a peer with a forward-secret
+    // channel may still send outside it): one small 'J' message of these kinds. Anything else is dropped before JSON.
+    static constexpr std::size_t controlBytes = 4096; // (= liveadmission::controlBytes)
+    static juce::var controlMessage (const std::uint8_t* plain, std::size_t size, bool toHost);
+    // whether this computer talks to `relayPeer` over a forward-secret channel (tests, the session window)
+    bool hasChannel (int relayPeer) const { return channels.count (relayPeer) != 0; }
+    int hostRelayPeer() const noexcept { return host ? myPeer : hostPeer; }
 
 private:
     struct Peer
@@ -277,6 +330,10 @@ private:
         std::set<live::Key> need;     // parts it cannot play
         bool lostRev = false;         // it saw commits this host lost (a restart from an older journal)
         juce::int64 awaySinceMs = 0;  // when its connection dropped (the longest away gives its place up first)
+        // round 190xf: its half of the key exchange (from its hello); a guest without one (before 0.1.35) is "legacy":
+        // everything to it stays sealed with the invite code's key
+        livecrypto::PublicKey exchange {};
+        bool forwardSecret = false;
     };
     struct Want
     {
@@ -353,8 +410,32 @@ private:
     livecrypto::Seed hostSeed {};               // host: its identity
     livecrypto::PublicKey hostKey {};           // guest: the host's
     juce::String resumeToken, seekNonce;        // guest
+    // round 190xf: forward secrecy (core/LiveCrypto.h): a channel per connection, by relay peer (the host: one per
+    // guest; a guest: the one with its host), its keys wiped when the connection ends
+    struct Channel
+    {
+        std::unique_ptr<livecrypto::Sealer> sealer;
+        std::unique_ptr<livecrypto::Opener> opener;
+    };
+    std::map<int, Channel> channels;
+    std::unique_ptr<livecrypto::Ephemeral> myExchange; // guest: its half of the exchange it asked for (hello / resume)
+    bool legacyHost = false;                           // guest: the host answered without an exchange (before 0.1.35)
+    enum class Trust
+    {
+        control, // not let in (or outside its channel): small control messages only
+        full
+    };
+    Trust trustOf (int from) const;
+    void addExchange (juce::var& message);             // guest: a fresh half into a hello / resume
+    void sendExchange (int to, const livecrypto::PublicKey& guestHalf); // host
+    void onExchange (int from, const juce::var& m);    // guest
     juce::int64 droppedAtMs = 0, reconnectAtMs = 0, lastSeekMs = 0;
     int reconnectDelayMs = 1000;
+    // round 190xf: the relay restarts (close 4004) or lost the room (a crash: 404 when connecting again). The host
+    // registers its room again under the same id (once per drop); guests keep trying for relayGoneWaitMs.
+    bool relayRestarting = false, reRegistering = false, reRegisterTried = false;
+    juce::int64 relayGoneSinceMs = 0;
+    void registerRoomAgain();
     bool resuming = false, abandoned = false;
     // journal (host)
     juce::File journalFile;
@@ -363,6 +444,23 @@ private:
     // chat, transport, permissions
     std::deque<ChatLine> chat;
     int unread = 0;
+    std::deque<juce::String> chatOutbox; // round 190xf: a guest's lines typed while its connection is down (sent when back)
+    // round 190zz-C: line numbers, who read up to where, who is typing; the kept chat (core/LiveChatLog.h)
+    std::uint32_t chatSeq = 0, seenSent = 0;
+    std::map<std::uint32_t, std::uint32_t> chatReads;
+    std::map<std::uint32_t, juce::int64> typingUntil, typingRelayed;
+    juce::int64 typingSentMs = 0;
+    bool keepChat = false;
+    std::deque<ChatLine> chatHistory;
+    void openChatLog();
+    void saveChatLog();
+    juce::File chatLogFile() const;
+    void onSeen (std::uint32_t tag, std::uint32_t id);
+    void sendReads();
+    void onTyping (std::uint32_t tag);
+    void resetChatCues();
+    std::map<std::uint32_t, std::pair<bool, juce::int64>> presenceSince; // tag -> (here, since)
+    void stampPresence();
     bool following = false;
     live::HostTransport hostTransport;
     bool haveHostTransport = false;
@@ -387,6 +485,7 @@ private:
     {
         bool done = false;
         juce::String room, hostToken, error;
+        bool retry = false; // (round 190xf: registering the room again found no relay yet: try again later)
     };
     std::mutex roomLock;
     RoomAnswer roomAnswer;

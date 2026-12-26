@@ -16,11 +16,13 @@
 // item) with the checks a downloaded file must pass. Tests: tests/AnalyseSample190vjTests.inc.
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "core/KeyDetect.h"
 #include "core/KeyFollow.h"
 #include "core/LoopAnalysis.h"
 
@@ -69,7 +71,23 @@ struct Report
     double excerptStart = 0.0, excerptSeconds = 0.0;
     Loudness loudness;
     bool valid = false;        // the file could be read
+    // (round 190xh) the key shown was detected but the detector is not sure of it (the panel says "unsure"); a sure or
+    // named key leaves this false. Loops: only sure keys go to the Browser and the drop paths.
+    bool keyUnsure = false;
+    // Round 190zk-C (ledger D-keyDetect:4.0:b54724): a detected key's neighbours (relative, fifths, parallel) ranked by the
+    // key detector (core/KeyDetect alternatives), the three likeliest; none for a key from the file name.
+    std::vector<keydetect::Alternative> keyAlternatives;
+    // Round 190zk-C (ledger D-analyseSample:4.0:50b43f): what the panel draws on its waveform to check the result — the
+    // beat grid (beat 0 at `gridStart` seconds, a beat every 60 / bpm) and the key per section of a recording of 40 s or
+    // more (core/KeyDetect sections; empty for a shorter file).
+    double gridStart = 0.0;
+    std::vector<keydetect::Section> keySections;
 };
+
+// Round 190zk-C: where beat 0 of a grid at `bpm` falls (seconds, 0 ≤ result < 60 / bpm): the phase whose beats meet the
+// most onset strength (the onset curve of core/TempoDetect summed on every beat; the bass band counts twice, so a
+// swung or busy hi-hat does not pull the grid onto the off-beats). A loop of whole beats starts on beat 0.
+double gridPhase (const SampleData& audio, double bpm);
 
 // The stretch of a long file the detectors read: up to loopanalysis::maxSeconds + 5 s from a quarter of the way in (an
 // intro is often quieter or freer than the body), the whole file when it is no longer than that.
@@ -80,7 +98,13 @@ struct Span
 Span excerptOf (double totalSeconds) noexcept;
 
 // Everything for `audio` (the whole file as loaded) named `fileName`. Reads the audio: call it on a worker thread.
-Report analyse (const SampleData& audio, const std::string& fileName);
+// Round 190xh: the key is read from the whole file (core/KeyDetect, up to 4 minutes) and always named when the audio
+// has pitched content (an unsure key flagged `keyUnsure`); a file up to loopanalysis::maxSeconds that is no loop of
+// whole beats gets the "Detect tempo" detector's tempo when it finds a clear pulse. `cancelled` (may be empty) stops
+// the analysis early (the result is then not valid).
+Report analyse (const SampleData& audio, const std::string& fileName, const std::function<bool()>& cancelled = {});
+// The tempo, key and loudness alone (analyse before round 190zk-C: no grid, sections or alternatives)
+Report analyseValues (const SampleData& audio, const std::string& fileName, const std::function<bool()>& cancelled = {});
 
 // The cache key of a file (path + size + modification time): the panel opens at once on a file it analysed before
 struct CacheEntry
@@ -167,7 +191,8 @@ std::string archiveDownloadUrl (const std::string& identifier, const std::string
 // The file name a download is saved as: the link's last path part, percent-decoded, without characters file systems
 // refuse, at most 120 characters; "download.<ext>" when nothing is left. `fallbackExt` without the dot.
 std::string fileNameForLink (const std::string& url, const std::string& fallbackExt = "wav");
-// What the first bytes of a file say it is: "wav", "aiff", "flac", "ogg", "mp3", "m4a", "wv", or "" (not audio: an HTML
+// What the first bytes of a file say it is: "wav", "aiff", "flac", "ogg", "mp3", "m4a", "wv", "webm" (WebM / Matroska: its
+// tracks are looked at by engine/OpusFormat), or "" (not audio: an HTML
 // page, an error text...). A downloaded file that isn't audio is not kept.
 std::string audioSignature (const unsigned char* bytes, std::size_t count);
 

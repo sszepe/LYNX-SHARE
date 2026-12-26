@@ -1,4 +1,6 @@
 #include "ui/I18n.h"
+#include "ui/I18nEntry.h"
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include <algorithm>
@@ -14,6 +16,9 @@
 #include "ui/I18nData.h"
 #include "ui/I18nEnglish.h"
 #include "ui/I18nLocale.h"
+#if LYNX_DOWNLOADER
+ #include "ui/I18nDownloader.h" // round 190xa: the downloader's texts, in its own tables (absent from builds without it)
+#endif
 
 namespace lynx
 {
@@ -71,7 +76,7 @@ juce::String withPlatformKeys (const juce::String& english, const juce::String& 
 {
     if (keytext::displayOs() != modmap::Os::mac || ! (english.contains ("Ctrl") || english.contains ("Alt") || english.contains ("Shift+")))
         return shown;
-    return juce::String::fromUTF8 (keytext::platformText (english.toStdString(), shown.toStdString(), modmap::Os::mac).c_str());
+    return lynx::utf8text::toJuce (keytext::platformText (english.toStdString(), shown.toStdString(), modmap::Os::mac));
 }
 
 juce::String translated (const juce::String& english)
@@ -88,6 +93,14 @@ juce::String translated (const juce::String& english)
 juce::String tr (const juce::String& english)
 {
     return translated (english);
+}
+
+std::optional<juce::String> trEntry (const juce::String& english)
+{
+    if (const auto map = textMap())
+        if (const auto it = map->find (english); it != map->end())
+            return withPlatformKeys (english, it->second);
+    return std::nullopt;
 }
 
 juce::String tr (const char* englishUtf8)
@@ -138,7 +151,7 @@ juce::String trKeys (const char* englishUtf8, std::initializer_list<juce::String
     std::vector<std::string> list;
     for (const auto& k : keyTexts)
         list.push_back (k.toStdString());
-    return juce::String::fromUTF8 (keytext::fillKeys (tr (englishUtf8).toStdString(), list).c_str());
+    return lynx::utf8text::toJuce (keytext::fillKeys (tr (englishUtf8).toStdString(), list));
 }
 
 namespace i18n
@@ -271,7 +284,15 @@ void apply (const juce::String& id)
 {
     currentId() = id;
     // English has no translation table; its display table (resources/i18n/en/display.txt) changes what a few keys show
-    const auto table = id == "en" ? juce::String::fromUTF8 (data::englishDisplay) : tableText (id);
+    auto table = id == "en" ? juce::String::fromUTF8 (data::englishDisplay) : tableText (id);
+   #if LYNX_DOWNLOADER
+    // round 190xa: the downloader's own table joins the language's (resources/i18n/downloader/<id>.txt)
+    if (id != "en")
+        for (const auto& t : data::downloaderTables)
+            if (id == t.id)
+                if (const auto text = inflateZlib (t.zlib, t.zlibSize, false, t.textSize + 16); text && text->size() == t.textSize)
+                    table << "\n" << juce::String::fromUTF8 ((const char*) text->data(), (int) text->size());
+   #endif
     auto* strings = table.isEmpty() ? nullptr : new juce::LocalisedStrings (table, false);
     std::shared_ptr<const TextMap> map;
     if (strings != nullptr)

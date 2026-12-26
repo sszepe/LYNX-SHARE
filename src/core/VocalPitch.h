@@ -91,8 +91,18 @@ public:
     int decimation() const noexcept { return dec; }
     double maxPeriod() const noexcept { return sr / fmin; }
 
+    // Round 190zk (LYNX Tune's sleep in silence; additions only, push / analyse are unchanged). idle (n): exactly what
+    // n calls of push (0.0f) do, from any state, but cheaper: an analysis of a span holding one value is not run, its
+    // known result is set (unvoiced, clarity 0, its level). Returns how many of those calls would have returned true.
+    // idleReady: what was heard has gone under 1e-30 (low-pass states and decimated history) and the gate is at least
+    // 1e-20, so with zeros in every estimate stays unvoiced (the level stays far under the gate). Scans the history: call
+    // it seldom.
+    bool idleReady() const noexcept;
+    int idle (int n) noexcept;
+
 private:
     void analyse() noexcept;
+    int fastForward (int n) noexcept; // round 191g-A: idle()'s samples once its histories hold one zero
 
     struct Biquad
     {
@@ -119,6 +129,9 @@ private:
     std::vector<float> lin;     // round 190li: a linear copy of the analysed span (maxFull)
     std::vector<double> sums;   // round 190li: the difference function's sums per lag
     PitchEstimate est;
+    // round 191g-A: idle()'s run of one written value (its bits) since the last push(), and `written` after idle()
+    std::int64_t restStamp = -1, restRun = 0;
+    std::uint32_t restBits = 0;
 };
 
 // Offline analysis of a whole signal (the Newtone engine): one estimate every `hop` samples; frame k describes the
@@ -174,6 +187,23 @@ public:
     // grains stay within the latency.
     void setMarkLag (int samples) noexcept;
 
+    // Round 190zk (LYNX Tune's sleep in silence; additions only, process / placeMarks are unchanged). idleReady: unvoiced
+    // (setPitch), unvoiced grains unshifted (setUnvoicedShift off), every mark held unvoiced, and the input history and
+    // the output accumulators exact zeros (+0.0f, every bit). Scans the rings: call it seldom. idle (n), valid while
+    // idleReady() holds and the same setShift / setNormalise / setPitch (unvoiced) are given: exactly the changes n calls
+    // of process() with +0.0f in make (time, the input's low-pass and its history, the unvoiced marks, the grain
+    // schedule, the summed windows of the output samples after the span), without the grains' reads and the outputs
+    // (+0.0f each). Setters as before.
+    bool idleReady() const noexcept;
+    void idle (int n) noexcept;
+    // Round 190zq (Voice Shift's sleep in silence; additions only, process / placeMarks / idle are unchanged): the same
+    // with setUnvoicedShift on too. idleReadyShifted: idleReady() but for that switch. idleShifted (n), valid while
+    // idleReadyShifted() holds and the same setters are given: exactly the changes n calls of process() with +0.0f in make,
+    // the shifted unvoiced grains (each read at its nearest mark's formant factor, flat-topped) scheduled and summed as
+    // there, without their reads and the outputs (+0.0f each).
+    bool idleReadyShifted() const noexcept;
+    void idleShifted (int n) noexcept;
+
 private:
     struct Mark
     {
@@ -185,6 +215,8 @@ private:
 
     void placeMarks() noexcept;
     float readIn (int ch, double pos) const noexcept;
+    int quietSamples (int most, double hsMax) const noexcept; // round 191g-A: idleShifted's runs of time alone
+    bool idleWindow (double hs, float gain, double invHs) noexcept; // round 191g-A: its whole grains' weights
 
     double sr = 44100.0, maxP = 600.0;
     int delay = 1200, unvoicedHop = 256, lag = 0, shiftHop = 512;
@@ -205,6 +237,10 @@ private:
     std::vector<double> markScore;         // round 190li: the candidates' correlations
     float envZ = 0.0f;
     float envCoef = 0.0f; // round 190li: the 900 Hz low-pass's coefficient (prepare())
+    // round 191g-A: idleShifted's plain unvoiced grain weights for the half-length idleWeightsHs (entry k + h)
+    std::vector<float> idleWeights;
+    double idleWeightsHs = 0.0;
+    float idleWeightsGain = 0.0f;
 };
 // ---------------------------------------------------------------------------------------------------------------------
 // Breath noise (round 190bb, LYNX Tune's Breathiness; issue #103). Aspiration noise for a voice, written from textbook

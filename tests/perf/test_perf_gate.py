@@ -141,6 +141,20 @@ class PerfGateTests(unittest.TestCase):
         d = self.results(paint=3.0, instr=10000000)
         self.assertEqual(perf_gate.compare(d, b), 1)
 
+    # round 191h-C (L-perfGates 4e22ae): Windows' perfbench reports the thread's CPU cycles, never as instructions
+    def test_windows_cycle_counts_are_collected_apart_from_instructions(self):
+        d = self.results()
+        write(d, "bench-big200@256-1.txt", "load 1\n" + bench_line(50.0).rstrip("\n") + " edit_ms=1 edit_cycles=4000000 cycles_per_sample=2500\n")
+        m = perf_gate.collect(d)["metrics"]
+        self.assertAlmostEqual(m["bench/big200@256/cycles_per_sample"], 2500.0)
+        self.assertAlmostEqual(m["bench/big200@256/edit_cycles"], 4000000.0)
+        self.assertNotIn("bench/big200@256/instr_per_sample", m)
+        self.assertNotIn("bench/big200@256/edit_instr", m)
+        b = self.baseline(d)
+        write(d, "bench-big200@256-1.txt", "load 1\n" + bench_line(50.0).rstrip("\n") + " edit_ms=1 edit_cycles=4000000 cycles_per_sample=3500\n")
+        self.assertEqual(perf_gate.compare(d, b), 1)  # (+40 %: past the cycle cell's +15 %)
+        self.assertIn("bench:big200@256", open(os.path.join(d, "retry.txt")).read())
+
     def test_only_named_metrics_are_added_to_a_cpu_models_baseline(self):
         b = self.baseline(self.results(cpu=50.0))
         d = self.results(cpu=70.0, instr=10000000)
@@ -218,3 +232,49 @@ class OutputLevelTests(unittest.TestCase):
         b = json.load(open(path))
         self.assertEqual(b["level_tolerance"]["scenarios"], ["big200"])
         self.assertAlmostEqual(b["info"]["rms_db/big200@256"], -20.0)
+
+
+class StrictAbTests(unittest.TestCase):
+    """Round 191c: perf-gate.sh lto (0.1.34 vs this build, LTO on both sides) holds the instruction cells to "lower"."""
+
+    def side(self, top, name, instr, cpu=50.0):
+        d = os.path.join(top, name)
+        os.makedirs(d)
+        write(d, "calib-1-a.txt", "GATE scenario=calibrate calib_ms=10.000\n")
+        write(d, "bench-big200@256-1.txt", "load 1\n" + bench_line(cpu, instr=instr))
+
+    def ab(self, base_instr, new_instr, strict):
+        top = tempfile.mkdtemp()
+        self.side(top, "base", base_instr)
+        self.side(top, "new", new_instr)
+        old = os.environ.get("PERF_GATE_AB_STRICT")
+        os.environ["PERF_GATE_AB_STRICT"] = "1" if strict else "0"
+        try:
+            rc = perf_gate.ab(top)
+        finally:
+            if old is None:
+                del os.environ["PERF_GATE_AB_STRICT"]
+            else:
+                os.environ["PERF_GATE_AB_STRICT"] = old
+        return rc, open(os.path.join(top, "summary-ab.md")).read()
+
+    def test_a_few_more_instructions_pass_the_plain_ab_but_not_the_strict_one(self):
+        self.assertEqual(self.ab(10000, 10020, strict=False)[0], 0)
+        rc, text = self.ab(10000, 10020, strict=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL (not lower)", text)
+
+    def test_strictly_fewer_instructions_pass_with_their_margin(self):
+        rc, text = self.ab(10000, 9980, strict=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("lower by 20", text)
+
+    def test_the_same_count_is_not_lower(self):
+        self.assertEqual(self.ab(10000, 10000, strict=True)[0], 1)
+
+    def test_a_machine_without_the_counter_says_the_instruction_cells_were_not_checked(self):
+        # (round 191e: the CPU counter read as unavailable gives no instruction cell on either side)
+        rc, text = self.ab(-1, -1, strict=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("No instruction counter on this machine", text)
+        self.assertNotIn("No instruction counter", self.ab(10000, 9980, strict=True)[1])

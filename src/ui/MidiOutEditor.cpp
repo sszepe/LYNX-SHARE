@@ -4,6 +4,8 @@
 // pitch", "Map note color to MIDI channel", the Options menu (what a reset sends) and FL's presets. LYNX's own extras
 // stay: "Send to a plugin...", "Automate MIDI controller..." and the list of the plugins its port plays.
 
+#include "ui/WindowHints.h"
+#include "engine/SafeText.h"
 #include "ui/ControllerEditors.h"
 #include "engine/SafeWrite.h"
 
@@ -50,7 +52,7 @@ const char* const gmPrograms[128] = {
     "Guitar Fret Noise", "Breath Noise", "Seashore", "Bird Tweet", "Telephone Ring", "Helicopter", "Applause", "Gunshot"
 };
 
-juce::String utf (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String utf (const std::string& s) { return lynx::utf8text::toJuce (s); }
 juce::String nameOf (const std::string& s) { return utf (s); }
 
 // FL's cog: the glyph an unassigned knob shows instead of a name
@@ -660,7 +662,7 @@ private:
         o.useNativeTitleBar = true;
         o.resizable = false;
         // like LYNX's other dialogs (Export, Customize toolbar...): modal, above the LYNX windows, LYNX title bar
-        if (auto* w = o.launchAsync())
+        if (auto* w = windowhints::launchAsync (o))
         {
             keepAboveMainWindow (*w);
             // On Windows the native title bar's height came out added to the client area once the window was shown,

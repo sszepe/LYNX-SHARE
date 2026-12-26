@@ -34,6 +34,10 @@ on:
       store_build:
         description: 'MSIX store build 0..9 (a repackaged Store resubmission of the same release; scripts/make-msix-layout.py)'
         default: '0'
+      dry_run:
+        description: 'Dry run (round 190yh): no signing request; builds, tests and packages everything, the symbols archive included, as artifacts only'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -127,6 +131,7 @@ jobs:
             ./scripts/build-windows-zig.sh 2>&1 | grep -v '^1 warning generated\.$'
           sha256sum build-win/LYNX.exe
           ./scripts/fetch-onnxruntime.sh windows build-win
+          ./scripts/release/no-test-key.sh build-win/LYNX.exe # (round 191h-C: never a build that trusts the CI update test key)
 
       - name: Upload unsigned LYNX.exe
         id: upload
@@ -151,6 +156,66 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
 
+  # Round 190xa: the Microsoft Store's LYNX.exe, built without the user's downloader (LYNX_DOWNLOADER=0: no code and no
+  # words of it; GitHub and site builds keep it). The Store signs the package itself, so this exe skips SignPath; the
+  # package job packs the MSIX from it, and scripts/make-msix-layout.py refuses an exe that still carries the downloader.
+  build-store:
+    name: Build LYNX.exe for the Microsoft Store
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache toolchain
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: ~/opt
+          key: toolchain-zig${{ env.ZIG_VERSION }}-juce${{ env.JUCE_VERSION }}-${{ env.ZIG_SHA256 }}-${{ env.JUCE_SHA256 }}
+
+      - name: Download Zig and JUCE
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p ~/opt && cd ~/opt
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          tar xf zig.tar.xz && rm zig.tar.xz
+          curl -fsSL -o juce.tar.gz "https://github.com/juce-framework/JUCE/archive/refs/tags/$JUCE_VERSION.tar.gz"
+          echo "$JUCE_SHA256  juce.tar.gz" | sha256sum -c -
+          tar xzf juce.tar.gz && mv "JUCE-$JUCE_VERSION" "juce-$JUCE_VERSION" && rm juce.tar.gz
+
+      - name: Build (Zig cross compile, no downloader)
+        shell: bash
+        env:
+          LYNX_WIN_OPT: -O2 -Xclang -O3
+          LYNX_WIN_LTO: thin
+          LYNX_DOWNLOADER: '0'
+        run: |
+          ZIG="$HOME/opt/zig-x86_64-linux-$ZIG_VERSION/zig" JUCE_DIR="$HOME/opt/juce-$JUCE_VERSION" OUT=build-win-store JOBS=2 \
+            ./scripts/build-windows-zig.sh 2>&1 | grep -v '^1 warning generated\.$'
+          sha256sum build-win-store/LYNX.exe
+          ./scripts/release/no-test-key.sh build-win-store/LYNX.exe # (round 191h-C)
+
+      - name: The downloader is absent
+        shell: bash
+        run: |
+          python3 - build-win-store/LYNX.exe <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("msix", "scripts/make-msix-layout.py")
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          found = m.downloader_marks(sys.argv[1])
+          print("downloader marks in the Store exe:", found or "none")
+          sys.exit(1 if found else 0)
+          PY
+
+      - name: Upload the Store's LYNX.exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: LYNX-store-unsigned
+          path: build-win-store/LYNX.exe
+          if-no-files-found: error
+
   # ---------------------------------------------------------------------------------------------
   # SignPath code signing (docs/CODE_SIGNING.md). Build and signing are separate jobs: with the
   # release-signing policy (SignPath Foundation certificate) every request waits for a manual
@@ -165,7 +230,7 @@ jobs:
   sign:
     name: Sign (SignPath)
     needs: build
-    if: vars.SIGNPATH_ENABLED == 'true'
+    if: vars.SIGNPATH_ENABLED == 'true' && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 355  # GitHub-hosted jobs stop at 6 h
     permissions:
@@ -198,7 +263,7 @@ jobs:
 
   package:
     name: Self-test and package
-    needs: [version, build, sign]
+    needs: [version, build, sign, build-store]
     if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     runs-on: windows-latest
     env:
@@ -288,6 +353,15 @@ jobs:
           Start-Process "$inst\Uninstall.exe" -ArgumentList '/S', "_?=$inst" -Wait
           if (Test-Path "$inst\LYNX.exe") { throw "uninstaller left LYNX.exe" }
 
+      # round 190xa: the Store's LYNX.exe (built without the downloader) next to the same DLLs as the GitHub build
+      - name: Download the Store's LYNX.exe
+        if: ${{ needs.build-store.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: LYNX-store-unsigned
+          path: bin-store
+
       # Microsoft Store package (round 165n, docs/STORE.md): an unsigned .msix the Store signs after certification.
       # Its identity comes from Partner Center (Product identity) through repository variables; placeholders until then.
       - name: Microsoft Store package (MSIX)
@@ -305,7 +379,7 @@ jobs:
           $tools = $sdk.DirectoryName; "Windows SDK tools: $tools"
           $demo = "pkg\LYNX-$env:LABEL-windows-x64\Demo.lynx"
           function Pack($layout, $out, [switch]$test) {
-            $a = @('scripts\make-msix-layout.py', '--version', $env:VERSION, '--bin', 'bin', '--out', $layout, '--extra', $demo, 'LICENSE', 'THIRD_PARTY.md', 'PRIVACY.md', "pkg\LYNX-$env:LABEL-windows-x64\licenses")
+            $a = @('scripts\make-msix-layout.py', '--version', $env:VERSION, '--bin', 'bin-store', '--out', $layout, '--extra', $demo, 'LICENSE', 'THIRD_PARTY.md', 'PRIVACY.md', "pkg\LYNX-$env:LABEL-windows-x64\licenses")
             if ($test) { $a += '--test-identity' }
             python @a; if ($LASTEXITCODE -ne 0) { throw "make-msix-layout failed" }
             & "$tools\makepri.exe" createconfig /cf "$layout.priconfig.xml" /dq en-US_pt-BR_es-ES_fr-FR_de-DE_it-IT_nl-NL_pl-PL_ru-RU_tr-TR_id-ID_ja-JP_ko-KR_zh-CN_zh-TW /pv 10.0.0 /o | Out-Null
@@ -315,6 +389,10 @@ jobs:
             & "$tools\makeappx.exe" pack /d $layout /p $out /o
             if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed" }
           }
+          # round 190xa: the Store's own LYNX.exe (no downloader) with the GitHub build's DLLs; make-msix-layout.py
+          # refuses an exe that carries the downloader, so a missing Store build fails this step instead of shipping it
+          if (-not (Test-Path 'bin-store\LYNX.exe')) { throw "the Store's LYNX.exe (job build-store) is missing" }
+          Get-ChildItem bin -File | Where-Object { $_.Name -ne 'LYNX.exe' } | Copy-Item -Destination bin-store
           New-Item -ItemType Directory -Force msix | Out-Null
           Pack 'msix\store' "dist\LYNX-$env:LABEL-store.msix"
           Pack 'msix\test' 'msix\LYNX-test.msix' -test
@@ -383,7 +461,7 @@ jobs:
           apt-get update -q
           apt-get install -y -q gcc-13 g++-13 cmake ninja-build pkg-config file binutils xvfb xauth x11-utils \
             fonts-dejavu-core libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev desktop-file-utils zsync
+            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev libglib2.0-dev desktop-file-utils zsync
           ldd --version | head -1
           g++-13 --version | head -1
 
@@ -396,12 +474,16 @@ jobs:
           echo "$JUCE_SHA256  juce.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/juce" && tar xzf juce.tar.gz -C "$RUNNER_TEMP/juce" --strip-components 1 && rm juce.tar.gz
 
+      # (round 190yh, audit L-crashLinux "Linux symbols have no file:line"): -g1 adds the line tables (no types, no locals),
+      # so `addr2line -f -C -i -e LYNX-linux-x86_64.debug 0x<offset>` names the file and line of a frame; the package is
+      # stripped as before. -j 3: GCC's peak on src/Main.cpp grows with them (tests.yml's out-of-memory note)
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_JUCE="$RUNNER_TEMP/juce" \
-            -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13
-          cmake --build build --target LYNX -- -k 0
+            -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_C_FLAGS=-g1 -DCMAKE_CXX_FLAGS=-g1
+          cmake --build build --target LYNX -- -k 0 -j 3
           sha256sum build/LYNX_artefacts/Release/LYNX
+          ./scripts/release/no-test-key.sh build/LYNX_artefacts/Release/LYNX # (round 191h-C)
 
       - name: Runs on glibc ${{ env.MAX_GLIBC }} without the system's libstdc++
         run: ./scripts/check-linux-compat.sh build/LYNX_artefacts/Release/LYNX "$MAX_GLIBC"
@@ -451,6 +533,67 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Flatpak bundle of the exact tarball each Linux job uploaded, built on a native runner per architecture; nothing is
+  # compiled. The runtime and SDK come from Flathub, and each bundle carries Flathub's runtime repo so a clean machine
+  # can install the runtime with it; no app update remote is embedded.
+  flatpak:
+    name: Flatpak bundle (${{ matrix.arch }})
+    needs: [version, linux, linux-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      LABEL: ${{ needs.version.outputs.label }}
+      ARCH: ${{ matrix.arch }}
+      APP_ID: com.lynx_share.LYNX
+      APP_BRANCH: stable
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: LYNX-${{ env.LABEL }}-linux-${{ matrix.arch }}
+          path: linux
+      - name: Install flatpak-builder and the Flathub runtime
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive --arch="${ARCH}" flathub \
+            org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+      - name: Build Flatpak bundle
+        env:
+          TARBALL: linux/LYNX-${{ env.LABEL }}-linux-${{ matrix.arch }}.tar.gz
+          MANIFEST: resources/linux/${{ env.APP_ID }}.flatpak.yml
+          APPDATA: resources/linux/${{ env.APP_ID }}.appdata.xml
+          OUT: dist/LYNX-${{ env.LABEL }}-linux-${{ matrix.arch }}.flatpak
+        run: |
+          set -eu
+          date=$(git log -1 --format=%cs)
+          work="${RUNNER_TEMP}/flatpak"
+          mkdir -p "${work}/stage" dist
+          tar -xzf "${TARBALL}" -C "${work}/stage" --strip-components 1
+          cp "${MANIFEST}" "${work}/"
+          sed -e "s/@VERSION@/${LABEL}/" -e "s/@DATE@/${date}/" "${APPDATA}" > "${work}/${APP_ID}.appdata.xml"
+          flatpak-builder --user --arch="${ARCH}" --default-branch="${APP_BRANCH}" --disable-rofiles-fuse --disable-updates --force-clean \
+            --repo="${work}/repo" "${work}/build" "${work}/${APP_ID}.flatpak.yml"
+          flatpak build-bundle --arch="${ARCH}" --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            "${work}/repo" "${OUT}" "${APP_ID}" "${APP_BRANCH}"
+          ls -la "${OUT}"
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: LYNX-${{ env.LABEL }}-linux-${{ matrix.arch }}-flatpak
+          path: dist/LYNX-${{ env.LABEL }}-linux-${{ matrix.arch }}.flatpak
+          if-no-files-found: error
+
   # round 190qd: each architecture on its own runner, merged with lipo (one universal job compiled everything twice and
   # neared GitHub's 6 h job limit); see macos-app.yml
   macos:
@@ -471,7 +614,7 @@ jobs:
 
   publish:
     name: Checksums and release
-    needs: [version, package, linux, macos, linux-arm64]
+    needs: [version, package, linux, flatpak, macos, linux-arm64]
     if: ${{ !cancelled() && needs.package.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -486,6 +629,18 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Warn about missing Flatpak bundles
+        run: |
+          for arch in x86_64 aarch64; do
+            bundle="LYNX-${LABEL}-linux-${arch}.flatpak"
+            if [[ ! -s "dist/${bundle}" ]]; then
+              rm -f -- "dist/${bundle}"
+              message="Flatpak bundle ${bundle} is missing; publishing the other release assets."
+              echo "::warning title=Missing Flatpak bundle::${message}"
+              printf '> [!WARNING]\n> %s\n\n' "${message}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          done
+
       # SPDX 2.3 software bill of materials of the third-party components (round 190nr): THIRD_PARTY.md + licenses/.
       - uses: actions/checkout@v5
         with:
@@ -493,11 +648,37 @@ jobs:
       - name: SBOM
         run: src/scripts/make-sbom.sh "$LABEL" "dist/LYNX-$LABEL-sbom.spdx.json"
 
+      # Round 190xd (audit W6 gap 10: the crash server could not name the frames of most 0.1.31-0.1.34 reports): the symbols
+      # of every build of this release in one asset, LYNX-<label>-symbols.zip: windows/LYNX.pdb (with windows/LYNX.exe from
+      # the zip, `LYNX.exe --symbolize`), linux-x86_64.debug, linux-aarch64.debug, macos-universal.sym (symbol tables),
+      # macos-universal.dSYM.zip (round 190zt: the macOS line tables, when macos-app.yml made them), commit.txt (the commit
+      # crash reports name). scripts/crash-symbols-fetch.sh lays them out for the crash ranking.
+      # Its name ends in none of the updater's suffixes below, and the crash ranking skips assets named "symbols".
+      - name: Download the symbols
+        uses: actions/download-artifact@v8
+        with:
+          pattern: LYNX-symbols*
+          path: symbols
+      - name: Symbols archive
+        run: |
+          mkdir -p sym/windows
+          [ -f symbols/LYNX-symbols/LYNX.pdb ] && cp symbols/LYNX-symbols/LYNX.pdb sym/windows/
+          for f in symbols/LYNX-symbols-linux-x86_64/LYNX-linux-x86_64.debug symbols/LYNX-symbols-linux-aarch64/LYNX-linux-aarch64.debug \
+                   symbols/LYNX-symbols-macos-universal/LYNX-macos-universal.sym \
+                   symbols/LYNX-symbols-macos-universal/LYNX-macos-universal.dSYM.zip; do
+            [ -f "$f" ] && cp "$f" "sym/$(basename "$f" | sed 's/^LYNX-//')"
+          done
+          echo "${GITHUB_SHA:0:10}" > sym/commit.txt
+          ls -la sym sym/windows
+          (cd sym && zip -9 -r "../dist/LYNX-$LABEL-symbols.zip" .)
+
       # The in-app updater (src/core/UpdateCheck.cpp, round 166b) picks the release files by these names: keep them stable.
       # LYNX-<label>-setup-x64.exe, LYNX-<label>-windows-x64.zip, LYNX-<label>-macos-universal.dmg (any *.dmg),
       # LYNX-<label>-x86_64.AppImage (+ .zsync; versions up to 0.1.24 find it by this name, later ones through scripts/publish-appimage-update.sh), LYNX-<label>-linux-x86_64.tar.gz,
       # LYNX-<label>-aarch64.AppImage (+ .zsync) and LYNX-<label>-linux-aarch64.tar.gz (Linux arm64, from 0.1.31),
       # and SHA256SUMS.txt, which every download is checked against (no SHA256SUMS.txt line = no update from that file).
+      # Round 190zt: and SHA256SUMS.txt.minisig, its minisign signature (scripts/release/sign-sums.sh, run by hand at the end
+      # of the release with the owner's key): 0.1.35+ installs nothing from a release without a good one.
       - name: SHA256SUMS
         run: |
           cd dist
@@ -529,6 +710,12 @@ jobs:
               --notes "Built from \`$GITHUB_SHA\` by [this workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
           fi
           gh release upload "$tag" dist/* --clobber
+          # round 190zt: a re-run replaced SHA256SUMS.txt, so an earlier signature is stale; the in-app updater (0.1.35+)
+          # installs nothing until SHA256SUMS.txt is signed again, last, by scripts/release/sign-sums.sh
+          if gh release delete-asset "$tag" SHA256SUMS.txt.minisig -y 2> /dev/null; then
+            echo "::warning title=Sign SHA256SUMS.txt again::the old SHA256SUMS.txt.minisig was removed"
+          fi
+          echo "::notice title=Sign the checksums last::once every file is on the release (macOS dmg, SignPath files), run scripts/release/sign-sums.sh $tag"
 
   # LYNX's plugins for other hosts (round 188b, docs/PLUGIN_EXPORT.md): a separate, optional download with its own
   # LYNX-Plugins-<label>-SHA256SUMS.txt. Its file names never end like the app's (the updater picks the app's by suffix).

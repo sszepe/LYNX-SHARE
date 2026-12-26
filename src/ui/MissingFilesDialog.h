@@ -44,10 +44,16 @@ std::unique_ptr<juce::Component> makeMissingFilesPanel (MissingFilesInfo info, i
 // and whether Stop / Apply are shown; `stopMissingFilesSearch` lets the search go (it ends at its next entry).
 std::unique_ptr<juce::Component> makeMissingFilesPanelSearching (MissingFilesInfo info, const juce::StringArray& folders);
 bool missingFilesSearchState (juce::Component& panel, juce::String& status, bool& stopShown, bool& applyEnabled);
+// (shots, round 190zb_c) the samples page with row `row` given the copies `copies` (ranked, the best one placed), selected
+std::unique_ptr<juce::Component> makeMissingFilesPanelForCandidatesShot (MissingFilesInfo info, int row, std::vector<std::string> copies);
 void stopMissingFilesSearch (juce::Component& panel);
 
 // --selftest (issue #165): list rows past the end of each page draw nothing (and read nothing); "OK" or "ERROR ..."
 juce::String missingFilesSelfTest();
+
+// A user of a file as core/MissingFiles names it in English ("Audio clip: Hook", "Insert 3: effect"), in the UI language
+// (round 191k-B: the Project files window lists them as this window does)
+juce::String missingFilesUserName (const std::string& user);
 
 // Sample content for the snapshots: a project with missing, located, skipped and relocated files and missing plugins.
 MissingFilesInfo missingFilesSnapshotInfo();

@@ -1,4 +1,5 @@
 #include "core/StandIns.h"
+#include "core/UnitSplit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,7 +79,8 @@ bool playsAutomation (const Song& s) noexcept
 void neutralise (Song& s)
 {
     // (round 190ff: with the song's chunking, whatever automation is taken away below — Song::automationChunks)
-    s.automationChunks = s.automationChunks || playsAutomation (s);
+    // (round 190zu-A: a song whose automation moves inside its units, core/UnitSplit.h, cuts no other unit's pieces)
+    s.automationChunks = s.automationChunks || (playsAutomation (s) && ! unitSplitSong (s));
     s.mode = PlayMode::song;
     s.loopStart = s.loopEnd = 0;
     s.performanceMode = false;
@@ -110,7 +112,7 @@ void neutralise (Song& s)
     }
     for (auto& a : s.automations)
         if (targetsTrack (a.target, 0))
-            a.target = {};
+            takeTargetAway (a);
     s.initialValues.erase (std::remove_if (s.initialValues.begin(), s.initialValues.end(),
                                            [] (const Song::InitialValue& v) { return targetsTrack (v.target, 0); }),
                            s.initialValues.end());
@@ -140,7 +142,7 @@ void soloChannelRaw (Song& s, int channel, bool keepLevels = false)
     };
     for (auto& a : s.automations)
         if (own (a.target))
-            a.target = {};
+            takeTargetAway (a);
     for (auto& p : s.patterns)
         p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&] (const PatternEvents& lane) { return own (lane.target); }), p.events.end());
     s.initialValues.erase (std::remove_if (s.initialValues.begin(), s.initialValues.end(), [&] (const Song::InitialValue& v) { return own (v.target); }),
@@ -148,17 +150,20 @@ void soloChannelRaw (Song& s, int channel, bool keepLevels = false)
     neutralise (s);
 }
 
-// what drives an insert's fader, pan or sends (they apply live; a track freeze renders the insert without them)
+// what drives an insert's fader, pan, sends, separation or EQ (they apply live; a track freeze renders the insert without them)
 bool drivesInsertMix (const AutomationTarget& t, int track)
 {
-    return (t.kind == AutomationTargetKind::mixerVolume || t.kind == AutomationTargetKind::mixerPan || t.kind == AutomationTargetKind::mixerSend)
+    return (t.kind == AutomationTargetKind::mixerVolume || t.kind == AutomationTargetKind::mixerPan || t.kind == AutomationTargetKind::mixerSend
+            || t.kind == AutomationTargetKind::mixerStereo // (round 190zc: the separation is applied with the pan, live)
+            || t.kind == AutomationTargetKind::mixerEq) // (round 190zh: the insert's EQ, applied live, as its knobs)
            && t.index == track;
 }
 
 // what drives an insert's effects (a track freeze has them in its stems)
 bool drivesInsertEffects (const AutomationTarget& t, int track)
 {
-    return (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix) && t.index == track;
+    return (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix
+            || t.kind == AutomationTargetKind::effectEnabled) && t.index == track; // (round 190zh: the slot switch too)
 }
 
 // what drives a channel's volume and pan (the Levels adjustment's too)
@@ -170,11 +175,18 @@ bool drivesChannelLevel (const AutomationTarget& t, int channel)
 }
 
 // every driver of `gone` targets loses its target: automation, pattern event lanes, initial values, modulator routes
-void detach (Song& s, const std::function<bool (const AutomationTarget&)>& gone)
+// (renderCopy: the song a render plays, whose automation keeps its FL tick cuts: takeTargetAway; false = the project
+// itself, as Flatten edits it)
+void detach (Song& s, const std::function<bool (const AutomationTarget&)>& gone, bool renderCopy = true)
 {
     for (auto& a : s.automations)
         if (gone (a.target))
-            a.target = {};
+        {
+            if (renderCopy)
+                takeTargetAway (a);
+            else
+                a.target = {};
+        }
     for (auto& p : s.patterns)
         for (auto& lane : p.events)
             if (gone (lane.target))
@@ -263,6 +275,9 @@ ChannelDef standInChannel (const ChannelDef& c, const std::string& path, bool le
     // voice ends with a sharp cut at its note's end — in Pattern mode the next pass continues it sample for sample
     // (a release there would fade the file's held last frame into the next pass: a click at every loop wrap)
     f.sampler.declickMode = 0;
+    // (round 190yk: revision 14's clip edges — revision 16 holds a sharp end's last frame under FL's end fade, as FL ends
+    // a clip; a stand-in's file continues itself across that end, and the held frame would sound on top of the next pass)
+    f.engineRev = 14;
     return f;
 }
 } // namespace
@@ -414,9 +429,10 @@ Song insertTimelineRender (const Song& song, int track)
     t.outputChannel = outputDefault;
     for (auto& a : s.automations)
         if ((a.target.kind == AutomationTargetKind::mixerVolume || a.target.kind == AutomationTargetKind::mixerPan
-             || a.target.kind == AutomationTargetKind::mixerSend)
+             || a.target.kind == AutomationTargetKind::mixerSend || a.target.kind == AutomationTargetKind::mixerStereo
+             || a.target.kind == AutomationTargetKind::mixerEq) // (round 190zh: its EQ is left out too)
             && a.target.index == track)
-            a.target = {};
+            takeTargetAway (a);
     return s;
 }
 
@@ -435,7 +451,8 @@ Song project (const Song& song, const std::function<bool (const PluginRef&)>& mi
         return song;
 
     auto out = song;
-    out.automationChunks = out.automationChunks || playsAutomation (song); // (round 190ff: the song's own chunking)
+    // (round 190ff: the song's own chunking; round 190zu-A: none when its automation moves inside its units)
+    out.automationChunks = out.automationChunks || (playsAutomation (song) && ! unitSplitSong (song));
     const bool songMode = song.mode == PlayMode::song;
     const int hiddenRow = lastRow (song) + 1; // a row of its own, past everything (never muted, never shown)
     // (a stem's tail never runs past the song's end: the song's length — where Song mode loops — stays the same)
@@ -511,7 +528,7 @@ Song project (const Song& song, const std::function<bool (const PluginRef&)>& mi
         auto own = [channel] (const AutomationTarget& t) { return t.kind == AutomationTargetKind::channelParam && t.index == channel; };
         for (auto& a : out.automations)
             if (own (a.target))
-                a.target = {};
+                takeTargetAway (a);
         for (auto& p : out.patterns)
             for (auto& lane : p.events)
                 if (own (lane.target))
@@ -716,9 +733,9 @@ const char* whyNot (const Song& song, int channel) noexcept
     // audio that leaves the channel on other inserts would be folded into the one stem
     if (c.instrument == InstrumentKind::plugin
         && std::any_of (c.plugin.outputs.begin(), c.plugin.outputs.end(), [] (const PluginOutputRoute& r) { return r.offset != 0; }))
-        return TR_NOOP ("This plugin sends outputs to other mixer inserts (Processing > Connections): one frozen audio file could not keep them apart.");
+        return TR_NOOP ("This plugin sends outputs to other mixer inserts (Processing › Connections): one frozen audio file could not keep them apart. Set all its outputs to one insert to freeze it.");
     if (c.instrument == InstrumentKind::patcher && ! c.patcher.outputTracks.empty())
-        return TR_NOOP ("This Patcher sends outputs to other mixer inserts: one frozen audio file could not keep them apart.");
+        return TR_NOOP ("This Patcher sends outputs to other mixer inserts: one frozen audio file could not keep them apart. Set all its outputs to one insert to freeze it.");
     for (const auto& other : song.channels)
         if (other.instrument == InstrumentKind::layer
             && std::find (other.layer.children.begin(), other.layer.children.end(), channel) != other.layer.children.end())
@@ -727,16 +744,16 @@ const char* whyNot (const Song& song, int channel) noexcept
     // around it: the render of this channel alone would not hear that, and the frozen audio would differ
     for (const auto& a : song.automations)
         if (a.isLive() && a.target.kind == AutomationTargetKind::channelParam && a.target.index == channel)
-            return TR_NOOP ("A controller is linked to this instrument's knobs and moves them live: frozen audio could not follow it.");
+            return TR_NOOP ("A controller is linked to this instrument's knobs and moves them live: frozen audio could not follow it. Remove the link to freeze it.");
     // launched clips have no place on the timeline: a stem cannot follow them
     if (song.performanceMode)
-        return TR_NOOP ("Performance mode launches clips live: a frozen channel could not follow them.");
+        return TR_NOOP ("Performance mode launches clips live: a frozen channel could not follow them. Switch Performance mode off to freeze it.");
     if (song.clipGrid)
         for (const auto& clip : song.clipGrid->clips)
             if (clip.kind == ClipKind::pattern && clip.pattern >= 0 && clip.pattern < (int) song.patterns.size()
                 && std::any_of (song.patterns[(std::size_t) clip.pattern].notes.begin(), song.patterns[(std::size_t) clip.pattern].notes.end(),
                                 [channel] (const Note& n) { return n.channel == channel; }))
-                return TR_NOOP ("This channel plays in clips of the clip grid, launched live: a frozen channel could not follow them.");
+                return TR_NOOP ("This channel plays in clips of the clip grid, launched live: a frozen channel could not follow them. Export stems instead (File › Export).");
     return nullptr;
 }
 
@@ -811,7 +828,7 @@ void lighten (Song& s, int channel, int keepInsert)
     };
     for (auto& a : s.automations)
         if (gone (a.target))
-            a.target = {};
+            takeTargetAway (a);
     for (auto& p : s.patterns)
         for (auto& lane : p.events)
             if (gone (lane.target))
@@ -880,16 +897,16 @@ const char* insertTaken (const Song& song, int channel, int insert) noexcept
         const auto& track = song.mixer[(std::size_t) m];
         if (std::any_of (track.sends.begin(), track.sends.end(), [insert] (const MixerSend& x) { return x.target == insert; })
             || std::any_of (track.effects.begin(), track.effects.end(), [insert] (const EffectSlot& e) { return slotSendsTo (e, insert); }))
-            return TR_NOOP ("Another mixer insert sends audio into this track's insert: a frozen track could not hear it.");
+            return TR_NOOP ("Another mixer insert sends audio into this track's insert: a frozen track could not hear it. Remove that send to freeze the track.");
     }
     const auto& own = song.mixer[(std::size_t) insert];
     if (own.inputChannel >= 0)
-        return TR_NOOP ("This track's mixer insert takes an audio input: a frozen track could not play it.");
+        return TR_NOOP ("This track's mixer insert takes an audio input: a frozen track could not play it. Remove its audio input to freeze it.");
     if (std::any_of (own.effects.begin(), own.effects.end(), [] (const EffectSlot& e) { return slotReachesOut (e); }))
-        return TR_NOOP ("An effect on this track listens to or sends to another mixer insert: frozen audio could not keep that.");
+        return TR_NOOP ("An effect on this track listens to or sends to another mixer insert: frozen audio could not keep that. Remove that side-chain or send to freeze the track.");
     for (const auto& a : song.automations)
         if (a.isLive() && drivesInsertEffects (a.target, insert))
-            return TR_NOOP ("A controller is linked to this track's effects and moves them live: frozen audio could not follow it.");
+            return TR_NOOP ("A controller is linked to this track's effects and moves them live: frozen audio could not follow it. Remove the link to freeze the track.");
     return nullptr;
 }
 } // namespace
@@ -1007,18 +1024,18 @@ bool flatten (Song& song, int channel)
                                                     [channel] (const ChannelLoop& l) { return l.channel == channel; }),
                                     pattern.channelLoops.end());
     }
-    detach (song, [channel] (const AutomationTarget& t) { return t.kind == AutomationTargetKind::channelParam && t.index == channel; });
+    detach (song, [channel] (const AutomationTarget& t) { return t.kind == AutomationTargetKind::channelParam && t.index == channel; }, false);
     auto flat = standInChannel (old, whole->path, baked);
     flat.freeze = {};
     flat.standIns.clear();
     flat.name = old.name + " (Bounce)"; // (the reference names the bounced track and its clips so: Live 12 manual)
     song.channels[(std::size_t) channel] = std::move (flat);
     if (baked)
-        detach (song, [channel] (const AutomationTarget& t) { return drivesChannelLevel (t, channel); });
+        detach (song, [channel] (const AutomationTarget& t) { return drivesChannelLevel (t, channel); }, false);
     if (effectsBaked)
     {
         const auto insert = old.freeze.insert;
-        detach (song, [insert] (const AutomationTarget& t) { return drivesInsertEffects (t, insert); });
+        detach (song, [insert] (const AutomationTarget& t) { return drivesInsertEffects (t, insert); }, false);
         song.mixer[(std::size_t) insert].effects.clear();
         song.mixer[(std::size_t) insert].chainBlend = 1.0f;
         song.mixer[(std::size_t) insert].chainPreset.clear();
@@ -1219,7 +1236,7 @@ const char* planConsolidate (const Song& song, const std::vector<int>& selected,
     {
         const auto& c = song.playlist[(std::size_t) i];
         if ((c.kind == ClipKind::audio) != plan.audio)
-            return TR_NOOP ("Pattern clips and audio clips can't be consolidated together.");
+            return TR_NOOP ("Pattern clips and audio clips can't be consolidated together. Select only one kind.");
         if (plan.audio && c.channel != plan.channel)
             return TR_NOOP ("Audio clips of one channel only can be consolidated.");
         if (! plan.audio)
@@ -1229,7 +1246,7 @@ const char* planConsolidate (const Song& song, const std::vector<int>& selected,
             const auto& p = song.patterns[(std::size_t) c.pattern];
             if (std::any_of (p.events.begin(), p.events.end(), [] (const PatternEvents& lane) { return lane.target.kind != AutomationTargetKind::none; })
                 || ! p.channelLoops.empty())
-                return TR_NOOP ("A pattern of these clips has event lanes or channel loops: they can't be joined into one pattern.");
+                return TR_NOOP ("A pattern of these clips has event lanes or channel loops: they can't be joined into one pattern. Remove the event lanes and loops first.");
         }
     }
     if (plan.audio && (plan.channel < 0 || plan.channel >= (int) song.channels.size()))

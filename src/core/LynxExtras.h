@@ -33,6 +33,15 @@ inline constexpr Item items[] = {
     { "mixer.loudness", TR_NOOP ("Mixer"), TR_NOOP ("Loudness meter beside the Master (LYNX)"),
       TR_NOOP ("Short-term and integrated loudness (LUFS) and the true peak of the Master's output, with a Reset button. Also in the Mixer menu."),
       "ui-options.txt:mixerLoudness" },
+    // round 190y1 (pro audit C34, the owner's decision): the Simple layout's own switch for the same panel, on by default
+    // (Simple is not FL: nothing an FL user knows changes; the Pattern and Clip-launch layouts keep the switch above)
+    { "mixer.loudnessSimple", TR_NOOP ("Mixer"), TR_NOOP ("Loudness meter beside the Master in the Simple layout (LYNX)"),
+      TR_NOOP ("The same loudness panel beside the Master while the Simple layout is shown: on by default there. Also in the Mixer menu, which switches the panel of the layout shown."),
+      "ui-options.txt:mixerLoudnessSimple" },
+    // round 190y1 (pro audit C35, the owner's decision): off by default (it widens the Master's dock; FL has no such meter)
+    { "mixer.phase", TR_NOOP ("Mixer"), TR_NOOP ("Phase meter beside the Master (LYNX)"),
+      TR_NOOP ("The stereo correlation of the Master's output, from -1 to +1 (a number and a bar), and a goniometer, which the button under it hides. Measured only while it shows. Also in the Mixer menu."),
+      "ui-options.txt:mixerPhase" },
     { "mixer.stripInserts", TR_NOOP ("Mixer"), TR_NOOP ("Insert effects on the strips (LYNX)"),
       TR_NOOP ("Each Mixer strip lists its insert's effects under its header: click one to open it, its dot to bypass it, drag to reorder or onto another strip (Ctrl: a copy), right-click for the slot menu. Also in the Mixer menu."),
       "ui-options.txt:mixerStripInserts" },
@@ -90,7 +99,7 @@ inline constexpr Item items[] = {
     // round 190oq (issue #246): the rack is hidden when the mode comes on but opens again (F6), as FL keeps an instrument
     // track's channel in its rack
     { "layout.trackOnly", TR_NOOP ("Playlist"), TR_NOOP ("Track-only mode (1 track = 1 instrument, the Channel rack hidden)"),
-      TR_NOOP ("In the Pattern layout every instrument you add gets its own instrument track, whose pencil places that instrument's own pattern. The Channel rack is hidden when the mode comes on; F6 still opens it, listing the same instruments, each playing through its track's mixer track. Also in View › Layout style."),
+      TR_NOOP ("In the Pattern layout every instrument you add gets its own instrument track, whose pencil places that instrument's own pattern. The Channel rack is hidden when the mode comes on; F6 still opens it, listing the same instruments, each playing through its track's mixer track. Also in View › Layout."),
       "ui-options.txt:trackOnly" },
     // PR #344 (FKHR26; FL 2026 checked in round 190so: FL follows "Edit patterns in", default Automatic)
     { "playlist.alwaysPianoRoll", TR_NOOP ("Playlist"), TR_NOOP ("Pattern clips always open the Piano Roll"),
@@ -134,17 +143,35 @@ inline constexpr Item items[] = {
       "ui-options.txt:simpleLoopDetect" },
     // round 190oo (design review 2, O-4 / CS-28): BandLab names the project above its transport
     { "simple.projectName", TR_NOOP ("Simple workflow"), TR_NOOP ("Project name at the top (BandLab)"),
-      TR_NOOP ("In the Simple layout the project's name shows centred at the top of the window, over the transport, as BandLab shows it. Also in the View menu of the Simple layout."),
+      TR_NOOP ("In the Simple layout the project's name shows centered at the top of the window, over the transport, as BandLab shows it. Also in the View menu of the Simple layout."),
       "ui-options.txt:simpleProjectName" },
     // round 190pm (research190oe P23): a tablet or a touch screen (FL Studio Mobile and BandLab by finger, interpreted)
     // round 190qu (Discord 11-24, sidthenugget): the drop strip is for an empty project; once there are tracks it goes
     // (round 190uq, Discord 12-03: its round + stays under the last track)
+    // (round 190yi, notes B38: #455 (round 190wm) took "+ Add track" out of the title bar; the note no longer names it)
     { "simple.dropStrip", TR_NOOP ("Simple workflow"), TR_NOOP ("Show the drop strip under the tracks when the project has tracks"),
-      TR_NOOP ("The Simple layout shows the \"Drop a loop, audio or MIDI file here\" strip under the tracks only while the project is empty; on, it stays under the tracks. Files can be dropped under the tracks either way, and the round + under the tracks and + Add track in the title bar add a track. Also in the Playlist menu of the Simple layout."),
+      TR_NOOP ("The Simple layout shows the \"Drop a loop, audio or MIDI file here\" strip under the tracks only while the project is empty; on, it stays under the tracks. Files can be dropped under the tracks either way, and the round + under the tracks adds a track. Also in the Playlist menu of the Simple layout."),
       "ui-options.txt:simpleDropStrip" },
+    // round 190wm (issue #467, audio2000): off = BandLab's pill with the chain preset's name (round 190ld DS-13)
+    { "simple.fxCount", TR_NOOP ("Simple workflow"), TR_NOOP ("FX button shows the effect count, not the preset name"),
+      TR_NOOP ("In the Simple layout a track with an effects chain preset keeps the plain \"FX n\" button with its effect count, as the other tracks, so the volume line keeps its width. Off, as in BandLab: a colored \"Fx <preset name>\" pill. Its only switch is here."),
+      "ui-options.txt:simpleFxCount" },
+    // round 190yl (audit C-simpleDock 18b4fd): off by default (an instrument track showed six tabs); add, never remove
+    { "simple.trackerTab", TR_NOOP ("Simple workflow"), TR_NOOP ("Tracker tab in the track dock (LYNX)"),
+      TR_NOOP ("An instrument track's dock in the Simple layout shows a Tracker tab: its notes as rows typed from the keyboard. Off, the dock keeps Instrument, Keyboard, Editor and Effects; the Tracker window stays in the Pattern layout. Its only switch is here."),
+      "ui-options.txt:simpleTrackerTab" },
     { "simple.touchMode", TR_NOOP ("Simple workflow"), TR_NOOP ("Touch mode"),
       TR_NOOP ("For a touch screen: in the Simple layout the controls are finger-sized, two fingers scroll the timeline and the editor and a pinch zooms them, and a long press on a knob opens a value pop-up with - and +. In every layout a long press opens the menu of what is under the finger. A mouse works as before. Suggested once when a finger is first used. Also in the View menu of the Simple layout."),
       "ui-options.txt:touchMode" },
+    // issues #488 / #489 (round 190xm, core/PlaylistMouseExtras.h): BandLab's track list; on by default (the Simple layout
+    // only, no FL gesture there)
+    { "simple.wheelByTrack", TR_NOOP ("Simple workflow"), TR_NOOP ("The mouse wheel scrolls one track at a time"),
+      TR_NOOP ("In the Simple layout each notch of the mouse wheel scrolls the Playlist by exactly one track, whatever the tracks' heights, so a track's top always lines up with the top of the pane. Off: the wheel scrolls freely by a fixed distance. A trackpad always scrolls freely. Its only switch is here."),
+      "ui-options.txt:simpleWheelByTrack" },
+    // round 190yv (190vp owner question B-Q2, FL Studio Mobile 5.0's paste preview; core/PastePreview.h)
+    { "simple.pastePreview", TR_NOOP ("Simple workflow"), TR_NOOP ("Paste shows where the clips land first"),
+      TR_NOOP ("In the Simple layout Ctrl+V first shows a ghost of the copied clips that follows the mouse along the timeline, as FL Studio Mobile does; a click drops them there, Enter drops them where the ghost is and Esc cancels. The clips keep their tracks. Off: Ctrl+V pastes at once at the playhead. The Pattern layout keeps FL Studio's paste. Its only switch is here."),
+      "ui-options.txt:pastePreview" },
     { "record.lastLoopPassPlays", TR_NOOP ("Recording"), TR_NOOP ("After loop recording, only the last pass plays"),
       TR_NOOP ("The earlier passes stay under it, muted, to pick from. Also in the recording options menu."),
       "ui-options.txt:recordLastPassPlays" },
@@ -223,9 +250,10 @@ inline constexpr Item items[] = {
     { "general.startPage", TR_NOOP ("Windows"), TR_NOOP ("Show the start page when LYNX starts (recent projects and templates)"),
       TR_NOOP ("At start-up a page lists the recent projects (with a search box) and the templates over the start-up project, which stays open behind it (Esc keeps it). Not on the first start, which shows the welcome card, nor when a project is opened from a file. Also in File › Start page..."),
       "ui-options.txt:startPage" },
-    // round 190pa (research190oe P14): REAPER's razor edits; FL's Playlist has no range on some tracks only
+    // round 190pa (research190oe P14): REAPER's razor edits; FL's Playlist has no range on some tracks only (round 190y0,
+    // issue #426: the Razor switch, Ctrl+drag copies, the Simple layout always)
     { "playlist.rangeEdits", TR_NOOP ("Playlist"), TR_NOOP ("Range edits on chosen tracks (Ctrl+Alt+drag)"),
-      TR_NOOP ("Ctrl+Alt+drag in the Playlist draws a time range over only the tracks (or the one automation lane) it crosses: Delete, Cut, Copy, Paste, Duplicate, Split and Render to audio then act on just that part, clips and automation lanes, and a drag inside it moves it. The other tracks stay as they are. Also always on in the Clip-launch layout's Arrangement."),
+      TR_NOOP ("Ctrl+Alt+drag in the Playlist draws a time range over only the tracks (or the one automation lane) it crosses: Delete, Cut, Copy, Paste, Duplicate, Split and Render to audio then act on just that part, clips and automation lanes; a drag inside it moves it, Ctrl+drag copies it. The tool strip also gets the Razor switch: while it is on, any drag draws a range (REAPER's razor edits). Alt+drag of a range's edge stretches what it holds, and Shift+drag adds another range: the commands then act on every range. The other tracks stay as they are. Also always on in the Simple layout and in the Clip-launch layout's Arrangement."),
       "ui-options.txt:rangeEdits" },
     // round 190qo (issue #251): Live's Collect All and Save on every save; FL and Live save the project where it is
     { "file.alwaysCollect", TR_NOOP ("Files"), TR_NOOP ("Always collect and save"),
@@ -247,7 +275,7 @@ inline constexpr Item items[] = {
     // round 190ro (EXTRAS-2.md D-2; FL 2026 checked live 11-26): round 190qe's zoom keys, which had no switch. FL zooms around
     // the pointer and a second Shift+5 changes nothing, so the LYNX behaviour is an extra, off in the Pattern layout
     { "editing.zoomKeysLynx", TR_NOOP ("Editing"), TR_NOOP ("Zoom keys: LYNX's anchor, and Shift+5 again goes back (LYNX)"),
-      TR_NOOP ("PgUp and PgDn zoom the Playlist and the Piano roll around the playhead while it plays on screen, else around the selected clips or notes, else around the view's centre, and the zoom-to-selection key (Shift+5) pressed again goes back to the view before. Off, as in FL Studio: the keys zoom around the mouse pointer (or keep the view's left edge when the pointer is elsewhere) and Shift+5 pressed again changes nothing. Always on in the Clip-launch and Simple layouts. Also in the Playlist ruler's right-click menu › Zoom."),
+      TR_NOOP ("PgUp and PgDn zoom the Playlist and the Piano roll around the playhead while it plays on screen, else around the selected clips or notes, else around the view's center, and the zoom-to-selection key (Shift+5) pressed again goes back to the view before. Off, as in FL Studio: the keys zoom around the mouse pointer (or keep the view's left edge when the pointer is elsewhere) and Shift+5 pressed again changes nothing. Always on in the Clip-launch and Simple layouts. Also in the Playlist ruler's right-click menu › Zoom."),
       "ui-options.txt:zoomKeysLynx" },
     // round 190qr (issue #274): FL draws the clip gain handle in the clip's middle, off screen when zoomed in on a long clip
     { "playlist.gainHandleFollowsView", TR_NOOP ("Playlist"), TR_NOOP ("The clip gain handle stays in view"),
@@ -265,6 +293,13 @@ inline constexpr Item items[] = {
     { "audioEditor.wheelScrolls", TR_NOOP ("Audio editor"), TR_NOOP ("Wheel scrolls (LYNX)"),
       TR_NOOP ("In the audio editor the mouse wheel scrolls and Ctrl+wheel zooms, as in LYNX's earlier versions. Off, as in FL Studio's Edison: the wheel zooms around the mouse and Shift+wheel scrolls. Also in the audio editor's View menu."),
       "ui-options.txt:audioEditorWheelScrolls" },
+    // round 190zg (owner decision D6 of round 190zb, option a: LYNX's choices stay the default; "FL-exact" gives FL Edison's)
+    { "audioEditor.alternateUndo", TR_NOOP ("Audio editor"), TR_NOOP ("Undo keys follow Alternate undo mode (LYNX)"),
+      TR_NOOP ("In the audio editor, Ctrl+Z and Ctrl+Alt+Z do what Alternate undo mode gives them everywhere else in LYNX (on: Ctrl+Z steps back). Off, as in FL Studio's Edison: Ctrl+Z switches between undo and redo. Its only switch is here."),
+      "ui-options.txt:audioEditorAlternateUndo" },
+    { "audioEditor.largeUndo", TR_NOOP ("Audio editor"), TR_NOOP ("Undo for large samples on at start (LYNX)"),
+      TR_NOOP ("The audio editor starts with Edit › Enable undo for large samples ticked (the undo history has a memory cap). Off, as in FL Studio's Edison: it starts unticked, and an edit of a sample over 16 MiB clears the history. Also in the audio editor's Edit menu, for the session."),
+      "ui-options.txt:audioEditorLargeUndo" },
     // round 190qg (listed in rollup 0.1.32 step 2, off: it moves every toolbar button; round 190qk's EXTRAS.md § 5)
     { "toolbar.grouped", TR_NOOP ("Toolbar"), TR_NOOP ("Grouped look (framed panels, steady spacing)"),
       TR_NOOP ("The main toolbar draws each panel in a raised frame and keeps the panels in their places when the window is resized (the spare room goes into one gap). Off, as in FL Studio: sunk panels spread over the width. Pattern layout. Also in the toolbar's right-click menu."),
@@ -276,7 +311,7 @@ inline constexpr Item items[] = {
     // rollup 0.1.32 step 3 (the owner's step-2 decisions): issue #238's theme option (round 190qj, kept in the theme) and
     // round 190qi's picker / Browser extras (LYNX-only lists; they had no switch), at their defaults: on
     { "theme.tracksFromAccent", TR_NOOP ("Appearance"), TR_NOOP ("Tracks take a muted shade of the accent color"),
-      TR_NOOP ("Tracks, mixer tracks and channels without a color of their own take a muted shade of the accent. Off, or with LYNX's own red accent: FL's grey. The Tracks dot overrides it. Also in Options › Theme."),
+      TR_NOOP ("Tracks, mixer tracks and channels without a color of their own take a muted shade of the accent. Off, or with LYNX's own red accent: FL's gray. The Tracks dot overrides it. Also in Options › Theme."),
       "theme.lynxtheme:tracksFromAccent" },
     { "plugins.recent", TR_NOOP ("Plugins"), TR_NOOP ("Recent plugins in the plugin lists"),
       TR_NOOP ("The last 8 plugins you picked, at the top of the Quick-add palette, the Plugin picker, the empty mixer slot's menu and the Channel rack's + menu. FL Studio has no Recent list. Its only switch is here."),
@@ -297,10 +332,20 @@ inline constexpr Item items[] = {
       "ui-options.txt:browserDoubleClickAdds" },
     // round 190vj (0.1.34 block C, the owner's 12-02 decision on study 190uh, option A): on by default, it only lists files
     { "browser.recentDownloads", TR_NOOP ("Browser"), TR_NOOP ("Recent downloads in the Browser (LYNX)"),
-      TR_NOOP ("The Browser lists the audio files that arrive in your Downloads folder, newest first, each with an Analyse button (tempo, key, loudness, Use in project), and a notice offers to analyse a new one. LYNX watches the folder only once you open the entry, on the system's change notifications. Off: no entry and no notice. Its only switch is here."),
+      TR_NOOP ("The Browser lists the audio files that arrive in your Downloads folder, newest first, each with an Analyze button (tempo, key, loudness, Use in project), and a notice offers to analyze a new one. LYNX watches the folder only once you open the entry, on the system's change notifications. Off: no entry and no notice. Its only switch is here."),
       "ui-options.txt:browserRecentDownloads" },
     // round 190so (0.1.33 block A3, the Playlist view group; FL 2026 checked live 11-29, NOTES.md of the round)
     // #293: REAPER's "Pin tracks to top of arrange view"; FL's track menu has no pin (on: nothing shows until a track is pinned)
+    // issue #503 (round 190yr): REAPER's "Visual spacer"; FL's track menu has none (on: nothing shows until a spacer is
+    // inserted)
+    { "playlist.trackSpacers", TR_NOOP ("Playlist"), TR_NOOP ("Visual spacers between Playlist tracks (LYNX)"),
+      TR_NOOP ("The Playlist track menu gets Visual spacer: Insert spacer above or below the selected tracks leaves an empty band there, to set groups of tracks apart (the drums from the vocals, a reference track at the top), as in REAPER. Remove spacers takes them away. The spacers are saved with the project; nothing that plays changes. Off: the menu goes and the tracks sit together, as in FL Studio; the spacers stay in the project. Its only switch is here."),
+      "ui-options.txt:trackSpacers" },
+    // issue #503 for the Mixer (round 190yv): the same band between Mixer strips; FL's Mixer has its own Separator (a line
+    // that also sets groups apart), this one is a view only (on: nothing shows until a spacer is inserted)
+    { "mixer.trackSpacers", TR_NOOP ("Mixer"), TR_NOOP ("Visual spacers between Mixer strips (LYNX)"),
+      TR_NOOP ("The Mixer track menu gets Visual spacer: Insert spacer left or right of the selected strips leaves an empty band there, to set groups of strips apart, as in REAPER. Unlike FL Studio's Separator it does not make a group. Remove spacers takes them away. The spacers are saved with the project; nothing that plays changes. Off: the menu goes and the strips sit together, as in FL Studio; the spacers stay in the project. Its only switch is here."),
+      "ui-options.txt:mixerSpacers" },
     { "playlist.pinnedTracks", TR_NOOP ("Playlist"), TR_NOOP ("Pin tracks to the top of the Playlist (LYNX)"),
       TR_NOOP ("The Playlist track menu gets Pin to top: a pinned track stays in a band under the ruler while the other tracks scroll under it, as in REAPER (a pinned group header takes its group along). The pins are saved with the project. Off: the menu item goes and every track scrolls, as in FL Studio; the pins stay in the project. Its only switch is here."),
       "ui-options.txt:pinnedTracks" },
@@ -392,10 +437,27 @@ inline constexpr Item items[] = {
     { "playlist.sliceHoverLine", TR_NOOP ("Playlist"), TR_NOOP ("The Slice tool shows its line before you click (LYNX)"),
       TR_NOOP ("With the Slice tool, a faint line follows the mouse over the clips and shows where a click would cut, snapped to the grid as the cut will be. FL Studio shows its line only while the button is held. Its only switch is here."),
       "ui-options.txt:sliceHoverLine" },
+    // issue #490 (round 190xm): FL 2026's Alt+wheel zooms the track heights around the mouse; off by default
+    { "playlist.zoomKeepsTrackTop", TR_NOOP ("Playlist"), TR_NOOP ("Vertical zoom keeps the hovered track's top in place (LYNX)"),
+      TR_NOOP ("Alt+wheel over the Playlist changes the track heights while the top of the track under the mouse stays where it is, so that track grows downwards. Off, as in FL Studio: the zoom centers on the mouse. Its only switch is here."),
+      "ui-options.txt:zoomKeepsTrackTop" },
+    // issue #477 (round 190xm): FL's right click deletes in the Pattern layout; Live's and BandLab's opens the clip menu
+    { "playlist.rightClickDeletes", TR_NOOP ("Playlist"), TR_NOOP ("Right-click deletes Playlist clips in every layout (FL)"),
+      TR_NOOP ("In the Clip-launch and Simple layouts a right click on a Playlist clip deletes it, and a right drag deletes every clip it crosses, as in FL Studio and the Pattern layout. The clip menu stays on the small menu icon at the clip's top left. The clip grid keeps its own menu. Off: a right click on a clip opens its menu there. Its only switch is here."),
+      "ui-options.txt:rightClickDeletesClips" },
+    // round 190xw (B8): the Simple / Clip-launch Playlist's short tool set (core/LayoutStyle.h); on by default, FL's
+    // Pattern layout keeps its whole strip
+    { "playlist.shortToolSets", TR_NOOP ("Playlist"), TR_NOOP ("Short tool sets in the Simple and Clip-launch layouts"),
+      TR_NOOP ("The Simple layout's Playlist toolbar shows Draw, Slice, Delete and Select, the Clip-launch layout's Draw and Select, and a More tools button lists every tool. Every tool key works as before. Off: FL Studio's whole tool strip in every layout. Also in the More tools menu."),
+      "ui-options.txt:shortToolSets" },
     // #316 (round 190st): FL 2026 draws a WAV's cue points on the clip without names (live check 190st fl-04)
     { "playlist.fileMarkerHints", TR_NOOP ("Playlist"), TR_NOOP ("Name a file's markers in the hint bar (LYNX)"),
       TR_NOOP ("Pointing at a marker or region flag of a WAV on an audio clip shows its name and time in the hint bar. FL Studio draws the flags without names. Its only switch is here."),
       "ui-options.txt:fileMarkerHints" },
+    // round 190zk-C (ledger D-tempoDetect:4.0:ca8e89): FL's Tempo detection dialog has no picture of the beats
+    { "playlist.tempoBeatPreview", TR_NOOP ("Playlist"), TR_NOOP ("Beat preview in Tempo detection (LYNX)"),
+      TR_NOOP ("The Tempo detection dialog (an audio clip's Detect tempo) shows the sample's waveform with the beats the estimated tempo gives, bars brighter; pointing at a button shows that tempo's beats. FL Studio's dialog has text only. Its only switch is here."),
+      "ui-options.txt:tempoBeatPreview" },
     // #314 (round 190st): REAPER's stretch marker rate; FL has no stretch markers in its Playlist
     { "playlist.stretchSpeeds", TR_NOOP ("Playlist"), TR_NOOP ("Show stretch speeds on clips (LYNX)"),
       TR_NOOP ("While a stretch marker is pointed at or dragged, each part of the clip between two markers shows its playback speed (x1.25 faster, x0.80 slower) and a light tint. Its only switch is here."),
@@ -435,14 +497,156 @@ inline constexpr Item items[] = {
     { "rack.shiftDragSelection", TR_NOOP ("Channel Rack"), TR_NOOP ("Shift+drag a selected channel's volume or pan knob: every selected channel follows (LYNX)"),
       TR_NOOP ("With several channels selected in the Channel rack, Shift+drag on the volume or pan knob of one of them moves that knob on every selected channel, each by the same amount. FL Studio's Shift does nothing on these knobs. Its only switch is here."),
       "ui-options.txt:rackShiftDragSelection" },
+    // issue #451 (round 190y6, core/RowGrid.h): FL 2026 has no step length per channel (REA: its rack and channel forms);
+    // on by default: a column and a menu, FL's 1/16 rows, gestures and files unchanged until a row gets a length
+    { "rack.stepLengths", TR_NOOP ("Channel Rack"), TR_NOOP ("Step length per row: polyrhythms in the step sequencer (LYNX)"),
+      TR_NOOP ("Each Channel rack row can have its own step length (1/8, 1/8T, 1/16 5:4...): its steps are drawn at their real duration and its loop point counts them, so rows of different lengths and rates play against each other. Set it in the step-length column (shown with Advanced looping or once a row has a length) or the channel menu's Step length. FL Studio's rows all use 1/16; exports write the notes where they play. Its only switch is here."),
+      "ui-options.txt:rackStepLengths" },
     { "rack.selectionControls", TR_NOOP ("Channel Rack"), TR_NOOP ("Knobs and mute switches of a selected channel change every selected channel (LYNX)"),
       TR_NOOP ("With several channels selected in the Channel rack, a plain drag or reset of one of their volume or pan knobs, and a click on one of their mute switches, act on every selected channel, as Ableton Live's mixer does. Off, as in FL Studio: only that channel changes (the channel menu's Mute selected stays). Its only switch is here."),
       "ui-options.txt:rackSelectionControls" },
+    // issue #536 (round 191k-B, core/StepPreview.h): FL 2026's step clicks are silent (REA_rodada165a / 165z-b); on by default
+    // (a sound on a click FL leaves silent, no file or key change): "FL-exact" turns it off
+    { "rack.stepPreview", TR_NOOP ("Channel Rack"), TR_NOOP ("Play a step's sound when it is turned on (LYNX)"),
+      TR_NOOP ("Clicking a step on in the Channel rack's step sequencer plays its channel once, through the channel's mixer track, while the song is stopped. A step turned off stays silent, and nothing is added to the undo history. FL Studio's step clicks are silent. Its only switch is here."),
+      "ui-options.txt:rackStepPreview" },
     // round 190vq (issue #407): FL renumbers the default-named patterns after a clone (live check, round 190ri); on by default
     // at the owner's brief, a name only, no gesture, key, file field or sound changes
     { "patterns.cloneKeepsNames", TR_NOOP ("Playlist"), TR_NOOP ("Keep existing pattern names when cloning"),
       TR_NOOP ("On by default: Clone (Patterns menu, the Picker's pattern menu, Ctrl+Shift+C) names the copy after its source (\"Pattern 3 #2\") and leaves every other pattern's name as it is. Off, as in FL Studio: a copy of a pattern with a default name takes the next number and the default-named patterns after it move down one (Pattern 4 becomes Pattern 5). Its only switch is here."),
       "ui-options.txt:cloneKeepsNames" },
+    // round 190wm (issue #456, yannikthegenius): off = FL's rule (a pattern plays the channels; their knobs are the channel's)
+    { "patterns.uniqueClonesChannels", TR_NOOP ("Playlist"), TR_NOOP ("Make unique also clones the pattern's channels"),
+      TR_NOOP ("Make unique (the clip menu, Edit, Shift+V while dragging a copy) also clones every channel the pattern plays and moves the copy's notes to the clones, so the copy has its own volume, pan and settings. Off, as in FL Studio: the copy gets its own notes but plays the same channels. Its only switch is here."),
+      "ui-options.txt:uniqueClonesChannels" },
+    // round 190wm (issue #476, yannikthegenius): off since 0.1.35, a plain click selects the track (the column is a LYNX extra, #300)
+    { "playlist.ioOneClick", TR_NOOP ("Playlist"), TR_NOOP ("A click on the I/O column opens the Mixer routing (LYNX)"),
+      TR_NOOP ("On a linked track header's I/O column a plain click shows the track's routing in the Mixer, as before 0.1.35. Off: a plain click selects the track like the rest of the header, and Ctrl+click shows the routing. Also in Customize › Track header."),
+      "ui-options.txt:ioOneClick" },
+    // round 190wm (issue #468, audio2000): on by default (the owner's decision); no sound changes while the signal is sane
+    { "audio.outputGuard", TR_NOOP ("Mixer"), TR_NOOP ("Output guard"),
+      TR_NOOP ("On by default: when the sound turns invalid or runs away (far over 0 dBFS for a moment, as a filter or a feedback loop that blows up), the output is muted at once, every effect and plugin is reset (Stop sound), a notice says so, and the sound comes back once it is clean. A normal mix, however loud, is never touched. Off: the output is only clamped to full scale. Its only switch is here."),
+      "ui-options.txt:outputGuard" },
+    // round 191m (issue #468, audio2000's armed-track loop): on by default; no sound changes unless the output comes back
+    // on a monitored input
+    { "audio.loopGuard", TR_NOOP ("Mixer"), TR_NOOP ("Input loop guard"),
+      TR_NOOP ("On by default: when what LYNX plays comes back on an input an armed track is listening to (the input is a monitor of the output, a loopback, or a microphone at the speakers), the input is no longer heard, so the sound can't go round and grow; a notice says so and has a button to hear the input again. Recording goes on. Off: the input is always heard as the track's monitoring says. Its only switch is here."),
+      "ui-options.txt:loopGuard" },
+    // round 190zk (round 190zh's owner decision 1, core/Pdc.h automatedSlotFade): on by default, LYNX's crossfade as before;
+    // off (and "FL-exact"): FL's step
+    { "mixer.automatedSlotFade", TR_NOOP ("Mixer"), TR_NOOP ("Effect slots switched by automation fade (LYNX)"),
+      TR_NOOP ("On by default: when an automation clip switches a mixer effect slot on or off, the slot crossfades in about 3 ms, as the slot's own switch does, so the switch never clicks. Off, as in FL Studio: the slot steps on or off at once. Its only switch is here."),
+      "ui-options.txt:automatedSlotFade" },
+    // round 190zk (audit E-smartDisable a24bfd, core/MixerOps.h showSleepingSlots): visual only, on by default
+    { "mixer.sleepingSlots", TR_NOOP ("Mixer"), TR_NOOP ("Sleeping effect slots show a dim LED (LYNX)"),
+      TR_NOOP ("On by default: in the Mixer's effect slots, the LED of an effect that Smart disable has left out while its input is silent turns dim, and its hint says so; it lights up again as soon as sound comes back. FL Studio shows nothing. Its only switch is here."),
+      "ui-options.txt:sleepingSlots" },
+    // round 190wx (0.1.35 robustness, C11): on by default; hosting only, no gesture, file or sound change
+    { "plugins.crashProneSeparate", TR_NOOP ("Plugins"), TR_NOOP ("Crash-prone plugins run in a separate process (LYNX)"),
+      TR_NOOP ("Plugins that crashed on this computer before, and the few that crash most often in LYNX's crash reports, run in a process of their own, so a crash closes that plugin and not your project. Off, as in FL Studio: every plugin runs inside LYNX unless you make it bridged. Its only switch is here."),
+      "ui-options.txt:crashProneSeparate" },
+    // issue #522 (round 190zs, core/PluginTitle.h): visual only, on by default; FL's plugin windows show no format
+    { "plugins.formatInTitle", TR_NOOP ("Plugins"), TR_NOOP ("Plugin format in plugin window titles (LYNX)"),
+      TR_NOOP ("A third-party plugin's window title says its format after its name, as \"Compressor [VST3]\" (VST2, VST3, CLAP, LV2 or AU; \"32-bit\" for a plugin in the 32-bit bridge). FL Studio shows no format: switch this off for FL's titles. Its only switch is here."),
+      "ui-options.txt:pluginFormatInTitle" },
+    // round 191u (item d2, core/Discover.h): visual only, on by default; FL's docked plugin windows have no such button
+    { "plugins.popOutButton", TR_NOOP ("Plugins"), TR_NOOP ("Pop-out button on docked plugin windows (LYNX)"),
+      TR_NOOP ("A docked plugin window's title strip has a button that pops it out into a window of its own, which you can move anywhere, even outside LYNX; a popped-out window's header has one to dock it back. FL Studio has only its menu's Detached item, which stays. Its only switch is here."),
+      "ui-options.txt:pluginPopOutButton" },
+    // round 191u (items c1, c2, e1; owner decision O6, core/Discover.h): off by default, on in FL-exact
+    { "menus.flExact", TR_NOOP ("Windows"), TR_NOOP ("FL-exact menus"),
+      TR_NOOP ("Puts the menu bar back as it was before LYNX's own sections: Layout style in the middle of View, Welcome... in Help without Work like or What LYNX can do, and no LYNX SHARE groups in Add, Options, Tools and File › Export. The FL-exact button turns it on. Its only switch is here."),
+      "ui-options.txt:menusFlExact" },
+    // round 191u (round 2, item a1; owner decision O2): visual, on by default, off in FL-exact
+    { "toolbar.searchField", TR_NOOP ("Toolbar"), TR_NOOP ("Search field for the command palette (LYNX)"),
+      TR_NOOP ("The command palette's magnifier becomes a field reading \"Search ( ? )\" where the toolbar has room, so it is easy to find; a click or ? opens the palette. Off: the magnifier alone. Its only switch is here."),
+      "ui-options.txt:toolbarSearchField" },
+    // round 191u (round 2, item b1): visual, on by default; FL-exact and FL-exact menus leave it out
+    { "menus.lynxCategory", TR_NOOP ("Plugins"), TR_NOOP ("LYNX SHARE group in the Add and slot menus (LYNX)"),
+      TR_NOOP ("The Add menu, the Channel rack's + and the mixer slot menus start with a LYNX SHARE group of LYNX's own instruments and effects, which also stay in their usual folders; the Plugin picker lists the instruments under LYNX SHARE. Its only switch is here."),
+      "ui-options.txt:menusLynxCategory" },
+    // round 191u (round 2, item b1): visual, on by default, off in FL-exact
+    { "startPage.suggestions", TR_NOOP ("Windows"), TR_NOOP ("\"Did you know\" cards on the start page (LYNX)"),
+      TR_NOOP ("The start page shows three of LYNX's own features under the recent projects, each with Try it and a close button, three others at the next start, and offers \"Choose a layout\" among the ways to start. Also the tick \"Show suggestions on the start page\" hides the cards."),
+      "ui-options.txt:startPageSuggestions" },
+    // round 191u (round 3, item c3; owner decision O1): visual, on by default in every layout, off in FL-exact
+    { "toolbar.layoutSwitch", TR_NOOP ("Toolbar"), TR_NOOP ("Layout switch beside the menus (LYNX)"),
+      TR_NOOP ("A small button right of the menus names the layout in use (Pattern, Clip-launch or Simple); a click offers the three layouts and Work like. It hides when the window is too narrow for it. Also in View, the first row."),
+      "ui-options.txt:toolbarLayoutSwitch" },
+    // round 191u (round 3, items c4 and f1): notices, on by default, off in FL-exact
+    { "tips.layoutSuggest", TR_NOOP ("Windows"), TR_NOOP ("Suggest the Clip-launch layout to Ableton Live users (LYNX)"),
+      TR_NOOP ("When a Live set is opened, or Live's keys are pressed, in the Pattern or Simple layout, a notice offers the Clip-launch layout; at most twice, a week apart, never while playing. Also its own Don't suggest again, and Help › Show tips and hints."),
+      "ui-options.txt:tipsLayoutSuggest" },
+    { "tips.didYouKnow", TR_NOOP ("Windows"), TR_NOOP ("\"Did you know\" tips while you work (LYNX)"),
+      TR_NOOP ("When what you do shows that one of LYNX's own features would help (a third instrument added: Helix), a notice names it: one tip a session at most, never in the first ten minutes or while playing, and each tip only once. Also No more tips on the tip, and Help › Show tips and hints."),
+      "ui-options.txt:tipsDidYouKnow" },
+    // issue #501 (round 190yr, ui/Motion.h smoothView): visual only, on by default and in FL-exact (FL's animations glide too)
+    { "appearance.smoothView", TR_NOOP ("Appearance"), TR_NOOP ("The wheel's zoom and scroll glide into place"),
+      TR_NOOP ("In the Playlist and the Piano roll a notch of the wheel scrolls, and Ctrl+wheel zooms, with a short ease-out instead of a jump, so the eye keeps its place. The Playlist's zoom glides where its window is drawn with the GPU (elsewhere it jumps, to keep drawing light). Off: both jump at once. Also switched off, with every other interface animation, by Settings › General › Animations."),
+      "ui-options.txt:smoothView" },
+    // round 190yl (K-animation 93d429, ui/Motion.h panelFade): visual only, on by default; FL shows a docked panel at once
+    { "appearance.panelFade", TR_NOOP ("Appearance"), TR_NOOP ("Panels fade in and out (LYNX)"),
+      TR_NOOP ("A docked panel (Channel rack, Mixer, Piano roll...) fades in or out in a tenth of a second when it opens or closes. FL Studio shows and hides it at once. Also switched off, with every other interface animation, by Settings › General › Animations."),
+      "ui-options.txt:panelFade" },
+    // issue #422 (round 190xm, ui/Theme.h colour::areas): visual only, on by default
+    { "appearance.areaTones", TR_NOOP ("Appearance"), TR_NOOP ("Each area keeps a tone of its own (LYNX)"),
+      TR_NOOP ("The top bar gets a baked-in band, the Browser a slightly deeper, cooler tint behind its names, the Mixer a deeper well with a lit top edge, and the title strips of plugin windows a cool tone for instruments and a warm one for effects, so the areas stand apart. Worked out from the theme's colors; Settings › Theme's area dots set an area's own color. Off: one surface everywhere. Its only switch is here."),
+      "ui-options.txt:areaTones" },
+    // issues #376 / #377 (round 190xm, core/ClipCues.h): visual only, on by default
+    { "playlist.channelVolumeCue", TR_NOOP ("Playlist"), TR_NOOP ("Clips say when their channel is at -inf dB (LYNX)"),
+      TR_NOOP ("An audio clip whose channel's volume is all the way down shows \"(channel at -inf dB)\" after its name, so a clip that stays silent shows why. FL Studio has no such cue. Its only switch is here."),
+      "ui-options.txt:channelVolumeCue" },
+    { "playlist.insertSoloCue", TR_NOOP ("Playlist"), TR_NOOP ("Show a Mixer solo that no Playlist track shows (LYNX)"),
+      TR_NOOP ("When an insert is soloed in the Mixer and no Playlist track is linked to it, a tag in the Playlist's top-right corner names it: everything else is silent. FL Studio has no such tag. Its only switch is here."),
+      "ui-options.txt:insertSoloCue" },
+    // issue #498 (round 190xm, core/WorkClock.h): FL's working time counts all the time the project is open (REA 167g)
+    { "files.workTimeActive", TR_NOOP ("Files"), TR_NOOP ("Working time counts only while you work (LYNX)"),
+      TR_NOOP ("Project info's working time stops while LYNX is in the background and after 5 minutes without a click, a key or playback. Off, as in FL Studio: it counts all the time the project is open. Its only switch is here."),
+      "ui-options.txt:workTimeActive" },
+    // round 190yw (audit F-midiLearn:6.0:814d4a, core/InputExtras.h): off by default (mapped keys take plain keys)
+    { "midi.mapModesPattern", TR_NOOP ("Controllers"), TR_NOOP ("MIDI Map Mode and Key Map Mode in the Pattern layout (LYNX)"),
+      TR_NOOP ("Options › MIDI Map Mode and Key Map Mode map MIDI controls and computer keys to buttons and controls, as in the Clip-launch layout. Its only switch is here."),
+      "ui-options.txt:mapModesPattern" },
+    // round 190yw (audit F-typingKeyboard:3.0:b5a415): off by default (C and V are notes of FL's typing keyboard)
+    { "typing.velocityKeys", TR_NOOP ("Controllers"), TR_NOOP ("C and V set the typing keyboard's velocity (LYNX)"),
+      TR_NOOP ("While the typing keyboard plays notes, C lowers and V raises their velocity in steps of 20, as Ableton Live's computer keyboard does; those two keys then play no note. Its only switch is here."),
+      "ui-options.txt:typingVelocityKeys" },
+    // round 190yw (audit J-undo:3.0:648480, core/InputExtras.h): on by default (two menu items, no FL gesture changes)
+    { "pianoRoll.undoItems", TR_NOOP ("Piano Roll"), TR_NOOP ("Undo in the Piano roll's Edit menu (LYNX)"),
+      TR_NOOP ("The Piano roll's Edit menu starts with the main Edit menu's Undo and Undo backwards (Undo and Redo in the Clip-launch and Simple layouts). FL Studio has them only in its main Edit menu: switch this off for FL's Piano roll menu. Its only switch is here."),
+      "ui-options.txt:pianoRollUndoItems" },
+    // issue #533 (round 191j, core/InputExtras.h): on by default (FL does nothing with these keys while a menu is open)
+    { "menus.shortcutsClose", TR_NOOP ("Editing"), TR_NOOP ("Shortcuts work while a menu is open (LYNX)"),
+      TR_NOOP ("A shortcut with Ctrl, Alt or Cmd, or a function key, pressed while a menu or a right-click menu is open closes the menu and runs, as in most apps. Off, as in FL Studio: the open menu keeps those keys and nothing happens. Its only switch is here."),
+      "ui-options.txt:menuShortcutsClose" },
+    // round 190zb (audit F-captureMidi:4.0:75b034, core/CaptureCue.h): on by default (a dot only, no gesture)
+    { "record.captureReady", TR_NOOP ("Recording"), TR_NOOP ("Dot on Record when Capture MIDI has notes (LYNX)"),
+      TR_NOOP ("A small dot on the Record button shows that notes were played without recording since the last Capture MIDI, as Ableton Live lights its Capture button. FL Studio has no such dot: switch this off for FL's look. Its only switch is here."),
+      "ui-options.txt:captureReadyCue" },
+    // round 190zb (audit F-stepEdit:1.0:b1136e, core/StepEdit.h): off by default (Number pad 1-9 select patterns in FL)
+    { "stepEdit.lengthKeys", TR_NOOP ("Recording"), TR_NOOP ("Number pad keys set the step edit length (LYNX)"),
+      TR_NOOP ("While Step edit is on and the transport is stopped, Number pad 1 to 7 set the step to a whole, half, quarter, 8th, 16th, 32nd or 64th note, and Number pad 0 gives the toolbar snap back, as Logic's step input. Off, as in FL Studio: the step is the snap and those keys select patterns. Its only switch is here."),
+      "ui-options.txt:stepEditLengthKeys" },
+    // round 190zb (audit F-metronome:3.0:795ee0, core/MetronomeVoice.h clickAt): off by default (changes what is heard)
+    { "metronome.accents", TR_NOOP ("Transport"), TR_NOOP ("Metronome accents and subdivisions (LYNX)"),
+      TR_NOOP ("The metronome button's right-click menu gets Subdivisions (eighths, triplets, sixteenths between the beats, at half level) and Accents (any beats of the bar play the accented click). Off, as in FL Studio: only the bar's first beat is accented. Its only switch is here."),
+      "ui-options.txt:metronomeExtras" },
+    // round 190zb (audit F-midiLearn:3.0:7fed7d, core/MidiLearnDetect.h): off by default (FL has neither; Live's takeover
+    // and the 14-bit / endless detection change what a linked controller does)
+    { "midi.valueScaling", TR_NOOP ("Controllers"), TR_NOOP ("Pickup scales the value instead of waiting (LYNX)"),
+      TR_NOOP ("With Pickup (takeover mode) on, a knob that is out of step moves the parameter in the same direction, scaled so both reach the end together, as Ableton Live's Value Scaling. Off, as in FL Studio: the knob does nothing until it reaches the parameter's value. Its only switch is here."),
+      "midi-settings.txt:valueScaling" },
+    { "midi.learnDetect", TR_NOOP ("Controllers"), TR_NOOP ("MIDI learn detects 14-bit and endless controllers (LYNX)"),
+      TR_NOOP ("For two seconds after a link is learned, LYNX watches the controller: a 14-bit pair (CC 0-31 with the CC 32 higher) moves the control in 16384 steps, and an endless encoder moves it up and down in steps instead of jumping. Settings › MIDI › Links shows and changes the kind with a right-click. Its only switch is here."),
+      "midi-settings.txt:learnDetect" },
+    // round 190zb_c (audit G-audioDecode:6.0:bc876b, core/GaplessMp3.h): off by default (it changes an MP3's timing vs FL)
+    { "files.mp3Gapless", TR_NOOP ("Files"), TR_NOOP ("Gapless MP3 (trim encoder delay)"),
+      TR_NOOP ("MP3 samples added from now on play without the encoder's delay and the silent header frame, as most players and Ableton Live play them: about 51 ms earlier than in FL Studio, which keeps that delay. Projects already made keep their timing. Its only switch is here."),
+      "ui-options.txt:mp3GaplessNew" },
+    // round 191s (Discord: a take LYNX "could not create" in Documents, core/WriteBlock.h): on by default, a dialog only
+    { "files.explainBlockedWrites", TR_NOOP ("Files"), TR_NOOP ("Explain blocked recordings, saves and exports (LYNX)"),
+      TR_NOOP ("On by default: when the system does not let LYNX write a recording, a project or an export, a window says why in plain words and what to do. On Windows it names Controlled folder access (Windows Security › Ransomware protection), the usual cause, and has buttons to open Windows Security or choose another folder. Off: a short message with the reason, as before. Its only switch is here."),
+      "ui-options.txt:explainBlockedWrites" },
     { "midi.gamepad", TR_NOOP ("Controllers"), TR_NOOP ("Use a game controller"),
       TR_NOOP ("A game controller plays the transport and can be linked to any control like a MIDI controller. Also on the MIDI page."),
       "midi-settings.txt:gamepad" },
@@ -464,11 +668,12 @@ constexpr int sectionRank (std::string_view section) noexcept
 }
 
 // Round 190qx: the extras that only change what you see (the page draws a small picture of each beside its switch)
-inline constexpr std::string_view visualIds[] = { "mixer.loudness",        "mixer.stripInserts",     "playlist.trackInserts", "playlist.sectionsLane",
+inline constexpr std::string_view visualIds[] = { "mixer.loudness",        "mixer.loudnessSimple", "mixer.phase", "mixer.stripInserts",     "playlist.trackInserts", "playlist.sectionsLane",
                                                   "playlist.chordLane",    "playlist.shadeFadedAudio", "pianoRoll.chordHighlight", "simple.projectName",
                                                   "controlBar.liveScale",  "general.hoverValues",    "pianoRoll.songBarsRuler", "mixer.peakValues",
                                                   "mixer.correlation",     "playlist.dimUnselectedTracks", "playlist.darkenMutedTracks", "toolbar.grouped",
-                                                  "playlist.sliceHoverLine", "playlist.stretchSpeeds" };
+                                                  "playlist.sliceHoverLine", "playlist.stretchSpeeds", "appearance.areaTones",
+                                                  "appearance.smoothView" };
 
 constexpr bool isVisual (std::string_view id) noexcept
 {

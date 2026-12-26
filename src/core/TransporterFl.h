@@ -71,6 +71,9 @@ public:
     void prepare (float sampleRate);
     void setParam (int k, float v) noexcept;
     void clear() noexcept;   // the DSP's state (not the loop buffers)
+    // FL's Flush when playback starts (round 190wp, FPD_Flush): the state is cleared and the flush fades the output
+    // out from fully open (FL ran the plug-in before the transport started), clears the loops and fades back in
+    void transportFlush() noexcept;
     int latency() const noexcept;
     // inL/inR the audio, detL/detR the detector input, beat the bar position per sample; sends may be null
     void process (const float* inL, const float* inR, const float* detL, const float* detR, const float* beat, float* outL, float* outR,
@@ -105,6 +108,8 @@ public:
 
 private:
     bool onset (Band& b, float x, float threshold) const noexcept;
+    int bands (float x, float thr, Svf* f, Band* bd) const noexcept;
+    bool detectorAtRest (float thr) const noexcept; // round 190zk: zeros leave the bands' state as it is (TransporterFl.cpp)
     void compute (int n) noexcept;
 
     // constants
@@ -126,6 +131,7 @@ private:
     // the wrapper (TransientLooperImpl)
     float rate = -1, fadeCoef = 0, fade[2] {}, rawMinLen = 0, rawBounce = 0, tempo = 60;
     bool flushRequest = false, bypassFlag = false;
+    bool bandsAtRest = false; // round 190zk: this chunk's detector input is zeros and its bands rest (compute() skips them)
     long long mode = 0, lenIndex = 0, trigIndex = 0;
     std::vector<float> in[5], out[4];
 };

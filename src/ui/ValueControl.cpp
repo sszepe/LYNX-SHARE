@@ -1,13 +1,18 @@
 #include "ui/ValueControl.h"
+#include "ui/HintBar.h" // (round 190yl: titleFromHint)
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 
 #include <cmath>
 
 #include "core/KnobWheel.h" // (issue #302, round 190sr)
 #include "core/LayoutStyle.h" // (round 190td)
+#include "core/SessionKeys.h" // (round 190yl: Live's Ctrl+M / Ctrl+K captions)
 #include "core/ValueMath.h"
 #include "ui/AutomationUi.h"
 #include "ui/I18n.h"
+#include "ui/MenuKey.h" // (round 190yv, K-a11yKeyboard 4d044a: menukey::place)
+#include "ui/Motion.h" // (issue #501, round 190yv: the read-out's glide and fade)
+#include "ui/TextCache.h" // (round 190zx: drawFittingText)
 #include "ui/Theme.h"
 #include "ui/ToolWindow.h"
 #include "ui/WindowOwner.h"
@@ -21,6 +26,7 @@ constexpr const char* hintMenuProperty = "lynxHintMenu";
 constexpr const char* hintAutoProperty = "lynxHintAuto";
 constexpr const char* ownContractProperty = "lynxOwnContract";
 constexpr const char* ownMenuProperty = "lynxOwnMenu";
+constexpr const char* ownReadoutProperty = "lynxOwnReadout"; // (issue #445)
 constexpr const char* configuredProperty = "lynxContract";
 constexpr const char* sensitivityProperty = "lynxDragPixels";
 
@@ -490,12 +496,41 @@ std::unique_ptr<juce::Component> makeSetKnob (const ValueSpec& spec, double curr
     return std::make_unique<SetKnobPanel> (spec, current, std::move (set));
 }
 
+namespace
+{
+// round 190yv (C-controlMenu f0e1ec): a value menu's edit under the undo step name `action` (core/UndoNames.h). The name of
+// an edit its caller names itself (editSong with an action: "knob tweak (Channel volume)") wins; this one names the rest
+void namedValueEdit (AudioEngine* engine, undonames::Action action, const std::function<void()>& edit)
+{
+    if (engine == nullptr)
+    {
+        edit();
+        return;
+    }
+    const AudioEngine::NamedEdit named (*engine, action);
+    edit();
+}
+
+// round 190yv (C-controlMenu f0e1ec): the value menus' hint-bar texts (one place: FL's and Live's menus share them)
+juce::String resetHint() { return tr ("Sets the control back to its default value"); }
+} // namespace
+
 void addValueItems (juce::PopupMenu& menu, juce::Component& target, AudioEngine* engine, const ValueSpec& spec, double current,
                     std::function<void (double)> set)
 {
     // in FL's order (REA round 149 [EXEC]: FL's parameter menu): Reset, Automation, Remote control, Value
+    // round 190yv (C-controlMenu f0e1ec): each row has its hint-bar text; Reset and Paste value are named undo steps
     juce::Component::SafePointer<juce::Component> safe (&target);
-    menu.addItem (tr ("Reset ({0})", { spec.text (spec.defaultValue) }), [spec, set] { set (spec.defaultValue); });
+    addItemWithHint (menu, tr ("Reset ({0})", { spec.text (spec.defaultValue) }), true, [spec, set, engine] {
+        namedValueEdit (engine, undonames::Action::valueReset, [&] { set (spec.defaultValue); });
+    }, resetHint());
+    if (! spec.presets.empty()) // round 190zx: FL's "Set" submenu (Time GATE / Arpeggiator TIME: 1/4 step .. 4 steps)
+    {
+        juce::PopupMenu presets;
+        for (const auto& [name, value] : spec.presets)
+            presets.addItem (name, true, std::abs (current - value) < 1.0e-6, [set, value = value] { set (value); });
+        menu.addSubMenu (tr ("Set"), presets);
+    }
 
     if (engine != nullptr && spec.target)
         addAutomationItem (menu, *engine, *spec.target, true);
@@ -506,33 +541,98 @@ void addValueItems (juce::PopupMenu& menu, juce::Component& target, AudioEngine*
     static double copied = -1.0;
     const auto range = spec.maximum - spec.minimum;
     menu.addSectionHeader (tr ("Value"));
-    menu.addItem (tr ("Copy value"), range > 0.0, false, [spec, current, range] { copied = (current - spec.minimum) / range; });
-    menu.addItem (tr ("Paste value"), copied >= 0.0 && range > 0.0, false, [spec, set, range] {
-        set (juce::jlimit (spec.minimum, spec.maximum, spec.minimum + copied * range));
-    });
-    menu.addItem (tr ("Type in value..."), [safe, spec, current, set] {
+    addItemWithHint (menu, tr ("Copy value"), range > 0.0, [spec, current, range] { copied = (current - spec.minimum) / range; },
+                     tr ("Copies where the control stands in its range, to paste into any control"));
+    addItemWithHint (menu, tr ("Paste value"), copied >= 0.0 && range > 0.0, [spec, set, range, engine] {
+        namedValueEdit (engine, undonames::Action::valuePaste, [&] { set (juce::jlimit (spec.minimum, spec.maximum, spec.minimum + copied * range)); });
+    }, tr ("Sets the control to the copied place in its range"));
+    addItemWithHint (menu, tr ("Type in value..."), true, [safe, spec, current, set] {
         if (safe == nullptr)
             return;
         if (spec.typeInSpec != nullptr && spec.toTypeIn && spec.fromTypeIn) // (round 190mv: other units, FL's Master pitch in Hz)
             typeValue (*safe, *spec.typeInSpec, spec.toTypeIn (current), [set, from = spec.fromTypeIn] (double v) { set (from (v)); });
         else
             typeValue (*safe, spec, current, set);
-    });
+    }, tr ("Type the exact value"));
     // FL's "Set..." (round 190mv, DF-146): the big knob window
-    menu.addItem (tr ("Set..."), range > 0.0, false, [spec, current, set] {
+    addItemWithHint (menu, tr ("Set..."), range > 0.0, [spec, current, set] {
         openToolWindow (makeSetKnob (spec, current, set), tr ("Knob"), "set-knob");
-    });
+    }, tr ("Opens a big knob in its own window for fine adjusting"));
+}
+
+void addLiveValueItems (juce::PopupMenu& menu, juce::Component& target, AudioEngine* engine, const ValueSpec& spec, double current,
+                        std::function<void (double)> set)
+{
+    using sessionkeys::Command;
+    const auto automatable = engine != nullptr && spec.target.has_value();
+    // round 190yv (C-controlMenu f0e1ec): hint-bar texts; Return to Default is a named undo step (as FL's menu's Reset)
+    const auto showHint = tr ("Shows this control's automation lane");
+    addItemWithHint (menu, tr ("Show Automation"), automatable, [engine, t = spec.target] {
+        if (engine != nullptr && t)
+            createAutomationLane (*engine, *t);
+    }, showHint);
+    addItemWithHint (menu, tr ("Show Automation In New Lane"), automatable, [engine, t = spec.target] {
+        if (engine != nullptr && t)
+            createAutomationLane (*engine, *t);
+    }, showHint);
+    menu.addSeparator();
+    addItemWithHint (menu, tr ("Return to Default"), true, [spec, set, engine] {
+        namedValueEdit (engine, undonames::Action::valueReset, [&] { set (spec.defaultValue); });
+    }, resetHint());
+    menu.addSeparator();
+    const auto mapItem = [&] (const char* text, Command key, bool keyMode, const juce::String& hint) {
+        addItemWithHint (menu, tr (text) + sessionkeys::menuKey (key, layoutstyle::Style::clipLaunch), automatable && onValueMenuEditMap != nullptr,
+                         [keyMode, t = spec.target] {
+                             if (onValueMenuEditMap != nullptr && t)
+                                 onValueMenuEditMap (keyMode, *t);
+                         }, hint);
+    };
+    mapItem (TR_NOOP ("Edit MIDI Map"), Command::midiMapMode, false, tr ("Links this control to a MIDI controller"));
+    mapItem (TR_NOOP ("Edit Key Map"), Command::keyMapMode, true, tr ("Links this control to a computer key"));
+    menu.addSeparator();
+    addItemWithHint (menu, tr ("Copy Parameter Name"), spec.name.isNotEmpty(), [name = spec.name] { juce::SystemClipboard::copyTextToClipboard (name); },
+                     tr ("Copies the control's name to the clipboard"));
+    // FL's menu (LYNX's links, events, initial value, Copy / Paste / Type in value, Set...) stays one step away
+    juce::PopupMenu more;
+    if (spec.name.isNotEmpty())
+        more.addSectionHeader (spec.name + ": " + spec.text (current));
+    addValueItems (more, target, engine, spec, current, std::move (set));
+    menu.addSeparator();
+    menu.addSubMenu (tr ("More (FL Studio's menu)"), more);
 }
 
 void showValueMenu (juce::Component& target, AudioEngine* engine, const ValueSpec& spec, double current, std::function<void (double)> set)
 {
     juce::PopupMenu menu;
 
+    if (layoutstyle::current() == layoutstyle::Style::clipLaunch) // round 190yl: Live's menu (capture 190yl L4)
+    {
+        addLiveValueItems (menu, target, engine, spec, current, std::move (set));
+        menu.showMenuAsync (menukey::place (juce::PopupMenu::Options().withTargetComponent (&target).withMousePosition())); // (round 190yv: from the keyboard at the control)
+        return;
+    }
+    if (layoutstyle::current() == layoutstyle::Style::simple) // round 190yl (audit C-controlMenu 11055c): a beginner's two rows
+    {
+        juce::PopupMenu full;
+        if (spec.name.isNotEmpty())
+            full.addSectionHeader (spec.name + ": " + spec.text (current));
+        addValueItems (full, target, engine, spec, current, std::move (set));
+        if (spec.name.isNotEmpty())
+            menu.addSectionHeader (spec.name + ": " + spec.text (current));
+        for (juce::PopupMenu::MenuItemIterator it (full); it.next();)
+            if (const auto& item = it.getItem(); item.subMenu == nullptr && (item.text.startsWith (tr ("Reset ({0})", { spec.text (spec.defaultValue) })) || item.text == tr ("Type in value...")))
+                menu.addItem (juce::PopupMenu::Item (item));
+        menu.addSeparator();
+        menu.addSubMenu (tr ("More..."), full); // (the key "More" means "increase" in some tables)
+        menu.showMenuAsync (menukey::place (juce::PopupMenu::Options().withTargetComponent (&target).withMousePosition())); // (round 190yv: from the keyboard at the control)
+        return;
+    }
+
     if (spec.name.isNotEmpty())
         menu.addSectionHeader (spec.name + ": " + spec.text (current));
 
     addValueItems (menu, target, engine, spec, current, std::move (set));
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&target).withMousePosition());
+    menu.showMenuAsync (menukey::place (juce::PopupMenu::Options().withTargetComponent (&target).withMousePosition())); // (round 190yv: from the keyboard at the control)
 }
 
 void typeValue (juce::Component& target, const ValueSpec& spec, double current, std::function<void (double)> set)
@@ -572,7 +672,7 @@ public:
         setOpaque (false);
     }
 
-    void show (juce::Component& over, juce::Rectangle<int> control, const juce::String& newText, bool transient)
+    void show (juce::Component& over, juce::Rectangle<int> control, const juce::String& newText, bool transient, bool eased = false)
     {
         auto* top = over.getTopLevelComponent();
 
@@ -591,7 +691,35 @@ public:
         if (b.getY() < 2) // no room above: below the control
             b.setY (r.getBottom() + 3);
 
-        setBounds (b.constrainedWithin (top->getLocalBounds().reduced (2)));
+        // issue #501 (round 190yv, item 2): the hover read-out (`eased`; Settings › General › "Show a control's value next to the
+        // mouse"): with Settings › General › Animations on, a shown read-out glides to its new place
+        // (an exponential ease-out over ~0.1 s, driven by the display's vertical blank) instead of jumping with every pointer
+        // move, and a new one fades in over motion::fastMs. Animations off: it jumps and shows at once, as before. Nothing
+        // runs once it has landed.
+        const auto target = b.constrainedWithin (top->getLocalBounds().reduced (2));
+        const auto wasShown = isVisible() && getParentComponent() == top && owner != nullptr;
+        const auto motion = eased && ui::motion::enabled(); // (a drag's or a wheel step's read-out sits at its control: at once)
+        if (! motion || ! wasShown || target.getPosition() == getPosition())
+        {
+            setBounds (target);
+            gliding = false;
+        }
+        else
+        {
+            if (! gliding)
+                glidePos = getPosition().toFloat();
+            setSize (target.getWidth(), target.getHeight());
+            glideTo = target.getPosition().toFloat();
+            gliding = true;
+        }
+        fading = motion && ! wasShown;
+        setAlpha (fading ? 0.0f : 1.0f);
+        if ((gliding || fading) && vblank.isEmpty())
+        {
+            lastFrame = 0.0;
+            vblank = juce::VBlankAttachment (this, [this] (double seconds) { frame (seconds); });
+        }
+        lastFrameMs = juce::Time::getMillisecondCounterHiRes();
         toFront (false);
         setVisible (true);
         repaint();
@@ -612,8 +740,39 @@ public:
     {
         stopTimer();
         owner = nullptr;
+        gliding = fading = false;
+        vblank = juce::VBlankAttachment();
+        setAlpha (1.0f);
         setVisible (false);
     }
+
+    // issue #501 (round 190yv): one frame of the glide / fade; true while it still moves (checks step it with their own times)
+    bool frame (double seconds)
+    {
+        const auto dt = lastFrame > 0.0 ? juce::jlimit (0.001, 0.05, seconds - lastFrame) : 1.0 / 60.0;
+        lastFrame = seconds;
+        lastFrameMs = juce::Time::getMillisecondCounterHiRes();
+        if (gliding)
+        {
+            const auto k = (float) (1.0 - std::exp (-dt / glideTau));
+            glidePos += (glideTo - glidePos) * k;
+            if (glidePos.getDistanceFrom (glideTo) < 0.5f)
+            {
+                glidePos = glideTo;
+                gliding = false;
+            }
+            setTopLeftPosition (glidePos.roundToInt());
+        }
+        if (fading)
+        {
+            const auto a = juce::jmin (1.0f, getAlpha() + (float) (dt * 1000.0 / ui::motion::fastMs));
+            setAlpha (a);
+            fading = a < 1.0f;
+        }
+        return gliding || fading;
+    }
+    bool movingForCheck() const noexcept { return gliding || fading; }
+    juce::Point<int> glideTargetForCheck() const noexcept { return glideTo.roundToInt(); }
 
     // one pass of the watch (the timer's; tests call it); true when it hid the tip
     bool check()
@@ -645,7 +804,7 @@ public:
         g.fillRoundedRectangle (r.translated (0.0f, 1.5f), corner);
         g.setGradientFill (juce::ColourGradient (juce::Colour (0xff30333c), 0.0f, r.getY(), juce::Colour (0xff1e2026), 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, corner);
-        g.setColour (colour::accent.withAlpha (0.75f));
+        g.setColour (colour::accent.withAlpha (theme::alpha::bold));
         g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.0f);
         g.setColour (juce::Colours::white.withAlpha (0.10f));
         g.drawHorizontalLine ((int) r.getY() + 1, r.getX() + corner, r.getRight() - corner);
@@ -655,7 +814,28 @@ public:
     }
 
 private:
-    void timerCallback() override { check(); }
+    void timerCallback() override
+    {
+        if (check())
+            return;
+        // (issue #501: the vertical blank is let go once the read-out landed; a window without vertical blanks lands it here)
+        if (! gliding && ! fading && ! vblank.isEmpty())
+            vblank = juce::VBlankAttachment();
+        else if ((gliding || fading) && juce::Time::getMillisecondCounterHiRes() - lastFrameMs > 120.0)
+        {
+            if (gliding)
+                setTopLeftPosition ((glidePos = glideTo).roundToInt());
+            setAlpha (1.0f);
+            gliding = fading = false;
+        }
+    }
+
+    // issue #501 (round 190yv): the glide (35 ms time constant: ~95 % of the way in 0.1 s) and the fade-in
+    static constexpr double glideTau = 0.035;
+    juce::VBlankAttachment vblank;
+    juce::Point<float> glidePos, glideTo;
+    bool gliding = false, fading = false;
+    double lastFrame = 0.0, lastFrameMs = 0.0;
 
     juce::String text;
     juce::Component::SafePointer<juce::Component> owner;
@@ -690,6 +870,11 @@ void showValueTip (juce::Component& over, juce::Rectangle<int> control, const ju
     valueTip().show (over, control, text, false);
 }
 
+void showHoverValueTip (juce::Component& over, juce::Rectangle<int> control, const juce::String& text)
+{
+    valueTip().show (over, control, text, false, true);
+}
+
 void flashValueTip (juce::Component& over, juce::Rectangle<int> control, const juce::String& text)
 {
     valueTip().show (over, control, text, true);
@@ -699,6 +884,23 @@ bool checkValueTipNow()
 {
     auto* holder = ValueTipHolder::instance();
     return holder != nullptr && holder->tip.check();
+}
+
+// issue #501 (round 190yv): the read-out's glide for checks: steps one frame `ms` after the last, true while it moves
+bool stepValueTipForCheck (double ms)
+{
+    auto* holder = ValueTipHolder::instance();
+    if (holder == nullptr)
+        return false;
+    static double t = 1000.0;
+    t += ms / 1000.0;
+    return holder->tip.movingForCheck() && holder->tip.frame (t);
+}
+
+juce::Rectangle<int> valueTipBoundsForCheck()
+{
+    auto* holder = ValueTipHolder::instance();
+    return holder != nullptr ? holder->tip.getBounds() : juce::Rectangle<int>();
 }
 
 bool valueTipShown()
@@ -718,13 +920,16 @@ void hideValueTip()
 void drawFittingText (juce::Graphics& g, const juce::String& text, juce::Rectangle<float> area, juce::Justification just, juce::Font font,
                       float minHeight, float room)
 {
+    // round 190zx (owner: plugin windows' paint; integration 6 measured ui::drawFittingText 17.4 M -> 28.3 M instructions in
+    // Lattice Mod's paint after 190zp-a's caption room): the widths come from ui::textcache (shaped once per font and text,
+    // not at every paint) and the glyphs are drawn from its kept layouts; the same widths, sizes and glyphs as before
     room = juce::jmax (area.getWidth(), room);
-    auto width = juce::GlyphArrangement::getStringWidth (font, text);
+    auto width = textcache::stringWidth (font, text);
     for (auto h = font.getHeight(); width > room && h > minHeight;)
     {
         h = juce::jmax (minHeight, h - 0.5f);
         font = font.withHeight (h);
-        width = juce::GlyphArrangement::getStringWidth (font, text);
+        width = textcache::stringWidth (font, text);
     }
     g.setFont (font);
     auto box = area;
@@ -735,7 +940,7 @@ void drawFittingText (juce::Graphics& g, const juce::String& text, juce::Rectang
               : just.testFlags (juce::Justification::right) ? area.withLeft (area.getRight() - w)
                                                             : area.withSizeKeepingCentre (w, area.getHeight());
     }
-    g.drawFittedText (text, box.toNearestInt(), just, 1, 1.0f);
+    textcache::drawFittedText (g, text, box.toNearestInt(), just, 1, 1.0f);
 }
 
 void setHint (juce::Component& c, const juce::String& text, bool hasMenu, bool automatable)
@@ -743,6 +948,112 @@ void setHint (juce::Component& c, const juce::String& text, bool hasMenu, bool a
     c.getProperties().set (hintProperty, text);
     c.getProperties().set (hintMenuProperty, hasMenu);
     c.getProperties().set (hintAutoProperty, automatable);
+    titleFromHint (c, text); // (round 190yl, bf9ad7: a screen reader's name for an icon control)
+}
+
+// --- round 190yv (C-controlMenu f0e1ec): menu item hints -------------------------------------------------------------------
+namespace
+{
+struct MenuHintState
+{
+    juce::String shown;                                // the hint posted now ("" none)
+    juce::Component::SafePointer<juce::Component> menu; // the menu window it belongs to (modal while it shows)
+    int generation = 0;                                // a newer hint (or none) ends the older one's keep-alive
+};
+MenuHintState& menuHintState()
+{
+    static MenuHintState state;
+    return state;
+}
+constexpr int menuHintHoldMs = 700; // (posted again every 250 ms while its menu shows)
+
+void stopMenuHint()
+{
+    auto& state = menuHintState();
+    if (state.shown.isEmpty())
+        return;
+    state.shown.clear();
+    state.menu = nullptr;
+    ++state.generation;
+    clearPostedHint();
+}
+
+void keepMenuHint (int generation)
+{
+    // (Timer::callAfterDelay's invoker is DeletedAtShutdown: a pending one at quit is no leak)
+    juce::Timer::callAfterDelay (250, [generation] {
+        auto& state = menuHintState();
+        if (generation != state.generation || state.shown.isEmpty())
+            return;
+        if (state.menu == nullptr || ! state.menu->isShowing())
+        {
+            stopMenuHint(); // (the menu closed without a pick)
+            return;
+        }
+        postHint ({ state.shown, {}, false, false }, menuHintHoldMs);
+        keepMenuHint (generation);
+    });
+}
+
+void showMenuHint (const juce::String& hint)
+{
+    auto& state = menuHintState();
+    if (hint.isEmpty())
+    {
+        stopMenuHint();
+        return;
+    }
+    if (hint == state.shown) // (the same row painted again)
+        return;
+    state.shown = hint;
+    state.menu = juce::Component::getCurrentlyModalComponent(); // (an open menu window is modal, a sub-menu's too)
+    ++state.generation;
+    postHint ({ hint, {}, false, false }, menuHintHoldMs);
+    keepMenuHint (state.generation);
+}
+
+struct MenuItemHint final : juce::PopupMenu::CustomCallback
+{
+    explicit MenuItemHint (juce::String h) : hint (std::move (h)) {}
+    bool menuItemTriggered() override
+    {
+        stopMenuHint();
+        return true; // (the item runs as before)
+    }
+    juce::String hint;
+};
+} // namespace
+
+void setMenuItemHint (juce::PopupMenu::Item& item, const juce::String& hint)
+{
+    if (item.customCallback == nullptr || dynamic_cast<MenuItemHint*> (item.customCallback.get()) != nullptr) // (never replaces another callback)
+        item.customCallback = hint.isEmpty() ? nullptr : new MenuItemHint (hint);
+}
+
+juce::String menuItemHint (const juce::PopupMenu::Item& item)
+{
+    if (const auto* h = dynamic_cast<const MenuItemHint*> (item.customCallback.get()))
+        return h->hint;
+    return {};
+}
+
+void menuItemHighlighted (const juce::PopupMenu::Item& item)
+{
+    showMenuHint (item.isSeparator || item.isSectionHeader ? juce::String() : menuItemHint (item));
+}
+
+void addItemWithHint (juce::PopupMenu& menu, const juce::String& text, bool enabled, std::function<void()> action, const juce::String& hint)
+{
+    juce::PopupMenu::Item item (text);
+    item.isEnabled = enabled;
+    item.action = std::move (action);
+    setMenuItemHint (item, hint);
+    menu.addItem (std::move (item));
+}
+
+juce::String menuHintShownForCheck()
+{
+    return menuHintState().shown;
 }
 
 Hint valueHint (const ValueSpec& spec, double value, const juce::String& gesture)
@@ -839,7 +1150,8 @@ void configure (juce::Slider& s)
 bool wantsValueTip (juce::Slider& s)
 {
     // (issue #299, round 190ri: a slider showing JUCE's own value bubble — setPopupDisplayEnabled — gets no second one)
-    return s.getTextBoxPosition() == juce::Slider::NoTextBox && s.getCurrentPopupDisplay() == nullptr;
+    // (issue #445, round 190xm: nor one whose owner shows its value beside it)
+    return s.getTextBoxPosition() == juce::Slider::NoTextBox && s.getCurrentPopupDisplay() == nullptr && ! s.getProperties().contains (ownReadoutProperty);
 }
 
 // `scale` = controls::fineScale: 1 plain, fineFactor with Ctrl, ultraFineFactor with Ctrl+Shift
@@ -852,10 +1164,44 @@ void setFine (juce::Slider& s, double scale)
         s.setMouseDragSensitivity (wanted);
 }
 
+// Issue #519 (round 190zp-c): where each scrolling view stood after the last mouse event the contract saw. A slider that
+// takes a wheel gesture (it started on it) has already passed the event up to its view (its own wheel is off so that a
+// gesture started elsewhere scrolls past it): the view is put back where it stood, so turning a knob never scrolls the page.
+constexpr const char* wheelViewPosProperty = "lynxWheelViewPos";
+void keepViewPosition (juce::Component* c)
+{
+    if (auto* view = scrollingViewOf (c))
+        view->getProperties().set (wheelViewPosProperty, view->getViewPosition().toString());
+}
+void restoreViewPosition (juce::Component* c)
+{
+    auto* view = scrollingViewOf (c);
+    if (view == nullptr || ! view->getProperties().contains (wheelViewPosProperty))
+        return;
+    const auto parts = juce::StringArray::fromTokens (view->getProperties()[wheelViewPosProperty].toString(), ",", "");
+    if (parts.size() == 2)
+    {
+        const juce::Point<int> before (parts[0].trim().getIntValue(), parts[1].trim().getIntValue());
+        if (view->getViewPosition() != before)
+            view->setViewPosition (before);
+    }
+}
+
 struct SliderContract final : juce::MouseListener
 {
+    // Issue #519 (round 190zp-c): a slider the pointer reaches without moving (the page scrolled it under a still pointer)
+    // gets the contract on the enter JUCE sends before that wheel event; before, its own JUCE wheel took the event and the
+    // page stopped scrolling
+    void mouseEnter (const juce::MouseEvent& e) override
+    {
+        if (auto* s = sliderOf (e.eventComponent); takesContract (s))
+            configure (*s);
+        keepViewPosition (e.eventComponent);
+    }
+
     void mouseMove (const juce::MouseEvent& e) override
     {
+        keepViewPosition (e.eventComponent);
         if (auto* s = sliderOf (e.eventComponent); takesContract (s))
             configure (*s);
     }
@@ -886,6 +1232,7 @@ struct SliderContract final : juce::MouseListener
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        keepViewPosition (e.eventComponent); // (#519: a scroll bar dragged)
         if (auto* s = sliderOf (e.eventComponent); takesContract (s))
         {
             setFine (*s, controls::fineScale (flmods::ctrl (e.mods), e.mods.isShiftDown()));
@@ -908,15 +1255,32 @@ struct SliderContract final : juce::MouseListener
     {
         observeWheelGesture (e); // (every wheel event, over a control or not: where the gesture started)
         auto* s = sliderOf (e.eventComponent);
+        const juce::ScopeGuard kept { [c = juce::Component::SafePointer<juce::Component> (e.eventComponent)] { keepViewPosition (c.getComponent()); } };
 
-        if (! takesContract (s) || ! s->isEnabled() || ! s->getProperties().contains (configuredProperty))
+        if (! takesContract (s) || ! s->isEnabled())
             return;
+
+        const bool overChild = e.eventComponent != s && e.eventComponent != nullptr && s->isParentOf (e.eventComponent);
+        if (! s->getProperties().contains (configuredProperty))
+        {
+            configure (*s); // (#519: from the next event on; this one JUCE's slider had already)
+            if (! overChild)  // (round 191m: over its box JUCE's slider gets it after this, and leaves it to the contract now)
+                return;
+        }
 
         if (const auto v = wheelValueImpl (s->getValue(), e, wheel, sliderSpec (*s), false)) // (a juce::Slider bubbles the wheel to its view itself)
         {
+            restoreViewPosition (s); // (#519: the knob's gesture: the page stays where it was)
             s->setValue (*v, juce::sendNotificationSync);
             if (wantsValueTip (*s))
                 flashValueTip (*s, s->getLocalBounds(), s->getTextFromValue (s->getValue()));
+        }
+        else if (overChild)
+        {
+            // Issue #519 (round 191m): over the value box that covers a bar slider (or a slider's text box) the box's own
+            // handler drops the wheel, and the slider's late copy of it is left to this contract (JUCE fix 490): the event
+            // the knob does not take goes up to the page from here, as from the slider itself (a page scroll goes on).
+            s->juce::Component::mouseWheelMove (e.getEventRelativeTo (s), wheel);
         }
     }
 };
@@ -942,6 +1306,11 @@ void showSliderMenu (juce::Slider& slider, AudioEngine* engine, const std::optio
 void setOwnMenu (juce::Slider& slider)
 {
     slider.getProperties().set (ownMenuProperty, true);
+}
+
+void setOwnReadout (juce::Slider& slider)
+{
+    slider.getProperties().set (ownReadoutProperty, true);
 }
 
 Hint hintFor (juce::Component* component, juce::Point<int> position)
@@ -987,6 +1356,18 @@ Hint hintFor (juce::Component* component, juce::Point<int> position)
     }
 
     return {};
+}
+
+void sendWheelAsJuceDoes (juce::Component& target, juce::Point<float> position, juce::int64 ms, const juce::MouseWheelDetails& wheel, bool entered)
+{
+    const auto time = juce::Time (ms);
+    const auto source = juce::Desktop::getInstance().getMainMouseSource();
+    const juce::MouseEvent e (source, position, juce::ModifierKeys(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &target, &target, time, position, time, 0, false);
+    if (entered && contract() != nullptr)
+        contract()->mouseEnter (e); // (JUCE: the component under the still pointer changed: the enter comes first)
+    target.mouseWheelMove (e, wheel); // (JUCE: the component's own handler, which may pass it up to its view)
+    if (contract() != nullptr)
+        contract()->mouseWheelMove (e, wheel); // (then the Desktop's listeners)
 }
 
 void sendWheelForTests (juce::Component& target, juce::Point<float> position, juce::int64 ms, const juce::MouseWheelDetails& wheel)

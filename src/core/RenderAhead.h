@@ -33,6 +33,7 @@
 // The audio thread never allocates, locks or waits on a lock here; it may spin briefly while the render-ahead thread
 // finishes the very block it needs.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -111,7 +112,9 @@ struct SubBlock
     double next = 0.0;  // the transport's position after it (wrapped at the loop's end)
     bool last = false;  // a marker jump / pause is due after it: nothing after it can be foreseen
 };
-SubBlock planSubBlock (const TransportModel& model, double position, int done, double tps) noexcept;
+// `movedTps` > 0 (rounds 190wv, 191p): the tempo the rack rendered the block with; the position moves on with it (as the
+// callback's does), the samples are planned with `tps` (the tempo known before the block)
+SubBlock planSubBlock (const TransportModel& model, double position, int done, double tps, double movedTps = 0.0) noexcept;
 // the transport's ticks per sample at `bpm` (engine/Transport.h ticksPerSample, the same arithmetic)
 inline double transportTps (double bpm, double sampleRate) noexcept { return bpm * ppq / (60.0 * sampleRate); }
 
@@ -138,7 +141,8 @@ struct Stats
     std::atomic<std::uint64_t> blocks { 0 }, fromRing { 0 }, waited { 0 }, inline_ { 0 }, flushes { 0 }, drains { 0 },
         engagements { 0 }, partitionChanges { 0 }, promoted { 0 }, splitMismatches { 0 }, statesSwapped { 0 }, backoffs { 0 },
         probes { 0 }, keptOn { 0 }, keptOff { 0 },
-        keptForOverruns { 0 }; // (perfgate190id: kept on by favourFewerOverruns alone, not by a CPU win)
+        keptForOverruns { 0 }, // (perfgate190id: kept on by favourFewerOverruns alone, not by a CPU win)
+        waitSleeps { 0 }; // (round 190wv: waits for the thread that slept on ownerFree after the spin budget)
     // the last probe: the rack's CPU (% of a core) and overruns per minute, render-ahead off and on
     std::atomic<float> probeCpuOff { 0.0f }, probeCpuOn { 0.0f }, probeOverOff { 0.0f }, probeOverOn { 0.0f };
     std::atomic<int> aheadChannels { 0 }, aheadTracks { 0 }, boundary { 0 }, window { 0 };
@@ -283,6 +287,27 @@ private:
     static constexpr double probeMaxWork = 0.7;
     double workShare = 0.0; // (an average of RackRenderer::lastWorkShare while off)
     double recentOverruns = 0.0; // (an average of overruns per second, the last couple of seconds)
+    // round 190wv (#427): isolated misses — a heavy plugin's 10…35 ms block now and then, two or three in a few seconds —
+    // never reached probeTriggerOverruns (the 2 s average peaks near 0.75 a second) and the load average stays low, so
+    // render-ahead was never tried on them. A slower average (probeMissSeconds) starts a probe from probeTriggerMisses: three
+    // misses within about six seconds of playback (two at once do not). The probe's verdict decides as before.
+    double recentMisses = 0.0;
+
+public:
+    static constexpr double probeMissSeconds = 10.0, probeTriggerMisses = 0.22;
+    // the averages (overruns per second over `tau` seconds) after a block of `seconds`
+    static double overrunAverage (double average, double seconds, double tau, bool over) noexcept
+    {
+        return average + std::min (1.0, seconds / tau) * ((over ? 1.0 / seconds : 0.0) - average);
+    }
+    // whether a probe starts (render-ahead off, measured while playing)
+    static bool probeWanted (double recentOverruns, double recentMisses, double loadAverage, double workShare) noexcept
+    {
+        return (recentOverruns >= probeTriggerOverruns || recentMisses >= probeTriggerMisses || loadAverage >= probeTriggerLoad)
+               && workShare <= probeMaxWork;
+    }
+
+private:
     double offHold = decidedSeconds; // a "kept off" verdict holds this long; doubled for each one in a row (max 10 min)
     // a project where render-ahead cuts the overruns 5-20x for a few % more CPU (at most probeCpuMargin): kept on.
     // Owner decision for 0.1.28 (rollup step 9): on by default — synth100-type projects keep render-ahead (its probe:
@@ -305,6 +330,11 @@ private:
     bool producing() const noexcept;
     void wakeThread() noexcept;
     bool claimForCallback() noexcept; // waits while the thread renders; true when the callback holds the renderer
+    // Round 190wv (W4 P13, E-renderAhead): the callback waits for the thread finishing a block — it spun until then (an
+    // unpaced run burned a core on it: big200's process CPU 2x). It spins at most spinBudgetNs (the thread is usually just
+    // finishing), then sleeps on ownerFree until the thread lets go. LYNX_RA_SPIN_US=<µs> (A/B; -1 = always spin).
+    void waitWhileThreadRenders() noexcept;
+    void releaseOwnerFromThread() noexcept;
     void releaseClaim() noexcept;
     void renderJob (Entry& entry, const RackState& state, double startTick, int samples, bool playing, bool useWorkers) noexcept;
     void harvestMeters (Entry& entry) noexcept;
@@ -354,6 +384,8 @@ private:
     std::atomic<bool> engagedNow { false };
     std::atomic<double> pinned { 0.0 };
     std::unique_ptr<OsSemaphore> wake;
+    std::atomic<int> ownerWaiters { 0 }; // round 190wv (waitWhileThreadRenders)
+    std::unique_ptr<OsSemaphore> ownerFree;
     std::thread worker;
 
     // the thread's model of the transport (written by whoever holds the claim)
@@ -379,6 +411,38 @@ private:
     std::array<int, 64> promotedChannels {};
     int promotedCount = 0;
     bool promotionPending = false;
+    // Round 190ys (typing190yb_live_note_off: a quick key tap on a channel rendered ahead was silent): live notes for the
+    // part rendered ahead lost their spacing on the way. A note-on waited in `forward` while the ring drained (the
+    // promotion's sync) and the key's note-off joined it there, so a disengage handed both back in one block; or the
+    // thread, held off the CPU, took both in one block it rendered. Either way the note started and ended at once: nothing
+    // heard. Now each event pushed to `forward` carries the callback's clock (samples it has played, `forwardClock`, in
+    // the same order), and both sides keep the events as far apart as they came: the part rendered ahead takes them at
+    // its own clock (`aheadWait`: an event no earlier than the one before it plus the time between them), a disengage
+    // plays the first one handed back at once and the rest at their distances (`deferred`; a channel's new live notes
+    // queue behind its notes there, never ahead of a note-off).
+    struct Deferred
+    {
+        NoteEvent event;
+        std::int64_t at = 0;    // the clock (the callback's, or the part rendered ahead's) when it plays
+        std::int64_t stamp = 0; // the callback's clock when it came
+    };
+    std::unique_ptr<SpscQueue<std::int64_t, 256>> forwardClock; // (beside `forward`, one per event)
+    std::array<Deferred, 256> deferred {}, aheadWait {};
+    std::array<Deferred, 512> handScratch {}; // (handBack's, off the audio thread's stack)
+    int deferredHead = 0, deferredCount = 0, aheadWaitHead = 0, aheadWaitCount = 0;
+    std::int64_t liveClock = 0;  // the callback's clock at this block's start (audio thread)
+    std::int64_t aheadClock = 0; // samples the part rendered ahead has rendered (its renderer's owner)
+    std::int64_t aheadLastStamp = 0, aheadLastAt = 0; // the last event `aheadWait` took: its stamp and its time there
+    bool aheadLastSet = false;
+    LiveEventQueue aheadEvents; // (what a block rendered ahead plays: `aheadWait`'s events due in it)
+    void pushForward (const NoteEvent& e) noexcept;
+    void stageForward() noexcept;               // (the ahead renderer's owner) `forward` into `aheadWait`, spaced
+    void releaseAhead (int samples) noexcept;   // `aheadWait`'s events due in the next `samples` into `aheadEvents`
+    void handBack() noexcept;                   // (disengage) the waiting notes to the live renderer, spaced as they came
+    void releaseDeferred (bool engaged, bool all = false) noexcept;
+    bool defers (int channel) const noexcept;
+    void deferBehind (const NoteEvent& e) noexcept;
+    void takeLiveQueue (LiveEventQueue* queue) noexcept; // (not engaged) a live queue into localEvents, behind `deferred`
 
     // the engine's targets as last read
     std::array<int, renderahead::Targets::maxChannels> targetChannels {};

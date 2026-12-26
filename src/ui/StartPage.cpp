@@ -1,4 +1,5 @@
 #include "ui/StartPage.h"
+#include "engine/SafeText.h"
 
 #include "ui/DialogFrame.h"
 #include "ui/I18n.h"
@@ -10,7 +11,7 @@ namespace
 {
 constexpr int pad = 20, rowHeight = 64, templateRowHeight = 50, footerHeight = 44, captionHeight = 28;
 
-juce::String u8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String u8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // the date column, in FL's Welcome window's words (core/StartPage.h)
 juce::String whenText (std::int64_t now, std::int64_t then)
@@ -44,6 +45,28 @@ public:
         g.setColour (over ? theme::colour::textPrimary : theme::colour::textSecondary);
         g.drawLine (r.getX(), r.getY(), r.getRight(), r.getBottom(), 1.6f);
         g.drawLine (r.getRight(), r.getY(), r.getX(), r.getBottom(), 1.6f);
+    }
+};
+
+// round 191u (b1; perf): the "Did you know" strip as its own layer that keeps its picture (its buttons' hovers, the
+// theme or the scale draw it again), so the start page costs no more to paint than it did without it
+class StripView final : public juce::Component
+{
+public:
+    StripView()
+    {
+        setOpaque (true); // (the card under it is drawn into the picture: an opaque copy is the cheapest to paint)
+        setBufferedToImage (true);
+        setInterceptsMouseClicks (false, true);
+    }
+    std::function<void (juce::Graphics&)> backdrop, paintIt; // (the card's own drawing, in the card's coordinates)
+    void paint (juce::Graphics& g) override
+    {
+        g.addTransform (juce::AffineTransform::translation ((float) -getX(), (float) -getY()));
+        if (backdrop != nullptr)
+            backdrop (g);
+        if (paintIt != nullptr)
+            paintIt (g);
     }
 };
 
@@ -101,6 +124,25 @@ public:
         atStart.setComponentID ("startpage.atStart");
         atStart.onClick = [this] { if (host.setShowAtStart) host.setShowAtStart (atStart.getToggleState()); };
         addAndMakeVisible (atStart);
+        // round 191u (round 2, item b1): the "Did you know" strip and its tick
+        suggestionsTick.setButtonText (tr ("Show suggestions on the start page"));
+        suggestionsTick.setToggleState (host.suggestionsOn, juce::dontSendNotification);
+        suggestionsTick.setComponentID ("startpage.suggestions");
+        suggestionsTick.setBufferedToImage (true); // (round 191u perf: its text drawn once)
+        suggestionsTick.onClick = [this] {
+            host.suggestionsOn = suggestionsTick.getToggleState();
+            if (host.setSuggestionsOn)
+                host.setSuggestionsOn (host.suggestionsOn);
+            makeSuggestionButtons();
+            resized();
+            repaint();
+        };
+        addChildComponent (suggestionsTick);
+        suggestionsTick.setVisible (host.suggestionsShown);
+        strip.backdrop = [this] (juce::Graphics& g) { paint (g); };
+        strip.paintIt = [this] (juce::Graphics& g) { paintSuggestions (g); };
+        addChildComponent (strip);
+        makeSuggestionButtons();
 
         refilter();
     }
@@ -134,7 +176,7 @@ public:
         if (host.saveOrder)
             host.saveOrder (host.templateOrder);
         templateList.updateContent();
-        templateList.selectRow (juce::jlimit (0, n - 1, to) + 1);
+        templateList.selectRow (juce::jlimit (0, n - 1, to) + firstTemplateRow());
         templateList.repaint();
     }
     void resetOrder()
@@ -148,7 +190,7 @@ public:
     }
     void showTemplateMenu (int row)
     {
-        const auto at = row - 1, n = (int) order.size();
+        const auto at = row - firstTemplateRow(), n = (int) order.size();
         if (at < 0 || at >= n)
             return;
         juce::PopupMenu menu;
@@ -164,16 +206,19 @@ public:
     {
         const auto local = templateList.getLocalPoint (this, inCard);
         auto row = templateList.getRowContainingPosition (local.x, local.y);
+        const auto first = firstTemplateRow(), last = first + juce::jmax (0, (int) order.size() - 1);
         if (row < 0)
-            row = local.y < 0 ? 1 : (int) order.size();
-        return juce::jlimit (1, juce::jmax (1, (int) order.size()), row);
+            row = local.y < 0 ? first : last;
+        return juce::jlimit (first, last, row);
     }
     static int draggedRow (const SourceDetails& d)
     {
         const auto text = d.description.toString();
         return text.startsWith ("lynx.startpage.template:") ? text.fromFirstOccurrenceOf (":", false, false).getIntValue() : -1;
     }
-    bool isInterestedInDragSource (const SourceDetails& d) override { return draggedRow (d) >= 1; }
+    bool isInterestedInDragSource (const SourceDetails& d) override { return draggedRow (d) >= firstTemplateRow(); }
+    // round 190zg-A: rows of the left list: 0 "New project...", then the task starters, then the templates
+    int firstTemplateRow() const noexcept { return 1 + (int) host.tasks.size(); }
     void itemDragMove (const SourceDetails& d) override
     {
         dragFrom = draggedRow (d);
@@ -189,13 +234,38 @@ public:
     {
         const auto from = draggedRow (d), to = templateRowAt (d.localPosition);
         dragFrom = dragTo = -1;
-        moveTemplate (from - 1, to - 1);
+        moveTemplate (from - firstTemplateRow(), to - firstTemplateRow());
     }
     juce::StringArray templateRows() const
     {
         juce::StringArray out;
         for (std::size_t i = 0; i < order.size(); ++i)
             out.add (host.templates[(std::size_t) order[i]]);
+        return out;
+    }
+    // a click on a row of "Start a new project"
+    void runRow (int row)
+    {
+        const auto first = firstTemplateRow();
+        if (row == 0)
+        {
+            if (host.newProject)
+                host.newProject();
+        }
+        else if (row >= 1 && row < first)
+        {
+            if (const auto& run = host.tasks[(std::size_t) row - 1].run)
+                run();
+        }
+        else if (row >= first && row - first < (int) host.templates.size() && host.newFromTemplate)
+            host.newFromTemplate (entryAt (row - first));
+    }
+    juce::StringArray startRows() const
+    {
+        juce::StringArray out { tr ("New project...") };
+        for (const auto& t : host.tasks)
+            out.add (t.name);
+        out.addArray (templateRows());
         return out;
     }
     std::vector<int> order;     // the templates as shown: indices into host.templates
@@ -243,9 +313,120 @@ public:
         g.fillRect (1, getHeight() - footerHeight, getWidth() - 2, 1);
         g.setFont (theme::font (theme::type::small));
         g.setColour (theme::colour::textDisabled);
-        g.drawText (tr ("Enter: open  ·  Esc: keep the current project"), footerArea.withTrimmedLeft (atStart.getRight() - footerArea.getX() + 12),
-                    juce::Justification::centredRight);
+        const auto keysFrom = suggestionsTick.isVisible() ? suggestionsTick.getRight() : atStart.getRight();
+        g.drawText (tr ("Enter: open  ·  Esc: keep the current project"), footerArea.withTrimmedLeft (keysFrom - footerArea.getX() + 12),
+                    juce::Justification::centredRight, true);
     }
+
+    // round 191u (b1): the strip: its caption, then each card's title and line (Try it and × are buttons)
+    void paintSuggestions (juce::Graphics& g)
+    {
+        if (stripArea.isEmpty())
+            return;
+        g.setFont (theme::font (theme::type::small, true));
+        g.setColour (theme::colour::textSecondary);
+        g.drawText (tr ("Did you know"), stripArea.withHeight (captionHeight - 8).withTrimmedLeft (4), juce::Justification::centredLeft);
+        for (int i = 0; i < tryButtons.size(); ++i)
+        {
+            const auto& s = cards[(std::size_t) i];
+            const auto c = suggestionRect (i);
+            g.setColour (theme::colour::bg1);
+            g.fillRoundedRectangle (c.toFloat(), theme::radius::md);
+            g.setColour (theme::colour::border);
+            g.drawRoundedRectangle (c.toFloat().reduced (0.5f), theme::radius::md, 1.0f);
+            auto t = c.reduced (10, 8).withTrimmedRight (18);
+            g.setFont (theme::font (theme::type::body, true));
+            g.setColour (theme::colour::textPrimary);
+            g.drawText (s.title, t.removeFromTop (18), juce::Justification::centredLeft, true);
+            g.setFont (theme::font (theme::type::small));
+            g.setColour (theme::colour::textSecondary);
+            g.drawFittedText (s.line, t.withTrimmedRight (s.canTry ? 70 : 0).withTrimmedBottom (2), juce::Justification::topLeft, 3, 1.0f);
+        }
+    }
+
+    // card i of the three (the strip's caption above them)
+    juce::Rectangle<int> suggestionRect (int i) const
+    {
+        const auto cardsArea = stripArea.withTrimmedTop (captionHeight - 6);
+        const auto gap = 10, cw = (cardsArea.getWidth() - gap * 2) / 3;
+        return { cardsArea.getX() + i * (cw + gap), cardsArea.getY(), cw, cardsArea.getHeight() };
+    }
+
+public:
+    int idealHeight() const { return cardHeightFor (host); }
+
+private:
+
+    bool stripShown() const noexcept { return host.suggestionsShown && host.suggestionsOn && ! cards.empty(); }
+
+    void makeSuggestionButtons()
+    {
+        tryButtons.clear();
+        closeButtons.clear();
+        cards.clear();
+        if (! host.suggestionsShown || ! host.suggestionsOn)
+            return;
+        for (const auto& s : host.suggestions)
+        {
+            if (cards.size() == 3)
+                break;
+            cards.push_back (s);
+            auto* t = tryButtons.add (new juce::TextButton (tr ("Try it")));
+            t->setComponentID ("startpage.try." + s.id);
+            t->setVisible (s.canTry);
+            t->onClick = [this, id = s.id] { runSuggestion (id); };
+            strip.addChildComponent (t);
+            auto* x = closeButtons.add (new CloseButton());
+            x->setTooltip (tr ("Don't show this one again"));
+            x->setComponentID ("startpage.closeSuggestion." + s.id);
+            x->onClick = [this, id = s.id] { closeSuggestion (id); };
+            strip.addAndMakeVisible (x);
+        }
+    }
+
+public:
+    juce::StringArray suggestionTitles() const
+    {
+        juce::StringArray out;
+        if (stripShown())
+            for (const auto& s : cards)
+                out.add (s.title);
+        return out;
+    }
+    void runSuggestion (const juce::String& id) // (the host closes the page, then runs it)
+    {
+        if (host.tryIt)
+            host.tryIt (id);
+    }
+    void closeSuggestion (const juce::String& id)
+    {
+        if (host.closeSuggestion)
+            host.closeSuggestion (id);
+        host.suggestions.erase (std::remove_if (host.suggestions.begin(), host.suggestions.end(), [&id] (const Host::Suggestion& s) { return s.id == id; }),
+                                host.suggestions.end());
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<Card> (this)] { // (not from inside the button's own click)
+            if (safe == nullptr)
+                return;
+            safe->makeSuggestionButtons();
+            safe->resized();
+            safe->repaint();
+        });
+    }
+    void clickSuggestion (int index, bool close)
+    {
+        if (index < 0 || index >= (int) cards.size())
+            return;
+        const auto id = cards[(std::size_t) index].id;
+        if (close)
+        {
+            closeSuggestion (id);
+            makeSuggestionButtons();
+            resized();
+        }
+        else
+            runSuggestion (id);
+    }
+public:
 
     void paintOverChildren (juce::Graphics& g) override
     {
@@ -262,6 +443,23 @@ public:
         const auto w = getWidth();
         closeButton.setBounds (w - 14 - 30, ui::dialog::accentStrip + 7, 30, 30);
         auto body = getLocalBounds().withTrimmedTop (ui::dialog::titleRowHeight + 1).withTrimmedBottom (footerHeight).reduced (pad, pad - 6);
+        // round 191u (b1): the "Did you know" strip under the panels, three cards side by side
+        stripArea = {};
+        if (stripShown())
+        {
+            stripArea = body.removeFromBottom (suggestionsHeight - 8);
+            body.removeFromBottom (8);
+            strip.setBounds (stripArea);
+            const auto at = stripArea.getPosition();
+            for (int i = 0; i < tryButtons.size(); ++i)
+            {
+                const auto c = suggestionRect (i) - at; // (the buttons live in the strip's layer)
+                tryButtons[i]->setBounds (c.getRight() - 8 - 72, c.getBottom() - 8 - 24, 72, 24);
+                closeButtons[i]->setBounds (c.getRight() - 4 - 22, c.getY() + 4, 22, 22);
+            }
+        }
+        strip.setVisible (! stripArea.isEmpty());
+        strip.repaint(); // (new cards or sizes: drawn again once)
         leftPanel = body.removeFromLeft ((body.getWidth() - pad) / 2);
         body.removeFromLeft (pad);
         rightPanel = body;
@@ -273,6 +471,16 @@ public:
         footerArea = getLocalBounds().removeFromBottom (footerHeight).reduced (pad, 0);
         const auto toggleWidth = juce::jmin (360, footerArea.getWidth() / 2);
         atStart.setBounds (footerArea.withWidth (toggleWidth).withSizeKeepingCentre (toggleWidth, 26).withX (footerArea.getX()));
+        if (suggestionsTick.isVisible()) // (round 191u: both as wide as their text, so the keys' line keeps its room)
+        {
+            const auto textWidth = [] (const juce::ToggleButton& t) { // (the tick box, its gaps; theme's drawToggleButton)
+                const auto fontSize = juce::jmin ((float) theme::type::body, 26.0f * 0.75f);
+                return (int) std::ceil (juce::GlyphArrangement::getStringWidth (theme::font (fontSize), t.getButtonText()) + 16.0f + 18.0f);
+            };
+            atStart.setSize (juce::jmin (toggleWidth, textWidth (atStart)), 26);
+            const auto x = atStart.getRight() + 16;
+            suggestionsTick.setBounds (x, atStart.getY(), juce::jlimit (0, juce::jmax (0, footerArea.getRight() - x), textWidth (suggestionsTick)), 26);
+        }
     }
 
     void visibilityChanged() override
@@ -296,8 +504,9 @@ public:
     bool keyPressed (const juce::KeyPress& key) override { return handleKey (key); }
 
 private:
-    // FL's first row "Other projects..." (only without a search), then the recent projects
-    int firstRecentRow() const noexcept { return search.getText().trim().isEmpty() ? 1 : 0; }
+    // FL's first row "Other projects..." (only without a search), then the recent projects. Round 190yl (audit
+    // C-startPage 6a8fd1): a search that matches nothing keeps the row, so the list never leaves a dead end.
+    int firstRecentRow() const noexcept { return search.getText().trim().isEmpty() || shown.empty() ? 1 : 0; }
 
     static void paintRowBack (juce::Graphics& g, juce::Rectangle<int> area, bool selected)
     {
@@ -352,6 +561,38 @@ private:
         recentList.selectRow (row);
         openSelected();
     }
+    // round 190yl (audit C-startPage 907248): a recent project's right-click: Open, Locate... (a missing one), Show in
+    // folder, Remove from the list
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
+    {
+        if (! e.mods.isPopupMenu())
+            return;
+        const auto index = row - firstRecentRow();
+        if (index < 0 || index >= (int) shown.size())
+            return;
+        recentList.selectRow (row);
+        const auto r = host.recent[(std::size_t) shown[(std::size_t) index]];
+        const auto path = u8 (r.path);
+        juce::PopupMenu menu;
+        menu.addItem (tr ("Open"), r.exists, false, [this] { openSelected(); });
+        if (host.locate != nullptr)
+            menu.addItem (tr ("Locate..."), ! r.exists, false, [this, path] { host.locate (path); });
+        menu.addItem (tr ("Show in folder"), r.exists, false, [path] { juce::File (path).revealToUser(); });
+        if (host.forget != nullptr)
+        {
+            menu.addSeparator();
+            menu.addItem (tr ("Remove from the list"), [safe = juce::Component::SafePointer<Card> (this), path] {
+                if (safe == nullptr)
+                    return;
+                safe->host.forget (path);
+                auto& list = safe->host.recent;
+                list.erase (std::remove_if (list.begin(), list.end(), [&path] (const startpage::Recent& x) { return u8 (x.path) == path; }), list.end());
+                safe->refilter();
+                safe->recentList.updateContent();
+            });
+        }
+        menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+    }
     void returnKeyPressed (int) override { openSelected(); }
     juce::String getTooltipForRow (int row) override
     {
@@ -363,7 +604,7 @@ private:
     struct TemplateModel final : public juce::ListBoxModel
     {
         Card* card = nullptr;
-        int getNumRows() override { return 1 + (int) card->host.templates.size(); }
+        int getNumRows() override { return card->firstTemplateRow() + (int) card->host.templates.size(); }
         void paintListBoxItem (int row, juce::Graphics& g, int width, int height, bool selected) override
         {
             auto area = juce::Rectangle<int> (0, 0, width, height).reduced (0, 3);
@@ -373,11 +614,13 @@ private:
             if (row < 0 || row >= getNumRows())
                 return;
             const auto& details = card->host.templateDetails;
-            const auto entry = row == 0 ? -1 : card->entryAt (row - 1); // (issue #418: the user's order)
-            const auto name = row == 0 ? tr ("New project...") : card->host.templates[(std::size_t) entry];
-            const auto detail = row == 0 ? tr ("Choose a template, the tempo and where to save")
+            const auto first = card->firstTemplateRow();
+            const auto task = row >= 1 && row < first ? &card->host.tasks[(std::size_t) row - 1] : nullptr; // (round 190zg-A)
+            const auto entry = row < first ? -1 : card->entryAt (row - first); // (issue #418: the user's order)
+            const auto name = row == 0 ? tr ("New project...") : task != nullptr ? task->name : card->host.templates[(std::size_t) entry];
+            const auto detail = row == 0 ? tr ("Choose a template, the tempo and where to save") : task != nullptr ? task->detail
                                          : (entry < (int) details.size() ? details[(std::size_t) entry] : juce::String());
-            if (row > 0 && card->dragTo == row && card->dragFrom != row) // (issue #418: where a dragged row goes)
+            if (row >= first && card->dragTo == row && card->dragFrom != row) // (issue #418: where a dragged row goes)
             {
                 g.setColour (theme::colour::accent);
                 g.fillRect (0, card->dragFrom < row ? height - 2 : 0, width, 2);
@@ -396,23 +639,18 @@ private:
                 card->showTemplateMenu (row);
                 return;
             }
-            if (row == 0)
-            {
-                if (card->host.newProject)
-                    card->host.newProject();
-            }
-            else if (row >= 1 && row - 1 < (int) card->host.templates.size() && card->host.newFromTemplate)
-                card->host.newFromTemplate (card->entryAt (row - 1));
+            card->runRow (row);
         }
         // issue #418 (round 190vm): a template row's menu, and a drag that moves it (the list's own drag, a row's image)
         void backgroundClicked (const juce::MouseEvent&) override {}
         juce::var getDragSourceDescription (const juce::SparseSet<int>& rows) override
         {
-            return rows.size() == 1 && rows[0] >= 1 ? juce::var ("lynx.startpage.template:" + juce::String (rows[0])) : juce::var();
+            return rows.size() == 1 && rows[0] >= card->firstTemplateRow() ? juce::var ("lynx.startpage.template:" + juce::String (rows[0])) : juce::var();
         }
         juce::String getTooltipForRow (int row) override
         {
-            return row >= 1 && row < getNumRows() ? tr ("Start a new project from this template (drag it or right-click it to change the order)") : juce::String();
+            return row >= card->firstTemplateRow() && row < getNumRows() ? tr ("Start a new project from this template (drag it or right-click it to change the order)")
+                                                                          : juce::String();
         }
     };
 
@@ -489,6 +727,13 @@ private:
     juce::ListBox recentList, templateList;
     juce::ToggleButton atStart;
     juce::Rectangle<int> leftPanel, rightPanel, footerArea;
+    // round 191u (b1): the "Did you know" strip
+    juce::ToggleButton suggestionsTick;
+    std::vector<Host::Suggestion> cards;
+    StripView strip; // (before the buttons it holds: they go first)
+    juce::OwnedArray<juce::TextButton> tryButtons;
+    juce::OwnedArray<CloseButton> closeButtons;
+    juce::Rectangle<int> stripArea;
 };
 
 class Overlay final : public juce::Component
@@ -506,7 +751,7 @@ public:
     void resized() override
     {
         const auto area = getLocalBounds().reduced (16);
-        card.setBounds (area.withSizeKeepingCentre (juce::jmin (cardWidth, area.getWidth()), juce::jmin (cardHeight, area.getHeight())));
+        card.setBounds (area.withSizeKeepingCentre (juce::jmin (cardWidth, area.getWidth()), juce::jmin (card.idealHeight(), area.getHeight())));
     }
 
     bool keyPressed (const juce::KeyPress& key) override
@@ -534,7 +779,7 @@ std::unique_ptr<juce::Component> makeOverlay (Host host) { return std::make_uniq
 std::unique_ptr<juce::Component> makeCard (Host host)
 {
     auto card = std::make_unique<Card> (std::move (host));
-    card->setSize (cardWidth, cardHeight);
+    card->setSize (cardWidth, card->idealHeight());
     return card;
 }
 
@@ -568,10 +813,39 @@ juce::StringArray templateRowsForSnapshot (juce::Component& c)
     return card != nullptr ? card->templateRows() : juce::StringArray();
 }
 
+juce::StringArray startRowsForSnapshot (juce::Component& c)
+{
+    auto* card = cardOf (c);
+    return card != nullptr ? card->startRows() : juce::StringArray();
+}
+
+void clickStartRowForSnapshot (juce::Component& c, int row)
+{
+    if (auto* card = cardOf (c))
+        card->runRow (row);
+}
+
 void moveTemplateForSnapshot (juce::Component& c, int from, int to)
 {
     if (auto* card = cardOf (c))
         card->moveTemplate (from, to);
+}
+
+int cardHeightFor (const Host& host)
+{
+    return cardHeight + (host.suggestionsShown && host.suggestionsOn && ! host.suggestions.empty() ? suggestionsHeight : 0);
+}
+
+juce::StringArray suggestionsForSnapshot (juce::Component& c)
+{
+    auto* card = cardOf (c);
+    return card != nullptr ? card->suggestionTitles() : juce::StringArray();
+}
+
+void clickSuggestionForSnapshot (juce::Component& c, int index, bool close)
+{
+    if (auto* card = cardOf (c))
+        card->clickSuggestion (index, close);
 }
 
 juce::TextEditor* searchBoxForSnapshot (juce::Component& c)

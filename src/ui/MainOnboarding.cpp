@@ -3,18 +3,28 @@
 // Part of MainComponent (its members are defined here to keep MainComponent.cpp's hooks short).
 
 #include "ui/MainComponent.h"
+#include "ui/OpenLink.h" // round 190xr: links in offline mode
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
 
 #include "core/ClipLauncher.h"
 #include "core/DemoSongs.h"
+#include "core/Discover.h"
+#include "core/FeatureMap.h"
+#include "ui/WindowOwner.h"
 #include "core/FirstSongTour.h"
 #include "ui/AudioCheck.h"
+#include "ui/ClipGridComponent.h" // (round 190yv: clipGridFillHintEnabled)
 #include "ui/FirstSongTour.h"
 #include "ui/CouldNotOpen.h"
 #include "ui/I18n.h"
 #include "ui/NewProjectDialog.h"
 #include "ui/StartFromPanel.h"
 #include "ui/StartPage.h"
+#include "ui/LoopStarterWindow.h" // round 190zg-A: the Start page's task starters
+#include "ui/StemExtract.h"
+#include "ui/FileChoosers.h"
+#include "core/PlaylistOps.h"
 #include "ui/SetupWizard.h"
 #include "ui/Updater.h"
 #include "ui/HowTo.h" // round 190qx
@@ -51,13 +61,18 @@ void markSimpleWelcomeSeen (SimpleWorkflow* simple, bool persistent)
 
 void MainComponent::loadOnboarding()
 {
+    safewrite::flushPendingWrites(); // (round 190wv: a save still on its way lands first)
     onboard = onboarding::parse (onboardingFile().loadFileAsString().toStdString());
 }
 
+// Round 190wv (W4 P3): written off the message thread (safewrite::LaterWriter). A window's first tip saved it at once,
+// and the file's flush to the disk (FlushFileBuffers) held the message thread 241 ms of the Mixer's 367 ms maximise in W4's
+// stall sampler (LYNX.pdb: maybeShowWindowTip → saveOnboarding → safewrite::writeWith → FileOutputStream::flush).
+// The state in memory is the truth meanwhile; the app's quit flushes what is pending (Workspace's destructor).
 void MainComponent::saveOnboarding()
 {
     if (persistent)
-        safewrite::replaceWithText (onboardingFile(), juce::String (onboarding::serialize (onboard)));
+        safewrite::replaceWithTextLater (onboardingFile(), juce::String (onboarding::serialize (onboard)));
 }
 
 void MainComponent::setOnboardingForSnapshot (bool on)
@@ -72,7 +87,7 @@ void MainComponent::setOnboardingForSnapshot (bool on)
 }
 
 // --- the welcome card ---------------------------------------------------------------------------------------------------
-void MainComponent::showWelcomeCard (bool firstRun)
+void MainComponent::showWelcomeCard (bool firstRun, bool reask)
 {
     if (setupOverlay != nullptr)
         return;
@@ -86,8 +101,8 @@ void MainComponent::showWelcomeCard (bool firstRun)
     }
     auto safe = juce::Component::SafePointer<MainComponent> (this);
     onboardui::WelcomeHost host;
-    host.choose = [safe, firstRun] (Choice choice) {
-        juce::MessageManager::callAsync ([safe, firstRun, choice] { // (the card's own button is still running)
+    host.choose = [safe, firstRun, reask] (Choice choice) {
+        juce::MessageManager::callAsync ([safe, firstRun, reask, choice] { // (the card's own button is still running)
             if (safe == nullptr)
                 return;
             safe->setupOverlay.reset();
@@ -100,6 +115,8 @@ void MainComponent::showWelcomeCard (bool firstRun)
                     updater::startAutomaticCheck();
             }
             safe->applyWelcomeChoice (choice);
+            if (reask && startpage::enabled()) // (round 191u c5: in place of the start page it came before)
+                safe->showStartPage();
             // round 190vg: the tour of the main windows, offered once after a first-run answer (not after Skip, nor with
             // "I'm new to making music": that one starts the first-song tour)
             if (firstRun && safe->persistent && choice != Choice::none && choice != Choice::newcomer)
@@ -117,6 +134,7 @@ void MainComponent::showWelcomeCard (bool firstRun)
             safe->saveOnboarding();
             if (firstRun && safe->persistent)
                 markSetupWizardDone();
+            setupWizardAfterWelcomeCard(); // round 190yv (K-onboarding ac1f8a): the card asked for the language and the layout
             safe->showSetupWizard(); // (its Updates section shows the card's choice; its Finish runs the first check)
         });
     };
@@ -157,11 +175,104 @@ void MainComponent::showWelcomeCard (bool firstRun)
         if (safe->persistent)
             updater::setAutomatic (on);
     };
+    if (reask) // round 191u (round 3, item c5): "Keep my setup" stores "keep"; nothing else changes
+    {
+        host.updatesShown = false;
+        host.keep = [safe] {
+            juce::MessageManager::callAsync ([safe] {
+                if (safe == nullptr)
+                    return;
+                safe->setupOverlay.reset();
+                onboarding::keepSetup (safe->onboard);
+                safe->saveOnboarding();
+                if (startpage::enabled())
+                    safe->showStartPage();
+                else if (safe->isShowing())
+                    safe->grabKeyboardFocus();
+            });
+        };
+    }
     setupOverlay = onboardui::makeWelcomeOverlay (std::move (host));
     addAndMakeVisible (*setupOverlay);
     setupOverlay->setBounds (getLocalBounds());
     setupOverlay->toFront (true);
     hostSetupOverlayNatively();
+}
+
+// Round 190zg-A (audit C-startPage 379581): FL 2026's task starters on the Start page. FL's four are templates (Data/Templates/
+// Utility) that its Welcome window opens and then starts a tool on [REA_rodada181b: "Create a chord progression" opens FL's
+// Chord Progression Tool with the source "Welcome window"; "Remix a song" posts FL's remix message, the stem split of
+// REA_rodada167x F19]. FL's Launch Loop Starter and Remix a song templates hold one Sampler channel (FL's Empty template,
+// round 190qj); Create a chord progression and Record Audio start from instruments and drums (LYNX's default project).
+// LYNX runs its own tools: Loop Starter, the Piano roll's chord progression generator, stem extraction on the chosen song,
+// and an armed audio track. 0..3 in the Start page's order; asks to save the open project first.
+void MainComponent::runStartTask (int task)
+{
+    confirmDiscard ([safe = juce::Component::SafePointer<MainComponent> (this), task] {
+        if (safe == nullptr)
+            return;
+        auto& m = *safe;
+        const auto empty = [] { const auto i = builtInTemplateIndex ("Empty"); return i >= 0 ? makeNewProject (i) : makeNewProject(); };
+        switch (task)
+        {
+            case 0: // Launch Loop Starter
+                m.startNewProject (empty(), {});
+                loopstarterui::open (m.engine, true); // (FL: the rack in Loop Starter mode with a new loop, capture 190zg raw/fl02)
+                break;
+            case 1: // Create a chord progression
+                m.startNewProject (makeDefaultTemplateProject (nullptr), {});
+                m.showPanel (Panel::pianoRoll);
+                m.runAction ("pianoRoll.chordProgression");
+                break;
+            case 2: // Remix a song: FL's small "Remix" window (capture 190zg raw/fl13-remix-form.png: "Remix a song", Browse...,
+                    // its note, Cancel; Cancel keeps the new empty project), then the song on the Playlist and its stems
+            {
+                m.startNewProject (empty(), {});
+                juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                                  .withIconType (juce::MessageBoxIconType::NoIcon)
+                                                  .withTitle (tr ("Remix"))
+                                                  .withMessage (tr ("Remix a song") + "\n\n"
+                                                                + tr ("NOTE: You are free to remix songs for personal use.\nJust don't publish them without the author's permission."))
+                                                  .withButton (tr ("Browse..."))
+                                                  .withButton (tr ("Cancel")),
+                                              [safe] (int result) {
+                                                  if (safe != nullptr && result == 1)
+                                                      safe->chooseSongToRemix();
+                                              });
+                break;
+            }
+            case 3: // Record Audio: an audio track on a free mixer track, armed; the track's input button picks the input
+            {
+                m.startNewProject (makeDefaultTemplateProject (nullptr), {});
+                int track = -1;
+                m.engine.editSong ([&track] (Song& s) { track = trackmodes::addAudioTrack (s); });
+                if (const auto insert = track >= 0 ? trackmodes::armableInsert (m.engine.getSong(), track) : -1; insert > 0)
+                    m.engine.setInsertArmed (insert, true);
+                m.showPanel (Panel::playlist);
+                break;
+            }
+            default: break;
+        }
+    });
+}
+
+// Round 190zg-A: Remix a song's Browse...: the song on the Playlist, then stem extraction on it (drums, bass, instruments,
+// vocals on new tracks; FL also detects the tempo and the downbeat first, REA_rodada167x F19: not done here)
+void MainComponent::chooseSongToRemix()
+{
+    fileChooser = lynx::ui::makeFileChooser (tr ("Remix a song"), juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+                                             engine.getSampleLibrary().wildcard());
+    lynx::ui::launchChooser (fileChooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                             [safe = juce::Component::SafePointer<MainComponent> (this)] (const juce::FileChooser& fc) {
+                                 const auto file = fc.getResult();
+                                 if (safe == nullptr || ! file.existsAsFile())
+                                     return;
+                                 safe->showPanel (Panel::playlist);
+                                 const auto before = safe->engine.getSong().playlist.size();
+                                 safe->playlist.addAudioClipAtPlayhead (file);
+                                 if (safe->engine.getSong().playlist.size() > before)
+                                     lynx::extractStemsFromClip (safe->engine, (int) safe->engine.getSong().playlist.size() - 1, {});
+                             });
 }
 
 void MainComponent::showStartPage()
@@ -188,7 +299,10 @@ void MainComponent::showStartPage()
     {
         host.templates.push_back (e.name);
         using Kind = startfrom::Entry::Kind;
-        host.templateDetails.push_back (e.kind == Kind::demo ? tr ("Demo song") : e.kind == Kind::lynxDefault ? tr ("LYNX SHARE's default project")
+        // round 190yl (C-startPage 3f016d): a template's own line, as the New project window has it
+        const auto own = e.kind == Kind::lynxDefault || e.kind == Kind::builtIn ? templateChoiceDescription (e.choice) : juce::String();
+        host.templateDetails.push_back (own.isNotEmpty() ? own
+                                        : e.kind == Kind::demo ? tr ("Demo song") : e.kind == Kind::lynxDefault ? tr ("LYNX SHARE's default project")
                                         : e.kind == Kind::builtIn ? tr ("Template") : tr ("Your template"));
     }
     // issue #418 (round 190vm): the user's order of these entries, one name a line in the settings folder
@@ -202,7 +316,7 @@ void MainComponent::showStartPage()
         host.saveOrder = [] (const std::vector<std::string>& order) {
             juce::StringArray lines;
             for (const auto& n : order)
-                lines.add (juce::String::fromUTF8 (n.c_str()));
+                lines.add (lynx::utf8text::toJuce (n));
             const auto file = platform::settingsFile ("start-page-order.txt");
             if (lines.isEmpty())
                 file.deleteFile();
@@ -222,13 +336,35 @@ void MainComponent::showStartPage()
         });
     };
     host.close = [closeThen] { closeThen ({}); };
+    // round 190yl (audit C-startPage 907248): the recent rows' menu
+    host.forget = [safe = juce::Component::SafePointer<MainComponent> (this)] (const juce::String& path) {
+        if (safe != nullptr)
+            safe->forgetRecent (juce::File (path));
+    };
+    host.locate = [closeThen] (const juce::String& path) {
+        closeThen ([path] (MainComponent& m) { m.locateRecent (juce::File (path)); });
+    };
     host.open = [closeThen] (const juce::String& path) {
         closeThen ([path] (MainComponent& m) {
             const juce::File file (path);
             if (! file.existsAsFile())
             {
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Open"),
-                                                        tr ("{0} is no longer there.", { file.getFullPathName() }));
+                // round 190yl (audit C-startPage 907248): a moved project offers its way out, not only the alert
+                juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                                  .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                                  .withTitle (tr ("Open"))
+                                                  .withMessage (tr ("{0} is no longer there.", { file.getFullPathName() }))
+                                                  .withButton (tr ("Locate..."))
+                                                  .withButton (tr ("Remove from the list"))
+                                                  .withButton (tr ("Cancel")),
+                                              [safe = juce::Component::SafePointer<MainComponent> (&m), file] (int result) {
+                                                  if (safe == nullptr)
+                                                      return;
+                                                  if (result == 1)
+                                                      safe->locateRecent (file);
+                                                  else if (result == 2)
+                                                      safe->forgetRecent (file);
+                                              });
                 return;
             }
             m.confirmDiscard ([safe = juce::Component::SafePointer<MainComponent> (&m), file] {
@@ -238,6 +374,17 @@ void MainComponent::showStartPage()
         });
     };
     host.newProject = [closeThen] { closeThen ([] (MainComponent& m) { m.newProject (true); }); };
+    // round 190zg-A (audit C-startPage 379581): FL 2026's task starters, its titles and lines (its templates' .nfo files,
+    // Data/Templates/Utility/*; shot 190ob raw/s01-flstart.png)
+    {
+        const std::pair<const char*, const char*> tasks[] = {
+            { TR_NOOP ("Launch Loop Starter"), TR_NOOP ("Create the ideal loop and set your track in motion") },
+            { TR_NOOP ("Create a chord progression"), TR_NOOP ("Lay the foundation and set the mood of your track with piano, bass, lead, and drums.") },
+            { TR_NOOP ("Remix a song"), TR_NOOP ("Split music into vocals, instruments bass and drums.") },
+            { TR_NOOP ("Record Audio"), TR_NOOP ("Select an audio input and start recording in the Playlist.") } };
+        for (int t = 0; t < (int) std::size (tasks); ++t)
+            host.tasks.push_back ({ tr (tasks[t].first), tr (tasks[t].second), [closeThen, t] { closeThen ([t] (MainComponent& m) { m.runStartTask (t); }); } });
+    }
     host.openDialog = [closeThen] { closeThen ([] (MainComponent& m) { m.chooseFileToOpen(); }); };
     host.newFromTemplate = [closeThen, entries] (int index) {
         if (index < 0 || index >= (int) entries.size())
@@ -254,6 +401,17 @@ void MainComponent::showStartPage()
             });
         });
     };
+    // round 191u (round 2, item b1): the "Did you know" strip, and "Choose a layout" among the ways to start
+    addStartPageSuggestions (host);
+    host.tryIt = [closeThen] (const juce::String& id) {
+        closeThen ([id] (MainComponent& m) {
+            if (const auto* f = featuremap::find (id.toStdString()))
+                m.runTryIt (f->tryIt);
+        });
+    };
+    if (discover::startSuggestions)
+        host.tasks.push_back ({ tr ("Choose a layout"), tr ("Pattern, Clip-launch or Simple: pick the one that fits how you work."),
+                                [closeThen] { closeThen ([] (MainComponent& m) { m.showWelcomeCard (false); }); } });
     host.showAtStart = startpage::enabled();
     host.setShowAtStart = [safe] (bool on) {
         startpage::setEnabled (on);
@@ -265,6 +423,21 @@ void MainComponent::showStartPage()
     setupOverlay->setBounds (getLocalBounds());
     setupOverlay->toFront (true);
     hostSetupOverlayNatively();
+}
+
+// issue #449 (round 190xm): the Start page action shows the page, or closes it when it is up (as its × does)
+bool MainComponent::isStartPageShowing() const
+{
+    return setupOverlay != nullptr && setupOverlay->getComponentID() == "startpage.overlay";
+}
+
+void MainComponent::closeStartPage()
+{
+    if (! isStartPageShowing())
+        return;
+    setupOverlay.reset();
+    if (isShowing())
+        grabKeyboardFocus();
 }
 
 void MainComponent::applyWelcomeChoice (Choice choice)
@@ -284,6 +457,9 @@ void MainComponent::applyWelcomeChoice (Choice choice)
         setLayoutStyle (style); // (the runtime switch, as View › Layout style: F3 of the 190nj study)
         saveUiSettings();
     }
+    // round 191u (item d1, owner decision O5): the choice's plugin-window default (Live and the timeline DAWs float them)
+    if (onboarding::detachFor (choice) != engine.detachesNewPlugins())
+        setDetachNewPlugins (onboarding::detachFor (choice));
     switch (onboarding::starterFor (choice))
     {
         case onboarding::Starter::starterBeat:
@@ -321,6 +497,56 @@ void MainComponent::applyWelcomeChoice (Choice choice)
     updateEmptyHint();
 }
 
+void MainComponent::setDetachNewPlugins (bool on)
+{
+    engine.setDetachNewPlugins (on);
+    setEditorsDetached (on); // (round 190ev: LYNX's own editor windows follow FL's option too)
+    saveUiSettings();
+}
+
+// Round 191u (item c1): Help › Work like ▸. The welcome card's choice without its starters: the layout and the plugin
+// windows, remembered as the card's answer, and a hint naming both.
+void MainComponent::applyWorkLike (Choice choice)
+{
+    if (choice == Choice::none)
+        return;
+    onboarding::answer (onboard, choice);
+    onboard.next3Hidden = true; // (no Next-3 card: Help › Getting started still shows it)
+    saveOnboarding();
+    const auto style = onboarding::layoutFor (choice);
+    if (style == layoutstyle::Style::simple)
+        markSimpleWelcomeSeen (simpleWorkflow.get(), persistent);
+    if (style != layoutStyle || (style == layoutstyle::Style::simple && simpleWorkflow == nullptr))
+    {
+        setLayoutStyle (style);
+        saveUiSettings();
+    }
+    if (onboarding::detachFor (choice) != engine.detachesNewPlugins())
+        setDetachNewPlugins (onboarding::detachFor (choice));
+    if (platform::testMode())
+        platform::testModeLog ("work like " + juce::String (onboarding::choiceId (choice)) + ": layout " + juce::String ((int) style)
+                               + ", detach " + juce::String (engine.detachesNewPlugins() ? 1 : 0));
+    const auto who = tr (onboarding::workLikeTitle (choice)), layoutName = tr (discover::layoutShortName (style));
+    ui::postHint ({ engine.detachesNewPlugins() ? tr ("Now working like {0}: the {1} layout, and plugin windows float.", { who, layoutName })
+                                                : tr ("Now working like {0}: the {1} layout, and plugin windows stay docked.", { who, layoutName }),
+                    {} },
+                  5000);
+    updateEmptyHint();
+}
+
+juce::PopupMenu MainComponent::workLikeMenu()
+{
+    juce::PopupMenu menu;
+    const auto chosen = onboarding::chosen (onboard);
+    for (const auto c : onboarding::workLikeOrder)
+        menu.addItem (tr (onboarding::workLikeTitle (c)), true, c == chosen && onboarding::layoutFor (c) == layoutStyle,
+                      [safe = juce::Component::SafePointer<MainComponent> (this), c] {
+                          if (safe != nullptr)
+                              safe->applyWorkLike (c);
+                      });
+    return menu;
+}
+
 // --- Next: 3 things to try ----------------------------------------------------------------------------------------------
 void MainComponent::showGettingStarted()
 {
@@ -354,7 +580,7 @@ void MainComponent::showGettingStarted()
             const auto slug = style == layoutstyle::Style::clipLaunch ? "learn/clip-launch-tour/"
                               : style == layoutstyle::Style::simple   ? "learn/simple-beat/"
                                                                       : "learn/pattern-tour/";
-            juce::URL (howto::siteUrl (slug)).launchInDefaultBrowser();
+            lynx::openWebLink (howto::siteUrl (slug));
         };
     }
     if (persistent)
@@ -494,6 +720,8 @@ void MainComponent::updateEmptyHint()
         && ! onboarding::songModeEmptySignal (engine.getSong().mode == PlayMode::song, engine.getSong(), layoutStyle))
         closeTip();
     auto kind = EmptyHint::none;
+    // round 190yv (audit d7af48): the Session's "clips are in the Arrangement" card follows Settings' hint switch too
+    clipGridFillHintEnabled() = onboardingOn && ! onboard.hintsOff;
     if (onboardingOn)
     {
         auto simpleCard = false;
@@ -577,7 +805,7 @@ void MainComponent::startFirstSongTourAnywhere (bool ask)
     {
         juce::Component::SafePointer<MainComponent> safe (this);
         juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, tr ("First-song tour"),
-                                            tr ("The first-song tour runs in the Simple layout. Switch to it? (View › Layout style brings you back.)"),
+                                            tr ("The first-song tour runs in the Simple layout. Switch to it? (View › Layout brings you back.)"),
                                             tr ("Switch and start"), tr ("Cancel"), nullptr, juce::ModalCallbackFunction::create ([safe] (int result) {
                                                 if (result == 1 && safe != nullptr)
                                                     safe->startFirstSongTourAnywhere (false);

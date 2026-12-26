@@ -1,5 +1,8 @@
 #include "ui/TiltViewport.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
 #include "engine/SafeWrite.h"
+#include "ui/GroovePoolComponent.h" // round 190zb_c: .agr files
 #include "ui/TypeAhead.h"
 #include "ui/DemoMode.h" // round 190pl
 #include "ui/PluginPresetMenu.h"
@@ -18,6 +21,7 @@
 
 #include "core/RackOps.h" // (round 190rs: newChannelInsert)
 #include "core/UserFolders.h"
+#include "core/FolderWatcher.h" // (issue #440: the open folders, watched)
 #include "core/PluginDbFolder.h"
 
 #include "ui/AudioClipboard.h"
@@ -51,6 +55,7 @@
 #include "platform/CrashGuard.h"
 #include "core/FolderWatcher.h"
 #include "ui/RecentDownloads.h" // round 190vj
+#include "core/ExportOptions.h" // round 190wt: the Rendered root (the last export's folder)
 
 #include <atomic>
 #include <chrono>
@@ -74,9 +79,11 @@
 #endif
 
 #include <deque>
+#include <set>
 #include <mutex>
 #include <unordered_map>
 #include "engine/PluginHost.h"
+#include "core/PluginScanPolicy.h" // (round 191k-B: an unverified file's format)
 #include "engine/Text.h"
 #include "ui/HintBar.h"
 #include "ui/PluginWindow.h" // round 190iz (the focused plugin window)
@@ -105,6 +112,12 @@
 
 namespace lynx
 {
+// Round 190ye: no FL Studio sounds on this PC (the roots' last rebuild found no FL "Packs" folder)
+static bool& noFlSounds()
+{
+    static bool none = false;
+    return none;
+}
 juce::ChangeBroadcaster& loopLengthsRead(); // (round 190mf, ui/LoopBrowserParts.inc: the Simple loop rows' lengths read)
 namespace
 {
@@ -115,7 +128,7 @@ bool isAudio (const juce::File& f)
 
 bool isListed (const juce::File& f)
 {
-    return SampleLibrary::isSampleFile (f) || f.hasFileExtension ("mid;midi;lynx;flp;als;flm;fst;sf2;sf3;sfz;dwp;dwb;gig;nki;mod;xm;s3m;it;mmp;mmpz"); // (audio: core/SampleFiles.h, round 190vh)
+    return SampleLibrary::isSampleFile (f) || f.hasFileExtension ("mid;midi;lynx;flp;als;flm;fst;sf2;sf3;sfz;dwp;dwb;gig;nki;dspreset;exs;agr;mod;xm;s3m;it;mmp;mmpz"); // (round 190zb_c: + .dspreset, .exs, .agr; audio: core/SampleFiles.h, round 190vh)
 }
 
 constexpr int maxResults = 500;
@@ -143,12 +156,12 @@ search::FileSystem diskFileSystem()
     search::FileSystem fs;
     fs.separator = juce::File::getSeparatorChar() == '\\' ? '\\' : '/';
     fs.folderTime = [] (const std::string& path) -> std::int64_t {
-        const juce::File folder (juce::String::fromUTF8 (path.c_str()));
+        const juce::File folder (lynx::utf8text::toJuce (path));
         return folder.isDirectory() ? folder.getLastModificationTime().toMilliseconds() : -1;
     };
     fs.list = [] (const std::string& path) {
         search::FolderListing listing;
-        const juce::File folder (juce::String::fromUTF8 (path.c_str()));
+        const juce::File folder (lynx::utf8text::toJuce (path));
         if (! folder.isDirectory())
             return listing;
         listing.exists = true;
@@ -189,7 +202,7 @@ Icon iconFor (const juce::File& f, bool folder)
         return Icon::pianoRoll;
     if (f.hasFileExtension ("lynx;flp;als;flm;mmp;mmpz")) // (round 190tx: LMMS projects)
         return Icon::project;
-    if (f.hasFileExtension ("fst;sf2;sf3;sfz;lynxpreset;fxp;fxb;vstpreset;adv;adg;dwp;dwb;gig;nki")) // (round 190hr: Live device / rack presets; round 190ii: sampler instruments; 190sx: Kontakt)
+    if (f.hasFileExtension ("fst;sf2;sf3;sfz;lynxpreset;fxp;fxb;vstpreset;adv;adg;dwp;dwb;gig;nki;dspreset;exs")) // (round 190hr: Live device / rack presets; round 190ii: sampler instruments; 190sx: Kontakt)
         return Icon::preset;
     return Icon::file;
 }
@@ -226,9 +239,11 @@ juce::String rowHint (const juce::File& f, bool folder, bool expanded)
         return tr ("SFZ instrument: [LMB] preview  [2xLMB] new LYNX Soundfont channel (or into the selected one)  drag to the Channel Rack");
     if (f.hasFileExtension ("sf2;sf3;sfz"))
         return tr ("SoundFont: [LMB] preview its first preset  [2xLMB] new LYNX Soundfont channel (or into the selected one)  drag to the Channel Rack");
+    if (f.hasFileExtension ("agr")) // (round 190zb_c, G-grooveFiles)
+        return tr ("Groove file: [2xLMB] add it to the Groove Pool  drag onto the Groove Pool");
     if (isSamplerInstrumentFile (f))
-        return tr ("Sampler instrument (DirectWave, GigaStudio, Kontakt): [2xLMB] new DirectWave channel  [Enter] into the selected DirectWave channel  "
-                   "drag to the Channel Rack");
+        return tr ("Sampler instrument (DirectWave, GigaStudio, Kontakt, Decent Sampler, EXS24): [2xLMB] new DirectWave channel  [Enter] into the selected "
+                   "DirectWave channel  drag to the Channel Rack"); // (round 190zb_c: + .dspreset, .exs)
     return {};
 }
 
@@ -273,12 +288,12 @@ juce::String categoryHint (Category c)
     switch (c)
     {
         case Category::history: return tr ("Undo history of this project: [LMB] go back to that step");
-        case Category::patterns: return tr ("Patterns of this project, in their colours");
+        case Category::patterns: return tr ("Patterns of this project, in their colors");
         case Category::effects: return tr ("Effects in use, with the insert they sit on");
         case Category::generators: return tr ("Generators in use (the Channel Rack's channels), with the insert they play into");
         case Category::automation: return tr ("Automation clips of this project");
         case Category::initialized: return tr ("Initialized controls: to be reset when the song starts (a control's menu > Init song with this position)");
-        case Category::samples: return tr ("Audio files used by this project (samples, audio clips), in the colour of the channel that plays them");
+        case Category::samples: return tr ("Audio files used by this project (samples, audio clips), in the color of the channel that plays them");
     }
     return {};
 }
@@ -381,45 +396,51 @@ public:
     ~IndexerProcess() { stop(); }
 
     // starts the child for these folders (once; again when they change); false: it could not start
+    // round 190zs-B (follow-up 5c): the folders' hand-off file (browser-index-roots.txt, which the child reads as it starts)
+    // was written and fsynced on the message thread at every start (a busy disk held the window up). Now the watcher's
+    // thread writes it (only when it changed) and starts the child; if that fails, this process indexes, as when the
+    // child ends on its own.
     bool start (const std::vector<std::string>& folders)
     {
-        if (watcher.joinable() && folders == roots && child.isRunning())
-            return true;
+        {
+            const std::scoped_lock l (childLock);
+            if (watcher.joinable() && folders == roots && child.isRunning())
+                return true;
+        }
         stop();
         roots = folders;
         juce::StringArray lines;
         for (const auto& r : roots)
-            lines.add (juce::String::fromUTF8 (r.c_str()));
-        if (! safewrite::replaceWithText (indexRootsFile(), lines.joinIntoString ("\n") + "\n"))
-            return false;
+            lines.add (lynx::utf8text::toJuce (r));
+        const auto rootsText = lines.joinIntoString ("\n") + "\n";
        #if JUCE_WINDOWS
         signal = CreateEventW (nullptr, FALSE, FALSE, indexerSignalName (thisProcessId()).toWideCharPointer());
         if (signal == nullptr)
             return false;
        #endif
-        const juce::StringArray args { juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName(), "--browser-indexer",
-                                       juce::String (thisProcessId()), indexRootsFile().getFullPathName() };
-       #if JUCE_WINDOWS
-        const auto started = child.start (args, 0);
-       #else
-        const auto started = child.start (args, juce::ChildProcess::wantStdOut);
-       #endif
-        if (! started)
-        {
-            closeSignal();
-            return false;
-        }
         service.setExternalIndexer (true);
         stopping = false;
-        watcher = std::thread ([this] { watch(); });
+        watcher = std::thread ([this, rootsText] {
+            if (! startChild (rootsText))
+            {
+                service.setExternalIndexer (false);
+                if (! stopping)
+                    service.refresh (roots);
+                return;
+            }
+            watch();
+        });
         return true;
     }
 
     void stop()
     {
         stopping = true;
-        if (child.isRunning())
-            child.kill(); // (our own child; a write it was making is a temporary file, replaced by the next)
+        {
+            const std::scoped_lock l (childLock);
+            if (child.isRunning())
+                child.kill(); // (our own child; a write it was making is a temporary file, replaced by the next)
+        }
        #if JUCE_WINDOWS
         if (signal != nullptr)
             SetEvent (signal);
@@ -431,6 +452,24 @@ public:
     }
 
 private:
+    // (the watcher's thread) the hand-off file, then the child; false: not started (stopped meanwhile, or it failed)
+    bool startChild (const juce::String& rootsText)
+    {
+        // (written only when it differs: the same folders as last time need no write, and no fsync)
+        if (indexRootsFile().loadFileAsString().replace ("\r\n", "\n") != rootsText && ! safewrite::replaceWithText (indexRootsFile(), rootsText))
+            return false;
+        const juce::StringArray args { juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName(), "--browser-indexer",
+                                       juce::String (thisProcessId()), indexRootsFile().getFullPathName() };
+        const std::scoped_lock l (childLock);
+        if (stopping)
+            return false;
+       #if JUCE_WINDOWS
+        return child.start (args, 0);
+       #else
+        return child.start (args, juce::ChildProcess::wantStdOut);
+       #endif
+    }
+
     // (its own thread) the child's news: the index file was written
     void watch()
     {
@@ -473,6 +512,7 @@ private:
 
     search::Service& service;
     juce::ChildProcess child;
+    std::mutex childLock; // (round 190zs-B: the child starts on the watcher's thread; stop() may come meanwhile)
     std::vector<std::string> roots;
     std::atomic<bool> stopping { false };
    #if JUCE_WINDOWS
@@ -629,7 +669,7 @@ struct BrowserComponent::SimilarShared
         similarity::Service::Callbacks cb;
         cb.fs = diskFileSystem();
         cb.stat = [] (const std::string& path, std::int64_t& size, std::int64_t& time) {
-            const juce::File f (juce::String::fromUTF8 (path.c_str()));
+            const juce::File f (lynx::utf8text::toJuce (path));
             if (! f.existsAsFile())
                 return false;
             size = f.getSize();
@@ -637,7 +677,7 @@ struct BrowserComponent::SimilarShared
             return true;
         };
         cb.decode = [raw = s.get()] (const std::string& path, double seconds, std::vector<float>& mono, double& rate) {
-            return raw->library.readMono (juce::File (juce::String::fromUTF8 (path.c_str())), seconds, mono, rate);
+            return raw->library.readMono (juce::File (lynx::utf8text::toJuce (path)), seconds, mono, rate);
         };
         cb.accepts = [] (const std::string& name) {
             const auto dot = name.find_last_of ('.');
@@ -749,6 +789,12 @@ public:
     {
         setWantsKeyboardFocus (false);
         setMouseClickGrabsKeyboardFocus (false);
+        // paints every pixel (paint() starts with an opaque fillAll): the Browser behind it is no longer filled under it on
+        // every frame (round 190yn, perf, as round 190ms's Channel rack; Linux only for the same reason: on Direct2D the
+        // parent's clip would become a rectangle list)
+       #if JUCE_LINUX || JUCE_BSD
+        setOpaque (true);
+       #endif
     }
 
     enum class Kind
@@ -762,7 +808,8 @@ public:
         plugin,   // one of its plugins (double-click adds it)
         collection, // a collection's heading in the STARRED tab (round 190ce): its items are its children
         factory,    // round 190ke: "LYNX content" and its folders (the Simple layout): LYNX's own sounds, beats, chains
-        downloads   // round 190vj: "Recent downloads" (ui/RecentDownloads.h): its children are the files, newest first
+        downloads,  // round 190vj: "Recent downloads" (ui/RecentDownloads.h): its children are the files, newest first
+        recent      // round 190wt: FL's "Recent files": the projects opened lately (File › Recent projects), newest first
     };
 
     struct Node
@@ -783,6 +830,9 @@ public:
         Category category = Category::samples;
         projectcontents::Item item; // kind == item (history: item.index = the step)
         bool history = false, missing = false, current = false;
+        // round 191k-B (191h D3): kind == plugin: a file FL's fast scan listed without verifying it (Installed and New of
+        // both Effects and Generators, as FL lists an unverified VST); a double-click verifies it, then adds it
+        bool unverified = false;
         bool initial = false; // an initialized control (item.index = into Song::initialValues)
         std::function<void()> activate; // kind == plugin: adds it
         // kind == plugin: what it adds (one of them), also when it is dragged (round 162)
@@ -896,7 +946,7 @@ public:
         else if (item.kind == projectcontents::Kind::generator && item.index >= 0 && item.index < (int) song.channels.size()
                  && song.channels[(std::size_t) item.index].instrument == InstrumentKind::slicex)
             for (const auto& p : slicex::automationParams())
-                out.push_back ({ { AutomationTargetKind::channelParam, item.index, 0, p.index }, juce::String::fromUTF8 (p.name.c_str()) });
+                out.push_back ({ { AutomationTargetKind::channelParam, item.index, 0, p.index }, lynx::utf8text::toJuce (p.name) });
         else if (item.kind == projectcontents::Kind::generator && item.index >= 0 && item.index < (int) song.channels.size()
                  && song.channels[(std::size_t) item.index].instrument == InstrumentKind::plugin)
             if (auto* p = dynamic_cast<PluginInstrument*> (engine.getChannelInstrument (item.index).get()))
@@ -993,8 +1043,8 @@ public:
         auto n = std::make_unique<Node>();
         n->kind = Kind::plugin;
         n->pluginKey = key;
-        n->label = n->original = juce::String::fromUTF8 (item->name.c_str());
-        n->detail = juce::String::fromUTF8 (item->detail.c_str());
+        n->label = n->original = lynx::utf8text::toJuce (item->name);
+        n->detail = lynx::utf8text::toJuce (item->detail);
         if (item->kind == factorycontent::Kind::sound)
         {
             n->icon = Icon::keyboard;
@@ -1056,8 +1106,8 @@ public:
                 {
                     const auto& f = item.folder; // (the words that mean something else elsewhere get their context, as the Simple dock's)
                     const auto shown = f == "Keys" ? trc ("@sound category: Keys") : f == "Bass" ? trc ("@instrument: Bass") : f == "Lead" ? trc ("@sound category: Lead")
-                                     : f == "Effects" ? trc ("@sound category: Effects") : tr (juce::String::fromUTF8 (f.c_str()));
-                    sub = folder (group.get(), shown, kindPath + "/" + juce::String::fromUTF8 (f.c_str()));
+                                     : f == "Effects" ? trc ("@sound category: Effects") : tr (lynx::utf8text::toJuce (f));
+                    sub = folder (group.get(), shown, kindPath + "/" + lynx::utf8text::toJuce (f));
                     order.push_back (item.folder);
                 }
                 if (auto leaf = makeFactoryItem (browser, item.key))
@@ -1135,7 +1185,7 @@ public:
             const auto parentPath = plugincatalog::parentFolder (path);
             auto* parent = parentPath.empty() ? &kindNode : (out.count (parentPath) ? out[parentPath] : nullptr);
             if (parent == nullptr) continue;
-            auto n = folder (parent, juce::String::fromUTF8 (plugincatalog::folderLeaf (path).c_str()), Icon::folder);
+            auto n = folder (parent, lynx::utf8text::toJuce (plugincatalog::folderLeaf (path)), Icon::folder);
             n->folderKind = instruments ? 1 : 0;
             n->userFolder = path;
             n->colour = theme::colour::info;
@@ -1159,6 +1209,70 @@ public:
             if (a->folder != b->folder) return a->folder;
             return a->label.compareNatural (b->label) < 0;
         });
+    }
+
+    // Round 191k-B (191h D3): an unverified plugin file (a fast scan found it, nothing of it ran yet). FL loads such a
+    // plugin when it is opened; LYNX examines the file first (the usual scan child, out of process), then adds what it
+    // holds: the generator for a generator entry, the effect for an effect entry (else whichever the file has).
+    static void verifyAndAdd (BrowserComponent& browser, const juce::String& file, bool instrument)
+    {
+        auto& host = browser.engine.getPluginHost();
+        const auto name = juce::File::createFileWithoutCheckingPath (file).getFileNameWithoutExtension();
+        if (host.backgroundScan().running)
+        {
+            ui::postHint ({ tr ("A plugin scan is running: try again when it ends."), name }, 3000);
+            return;
+        }
+        host.startBackgroundScanOfFiles ({ file });
+        ui::postHint ({ tr ("Verifying {0}...", { name }), file }, 4000);
+        auto safe = juce::Component::SafePointer<BrowserComponent> (&browser);
+        auto poll = std::make_shared<std::function<void (int)>>();
+        *poll = [safe, poll, file, name, instrument] (int tries) {
+            if (safe == nullptr)
+                return;
+            auto& h = safe->engine.getPluginHost();
+            if (h.backgroundScan().running && tries < 20 * 60 * 10) // (a plugin with a licence box waits for the user)
+            {
+                juce::Timer::callAfterDelay (100, [poll, tries] { (*poll) (tries + 1); });
+                return;
+            }
+            std::optional<juce::PluginDescription> wanted, other;
+            for (const auto& t : h.getKnownPlugins().getTypes())
+                if (t.fileOrIdentifier == file)
+                {
+                    auto& slot = t.isInstrument == instrument ? wanted : other;
+                    if (! slot)
+                        slot = t;
+                }
+            safe->pluginDatabaseChanged();
+            const auto found = wanted ? wanted : other;
+            if (! found)
+            {
+                ui::postHint ({ tr ("{0} could not be verified: the Plugin manager lists why.", { name }), file }, 5000);
+                return;
+            }
+            const auto id = found->createIdentifierString().toStdString();
+            if (found->isInstrument)
+            {
+                ChannelDef c;
+                c.name = found->name.toStdString();
+                c.instrument = InstrumentKind::plugin;
+                c.plugin.id = id;
+                c.plugin.name = c.name;
+                if (safe->onAddInstrument)
+                    safe->onAddInstrument (std::move (c));
+            }
+            else
+            {
+                EffectSlot fx;
+                fx.kind = EffectKind::plugin;
+                fx.plugin.id = id;
+                fx.plugin.name = found->name.toStdString();
+                if (safe->onAddEffect)
+                    safe->onAddEffect (std::move (fx));
+            }
+        };
+        juce::Timer::callAfterDelay (100, [poll] { (*poll) (0); });
     }
 
     // FL's "Plugin database", interpreted (round 142, issue #5): Generators and Effects, each with LYNX's built-in ones,
@@ -1218,6 +1332,48 @@ public:
             std::stable_sort (folderNode.children.begin(), folderNode.children.end(),
                               [] (const auto& a, const auto& b) { return a->label.compareNatural (b->label) < 0; });
         };
+        // round 191k-B (191h D3, FL captures io2035_191h scan/db): after FL's fast scan an unverified VST2 is in BOTH
+        // Installed\Effects\VST and Installed\Generators\VST, and each kind's Installed\...\New holds what the scan found
+        // (FL's .nfo tip "VST / 64 bit": the format shows as the entry's detail)
+        auto& host = engine.getPluginHost();
+        const auto unverifiedFiles = host.unverifiedFiles();
+        const auto newFiles = host.newPluginFiles();
+        std::set<std::string> newKeys;
+        if (! newFiles.isEmpty())
+            for (const auto& t : host.getKnownPlugins().getTypes())
+                if (newFiles.contains (t.fileOrIdentifier))
+                    newKeys.insert (t.createIdentifierString().toStdString());
+        auto unverifiedEntry = [&node, safe] (Node& parent, const juce::String& file, bool instrument) {
+            const auto f = juce::File::createFileWithoutCheckingPath (file);
+            auto& n = node (parent, f.getFileNameWithoutExtension(), lynx::utf8text::toJuce (scanpolicy::formatOfFile (file.toStdString())), Icon::plugin);
+            n.unverified = true;
+            n.file = f;
+            n.activate = [safe, file, instrument] {
+                if (safe != nullptr)
+                    verifyAndAdd (*safe, file, instrument);
+            };
+        };
+        // FL's New folder of one kind: the scan's described plugins of that kind (copies of their Installed entries) and
+        // every unverified file
+        auto addNewFolder = [&] (Node& installedNode, bool instrument) {
+            auto fresh = folder (&installedNode, tr ("New"), Icon::folder);
+            for (const auto& c : installedNode.children)
+                if (! c->folder && ! c->unverified && newKeys.count (c->pluginKey) > 0)
+                {
+                    auto& copy = node (*fresh, c->label, c->detail, c->icon);
+                    copy.generator = c->generator;
+                    copy.effect = c->effect;
+                    copy.activate = c->activate;
+                    copy.pluginKey = c->pluginKey;
+                    copy.original = c->original;
+                }
+            for (const auto& file : unverifiedFiles)
+                if (newFiles.contains (file))
+                    unverifiedEntry (*fresh, file, instrument);
+            byLabel (*fresh);
+            if (! fresh->children.empty())
+                installedNode.children.push_back (std::move (fresh));
+        };
 
         // Generators
         {
@@ -1247,10 +1403,17 @@ public:
                 target->children.back()->original = e.label;
             }
             for (auto& [path, n] : mine) sortFolder (*n);
+            for (const auto& file : unverifiedFiles) // (round 191k-B)
+                unverifiedEntry (*installed, file, true);
+            byLabel (*installed);
+            addNewFolder (*installed, true);
             for (auto* f : { &lynxGens, &flGens, &vfxGens, &jsfxGens, &installed })
                 if (! (*f)->children.empty())
                 {
-                    byLabel (**f);
+                    if (f == &installed)
+                        sortFolder (**f); // (New first)
+                    else
+                        byLabel (**f);
                     gens->children.push_back (std::move (*f));
                 }
             root->children.push_back (std::move (gens));
@@ -1279,10 +1442,17 @@ public:
                 target->children.back()->original = e.label;
             }
             for (auto& [path, n] : mine) sortFolder (*n);
+            for (const auto& file : unverifiedFiles) // (round 191k-B)
+                unverifiedEntry (*installed, file, false);
+            byLabel (*installed);
+            addNewFolder (*installed, false);
             for (auto* f : { &lynxFx, &flFx, &jsfxFx, &installed })
                 if (! (*f)->children.empty())
                 {
-                    byLabel (**f);
+                    if (f == &installed)
+                        sortFolder (**f); // (New first)
+                    else
+                        byLabel (**f);
                     fxs->children.push_back (std::move (*f));
                 }
             root->children.push_back (std::move (fxs));
@@ -1291,7 +1461,11 @@ public:
         std::function<int (Node&)> count = [&count] (Node& n) {
             int total = 0;
             for (auto& c : n.children)
-                total += c->kind == Kind::plugin ? 1 : count (*c);
+            {
+                const auto copies = c->folder && n.label == tr ("Installed") && c->label == tr ("New"); // (round 191k-B: New repeats Installed)
+                const auto inside = c->kind == Kind::plugin ? 1 : count (*c);
+                total += copies ? 0 : inside;
+            }
             if (n.kind == Kind::plugins)
                 n.detail = juce::String (total);
             return total;
@@ -1324,6 +1498,98 @@ public:
         n->colour = theme::colour::info;
         return n;
     }
+
+    // round 190wt (audit W3 C-browser A06, FL-PROOF Q5): FL's "Recent files", second of FL 2026's roots
+    static std::unique_ptr<Node> makeRecent (bool open)
+    {
+        auto n = std::make_unique<Node>();
+        n->kind = Kind::recent;
+        n->folder = true;
+        n->expanded = open;
+        n->label = tr ("Recent files");
+        n->icon = Icon::folder;
+        n->colour = theme::colour::info;
+        return n;
+    }
+
+    // Issue #440 (round 190xm): every open folder on disk listed again (files made, deleted or renamed outside LYNX), the
+    // open folders kept open and the selection kept. Runs from the folder watcher below and from "Reread structure"
+    // (FL's Browser menu item, Ctrl+R in the Browser).
+    void rereadFolders()
+    {
+        if (root == nullptr || flat)
+            return;
+        std::set<juce::String> open;
+        std::function<void (const Node&)> collect = [&] (const Node& n) {
+            for (const auto& c : n.children)
+                if (c->expanded)
+                {
+                    if (c->kind == Kind::fsFolder)
+                        open.insert (c->file.getFullPathName());
+                    collect (*c);
+                }
+        };
+        collect (*root);
+        const auto keep = selectionKey();
+        std::function<void (Node&)> again = [&] (Node& n) {
+            for (auto& c : n.children)
+            {
+                if (c->kind == Kind::fsFolder && c->folder && c->loaded && c->expanded && c->file.isDirectory())
+                {
+                    c->children.clear();
+                    c->loaded = false;
+                    load (*c);
+                    for (auto& sub : c->children) // (the folders that were open, open again)
+                        if (sub->kind == Kind::fsFolder && sub->folder && open.count (sub->file.getFullPathName()) > 0)
+                        {
+                            sub->expanded = true;
+                            load (*sub);
+                        }
+                }
+                if (c->expanded)
+                    again (*c);
+            }
+        };
+        again (*root);
+        hovered = pressedRow = -1;
+        rebuild();
+        restoreSelection (keep);
+    }
+
+    // The open disk folders, watched (their own files only, not their subfolders: each open subfolder is watched too)
+    void updateFolderWatch()
+    {
+        if (root == nullptr || flat)
+            return;
+        std::vector<std::string> paths;
+        std::function<void (const Node&)> collect = [&] (const Node& n) {
+            for (const auto& c : n.children)
+                if (c->expanded && paths.size() < 64)
+                {
+                    if (c->kind == Kind::fsFolder && c->folder && c->file.isDirectory())
+                        paths.push_back (c->file.getFullPathName().toStdString());
+                    collect (*c);
+                }
+        };
+        collect (*root);
+        if (paths == watchedFolders)
+            return;
+        watchedFolders = paths;
+        folderWatch.reset();
+        if (paths.empty() || ! watchesFolders)
+            return;
+        folderwatch::Options o;
+        o.recursive = false;
+        o.quietMs = 400;
+        o.maxDelayMs = 2000;
+        folderWatch = std::make_unique<folderwatch::Watcher> (std::move (paths), [safe = juce::Component::SafePointer<FileTree> (this)] {
+            juce::MessageManager::callAsync ([safe] {
+                if (safe != nullptr)
+                    safe->rereadFolders();
+            });
+        }, o);
+    }
+    static inline bool watchesFolders = true; // (checks that time the tree switch it off)
 
     // round 190vj: Recent downloads' files changed (the watcher): its rows again, the selection kept
     void refreshDownloads()
@@ -1364,7 +1630,7 @@ public:
         const auto& n = *rows[(std::size_t) row];
         if (n.kind != Kind::file || n.parent == nullptr || n.parent->kind != Kind::downloads)
             return {};
-        const auto w = juce::jmax (56, theme::font (theme::type::caption).getStringWidth (tr ("Analyse")) + 14);
+        const auto w = juce::jmax (56, theme::font (theme::type::caption).getStringWidth (tr ("Analyze")) + 14);
         const auto right = starBox (row).isEmpty() ? getWidth() - 4 : starBox (row).getX() - 4;
         return { right - w, row * rowHeight + 3, w, rowHeight - 6 };
     }
@@ -1664,7 +1930,10 @@ public:
             for (auto& n : flatNodes)
                 rows.push_back (n.get());
         else if (root != nullptr)
+        {
             addRows (*root);
+            updateFolderWatch(); // (issue #440)
+        }
         if (! flat && browser.showsLoopRowInfo())
             askLoopInfo();
 
@@ -1782,7 +2051,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         using namespace theme::colour;
-        g.fillAll (bg2);
+        g.fillAll (theme::colour::areas::browser()); // (issue #422: the Browser's own tone)
         const auto clip = g.getClipBounds();
         const auto first = juce::jmax (0, clip.getY() / rowHeight), last = juce::jmin ((int) rows.size() - 1, clip.getBottom() / rowHeight);
         const auto previewing = browser.isPreviewPlaying() ? browser.previewedFile : juce::File();
@@ -1886,7 +2155,7 @@ public:
                 g.fillRoundedRectangle (chip.toFloat(), 3.0f);
                 g.setColour (over ? onAccent : textPrimary);
                 g.setFont (theme::font (theme::type::caption));
-                g.drawText (tr ("Analyse"), chip, juce::Justification::centred);
+                g.drawText (tr ("Analyze"), chip, juce::Justification::centred);
                 text.setRight (chip.getX() - 4);
             }
 
@@ -1905,14 +2174,48 @@ public:
                     text.removeFromRight (3);
                 }
 
+            // round 190zp-B (1ef910): Live's extra columns (Date Modified, Size, Type, Place) at the row's end, for files
+            if (live)
+                if (const auto cells = BrowserComponent::liveColumnCells (getWidth() + 10); ! cells.empty())
+                {
+                    g.setFont (theme::font (theme::type::caption));
+                    g.setColour (textDisabled);
+                    const auto isFile = n.kind == Kind::file && ! n.folder;
+                    for (const auto& cell : cells) // (the header's columns: the same places, BrowserLive190zp.inc)
+                    {
+                        const auto box = juce::Rectangle<int> (cell.x, r.getY(), cell.width, r.getHeight());
+                        if (isFile && box.getWidth() > 8)
+                            g.drawText (BrowserComponent::liveColumnText (cell.id, n.file, cell.id == 3 ? baseOf (n.file) : juce::File()),
+                                        box.withTrimmedLeft (4), juce::Justification::centredLeft, true);
+                        text.setRight (juce::jmin (text.getRight(), cell.x));
+                    }
+                }
+
+            // (round 190zp-B: Live's list shows the extensions while its "Show File Extensions" is on, its default)
+            auto name = n.label.isNotEmpty() ? n.label
+                        : n.folder || ! isAudio (n.file) || (live && BrowserComponent::liveState().columns.extensions) ? n.file.getFileName()
+                                                                                                                    : n.file.getFileNameWithoutExtension();
+            const auto bold = (n.folder && n.expanded) || n.current || n.kind == Kind::project;
+
             const auto flatDetail = flat && n.kind == Kind::file && n.detail.isNotEmpty(); // "87%" of a similar sample
             if (flat && n.kind == Kind::file) // the folder it lives in, on the right (similar samples: how similar)
             {
                 const auto where = flatDetail ? n.detail : n.file.getParentDirectory().getRelativePathFrom (baseOf (n.file));
                 g.setFont (theme::font (theme::type::caption));
                 g.setColour (textDisabled);
-                const auto w = juce::jmin (text.getWidth() / 2, juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), where) + 4);
-                g.drawText (where, text.removeFromRight (w), juce::Justification::centredRight, true);
+                auto w = juce::jmin (text.getWidth() / 2, juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), where) + 4);
+                // round 190zp-B (lead's review): in Live's list the folder takes only what the name leaves (at least
+                // liveNameMinimum for the name), and none below 40 px; a similar sample's short "87%" always shows
+                if (live && ! flatDetail)
+                {
+                    const auto nameNeeds = juce::jmin (juce::GlyphArrangement::getStringWidthInt (theme::font (theme::type::small, bold), name) + 8,
+                                                       juce::jmax (BrowserComponent::liveNameMinimum (getWidth()), text.getWidth() / 2));
+                    w = juce::jmin (juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), where) + 4, text.getWidth() - nameNeeds);
+                    if (w < 40)
+                        w = 0;
+                }
+                if (w > 0)
+                    g.drawText (where, text.removeFromRight (w), juce::Justification::centredRight, true);
             }
 
             // round 190kx: a loop's bars, tempo and key on the right (the Simple layout, BandLab's loop rows)
@@ -1924,13 +2227,12 @@ public:
                 g.drawText (n.loopText, text.removeFromRight (w), juce::Justification::centredRight, true);
             }
 
-            const auto name = n.label.isNotEmpty() ? n.label
-                              : n.folder || ! isAudio (n.file) ? n.file.getFileName()
-                                                               : n.file.getFileNameWithoutExtension();
-            const auto bold = (n.folder && n.expanded) || n.current || n.kind == Kind::project;
             // round 190iz: FL's tree face one step larger (FM-9); Live's list a step smaller. Round 190je: the FL tree is
-            // condensed with FL-style labels on (theme::labelFont = theme::font while the option is off)
-            const juce::Font font (live ? theme::font (theme::type::small, bold) : theme::labelFont (theme::type::body + 1.0f, bold));
+            // condensed with FL-style labels on (theme::labelFont = theme::font while the option is off). Round 190yn: a name
+            // wider than its row takes the condensed face at the same size first (theme::labelFontToFit, as the Mixer strip
+            // and Playlist track names since round 190wt), so ru's "Initialized controls" shows whole in the default tree
+            const juce::Font font (live ? theme::font (theme::type::small, bold)
+                                        : theme::labelFontToFit (name, theme::type::body + 1.0f, bold, (float) text.getWidth()));
             g.setFont (font);
 
             auto nameColour = playing ? accentHover : n.folder || i == hovered || i == selected ? textPrimary : textPrimary.withAlpha (0.86f);
@@ -1942,7 +2244,14 @@ public:
                 nameColour = textDisabled; // undone steps (redo)
             g.setColour (nameColour);
 
-            const auto nameWidth = juce::GlyphArrangement::getStringWidthInt (font, name);
+            auto nameWidth = juce::GlyphArrangement::getStringWidthInt (font, name);
+            // round 190zp-B (lead's review): a Live-look name still too long keeps its start and its end ("Attack Ki..01.wav"),
+            // so "Kick Hard" and "Kick Soft" never read the same (theme::fitMiddle, cached, as the Mixer's and rack's names)
+            if (live && nameWidth > text.getWidth() && text.getWidth() > 0)
+            {
+                name = theme::fitMiddle (name, font, (float) text.getWidth());
+                nameWidth = juce::GlyphArrangement::getStringWidthInt (font, name);
+            }
             g.drawText (name, text, juce::Justification::centredLeft, true);
 
             // the detail after the name, dimmed: "(insert)", "3x", "missing", a section's count
@@ -2141,7 +2450,12 @@ public:
     // FL's middle-click / "Send to selected channel or focused plugin" on a row (round 190iz)
     void sendRow (const Node& n)
     {
-        if (n.kind == Kind::plugin)
+        if (n.kind == Kind::plugin && n.unverified) // (round 191k-B: verified first)
+        {
+            if (n.activate)
+                n.activate();
+        }
+        else if (n.kind == Kind::plugin)
             browser.sendPluginToSelected (n.generator, n.effect);
         else if (! n.folder && n.file.existsAsFile() && ! n.missing)
             browser.sendToSelected (n.file);
@@ -2258,29 +2572,48 @@ public:
         if (n.folder || container == nullptr)
             return;
 
-        if (n.kind == Kind::plugin && (n.generator || n.effect)) // a plugin onto the Channel Rack / the Mixer (round 162)
-        {
-            dragStarted = true;
+        juce::Image ghost;
+        const auto description = dragPayload (n, ghost);
+        if (description.isEmpty())
+            return;
+        dragStarted = true;
+        if (n.kind == Kind::plugin && (n.generator || n.effect))
             draggedPlugin() = { n.generator, n.effect };
-            container->startDragging (juce::String (n.generator ? generatorDragDescription : effectDragDescription) + "|" + n.label, this,
-                                      juce::ScaledImage (dragImage (n)), true);
-            return;
-        }
+        container->startDragging (description, this, juce::ScaledImage (ghost), true);
+    }
 
-        if (n.kind == Kind::item && n.item.kind == projectcontents::Kind::pattern) // a pattern onto the Playlist
+    // round 190zx (refactored from mouseDrag for the checks of audit rows eee64a / f3bb83): what a drag of a row carries,
+    // its description (empty: the row does not drag) and its ghost picture: a plugin onto the Channel Rack / the Mixer
+    // (round 162), a pattern onto the Playlist, a file (a sample, a loop, a Recent downloads file...) anywhere files go
+    juce::String dragPayload (const Node& n, juce::Image& ghost) const
+    {
+        if (n.folder || n.unverified) // (round 191k-B: an unverified plugin file is verified by a double-click first)
+            return {};
+        if (n.kind == Kind::plugin && (n.generator || n.effect))
         {
-            dragStarted = true;
-            container->startDragging (juce::String (patternDragDescription) + "|" + juce::String (n.item.index), this,
-                                      juce::ScaledImage (dragImage (n)), true);
-            return;
+            ghost = dragImage (n);
+            return juce::String (n.generator ? generatorDragDescription : effectDragDescription) + "|" + n.label;
         }
-
+        if (n.kind == Kind::item && n.item.kind == projectcontents::Kind::pattern)
+        {
+            ghost = dragImage (n);
+            return juce::String (patternDragDescription) + "|" + juce::String (n.item.index);
+        }
         if (n.file.existsAsFile())
         {
-            dragStarted = true;
-            container->startDragging (juce::String (dragDescription) + "|" + n.file.getFullPathName(), this, juce::ScaledImage (dragImage (n)),
-                                      true);
+            ghost = dragImage (n);
+            return juce::String (dragDescription) + "|" + n.file.getFullPathName();
         }
+        return {};
+    }
+
+    // round 190zx: the drag of the selected row (or of the first row showing `file`), for the checks
+    juce::String dragForCheck (const juce::File& file, juce::Image& ghost) const
+    {
+        for (int i = 0; i < (int) rows.size(); ++i)
+            if ((file == juce::File() && i == selected) || (file != juce::File() && rows[(std::size_t) i]->file == file))
+                return dragPayload (*rows[(std::size_t) i], ghost);
+        return {};
     }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
@@ -2360,7 +2693,7 @@ public:
         h.hasMenu = true;
         if (analyseBox (row).contains (p)) // round 190vj
         {
-            h.text = tr ("Analyse: [LMB] its tempo, key and loudness, and use them in the project");
+            h.text = tr ("Analyze: [LMB] its tempo, key and loudness, and use them in the project");
             return h;
         }
         if (starBox (row).contains (p) && rowHeight != liveRowHeight) // round 190iz: FL's favourite star
@@ -2401,6 +2734,13 @@ public:
                 h.value = n.detail;
                 return h;
             case Kind::plugin:
+                if (n.unverified) // round 191k-B (191h D3): FL's "Plugins have not been verified as working or categorized"
+                {
+                    h.text = n.label + " (" + n.detail + ")  " + tr ("Not verified (found by a fast scan)") + "  " + tr ("[double-click] verify it, then add it");
+                    h.value = n.file.getFullPathName();
+                    h.hasMenu = true;
+                    return h;
+                }
                 if (factorycontent::isKey (n.pluginKey) && ! n.generator) // round 190ke: a beat or an effect chain
                 {
                     h.text = n.label + " (" + n.detail + ")  " + tr ("[double-click] add it: a beat as a new Drums track at the playhead, a chain on the selected track");
@@ -2414,7 +2754,13 @@ public:
                 return h;
             case Kind::downloads: // round 190vj
                 h.text = tr ("Recent downloads: audio files that arrived in your Downloads folder (and from Get from a link), newest first") + "  "
+                         + (n.expanded && n.children.empty() ? tr ("(none yet: download a sample or loop, or use Get from a link)") + "  " : juce::String())
                          + (n.expanded ? tr ("[LMB] close") : tr ("[LMB] open")) + "  " + tr ("[RMB] menu");
+                h.value = n.detail;
+                return h;
+            case Kind::recent: // round 190wt
+                h.text = tr ("Recent files: the projects you opened lately, newest first (File > Recent projects)") + "  "
+                         + (n.expanded ? tr ("[LMB] close") : tr ("[LMB] open"));
                 h.value = n.detail;
                 return h;
             case Kind::factory:
@@ -2626,6 +2972,26 @@ private:
             return;
         }
 
+        if (n.kind == Kind::recent) // round 190wt: File › Recent projects' list (MainComponent keeps it in recentes.txt)
+        {
+            n.children.clear();
+            juce::RecentlyOpenedFilesList list;
+            list.setMaxNumberOfItems (50);
+            list.restoreFromString (PluginHost::settingsFolder().getChildFile ("recentes.txt").loadFileAsString());
+            for (int i = 0; i < list.getNumFiles(); ++i)
+                if (const auto file = list.getFile (i); file.existsAsFile())
+                {
+                    auto c = std::make_unique<Node>();
+                    c->kind = Kind::file;
+                    c->file = file;
+                    c->depth = n.depth + 1;
+                    c->parent = &n;
+                    n.children.push_back (std::move (c));
+                }
+            n.detail = juce::String ((int) n.children.size());
+            return;
+        }
+
         if (n.kind == Kind::downloads) // round 190vj
         {
             n.children.clear();
@@ -2633,12 +2999,13 @@ private:
             {
                 auto c = std::make_unique<Node>();
                 c->kind = Kind::file;
-                c->file = juce::File (juce::String::fromUTF8 (f.path.c_str()));
+                c->file = juce::File (lynx::utf8text::toJuce (f.path));
                 c->depth = n.depth + 1;
                 c->parent = &n;
                 n.children.push_back (std::move (c));
             }
-            n.detail = juce::String ((int) n.children.size());
+            // round 190zc-W (C-recentDownloads 783df1, UX-recentDownloads-D01): an empty node says what fills it
+            n.detail = n.children.empty() ? tr ("empty: audio files you download show up here") : juce::String ((int) n.children.size());
             return;
         }
 
@@ -2766,8 +3133,8 @@ private:
         auto add = [&n] (projectcontents::Item item, Icon icon, juce::Colour colour) -> Node& {
             auto c = std::make_unique<Node>();
             c->kind = Kind::item;
-            c->label = juce::String::fromUTF8 (item.name.c_str());
-            c->detail = juce::String::fromUTF8 (item.detail.c_str());
+            c->label = lynx::utf8text::toJuce (item.name);
+            c->detail = lynx::utf8text::toJuce (item.detail);
             c->colour = colour;
             c->icon = icon;
             c->depth = n.depth + 1;
@@ -2859,7 +3226,7 @@ private:
             case Category::samples:
                 for (auto& item : projectcontents::samples (song))
                 {
-                    const juce::String path = juce::String::fromUTF8 (item.path.c_str());
+                    const juce::String path = lynx::utf8text::toJuce (item.path);
                     const juce::File file (juce::File::isAbsolutePath (path) ? path : juce::String());
                     auto colour = item.colour != 0 ? juce::Colour (item.colour) : theme::colour::audioClip;
                     if (item.index >= 0 && song.channels[(std::size_t) item.index].instrument == InstrumentKind::audioClip)
@@ -2894,7 +3261,7 @@ private:
         if (n.kind != Kind::item)
             return "f:" + n.file.getFullPathName() + n.label;
         return "i:" + juce::String ((int) n.item.kind) + ":" + juce::String (n.item.index) + ":" + juce::String (n.item.slot) + ":"
-               + juce::String::fromUTF8 (n.item.path.c_str()) + (n.history ? "h" : "");
+               + lynx::utf8text::toJuce (n.item.path) + (n.history ? "h" : "");
     }
 
     void restoreSelection (const juce::String& key)
@@ -2969,7 +3336,7 @@ private:
                 h.value = item.uses == 0 ? tr ("not in the Playlist") : tr ("{0} clips", { juce::String (item.uses) });
                 break;
             case projectcontents::Kind::sample:
-                h.text = juce::String::fromUTF8 (item.path.c_str()) + "  "
+                h.text = lynx::utf8text::toJuce (item.path) + "  "
                          + (n.missing ? tr ("(missing: File > Missing files... finds it)")
                                       : tr ("[LMB] preview  [2xLMB] new channel  drag to the Playlist or the Channel Rack  [RMB] menu"));
                 h.value = tr ("used {0}x", { juce::String (item.uses) });
@@ -3038,7 +3405,7 @@ private:
         {
             menu.addItem (tr ("Rename folder..."), [safe, update, instruments, path] {
                 if (safe != nullptr)
-                    safe->askFolderName (tr ("Rename folder"), juce::String::fromUTF8 (path.c_str()), [update, instruments, path] (const std::string& name) {
+                    safe->askFolderName (tr ("Rename folder"), lynx::utf8text::toJuce (path), [update, instruments, path] (const std::string& name) {
                         update ([=] (plugincatalog::Folders& f) { plugincatalog::renameFolder (f, instruments, path, name); });
                     });
             });
@@ -3136,9 +3503,23 @@ private:
     {
         if (captured != nullptr)
             *captured = menu;
-        else
-            menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+        else // (round 190yv, a11yKeyboard 4d044a: from the keyboard at the row, menukey::place)
+            menu.showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition()));
     }
+
+public:
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key: the selected row's menu at the row (scrolled into view)
+    bool openMenuForSelected()
+    {
+        if (! juce::isPositiveAndBelow (selected, (int) rows.size()))
+            return false;
+        scrollToRow (selected);
+        const ui::menukey::ScopedAnchor anchor (ui::menukey::anchorFor (*this, { 0, selected * rowHeight, juce::jmin (getWidth(), 240), rowHeight }));
+        showMenu (*rows[(std::size_t) selected]);
+        return true;
+    }
+
+private:
 
     void showMenu (Node& n)
     {
@@ -3181,6 +3562,25 @@ private:
             present (menu);
             return;
         }
+        if (n.kind == Kind::plugin && n.unverified) // round 191k-B (191h D3): a file a fast scan found, not verified yet
+        {
+            menu.addSectionHeader (n.label);
+            menu.addItem (tr ("Add"), [act = n.activate] {
+                if (act)
+                    act();
+            });
+            const auto scanning = engine.getPluginHost().backgroundScan().running;
+            menu.addItem (tr ("Verify (scan this file now)"), ! scanning, false, [safe, file = n.file.getFullPathName()] {
+                if (safe == nullptr)
+                    return;
+                safe->browser.engine.getPluginHost().startBackgroundScanOfFiles ({ file });
+            });
+            menu.addSectionHeader (tr ("System"));
+            menu.addItem (tr ("Open parent folder"), n.file.exists(), false, [file = n.file] { lynx::openWithSystem (file.getParentDirectory()); });
+            menu.addItem (tr ("Locate file"), n.file.exists(), false, [file = n.file] { file.revealToUser(); });
+            present (menu);
+            return;
+        }
         if (n.kind == Kind::plugin)
         {
             menu.addSectionHeader (n.label);
@@ -3215,7 +3615,7 @@ private:
                 const auto now = it != folders.of.end() && folders.kind (instruments).count (it->second) ? it->second : std::string();
                 juce::PopupMenu move;
                 for (const auto& path : folders.kind (instruments))
-                    move.addItem (juce::String::fromUTF8 (plugincatalog::groupHeading (path).c_str()), true, path == now, [safe, key = n.pluginKey, instruments, path] {
+                    move.addItem (lynx::utf8text::toJuce (plugincatalog::groupHeading (path)), true, path == now, [safe, key = n.pluginKey, instruments, path] {
                         if (safe != nullptr) safe->setPluginFolder (key, instruments, path);
                     });
                 if (! folders.kind (instruments).empty()) move.addSeparator();
@@ -3239,7 +3639,7 @@ private:
                 const auto entry = n.pluginKey.empty() ? juce::File() : quickpick::pluginDatabaseEntry (n.pluginKey, (bool) n.generator);
                 const auto ok = entry.existsAsFile();
                 menu.addSectionHeader (tr ("System"));
-                menu.addItem (tr ("Open parent folder"), ok, false, [entry] { entry.getParentDirectory().startAsProcess(); });
+                menu.addItem (tr ("Open parent folder"), ok, false, [entry] { lynx::openWithSystem (entry.getParentDirectory()); });
                 menu.addItem (tr ("Locate file"), ok, false, [entry] { entry.revealToUser(); });
                 menu.addItem (tr ("Delete file..."), ok, false, [safe, entry] {
                     if (safe != nullptr)
@@ -3254,9 +3654,9 @@ private:
             auto safeBrowser = juce::Component::SafePointer<BrowserComponent> (&browser);
             menu.addSectionHeader (n.label);
             const auto folder = recentdownloads::osDownloadsFolder();
-            menu.addItem (tr ("Open the Downloads folder"), folder.isDirectory(), false, [folder] { folder.startAsProcess(); });
+            menu.addItem (tr ("Open the Downloads folder"), folder.isDirectory(), false, [folder] { lynx::openWithSystem (folder); });
             const auto own = recentdownloads::linkFolder();
-            menu.addItem (tr ("Open LYNX's Downloaded folder"), own.isDirectory(), false, [own] { own.startAsProcess(); });
+            menu.addItem (tr ("Open LYNX's Downloaded folder"), own.isDirectory(), false, [own] { lynx::openWithSystem (own); });
             menu.addItem (tr ("Get audio from a link..."), [safeBrowser] {
                 if (safeBrowser != nullptr && safeBrowser->onGetFromLink)
                     safeBrowser->onGetFromLink();
@@ -3309,7 +3709,7 @@ private:
                 if (n.folderKind >= 0)
                     dir = quickpick::pluginDatabaseFolder (n.folderKind == 1, n.userFolder);
                 else if (n.isGroup && n.parent != nullptr && n.parent->kind == Kind::plugins && n.parent->folderKind >= 0)
-                    dir = juce::File (juce::String::fromUTF8 (plugindb::groupFolder (dir.getFullPathName().toStdString(), n.parent->folderKind == 1, n.group).c_str()));
+                    dir = juce::File (lynx::utf8text::toJuce (plugindb::groupFolder (dir.getFullPathName().toStdString(), n.parent->folderKind == 1, n.group)));
                 databaseDir = dir;
             }
             if ((n.kind == Kind::project || n.kind == Kind::plugins) && n.parent == nullptr && browser.shownTab() == allTab) // round 163
@@ -3322,7 +3722,7 @@ private:
                 // FL's "System" group at the end of a folder's menu (round 190bf, fl190be q1-folder-menu.png): "Open"
                 // (FL's "Windows shell menu" is left out: LYNX has no shell context menu of its own)
                 menu.addSectionHeader (tr ("System"));
-                menu.addItem (tr ("Open"), databaseDir.isDirectory(), false, [dir = databaseDir] { dir.startAsProcess(); });
+                menu.addItem (tr ("Open"), databaseDir.isDirectory(), false, [dir = databaseDir] { lynx::openWithSystem (dir); });
             }
             present (menu);
             return;
@@ -3352,7 +3752,7 @@ private:
             menu.addItem (tr ("Delete initial value"), [&engine, target = values[(std::size_t) item.index].target] {
                 engine.editSong ([target] (Song& s) { s.removeInitialValue (target); });
             });
-            menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+            menu.showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition())); // (round 190yv)
             return;
         }
 
@@ -3427,7 +3827,7 @@ private:
 
         menu.addSeparator();
         expandItems();
-        menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+        menu.showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition())); // (round 190yv)
     }
 
     void addRows (Node& n)
@@ -3454,6 +3854,11 @@ private:
             else
                 browser.openPluginFolders.erase (key);
         }
+        if (n.kind == Kind::recent) // round 190wt (read again each time it opens)
+        {
+            browser.recentOpen = n.expanded;
+            n.loaded = false;
+        }
         if (n.kind == Kind::downloads) // round 190vj (remembered; the watcher starts when it first opens)
         {
             browser.setDownloadsOpen (n.expanded);
@@ -3461,7 +3866,7 @@ private:
         }
         if (n.kind == Kind::factory) // round 190ke (remembered: the folders are built again with the tree)
         {
-            const auto key = juce::String::fromUTF8 (n.userFolder.c_str());
+            const auto key = lynx::utf8text::toJuce (n.userFolder);
             if (n.expanded)
                 browser.openFactoryFolders.insert (key);
             else
@@ -3529,6 +3934,8 @@ private:
 
     BrowserComponent& browser;
     const bool flat;
+    std::vector<std::string> watchedFolders;             // (issue #440: the open folders being watched)
+    std::unique_ptr<folderwatch::Watcher> folderWatch;
     std::unique_ptr<Node> root;
     std::vector<std::unique_ptr<Node>> flatNodes;
     std::vector<Node*> rows;
@@ -3689,7 +4096,18 @@ public:
             cache->removeChangeListener (this);
     }
 
-    void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); } // the spectral waveform is ready
+    // the spectral waveform is ready. Round 190y7 (0.1.35 perf part 4): only when this strip still waits for its own, or
+    // the waveforms' settings changed; it was painted again for every waveform the cache finished (a project's audio clips
+    // after it opened, playing or not)
+    void changeListenerCallback (juce::ChangeBroadcaster*) override
+    {
+        const auto all = ui::WaveformCache::getInstance()->repaintAllCount();
+        if (awaitingWaveform || all != seenRepaintAll)
+        {
+            seenRepaintAll = all;
+            repaint();
+        }
+    }
 
     // FL 2026's preview strip (audit round 165z-a): over the waveform, bottom left, a Play / Stop toggle and the preview
     // volume slider; they show while the mouse is over the strip or a sample plays
@@ -3749,18 +4167,22 @@ public:
     }
 
     // round 190iz: what the preview plays (FL's 5 s from the start or from a Shift+Click, or all of it)
-    void show (const juce::File& f, bool playing, double fromFraction, bool full)
+    void show (const juce::File& f, bool playing, double fromFraction, bool full, bool decodeHere = false)
     {
         startFraction = juce::jlimit (0.0, 1.0, fromFraction);
         playFull = full;
-        show (f, playing);
+        show (f, playing, decodeHere);
     }
 
-    void show (const juce::File& f, bool playing)
+    // `decodeHere` (round 191c): the file decoded before this returns (pictures for the docs and checks); else on the
+    // preview's worker, and its waveform and details show once it is decoded (the Browser's click no longer waits for it)
+    void show (const juce::File& f, bool playing, bool decodeHere = false)
     {
         if (f != file)
         {
             file = f;
+            wantedSample->fetch_add (1, std::memory_order_acq_rel); // (a decode still queued for the file before is skipped)
+            awaitingSample = false;
             peaks.clear();
             seconds = 0.0;
             info.clear();
@@ -3781,37 +4203,73 @@ public:
                     info = tr ("No notes");
             }
             else if (isAudio (f))
-                if (const auto sample = browser.engine.getSampleLibrary().load (f.getFullPathName()); sample != nullptr && sample->frames() > 0)
+            {
+                const auto path = f.getFullPathName();
+                if (decodeHere)
+                    takeSample (browser.engine.getSampleLibrary().load (path));
+                else
                 {
-                    // 256 peaks over the whole file
-                    const auto frames = sample->frames();
-                    constexpr std::size_t count = 256;
-                    peaks.assign (count, 0.0f);
-                    const auto* l = sample->leftData();
-                    const auto* r = sample->rightData();
-                    const auto stride = std::max<std::size_t> (1, frames / (count * 64)); // look at up to 64 points per peak
-
-                    for (std::size_t i = 0; i < count; ++i)
-                    {
-                        const auto from = frames * i / count, to = juce::jmax (from + 1, frames * (i + 1) / count);
-                        float m = 0.0f;
-                        for (auto k = from; k < to && k < frames; k += stride)
-                            m = juce::jmax (m, std::abs (l[k]), std::abs (r[k]));
-                        peaks[i] = m;
-                    }
-
-                    const auto top = *std::max_element (peaks.begin(), peaks.end());
-                    if (top > 1.0e-6f) // normalised: quiet files are still readable
-                        for (auto& p : peaks)
-                            p /= top;
-
-                    seconds = (double) frames / juce::jmax (1.0, sample->sampleRate);
-                    info = juce::String (seconds, seconds < 10.0 ? 2 : 1) + " s  " + juce::String (juce::roundToInt (sample->sampleRate / 100.0) / 10.0, 1)
-                           + " kHz  " + (sample->isStereo() ? tr ("stereo") : tr ("mono"));
+                    awaitingSample = true;
+                    awaitingPlay = playing;
+                    browser.engine.loadSampleLater (path, wantedSample, wantedSample->load (std::memory_order_acquire),
+                                                    [safe = juce::Component::SafePointer<PreviewStrip> (this), f] (std::shared_ptr<const SampleData> sample) {
+                                                        if (safe != nullptr && safe->file == f && safe->awaitingSample)
+                                                            safe->sampleArrived (std::move (sample));
+                                                    });
                 }
+            }
         }
+        else if (awaitingSample)
+            awaitingPlay = playing; // (the same file asked for again before its decode ended)
 
         if (playing && seconds > 0.0)
+        {
+            startedAt = juce::Time::getMillisecondCounterHiRes();
+            startTimerHz (30);
+        }
+        updateControls();
+        repaint();
+    }
+
+    // round 191c: the file's peaks, length and details from its decoded sample (nothing when it could not be read)
+    void takeSample (std::shared_ptr<const SampleData> sample)
+    {
+        if (sample == nullptr || sample->frames() == 0)
+            return;
+        // 256 peaks over the whole file
+        const auto frames = sample->frames();
+        constexpr std::size_t count = 256;
+        peaks.assign (count, 0.0f);
+        const auto* l = sample->leftData();
+        const auto* r = sample->rightData();
+        const auto stride = std::max<std::size_t> (1, frames / (count * 64)); // look at up to 64 points per peak
+
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto from = frames * i / count, to = juce::jmax (from + 1, frames * (i + 1) / count);
+            float m = 0.0f;
+            for (auto k = from; k < to && k < frames; k += stride)
+                m = juce::jmax (m, std::abs (l[k]), std::abs (r[k]));
+            peaks[i] = m;
+        }
+
+        const auto top = *std::max_element (peaks.begin(), peaks.end());
+        if (top > 1.0e-6f) // normalised: quiet files are still readable
+            for (auto& p : peaks)
+                p /= top;
+
+        seconds = (double) frames / juce::jmax (1.0, sample->sampleRate);
+        info = juce::String (seconds, seconds < 10.0 ? 2 : 1) + " s  " + juce::String (juce::roundToInt (sample->sampleRate / 100.0) / 10.0, 1)
+               + " kHz  " + (sample->isStereo() ? tr ("stereo") : tr ("mono"));
+    }
+
+    // round 191c: the decode asked for by show() is done (on the message thread); a preview that started meanwhile is
+    // drawn from now
+    void sampleArrived (std::shared_ptr<const SampleData> sample)
+    {
+        awaitingSample = false;
+        takeSample (std::move (sample));
+        if (std::exchange (awaitingPlay, false) && seconds > 0.0)
         {
             startedAt = juce::Time::getMillisecondCounterHiRes();
             startTimerHz (30);
@@ -3823,6 +4281,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         using namespace theme::colour;
+        awaitingWaveform = false; // (round 190y7: set below while the file's waveform is still being made)
         g.fillAll (bg1);
         g.setColour (border);
         g.fillRect (0, 0, getWidth(), 1);
@@ -3864,13 +4323,15 @@ public:
 
         // the detailed, frequency-coloured waveform (ui/WaveformView) once analysed; the quick peaks until then
         const auto path = file.getFullPathName();
-        if (const auto summary = ui::WaveformCache::getInstance()->find (path, [this, path] { return browser.engine.getSampleLibrary().load (path); }))
+        const auto summary = ui::WaveformCache::getInstance()->find (path, [this, path] { return browser.engine.getSampleLibrary().load (path); });
+        awaitingWaveform = summary == nullptr; // (round 190y7)
+        if (summary != nullptr)
         {
             ui::paintWaveform (g, wave, *summary, 0.0, (double) summary->frames / juce::jmax (1.0f, wave.getWidth()),
                                ui::currentWaveStyle (textSecondary, ui::normalisingGain (*summary)));
             if (progress > 0.0)
             {
-                g.setColour (accent.withAlpha (0.22f)); // the part already heard
+                g.setColour (accent.withAlpha (theme::alpha::tint)); // the part already heard
                 g.fillRect (juce::Rectangle<float>::leftTopRightBottom (fromX, wave.getY(), juce::jmax (fromX, playedX), wave.getBottom()));
                 g.setColour (textPrimary);
                 g.fillRect (playedX, wave.getY(), 1.0f, wave.getHeight());
@@ -4055,6 +4516,11 @@ private:
     bool dragging = false;
     std::optional<bool> shownPlaying; // the Play / Stop state the button shows
     std::vector<Note> midiNotes;      // round 190qi: a MIDI file's notes (its preview)
+    bool awaitingWaveform = false;    // (round 190y7) the last paint found no waveform yet for the file
+    // round 191c: the file's decode (AudioEngine::loadSampleLater) is still on the worker; a preview asked for meanwhile
+    bool awaitingSample = false, awaitingPlay = false;
+    std::shared_ptr<std::atomic<std::uint64_t>> wantedSample = std::make_shared<std::atomic<std::uint64_t>> (0);
+    unsigned seenRepaintAll = 0;      // (round 190y7) WaveformCache::repaintAllCount() when last repainted for it
 };
 
 // --- the browser -------------------------------------------------------------------------------------
@@ -4204,6 +4670,9 @@ private:
 BrowserComponent::BrowserComponent (AudioEngine& e, Role r)
     : engine (e), role (r)
 {
+   #if JUCE_LINUX || JUCE_BSD
+    setOpaque (true); // (round 190yn, perf: paint() starts with an opaque fillAll; the panel behind is not filled under it)
+   #endif
     tabs = std::make_unique<TabBar> (*this);
     addAndMakeVisible (*tabs);
     // round 190iz: FL's TAGS button and tags panel, Live's sidebar (the Clip-launch layout shows it)
@@ -4224,6 +4693,25 @@ BrowserComponent::BrowserComponent (AudioEngine& e, Role r)
     sidebarView->setScrollBarThickness (8);
     sidebarView->setWantsKeyboardFocus (false);
     addChildComponent (*sidebarView);
+    // round 190zp-B (1ef910): Live's Results bar buttons (Clear, Add Label)
+    liveClear.setButtonText (tr ("Clear"));
+    liveClear.setTooltip (tr ("Clear the search"));
+    liveClear.onClick = [this] {
+        searchBox.setText ({}, juce::dontSendNotification);
+        if (! picked.empty())
+            setPickedTags ({}); // (the active filters go with it, as Live's Clear)
+        runSearch();
+    };
+    liveAddLabel.setButtonText (juce::String::fromUTF8 ("\xe2\x89\xa1+"));
+    liveAddLabel.setTitle (tr ("Add Label"));
+    liveAddLabel.setTooltip (tr ("Add Label: adds the current search results and active filters into a user label in the Browser's sidebar"));
+    liveAddLabel.onClick = [this] { addLiveLabelFromSearch(); };
+    for (auto* b : { &liveClear, &liveAddLabel })
+    {
+        b->setColour (juce::TextButton::buttonColourId, theme::livelook::window);
+        b->setColour (juce::TextButton::textColourOffId, theme::livelook::text);
+        addChildComponent (*b);
+    }
     loadTags();
     loadPrefs();
     swapBar = std::make_unique<HotSwapBar> (*this);
@@ -4394,10 +4882,10 @@ void BrowserComponent::saveCollections()
 {
     const auto& store = collectionStore();
     collectionsFile().getParentDirectory().createDirectory();
-    safewrite::replaceWithText (collectionsFile(), juce::String::fromUTF8 (store.toText().c_str()));
+    safewrite::replaceWithText (collectionsFile(), lynx::utf8text::toJuce (store.toText()));
     juce::String starredText; // (an older LYNX SHARE reads this one)
     for (const auto& path : store.starredPaths())
-        starredText << juce::String::fromUTF8 (path.c_str()) << "\n";
+        starredText << lynx::utf8text::toJuce (path) << "\n";
     safewrite::replaceWithText (starredFile(), starredText);
 }
 
@@ -4405,7 +4893,7 @@ juce::String BrowserComponent::collectionName (int collection)
 {
     const auto& store = collectionStore();
     if (store.hasOwnName (collection))
-        return juce::String::fromUTF8 (store.name (collection).c_str());
+        return lynx::utf8text::toJuce (store.name (collection));
     switch (collection)
     {
         case 0: return tr ("Starred");
@@ -4496,7 +4984,7 @@ void BrowserComponent::setCollectionShown (int collection, bool shown)
 void BrowserComponent::renameCollection (int collection)
 {
     auto* window = new juce::AlertWindow (tr ("Rename collection"), tr ("Name of the collection (empty: its default name):"), juce::MessageBoxIconType::NoIcon, this);
-    window->addTextEditor ("name", juce::String::fromUTF8 (collectionStore().labels[(std::size_t) juce::jlimit (0, collections::count - 1, collection)].name.c_str()));
+    window->addTextEditor ("name", lynx::utf8text::toJuce (collectionStore().labels[(std::size_t) juce::jlimit (0, collections::count - 1, collection)].name));
     window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
     window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
     juce::Component::SafePointer<BrowserComponent> safe (this);
@@ -4522,7 +5010,7 @@ void BrowserComponent::addCollectionItems (juce::PopupMenu& menu, const std::str
     if (liveItemMenus)
     {
         menu.addSeparator();
-        menu.addItem (tr ("Clear all colours") + "\t0", store.mask (item) != 0, false, [safe, item] {
+        menu.addItem (tr ("Clear all colors") + "\t0", store.mask (item) != 0, false, [safe, item] {
             if (safe == nullptr || ! collectionStore().clear (item))
                 return;
             saveCollections();
@@ -4617,7 +5105,7 @@ juce::String BrowserComponent::hotSwapTargetName() const
     else if (t.kind == hotswap::Kind::channel)
     {
         if (const auto c = hotswap::findChannel (song, t.instance); c >= 0)
-            return juce::String::fromUTF8 (song.channels[(std::size_t) c].name.c_str());
+            return lynx::utf8text::toJuce (song.channels[(std::size_t) c].name);
     }
     return {};
 }
@@ -4639,7 +5127,7 @@ void BrowserComponent::beginHotSwap (const hotswap::Target& target)
     if (target.kind == hotswap::Kind::channel)
         if (const auto c = hotswap::findChannel (song, target.instance); c >= 0 && hotswap::playsSample (song.channels[(std::size_t) c]))
         {
-            const juce::File sample (juce::String::fromUTF8 (song.channels[(std::size_t) c].samplePath.c_str()));
+            const juce::File sample (lynx::utf8text::toJuce (song.channels[(std::size_t) c].samplePath));
             setTab (allTab);
             if (sample.existsAsFile())
                 if (const auto row = tree->revealFile (sample); row >= 0)
@@ -4678,13 +5166,13 @@ bool BrowserComponent::revealCurrentPreset (const hotswap::Target& target)
         {
             const auto paths = presetcycle::pluginPresetFolders (roots, false, plugin);
             for (const auto& folder : paths)
-                folders.addIfNotAlreadyThere (juce::File (juce::String::fromUTF8 (folder.c_str())));
+                folders.addIfNotAlreadyThere (juce::File (lynx::utf8text::toJuce (folder)));
             for (const auto& p : presetcycle::listPresets (paths))
-                files.add (juce::File (juce::String::fromUTF8 (p.path.c_str())));
+                files.add (juce::File (lynx::utf8text::toJuce (p.path)));
         }
     folders.add (pluginheader::userFolder (fx.kind));
     files.addArray (pluginheader::userPresets (fx.kind));
-    const auto name = juce::String::fromUTF8 (fx.presetName.c_str());
+    const auto name = lynx::utf8text::toJuce (fx.presetName);
     const auto current = std::find_if (files.begin(), files.end(), [&name] (const juce::File& f) { return f.getFileNameWithoutExtension() == name; });
     if (current == files.end())
         return false;
@@ -4710,9 +5198,9 @@ void BrowserComponent::endHotSwap()
     const auto back = swapSession.end();
     swapBar->setVisible (false);
     setTab (back.tab);
-    if (std::exchange (presetsListed, false) || searchBox.getText() != juce::String::fromUTF8 (back.search.c_str()))
+    if (std::exchange (presetsListed, false) || searchBox.getText() != lynx::utf8text::toJuce (back.search))
     {
-        searchBox.setText (juce::String::fromUTF8 (back.search.c_str()), false);
+        searchBox.setText (lynx::utf8text::toJuce (back.search), false);
         runSearch();
     }
     resized();
@@ -4882,14 +5370,16 @@ juce::File BrowserComponent::viewFile (Role r)
     return PluginHost::settingsFolder().getChildFile (r == Role::samples ? "sample-browser-view.txt" : "browser-view.txt");
 }
 
+// round 190zs-B (follow-up 5c): the view files are written on safewrite's writer thread (a start-up's saveView waited
+// seconds in fsync behind a busy disk); they are read back as they will be (safewrite::loadTextLatest)
 bool BrowserComponent::sampleBrowserWasOpen()
 {
-    return browserview::View::fromText (viewFile (Role::samples).loadFileAsString().toStdString()).open;
+    return browserview::View::fromText (safewrite::loadTextLatest (viewFile (Role::samples)).toStdString()).open;
 }
 
 juce::Rectangle<int> BrowserComponent::sampleBrowserBounds()
 {
-    const auto v = browserview::View::fromText (viewFile (Role::samples).loadFileAsString().toStdString());
+    const auto v = browserview::View::fromText (safewrite::loadTextLatest (viewFile (Role::samples)).toStdString());
     return { v.x, v.y, v.width, v.height };
 }
 
@@ -4897,10 +5387,12 @@ void BrowserComponent::loadView()
 {
     viewLoaded = true;
     const auto file = viewFile (role);
-    viewFromFile = file.existsAsFile();
+    juce::String waiting;
+    const auto isWaiting = safewrite::LaterWriter::get().waitingText (file, waiting);
+    viewFromFile = isWaiting || file.existsAsFile();
     if (viewFromFile)
     {
-        view = browserview::View::fromText (file.loadFileAsString().toStdString());
+        view = browserview::View::fromText ((isWaiting ? waiting : file.loadFileAsString()).toStdString());
         return;
     }
     view = {};
@@ -4924,12 +5416,12 @@ void BrowserComponent::saveView() const
     auto v = view;
     if (role == Role::samples) // the window's open state and bounds are the window's to write
     {
-        const auto old = browserview::View::fromText (file.loadFileAsString().toStdString());
+        const auto old = browserview::View::fromText (safewrite::loadTextLatest (file).toStdString());
         v.open = old.open;
         v.x = old.x, v.y = old.y, v.width = old.width, v.height = old.height;
     }
     file.getParentDirectory().createDirectory();
-    safewrite::replaceWithText (file, juce::String::fromUTF8 (v.toText().c_str()));
+    safewrite::replaceWithTextLater (file, lynx::utf8text::toJuce (v.toText())); // (round 190zs-B: off the message thread)
 }
 
 bool BrowserComponent::lists (const juce::File& file) const
@@ -5008,7 +5500,7 @@ void BrowserComponent::refreshViewButton()
     int hidden = 0;
     for (const auto& id : view.hidden)
         hidden += id == browserview::projectRootId || id == browserview::pluginsRootId
-                          || allRoots.contains (juce::File (juce::String::fromUTF8 (id.c_str())))
+                          || allRoots.contains (juce::File (lynx::utf8text::toJuce (id)))
                       ? 1 : 0;
     const auto ownTypes = ! view.types.empty() || ! view.hiddenFolderNames.empty(); // (round 190qi)
     viewButton.setToggleState (filtered || hidden > 0 || ownTypes, juce::dontSendNotification);
@@ -5058,7 +5550,7 @@ void BrowserComponent::addViewItems (juce::PopupMenu& menu)
                           if (safe != nullptr)
                               safe->showFileTypesDialog();
                       });
-        const auto names = juce::String::fromUTF8 (browserview::joinFolderNames (view.hiddenFolderNames).c_str());
+        const auto names = lynx::utf8text::toJuce (browserview::joinFolderNames (view.hiddenFolderNames));
         menu.addItem (names.isEmpty() ? tr ("Hide folders named...") : tr ("Hide folders named... ({0})", { names.length() > 30 ? names.substring (0, 28) + "..." : names }),
                       [safe] {
                           if (safe != nullptr)
@@ -5358,6 +5850,7 @@ juce::PopupMenu BrowserComponent::buildViewMenu()
         menu.addItem (tr ("Send next to selected channel") + key ("browser.swapNext"), run (5));
         menu.addSectionHeader (tr ("Structure"));
         menu.addItem (tr ("Collapse structure") + key ("browser.collapseAll"), run (6));
+        menu.addItem (tr ("Reread structure") + key ("browser.reread"), [safe] { if (safe != nullptr) safe->rereadStructure(); }); // (issue #440)
         menu.addSectionHeader (tr ("Content"));
     }
     addViewItems (menu);
@@ -5444,7 +5937,7 @@ public:
             v.height = b.getHeight();
         }
         file().getParentDirectory().createDirectory();
-        safewrite::replaceWithText (file(), juce::String::fromUTF8 (v.toText().c_str()));
+        safewrite::replaceWithTextLater (file(), lynx::utf8text::toJuce (v.toText())); // (round 190zs-B: one writer per view file, in order)
     }
 
     void resized() override { browser.setBounds (getLocalBounds()); }
@@ -5533,7 +6026,7 @@ std::unique_ptr<juce::Component> BrowserComponent::makeSampleBrowserContent (Aud
     auto v = host->browser.getView();
     v.open = true; // (written at once: a crash keeps it open next time too)
     SampleBrowserHost::file().getParentDirectory().createDirectory();
-    safewrite::replaceWithText (SampleBrowserHost::file(), juce::String::fromUTF8 (v.toText().c_str()));
+    safewrite::replaceWithTextLater (SampleBrowserHost::file(), lynx::utf8text::toJuce (v.toText())); // (round 190zs-B: 0.3 s later, in order)
     return host;
 }
 
@@ -5584,6 +6077,7 @@ void BrowserComponent::rebuildRoots()
     };
 
     const auto data = fl.getChildFile ("Data");
+    noFlSounds() = ! data.getChildFile ("Patches").getChildFile ("Packs").isDirectory(); // (round 190ye: see makeFactoryRoot's use)
     add (tr ("FL samples (Packs)"), data.getChildFile ("Patches").getChildFile ("Packs"), RootKind::flSamples);
     add (tr ("FL demo projects"), data.getChildFile ("Demo projects"), RootKind::flDemos);
     const auto userData = flInstall.userData;
@@ -5601,8 +6095,24 @@ void BrowserComponent::rebuildRoots()
                RootKind::flPresets);
     pluginpresetui::presetsRoot().createDirectory(); // (the plugin window saves presets there; round 162d)
     add (tr ("Plugin presets"), pluginpresetui::presetsRoot(), RootKind::pluginPresets);
+    // FL's daily roots (round 190wt, audit W3 C-browser A06; FL-PROOF Q5, FL 2026's ALL tab: Backup, Clipboard files, …,
+    // Recorded, Rendered): LYNX's autosave copies, its recordings folder and the folder of the last export
+    add (tr ("Backup"), platform::settingsFile ("autosave"), RootKind::backup); // (ui/SettingsPages.h autosaveFolder)
     audioclipboard::folder().createDirectory(); // (Tools › Clipboard saves there; round 181b)
     add (tr ("Clipboard files"), audioclipboard::folder(), RootKind::clipboardFiles);
+    AudioEngine::defaultRecordingFolder().createDirectory(); // (an unsaved project records there; a saved one beside it)
+    add (tr ("Recorded"), AudioEngine::defaultRecordingFolder(), RootKind::recorded);
+    {
+        const auto last = exportopts::lastExportFromText (platform::settingsFile ("export-last.txt").loadFileAsString().toStdString());
+        const auto folder = last.file.empty() ? juce::File() : juce::File (lynx::utf8text::toJuce (last.file)).getParentDirectory();
+        // (not a folder of its own: Music, Documents, Desktop, the home folder keep their own root)
+        auto common = false;
+        for (auto special : { juce::File::userMusicDirectory, juce::File::userDocumentsDirectory, juce::File::userDesktopDirectory, juce::File::userHomeDirectory })
+            common = common || folder == juce::File::getSpecialLocation (special);
+        common = common || folder == juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Downloads");
+        if (! common)
+            add (tr ("Rendered"), folder, RootKind::rendered);
+    }
     add (tr ("Documents"), juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), RootKind::documents);
     add (tr ("Music"), juce::File::getSpecialLocation (juce::File::userMusicDirectory), RootKind::music);
     add (tr ("Desktop"), juce::File::getSpecialLocation (juce::File::userDesktopDirectory), RootKind::desktop);
@@ -5652,7 +6162,7 @@ std::vector<std::unique_ptr<BrowserComponent::FileTree::Node>> BrowserComponent:
                 plugins.push_back (std::move (n));
             continue;
         }
-        if (const juce::File f (juce::String::fromUTF8 (item.c_str())); f.isDirectory())
+        if (const juce::File f (lynx::utf8text::toJuce (item)); f.isDirectory())
             folders.add (f);
         else if (f.existsAsFile())
             files.add (f);
@@ -5747,6 +6257,33 @@ browserview::ContentFilter BrowserComponent::activeFilter() const
     return browserplaces::tabFilter ((browserplaces::Tab) tab, view.filter);
 }
 
+// round 191d (NOTES-SWEEP A15c; round 190wt FL-PROOF Q5, FL 2026's ALL tab): a folder root's place in FL's Browser. FL lists
+// Current project, Recent files, Plugin database, Plugin presets, Channel presets, Mixer presets, Scores, then the rest
+// alphabetically by FL's folder names (Backup, Clipboard files, Demo projects, Packs, Recorded, Rendered, Speech). LYNX's
+// own roots (flRootRankLynx and up) follow, in the order they are found.
+int BrowserComponent::flRootRank (int i) const
+{
+    using browserview::RootKind;
+    if (i < 0 || i >= allRoots.size() || i >= (int) allRootKinds.size())
+        return flRootRankLynx + 100;
+    const auto folderName = allRoots[i].getFileName();
+    switch (allRootKinds[(std::size_t) i])
+    {
+        case RootKind::pluginPresets:  return 10; // FL's "Plugin presets" (LYNX's own plugin presets)
+        case RootKind::flPresets:      return folderName == "Generators" ? 11 // FL's Plugin presets › Generators
+                                            : folderName == "Mixer presets" ? 30 : 20; // FL's Channel presets (3x Osc)
+        case RootKind::flMidi:         return 40; // Scores
+        case RootKind::backup:         return 50;
+        case RootKind::clipboardFiles: return 51;
+        case RootKind::flDemos:        return 52; // FL's "Demo projects"
+        case RootKind::flSamples:      return 53; // FL's "Packs"
+        case RootKind::recorded:       return 54;
+        case RootKind::rendered:       return 55;
+        case RootKind::speech:         return allRoots[i] == speechui::userSpeechFolder() ? 57 : 56;
+        default:                       return flRootRankLynx + (allRootKinds[(std::size_t) i] == RootKind::user ? 10 : 0);
+    }
+}
+
 void BrowserComponent::rebuildTree()
 {
     using browserplaces::Category;
@@ -5799,6 +6336,9 @@ void BrowserComponent::rebuildTree()
     if (liveLayout ? (cat == Category::currentProject || (allLike && view.shows (browserview::projectRootId)))
                    : (tab == projectTab || (allLike && view.shows (browserview::projectRootId))))
         top.push_back (FileTree::makeProject (shownTab() == projectTab));
+    // FL's "Recent files", under the project (round 190wt; FL-PROOF Q5: Current project, Recent files, Plugin database, …)
+    if (liveLayout ? cat == Category::all : allLike)
+        top.push_back (FileTree::makeRecent (recentOpen));
     // FL's Plugin database, under the project (round 142); always while hot-swap is on (round 190ce: it is what the
     // linked device is replaced from, also when the user's view leaves it out)
     if (allLike && (view.shows (browserview::pluginsRootId) || swapSession.active()))
@@ -5807,12 +6347,27 @@ void BrowserComponent::rebuildTree()
         top.push_back (FileTree::makePluginDatabase (*this, openPluginFolders));
         browserStartupMark ("  browser: the Plugin database tree");
     }
+    // round 191d (NOTES-SWEEP A15c, FL-PROOF Q5 of round 190wt): the Pattern layout's ALL tab lists the folder roots in FL
+    // 2026's order (Plugin presets, Channel presets, Mixer presets, Scores, then FL's alphabetical rest by FL's folder
+    // names); LYNX's own roots (Recent downloads, LYNX sounds, Documents, Music, …) follow FL's
+    const bool flOrder = ! liveLayout && allLike && layoutstyle::current() == layoutstyle::Style::pattern;
     // round 190vj (LYNX extra "browser.recentDownloads", on): Recent downloads, while a Downloads folder exists
-    if ((liveLayout ? cat == Category::all : (allLike || tab == soundsTab)) && showsRecentDownloads())
-        top.push_back (FileTree::makeDownloads (downloadsOpen));
-    // round 190ke (owner decision D2): LYNX's own content with its tags, in the Simple layout
-    if (! liveLayout && layoutstyle::current() == layoutstyle::Style::simple && (allLike || tab == presetsTab || tab == soundsTab))
-        top.push_back (FileTree::makeFactoryRoot (*this, openFactoryFolders));
+    auto pushDownloads = [&] {
+        if ((liveLayout ? cat == Category::all : (allLike || tab == soundsTab)) && showsRecentDownloads())
+            top.push_back (FileTree::makeDownloads (downloadsOpen));
+    };
+    if (! flOrder)
+        pushDownloads();
+    // round 190ke (owner decision D2): LYNX's own content with its tags, in the Simple layout. Round 190ye (ledger C-browser
+    // 563b37, UX-browser-B01): in the Pattern layout too when no FL Studio sounds are on this PC (no FL samples (Packs)
+    // root): a user without FL had no sound to click in the Browser at all
+    auto pushFactory = [&] {
+        if (! liveLayout && (layoutstyle::current() == layoutstyle::Style::simple || (layoutstyle::current() == layoutstyle::Style::pattern && noFlSounds()))
+            && (allLike || tab == presetsTab || tab == soundsTab))
+            top.push_back (FileTree::makeFactoryRoot (*this, openFactoryFolders));
+    };
+    if (! flOrder)
+        pushFactory();
 
     if (liveLayout && cat == Category::templates) // round 190iz: Live's Templates: the user's project templates
     {
@@ -5824,14 +6379,14 @@ void BrowserComponent::rebuildTree()
         }
     }
     else if (liveLayout || allLike || tab == presetsTab || tab == soundsTab)
-        for (int i = 0; i < allRoots.size(); ++i)
-        {
+    {
+        auto pushRoot = [&] (int i) {
             if (! showsRoot (i))
-                continue;
+                return;
             if (const auto merged = withMerged ({ allRoots[i] });
                 std::all_of (merged.begin(), merged.end(), [this] (const juce::File& f) { return filterHides (f); }))
-                continue; // nothing in it is listed under the content filter (round 164)
-            // the FL folders keep their colour by position; the user's own folders share one
+                return; // nothing in it is listed under the content filter (round 164)
+            // the FL folders keep their colour by position (the order they are found in); the user's own folders share one
             auto colour = rootColour (i < 9 ? i : 99);
             auto n = FileTree::makeFolder (allRoots[i], allRootNames[i], colour);
             n->also = mergedInto (allRoots[i]);
@@ -5840,7 +6395,26 @@ void BrowserComponent::rebuildTree()
             if (liveLayout && cat == Category::folder) // (Live's place: its content at once)
                 n->expanded = true;
             top.push_back (std::move (n));
+        };
+        if (flOrder)
+        {
+            std::vector<int> order;
+            for (int i = 0; i < allRoots.size() && i < (int) allRootKinds.size(); ++i)
+                order.push_back (i);
+            std::stable_sort (order.begin(), order.end(), [this] (int a, int b) { return flRootRank (a) < flRootRank (b); });
+            for (const auto i : order)
+                if (flRootRank (i) < flRootRankLynx)
+                    pushRoot (i);
+            pushDownloads();
+            pushFactory();
+            for (const auto i : order)
+                if (flRootRank (i) >= flRootRankLynx)
+                    pushRoot (i);
         }
+        else
+            for (int i = 0; i < allRoots.size(); ++i)
+                pushRoot (i);
+    }
 
     finish();
     // Live's Drums (round 190iz): the sample places searched for drum words, in the results list
@@ -5946,6 +6520,16 @@ void BrowserComponent::recentDownloadsSwitchedEverywhere()
 {
     for (auto* b : liveBrowsers())
         b->recentDownloadsSwitched();
+}
+
+juce::String BrowserComponent::dragForCheck (const juce::File& file, juce::Image& ghost) const
+{
+    // (the tree, then the flat list of a search / the Loop Browser)
+    for (const auto* list : { tree.get(), results.get() })
+        if (list != nullptr)
+            if (auto d = list->dragForCheck (file, ghost); d.isNotEmpty())
+                return d;
+    return {};
 }
 
 void BrowserComponent::openRecentDownloadsForCheck()
@@ -6062,13 +6646,13 @@ int BrowserComponent::addUserFolders (const juce::StringArray& paths)
     const auto added = userfolders::add (list, dropped, ! juce::File::areFileNamesCaseSensitive());
     if (added.empty())
     {
-        showNote (dropped.size() == 1 ? tr ("{0} is in the Browser already", { juce::File (juce::String::fromUTF8 (dropped.front().c_str())).getFileName() })
+        showNote (dropped.size() == 1 ? tr ("{0} is in the Browser already", { juce::File (lynx::utf8text::toJuce (dropped.front())).getFileName() })
                                       : tr ("These folders are in the Browser already"));
         return 0;
     }
     juce::StringArray lines;
     for (const auto& l : list)
-        lines.add (juce::String::fromUTF8 (l.c_str()));
+        lines.add (lynx::utf8text::toJuce (l));
     userFoldersFile().getParentDirectory().createDirectory();
     safewrite::replaceWithText (userFoldersFile(), lines.joinIntoString ("\n"));
     setTab (allTab);
@@ -6076,7 +6660,7 @@ int BrowserComponent::addUserFolders (const juce::StringArray& paths)
     for (auto* other : liveBrowsers()) // (the other Browsers list the same folders)
         if (other != this)
             other->reloadUserFolders();
-    showNote (added.size() == 1 ? tr ("Added {0} to the Browser", { juce::File (juce::String::fromUTF8 (added.front().c_str())).getFileName() })
+    showNote (added.size() == 1 ? tr ("Added {0} to the Browser", { juce::File (lynx::utf8text::toJuce (added.front())).getFileName() })
                                 : tr ("Added {0} folders to the Browser", { juce::String ((int) added.size()) }));
     return (int) added.size();
 }
@@ -6164,6 +6748,11 @@ void BrowserComponent::waitForListing (int)
     // the tree lists folders synchronously when they open
 }
 
+bool BrowserComponent::waitForSearchIndexForSnapshot (int timeoutMs)
+{
+    return searcher->service->waitIdle (timeoutMs);
+}
+
 void BrowserComponent::resized()
 {
     auto area = getLocalBounds().reduced (4);
@@ -6183,7 +6772,7 @@ void BrowserComponent::resized()
         auto row = area.removeFromTop (24);
         viewButton.setBounds (row.removeFromRight (22));
         row.removeFromRight (4);
-        tagsButton->setBounds (row.removeFromRight (TagsButton::width)); // (FL's TAGS button in the search row)
+        tagsButton->setBounds (row.removeFromRight (TagsButton::wantedWidth())); // (FL's TAGS button in the search row)
         row.removeFromRight (4);
         if (loopsButton->isVisible()) // (round gaps190kf: the Sample browser window's LOOPS)
         {
@@ -6215,6 +6804,20 @@ void BrowserComponent::resized()
         sidebar->setSize (sideWidth - (sidebar->getHeight() > sidebarView->getHeight() ? 8 : 0), sidebar->getHeight());
         area.removeFromLeft (1);
     }
+    // round 190zp-B (1ef910): Live's Tags row under the content, its Results bar over it while a search shows
+    liveTagsRow = liveLayout && area.getHeight() > 120 ? area.removeFromBottom (20) : juce::Rectangle<int>();
+    liveResultsBar = liveSearchShown() ? area.removeFromTop (18) : juce::Rectangle<int>();
+    liveClear.setVisible (! liveResultsBar.isEmpty());
+    liveAddLabel.setVisible (! liveResultsBar.isEmpty());
+    if (! liveResultsBar.isEmpty())
+    {
+        auto bar = liveResultsBar.reduced (2, 2);
+        liveAddLabel.setBounds (bar.removeFromRight (24));
+        bar.removeFromRight (3);
+        liveClear.setBounds (bar.removeFromRight (juce::jmin (48, bar.getWidth() / 2)));
+    }
+    if (liveTagField != nullptr && liveTagsRow.isEmpty())
+        liveTagField->setVisible (false);
     tagsPanel->setVisible (tagsPanelShown);
     if (tagsPanelShown)
         tagsPanel->setBounds (area.removeFromTop (tagsPanel->heightFor (area.getWidth())));
@@ -6222,6 +6825,7 @@ void BrowserComponent::resized()
     if (loopsShown) // (round gaps190kf: the grid takes at most about half the height; its rows scroll past that)
         loopPanel->setBounds (area.removeFromTop (loopPanel->heightFor (area.getWidth(), juce::jmax (140, area.getHeight() / 2 + 40))));
     nameHeader = liveLayout ? area.removeFromTop (18) : juce::Rectangle<int>();
+    liveColumnsDots = nameHeader.isEmpty() ? juce::Rectangle<int>() : nameHeader.withLeft (nameHeader.getRight() - 16); // (round 190zp-B)
     treeView->setBounds (area);
     resultsView->setBounds (area);
 
@@ -6244,7 +6848,7 @@ void BrowserComponent::refreshPreviewVolume()
 void BrowserComponent::paint (juce::Graphics& g)
 {
     const uitrace::Scope trace ("BrowserComponent paint", true, g.getClipBounds());
-    g.fillAll (theme::colour::bg2);
+    g.fillAll (theme::colour::areas::browser()); // (issue #422)
     if (auto header = nameHeader; ! header.isEmpty()) // round 190iz: Live's list title ("Name")
     {
         g.setColour (theme::colour::bg3);
@@ -6255,6 +6859,8 @@ void BrowserComponent::paint (juce::Graphics& g)
         g.setColour (theme::colour::textSecondary);
         g.drawText (tr ("Name"), header.withTrimmedLeft (8), juce::Justification::centredLeft, false);
     }
+    if (liveLayout)
+        paintLiveParts (g); // round 190zp-B (1ef910)
     if (! statusArea.isEmpty())
     {
         g.setFont (theme::font (theme::type::caption));
@@ -6265,7 +6871,7 @@ void BrowserComponent::paint (juce::Graphics& g)
 
 void BrowserComponent::showPreviewForSnapshot (const juce::File& file)
 {
-    strip->show (file, false);
+    strip->show (file, false, true);
 }
 
 void BrowserComponent::fileSelected (const juce::File& file, bool preview)
@@ -6274,6 +6880,8 @@ void BrowserComponent::fileSelected (const juce::File& file, bool preview)
     const auto startFraction = std::exchange (previewStartAsked, 0.0);
     const auto full = std::exchange (previewFullAsked, false);
     preview = previewWanted (preview); // (round 190ce: the automatic preview can be switched off)
+    if (! liveTagsRow.isEmpty())
+        repaint (liveTagsRow); // (round 190zp-B: the selected item's tags)
     if (details != nullptr && file != juce::File())
     {
         const auto wasVisible = details->hasFile();
@@ -6346,7 +6954,7 @@ void BrowserComponent::addSystemItems (juce::PopupMenu& menu, const juce::File& 
                 safe->showNote (tr ("This file is not in a folder the Browser shows"));
         });
     juce::PopupMenu system;
-    system.addItem (tr ("Open parent folder"), [file] { file.getParentDirectory().startAsProcess(); });
+    system.addItem (tr ("Open parent folder"), [file] { lynx::openWithSystem (file.getParentDirectory()); });
     system.addItem (tr ("Locate file"), [file] { file.revealToUser(); });
     system.addItem (tr ("Copy the file path"), [file] { juce::SystemClipboard::copyTextToClipboard (file.getFullPathName()); });
     system.addSeparator();
@@ -6396,13 +7004,31 @@ void BrowserComponent::confirmDeleteFile (const juce::File& file)
 
 void BrowserComponent::showFileMenu (const juce::File& file)
 {
-    buildFileMenu (file).showMenuAsync (juce::PopupMenu::Options().withMousePosition()); // (round 190iz: built apart for --shots)
+    buildFileMenu (file).showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition())); // (round 190iz: built apart for --shots; 190yv: menukey::place)
 }
 
 juce::PopupMenu BrowserComponent::buildFileMenu (const juce::File& file)
 {
     juce::PopupMenu menu;
-    menu.addSectionHeader (file.getFileName());
+    // round 190xt (audit C-browser C02): a right-click on one of several marked files acts on them all (tags), so the
+    // title says how many, not the one file's name
+    auto marked = 0;
+    for (auto* list : { tree.get(), results.get() })
+        if (list != nullptr && list->marked.size() > 1
+            && std::find (list->marked.begin(), list->marked.end(), file.getFullPathName().toStdString()) != list->marked.end())
+            marked = (int) list->marked.size();
+    menu.addSectionHeader (marked > 1 ? tr ("{0} files selected", { juce::String (marked) }) : file.getFileName());
+    // round 190zp-B (1ef910; Live 12 lb-sample-rclick.png): Live's item menu starts with Show in Places, Show in Explorer and
+    // Show Similar Files; FL's items stay after them (add, never remove)
+    if (liveLayout)
+    {
+        menu.addItem (tr ("Show in Places"), [this, file] { locateFile (file); });
+        menu.addItem (tr ("Show in Explorer"), file.exists(), false, [file] { file.revealToUser(); });
+        // (Live's Ctrl+Shift+F is LYNX's Follow in this layout (core/LiveKeys.h): the item has no key here)
+        menu.addItem (tr ("Show Similar Files"),
+                      isAudio (file) && ! file.hasFileExtension ("speech"), false, [this, file] { findSimilar (file); });
+        menu.addSeparator();
+    }
 
     if (isAudio (file))
     {
@@ -6430,7 +7056,7 @@ juce::PopupMenu BrowserComponent::buildFileMenu (const juce::File& file)
         if (! file.hasFileExtension ("speech"))
             menu.addItem (tr ("Find similar samples"), [this, file] { findSimilar (file); });
         // round 190vj (LYNX's own): tempo, key, Camelot, length and loudness, and Use in project
-        menu.addItem (tr ("Analyse sample..."), onAnalyseSample != nullptr && file.existsAsFile(), false, [this, file] {
+        menu.addItem (tr ("Analyze sample..."), onAnalyseSample != nullptr && file.existsAsFile(), false, [this, file] {
             if (onAnalyseSample)
                 onAnalyseSample (file);
         });
@@ -6492,7 +7118,7 @@ void BrowserComponent::showFolderMenu (const juce::File& folder, std::function<v
     menu.addItem (tr ("Starred"), folder.isDirectory(), isStarred (folder), [this, folder] { setStarred (folder, ! isStarred (folder)); });
     if (folder.isDirectory())
         addCollectionItems (menu, folder.getFullPathName().toStdString());
-    menu.addItem (tr ("Open in the file manager"), [folder] { folder.startAsProcess(); });
+    menu.addItem (tr ("Open in the file manager"), [folder] { lynx::openWithSystem (folder); });
     menu.addItem (tr ("Copy the file path"), [folder] { juce::SystemClipboard::copyTextToClipboard (folder.getFullPathName()); });
     menu.addSeparator();
     if (const auto id = rootId (folder); id.isNotEmpty() && shownTab() == allTab)
@@ -6534,12 +7160,21 @@ void BrowserComponent::showFolderMenu (const juce::File& folder, std::function<v
     browserMenu.addItem (tr ("Refresh"), [this] { rebuildRoots(); });
     browserMenu.addItem (tr ("Refresh search index"), [this] { refreshSearchIndex (false); });
     menu.addSubMenu (tr ("Browser"), browserMenu);
-    menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
+    menu.showMenuAsync (ui::menukey::place (juce::PopupMenu::Options().withMousePosition())); // (round 190yv)
 }
 
 BrowserComponent::FileTree& BrowserComponent::activeList() const
 {
     return resultsView->isVisible() ? *results : *tree;
+}
+
+bool BrowserComponent::openContextMenuFromKeyboard()
+{
+    // round 190yv (a11yKeyboard 4d044a): the shown list's (the tree's, or the search results') selected row
+    if (tree == nullptr || results == nullptr || resultsView == nullptr || ! isShowing())
+        return false;
+    auto& list = activeList();
+    return list.isShowing() && list.openMenuForSelected();
 }
 
 // --- search ------------------------------------------------------------------------------------------
@@ -6559,7 +7194,7 @@ juce::Array<juce::File> BrowserComponent::searchRoots() const
     {
         juce::Array<juce::File> folders;
         for (const auto& item : collectionStore().itemsOf (liveSelection.collection))
-            if (const juce::File f (juce::String::fromUTF8 (item.c_str())); ! collections::isPluginItem (item) && f.isDirectory())
+            if (const juce::File f (lynx::utf8text::toJuce (item)); ! collections::isPluginItem (item) && f.isDirectory())
                 folders.addIfNotAlreadyThere (f);
         return folders;
     }
@@ -6578,7 +7213,7 @@ juce::Array<juce::File> BrowserComponent::searchRoots() const
         juce::Array<juce::File> folders;
         for (const auto c : collectionStore().shown())
             for (const auto& item : collectionStore().itemsOf (c))
-                if (const juce::File f (juce::String::fromUTF8 (item.c_str())); ! collections::isPluginItem (item) && f.isDirectory())
+                if (const juce::File f (lynx::utf8text::toJuce (item)); ! collections::isPluginItem (item) && f.isDirectory())
                     folders.addIfNotAlreadyThere (f);
         return folders;
     }
@@ -6625,7 +7260,7 @@ void BrowserComponent::setSearchForSnapshot (const juce::String& text)
     {
         const std::lock_guard<std::mutex> guard (answer->first);
         for (const auto& path : answer->second.paths)
-            found.addIfNotAlreadyThere (juce::File (juce::String::fromUTF8 (path.c_str())));
+            found.addIfNotAlreadyThere (juce::File (lynx::utf8text::toJuce (path)));
     }
     results->setFiles (found, scope, found.isEmpty() ? nothingFoundText (text) : juce::String());
     if (! found.isEmpty())
@@ -6694,6 +7329,15 @@ void BrowserComponent::showJsfxForSnapshot()
 {
     openPluginFolders = { tr ("Plugin database"), tr ("Plugin database") + "/" + tr ("Generators"), tr ("Generators") + "/JSFX",
                           tr ("Plugin database") + "/" + tr ("Effects"), tr ("Effects") + "/JSFX" };
+    setTab (allTab);
+    rebuildTree();
+}
+
+void BrowserComponent::showPluginFoldersForSnapshot (const juce::StringArray& open)
+{
+    openPluginFolders.clear();
+    for (const auto& f : open)
+        openPluginFolders.insert (f);
     setTab (allTab);
     rebuildTree();
 }
@@ -6778,7 +7422,7 @@ void BrowserComponent::showScores (const juce::String& subfolder)
             }
             return;
         }
-    showNote (tr ("FL Studio's scores were not found (FL Studio is not installed)"));
+    showNote (tr ("FL Studio's scores were not found (FL Studio is not installed). To list MIDI files of your own, choose Add folder... in the Browser's right-click menu."));
 }
 
 void BrowserComponent::showFactoryContentForSnapshot (const juce::StringArray& openFolders)
@@ -6923,6 +7567,7 @@ void BrowserComponent::timerCallback()
 
 void BrowserComponent::runSearch (bool quiet)
 {
+    syncLiveResultsBar(); // (round 190zp-B: Live's Results bar comes and goes with the search)
     searcher->service->cancelSearch();
     searchId = 0;
     if (similarTo != juce::File())
@@ -6997,11 +7642,23 @@ void BrowserComponent::runSearch (bool quiet)
 
 // Round 190td (QUEUE 0.1.33 item 78): the empty result's text. Live 12.4 shows "No Results" in its Browser (capture L2 of
 // round 190tb): the Clip-launch layout says it so; the other layouts keep LYNX's sentence (FL shows an empty list).
-juce::String BrowserComponent::nothingFoundText (const juce::String& query)
+juce::String BrowserComponent::nothingFoundText (const juce::String& query, const juce::String& onlyIn)
 {
     if (layoutstyle::current() == layoutstyle::Style::clipLaunch)
         return tr ("No Results");
+    // round 190ye (ledger C-browser d23390, UX-browser-C01): a search kept to the selected folder says so and names the
+    // next step
+    if (onlyIn.isNotEmpty())
+        return tr ("Nothing found for \"{0}\" in {1}. Select no folder to search every folder.", { query, onlyIn });
     return tr ("Nothing found for \"{0}\".", { query });
+}
+
+// The folder a search was kept to (one folder that is not one of the roots), else ""
+juce::String BrowserComponent::narrowedTo (const juce::Array<juce::File>& scope) const
+{
+    if (scope.size() != 1 || roots.contains (scope[0]) || allRoots.contains (scope[0]))
+        return {};
+    return scope[0].getFileName();
 }
 
 juce::Array<juce::File> BrowserComponent::collectionMatches (const juce::String& query) const
@@ -7012,7 +7669,7 @@ juce::Array<juce::File> BrowserComponent::collectionMatches (const juce::String&
     juce::Array<juce::File> out;
     for (const auto& item : collectionStore().search (query.toStdString(), &names))
         if (! collections::isPluginItem (item))
-            if (const juce::File f (juce::String::fromUTF8 (item.c_str())); f.existsAsFile() && (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
+            if (const juce::File f (lynx::utf8text::toJuce (item)); f.existsAsFile() && (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
                 out.add (f);
     return out;
 }
@@ -7026,7 +7683,7 @@ void BrowserComponent::searchAnswered (const search::SearchResult& r, const juce
     // files found by their own names
     auto found = collectionMatches (query);
     for (const auto& path : r.paths)
-        if (juce::File f (juce::String::fromUTF8 (path.c_str())); (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
+        if (juce::File f (lynx::utf8text::toJuce (path)); (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
             found.addIfNotAlreadyThere (f);
 
     // (partial answers and re-searches keep the selection and the scroll position)
@@ -7034,7 +7691,7 @@ void BrowserComponent::searchAnswered (const search::SearchResult& r, const juce
     const auto scroll = resultsView->getViewPosition();
     results->setFiles (found, scope,
                        found.isEmpty() ? (r.partial ? tr ("Indexing the folders... nothing found for \"{0}\" yet.", { query })
-                                                    : nothingFoundText (query))
+                                                    : nothingFoundText (query, narrowedTo (scope)))
                                        : juce::String());
     if (selected != juce::File())
         if (const auto row = found.indexOf (selected); row >= 0)
@@ -7142,7 +7799,7 @@ void BrowserComponent::findSimilarSamples (const juce::File& file, std::function
                                          [done] (const similarity::Result& r) {
                                              juce::Array<juce::File> found;
                                              for (const auto& m : r.matches)
-                                                 found.add (juce::File (juce::String::fromUTF8 (m.path.c_str())));
+                                                 found.add (juce::File (lynx::utf8text::toJuce (m.path)));
                                              juce::MessageManager::callAsync ([done, found] {
                                                  if (done)
                                                      done (found);
@@ -7179,7 +7836,7 @@ void BrowserComponent::similarAnswered (const similarity::Result& r)
     juce::Array<juce::File> found;
     juce::StringArray details;
     for (const auto& m : r.matches)
-        if (juce::File f (juce::String::fromUTF8 (m.path.c_str())); (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
+        if (juce::File f (lynx::utf8text::toJuce (m.path)); (activeFilter() == browserview::ContentFilter::all || lists (f)) && ! userHides (f))
         {
             found.add (f);
             details.add (juce::String (similarity::percent (m.distance)) + "%");
@@ -7347,6 +8004,11 @@ void BrowserComponent::noteLocation (const juce::File& folder)
 void BrowserComponent::collapseStructure()
 {
     tree->collapseAll();
+}
+
+void BrowserComponent::rereadStructure()
+{
+    tree->rereadFolders();
 }
 
 bool BrowserComponent::walkHistory (int delta)
@@ -7557,6 +8219,11 @@ void BrowserComponent::openFile (const juce::File& file)
         openSamplerInstrumentFile (engine, file); // (round 190ii, issue #149: a new DirectWave channel)
         return;
     }
+    if (file.hasFileExtension ("agr")) // round 190zb_c (G-grooveFiles): a groove file into the project's Groove Pool
+    {
+        importGrooveFile (engine, file);
+        return;
+    }
     if (isAudio (file) && file.hasFileExtension ("speech"))
     {
         // FL's .speech: the Speech properties first, then a new channel with the file it returns (round 168b)
@@ -7690,7 +8357,7 @@ void BrowserComponent::loadTags()
 void BrowserComponent::saveTags()
 {
     tagsFile().getParentDirectory().createDirectory();
-    safewrite::replaceWithText (tagsFile(), juce::String::fromUTF8 (tagStore().toText().c_str()));
+    safewrite::replaceWithText (tagsFile(), lynx::utf8text::toJuce (tagStore().toText()));
 }
 
 void BrowserComponent::tagsChanged()
@@ -7743,7 +8410,7 @@ void BrowserComponent::addTagItems (juce::PopupMenu& menu, const std::string& it
         {
             const auto path = node.path;
             const auto all = std::all_of (items.begin(), items.end(), [&shown, &path] (const std::string& i) { return shown.has (i, path); });
-            const auto name = juce::String::fromUTF8 (node.name.c_str());
+            const auto name = lynx::utf8text::toJuce (node.name);
             auto act = [safe, items, path, all] {
                 if (safe == nullptr)
                     return;
@@ -7821,7 +8488,7 @@ void BrowserComponent::showEditTags()
             if (safe == nullptr)
                 return;
             auto* window = new juce::AlertWindow (tr ("Rename tag"), tr ("The tag's new name, on every item that has it:"), juce::MessageBoxIconType::NoIcon);
-            window->addTextEditor ("name", juce::String::fromUTF8 (tag.c_str()));
+            window->addTextEditor ("name", lynx::utf8text::toJuce (tag));
             window->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
             window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
             window->enterModalState (true, juce::ModalCallbackFunction::create ([window, safe, tag] (int result) {
@@ -7844,7 +8511,7 @@ void BrowserComponent::showEditTags()
             saveTags();
             safe->tagsChanged();
         });
-        menu.addSubMenu (juce::String::fromUTF8 (tag.c_str()) + "  (" + juce::String (t.items) + ")", one);
+        menu.addSubMenu (lynx::utf8text::toJuce (tag) + "  (" + juce::String (t.items) + ")", one);
     }
     if (tagStore().names.empty())
         menu.addItem (tr ("(no tags yet)"), false, false, nullptr);
@@ -7922,7 +8589,7 @@ void BrowserComponent::runTagFilter()
                 nodes.push_back (std::move (n));
             continue;
         }
-        const juce::File f (juce::String::fromUTF8 (item.c_str()));
+        const juce::File f (lynx::utf8text::toJuce (item));
         if (! browsertags::nameHasWords (f.getFileName().toStdString(), query.rest))
             continue;
         if (f.isDirectory())
@@ -7979,6 +8646,7 @@ void BrowserComponent::showLiveEntry (const browserplaces::Entry& entry)
         return;
     }
     liveSelection = entry;
+    liveLabel = -1; // (round 190zp-B: a library / place entry, not a saved search)
     sidebar->repaint();
     rebuildTree();
     if (searchBox.getText().isNotEmpty() || tagFilterActive())
@@ -8130,7 +8798,7 @@ void BrowserComponent::hoverRowForSnapshot (const juce::String& label)
 
 void BrowserComponent::showPreviewPlayedForSnapshot (const juce::File& file, double fromFraction)
 {
-    strip->show (file, true, fromFraction, false);
+    strip->show (file, true, fromFraction, false, true);
 }
 
 void BrowserComponent::toggleStarredItem (const std::string& item)
@@ -8196,14 +8864,14 @@ void BrowserComponent::savePrefs() const
          << "tagMatch=" << (matchMode == browsertags::Match::all ? "all" : "any") << "\n"
          << "liveCategory=" << (int) liveSelection.category << "\n"
          << "liveCollection=" << liveSelection.collection << "\n"
-         << "livePath=" << juce::String::fromUTF8 (liveSelection.path.c_str()) << "\n"
+         << "livePath=" << lynx::utf8text::toJuce (liveSelection.path) << "\n"
          << "loopsPanel=" << (loopsShown ? 1 : 0) << "\n"
          << "loopCategories=" << loopCategoryMask << "\n"
          << "recentDownloads=" << (downloadsOpen ? 1 : 0) << "\n";
     if (loopLayoutState != loopkeys::Layout::defaults())
-        text << "loopLayout=" << juce::String::fromUTF8 (loopLayoutState.toText().c_str()).trimEnd().replaceCharacter ('\n', '|') << "\n";
+        text << "loopLayout=" << lynx::utf8text::toJuce (loopLayoutState.toText()).trimEnd().replaceCharacter ('\n', '|') << "\n";
     for (const auto& t : picked)
-        text << "tag=" << juce::String::fromUTF8 (t.c_str()) << "\n";
+        text << "tag=" << lynx::utf8text::toJuce (t) << "\n";
     prefsFile().getParentDirectory().createDirectory();
     safewrite::replaceWithText (prefsFile(), text);
 }
@@ -8215,4 +8883,5 @@ void BrowserComponent::refreshKeyTexts()
 
 #include "ui/BrowserQol190qiParts.inc" // round 190qi: the parts that need the tree
 #include "ui/LoopBrowserParts.inc" // round gaps190kf
+#include "ui/BrowserLive190zp.inc" // round 190zp-B (1ef910): Live's Results bar, user labels, columns, Tags row
 } // namespace lynx

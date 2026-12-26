@@ -1,4 +1,8 @@
+#include "ui/WindowHints.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
 #include "ui/FlExtraEditors.h"
+#include "ui/OpenLink.h" // round 190xr: links in offline mode
+#include "engine/SafeText.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
 #include "engine/SafeWrite.h"
 #include "ui/WindowPlaces.h"
@@ -596,7 +600,7 @@ public:
                 if (run.italic)
                     font = font.italicised();
                 const auto start = s.getText().length();
-                const auto text = juce::String::fromUTF8 (run.text.c_str());
+                const auto text = lynx::utf8text::toJuce (run.text);
                 s.append (text, font, run.link.empty() ? (heading ? theme::colour::textPrimary : theme::colour::textSecondary) : theme::colour::info);
                 if (! run.link.empty())
                     laid.links.push_back ({ start, start + text.length(), run.link });
@@ -755,7 +759,7 @@ private:
 
     void choose()
     {
-        const auto start = juce::File::isAbsolutePath (juce::String::fromUTF8 (current().c_str())) ? juce::File (juce::String::fromUTF8 (current().c_str()))
+        const auto start = juce::File::isAbsolutePath (lynx::utf8text::toJuce (current())) ? juce::File (lynx::utf8text::toJuce (current()))
                                                                                                     : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
         chooser = lynx::ui::makeFileChooser (tr ("Choose the .html page to show"), start, "*.html;*.htm");
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
@@ -769,16 +773,16 @@ private:
     {
         if (a.empty())
             return;
-        const auto text = juce::String::fromUTF8 (a.c_str());
+        const auto text = lynx::utf8text::toJuce (a);
         if (fx::htmlnotebook::isWebAddress (a))
-            juce::URL (text.startsWithIgnoreCase ("www.") ? "https://" + text : text).launchInDefaultBrowser();
+            lynx::openWebLink (text.startsWithIgnoreCase ("www.") ? "https://" + text : text);
         else
-            juce::File (text).startAsProcess();
+            lynx::openWithSystem (juce::File (text));
     }
 
     void follow (const std::string& link)
     {
-        const auto text = juce::String::fromUTF8 (link.c_str());
+        const auto text = lynx::utf8text::toJuce (link);
         if (fx::htmlnotebook::isWebAddress (link) || text.startsWithIgnoreCase ("mailto:"))
         {
             openInBrowser (link);
@@ -787,18 +791,18 @@ private:
         if (text.startsWithChar ('#'))
             return;
         // a local page: relative to the shown one, opened in place
-        const auto base = juce::File (juce::String::fromUTF8 (current().c_str()));
+        const auto base = juce::File (lynx::utf8text::toJuce (current()));
         const auto file = base.getParentDirectory().getChildFile (text.upToFirstOccurrenceOf ("#", false, false));
         if (file.existsAsFile() && (file.hasFileExtension ("html") || file.hasFileExtension ("htm")))
             setAddress (file.getFullPathName().toStdString());
         else if (file.existsAsFile())
-            file.startAsProcess();
+            lynx::openWithSystem (file);
     }
 
     void show()
     {
         const auto a = current();
-        const auto shown = juce::String::fromUTF8 (a.c_str());
+        const auto shown = lynx::utf8text::toJuce (a);
         addressBox.setText (demo && ! fx::htmlnotebook::isWebAddress (a) ? juce::File (shown).getFileName() : shown, false);
         addressBox.setReadOnly (demo);
         openButton.setEnabled (! a.empty());
@@ -810,7 +814,7 @@ private:
             note = tr ("A web page: LYNX SHARE does not load web pages itself. Use \"Open in browser\".");
         else
         {
-            const juce::File file (juce::String::fromUTF8 (a.c_str()));
+            const juce::File file (lynx::utf8text::toJuce (a));
             if (! file.existsAsFile())
                 note = tr ("The page was not found: {0}", { file.getFullPathName() });
             else
@@ -1196,7 +1200,7 @@ private:
         sampleName.clear();
         if (shownPath.empty() || target.engine == nullptr)
             return;
-        const juce::File file (juce::String::fromUTF8 (shownPath.c_str()));
+        const juce::File file (lynx::utf8text::toJuce (shownPath));
         sampleName = file.getFileName();
         const auto sample = target.engine->getSampleLibrary().load (file.getFullPathName());
         if (sample == nullptr)
@@ -1228,7 +1232,7 @@ private:
         if (target.engine == nullptr)
             return;
         const auto* e = target.current();
-        const juce::File current (juce::String::fromUTF8 (e != nullptr ? e->samplePath.c_str() : ""));
+        const juce::File current (lynx::utf8text::toJuce (e != nullptr ? e->samplePath.c_str() : ""));
         chooser = lynx::ui::makeFileChooser (tr ("Load sample"), current.existsAsFile() ? current : juce::File(),
                                                        target.engine->getSampleLibrary().wildcard());
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
@@ -1278,7 +1282,7 @@ class ExtraWindow final : public juce::DocumentWindow
 {
 public:
     ExtraWindow (const VisualTarget& target, EffectKind kind, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton)
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (makeFlExtraEditor (target, kind, false).release(), true);
@@ -1292,8 +1296,8 @@ public:
         else
             setResizeLimits (360, 240, 3000, 2400);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
         if (target.track >= 0 && target.engine != nullptr)
             gone = std::make_unique<ui::SlotGoneWatcher> (*target.engine, target.track, target.slot, [this] { closeButtonPressed(); });
     }
@@ -1367,7 +1371,7 @@ void open (AudioEngine& engine, int track, int slot)
     const auto kind = mixer[(std::size_t) track].effects[(std::size_t) slot].kind;
     if (! isExtraKind (kind))
         return;
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     const auto title = juce::String (effectInfo (kind).name) + " - " + (name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) })) + " ("
                        + tr ("slot {0}", { juce::String (slot + 1) }) + ")";
     const auto windowKey = "mixer-" + juce::String (track) + "-" + juce::String (slot) + "-" + juce::String ((int) kind);

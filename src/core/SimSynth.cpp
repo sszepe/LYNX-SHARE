@@ -4,6 +4,7 @@
 
 #include "core/SimSynth.h"
 #include "core/HostSlide.h"
+#include "core/FlCalls.h"
 
 #include <algorithm>
 #include <array>
@@ -1660,6 +1661,9 @@ std::optional<State> parseState (const std::vector<std::uint8_t>& b)
     return st;
 }
 
+// round 190y3 (X4): the random-table draws of FL's project load before and after the state restore (see build)
+constexpr int flLoadDrawsBefore = 24 + 24 + 12, flLoadDrawsAfter = 12 + 12;
+
 // --------------------------------------------------------------------------------------------- LYNX front-end
 class SimSynthInstrument final : public Instrument
 {
@@ -1676,13 +1680,21 @@ public:
         delete retired.exchange (nullptr);
     }
 
-    // a plugin as FL creates it: created, the state restored, block size and sample rate set (§2.3)
-    static std::unique_ptr<Engine> build (const std::optional<State>& st, double sr)
+    // a plugin as FL creates it: created, the state restored, block size and sample rate set (§2.3). flLoad (round 190y3,
+    // ChannelDef::engineRev 12, X4): the draws of FL's project load around the state as well (Frida on FL's /R render,
+    // engine190y3 x4/v2): before the state the rate set's ProcessMode set-up, a second ProcessMode and one Dispatcher 2
+    // (voice reset) with the built-in patch take 24 + 24 + 12; after it two Dispatcher 2 take 12 + 12; then the last
+    // ProcessMode set-up (= setRate's). Their values are redrawn by that set-up, so only the read index moves.
+    static std::unique_ptr<Engine> build (const std::optional<State>& st, double sr, bool flLoad = false)
     {
         auto e = std::make_unique<Engine>();
         e->create();
+        if (flLoad)
+            e->g.ridx = (std::uint16_t) (e->g.ridx + flLoadDrawsBefore);
         if (st)
             e->load (st->p, st->s, st->version);
+        if (flLoad)
+            e->g.ridx = (std::uint16_t) (e->g.ridx + flLoadDrawsAfter);
         e->setRate (sr);
         return e;
     }
@@ -1691,24 +1703,30 @@ public:
     {
         delete incoming.exchange (nullptr);
         rate.store (sr);
-        eng = build (current, sr);
+        eng = build (current, sr, flLoad.load());
         for (auto& h : held)
             h = -1;
         for (auto& o : slotOpen)
             o = false;
     }
 
-    void configure (const ChannelDef& channel, double) noexcept override
+    void configure (const ChannelDef& channel, double bpm) noexcept override
     {
         delete retired.exchange (nullptr);
+        if (bpm > 0.0)
+            tempo.store (bpm); // (the calls' tempo when the song's is not given, round 190yg)
         pitchCents.store (channel.sampler.pitch * 100.0f);
         // round 190om: engine revision 2 plays the note velocity as FL does (ChannelDef::engineRev; a project saved before
         // keeps its revision and plays every note at full level, as LYNX did)
         velocityLaw.store (channel.engineRev >= 2);
-        if (channel.pluginState == state)
+        // round 190yg: engine revision 14 renders FL's calls of one PPQ tick while the song plays (core/FlCalls.h)
+        flCalls.store (channel.engineRev >= 14);
+        const bool fl = channel.engineRev >= 12; // round 190y3: FL's project-load draws (build)
+        const bool flChanged = fl != flLoad.exchange (fl);
+        if (channel.pluginState == state && ! flChanged)
             return;
         // only knobs / switches changed (the editor, round 168o): the playing engine takes them, the notes go on
-        if (liveChange (state, channel.pluginState))
+        if (! flChanged && liveChange (state, channel.pluginState))
         {
             state = channel.pluginState;
             current = parseState (state);
@@ -1718,7 +1736,7 @@ public:
         current = parseState (state);
         // a new state restarts the plugin (its voices go silent, as when FL restores a state); built here, swapped in by
         // the audio thread
-        delete incoming.exchange (build (current, rate.load()).release());
+        delete incoming.exchange (build (current, rate.load(), fl).release());
     }
 
     // FL's slide notes move a sounding note's Final.Pan (issue #236, round 190od; FL's old voice record: integer pan) and,
@@ -1849,12 +1867,20 @@ public:
             noteOff (k);
     }
 
+    // (round 190zj: reads all three transport calls; one call for them, the three below in their order, inline in this final class)
+    std::uint8_t transportNeeds() const noexcept override { return transportAll | transportAsOne; }
+    void setTransport (double bpm, bool songPlays, int ppqOfSong, double ticks) noexcept override
+    {
+        setSongTempo (bpm);
+        setSongPlaying (songPlays, ppqOfSong);
+        setSongPosition (ticks);
+    }
     bool idle() const noexcept override
     {
         for (const auto& s : eng->slots)
             if (s.used)
                 return false;
-        return eng->tail == 0 && incoming.load() == nullptr;
+        return eng->tail == 0 && incoming.load() == nullptr && calls.drained();
     }
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
@@ -1873,6 +1899,27 @@ public:
                 if (auto& s = eng->slots[i]; s.used && s.id >= 0 && s.id < 128)
                     s.vol = (float) vol * slotInit[i], s.pan = (int) std::lround (std::clamp (notePan[s.id] + (float) pan, -1.0f, 1.0f) * 64.0f);
         }
+        if (n <= 0)
+            return;
+        // round 190yg (ChannelDef::engineRev 14): FL's calls of one tick of the project's PPQ while the song plays
+        if (calls.playing() && flCalls.load (std::memory_order_relaxed))
+        {
+            calls.render (left, right, n, rate.load(), tempo.load(), [this] (float* l, float* r, int len) { renderPiece (l, r, len); });
+            return;
+        }
+        const auto rest = calls.stopped (left, right, n); // (the rest of a call when the song has just stopped)
+        if (rest < n)
+            renderPiece (left + rest, right + rest, n - rest);
+    }
+
+    void setSongPlaying (bool playing, int ppqOfSong) noexcept override { calls.setSongPlaying (playing, ppqOfSong); }
+    void setSongTempo (double bpm) noexcept override { calls.setSongTempo (bpm); }
+    void setSongPosition (double ticks) noexcept override { calls.setSongPosition (ticks); }
+
+private:
+    // one host call of the engine: FL's Gen_Render (a call is cut into pieces of at most 512 samples, as before)
+    void renderPiece (float* left, float* right, int n) noexcept
+    {
         constexpr int chunk = 512;
         for (int c0 = 0; c0 < n; c0 += chunk)
         {
@@ -1892,7 +1939,6 @@ public:
         }
     }
 
-private:
     void take() noexcept
     {
         if (retired.load() == nullptr)
@@ -1958,6 +2004,13 @@ private:
     float notePan[128] {};
     // round 190om: FL's velocity law (engine revision 2) and each voice slot's Init.Vol (1 without the law)
     std::atomic<bool> velocityLaw { true };
+    std::atomic<bool> flLoad { false }; // round 190y3 (engineRev 12)
+    // round 190yg (engineRev 14): FL's Gen_Render runs once per tick of the project's PPQ while the song plays (the y3
+    // Frida log of FL's /R render of SimSynth's Default: 48 calls between notes half a beat apart at PPQ 96), and the
+    // engine's per-call state (the voices' level ramps, the slides) starts again at each call
+    std::atomic<bool> flCalls { false };
+    std::atomic<double> tempo { 120.0 };
+    FlCalls calls;
     float slotInit[numVoices] { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     static float flInitVol (float velocity) noexcept
     {
@@ -2054,15 +2107,19 @@ std::vector<std::uint8_t> defaultState()
 }
 
 std::vector<float> renderReference (const std::vector<std::uint8_t>& state, const std::vector<RefNote>& notes, double sampleRate,
-                                    int length, int block, std::vector<std::int64_t>* counters)
+                                    int length, int block, std::vector<std::int64_t>* counters, bool flLoad)
 {
     const auto st = parseState (state);
     if (! st || length <= 0)
         return {};
     auto e = std::make_unique<Engine>();
     e->create();
+    if (flLoad)
+        e->g.ridx = (std::uint16_t) (e->g.ridx + flLoadDrawsBefore);
     const auto c0 = (std::int64_t) e->g.ridx;
     e->load (st->p, st->s, st->version);
+    if (flLoad)
+        e->g.ridx = (std::uint16_t) (e->g.ridx + flLoadDrawsAfter);
     const auto c1 = (std::int64_t) e->g.ridx;
     e->setRate (sampleRate);
     if (counters != nullptr)

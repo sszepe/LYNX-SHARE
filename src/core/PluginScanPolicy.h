@@ -56,8 +56,10 @@ constexpr bool childWorked (const ChildActivity& before, const ChildActivity& no
 class ChildWatch
 {
 public:
-    explicit ChildWatch (int baseMs = baseTimeoutMs, int stall = stallMs, int cap = busyCapMs) noexcept
-        : base (baseMs), stallLimit (stall), capLimit (cap) {}
+    // `windowWaits` false (round 191p, a separate-process plugin being made: LYNX's own window waits for it): a window the
+    // child shows counts as work, so up to the cap, and not as a wait without an end
+    explicit ChildWatch (int baseMs = baseTimeoutMs, int stall = stallMs, int cap = busyCapMs, bool windowWaits = true) noexcept
+        : base (baseMs), stallLimit (stall), capLimit (cap), waitsForWindow (windowWaits) {}
 
     // the number of plugins in the file, once the child has said it
     void setClasses (int count) noexcept { classes = count; }
@@ -78,14 +80,34 @@ public:
         return (int) std::min<long long> ((long long) base + extra, maxTimeoutMs);
     }
 
+    // Round 190wx (C13): whether the child shows a window now, seen by the parent itself (Windows: the child's visible
+    // top-level windows). The child's own report can't say it when the plugin holds the loader lock or blocks the
+    // child's threads while its licence box is up, so a box waiting for the user was killed as "no sign of work". As in
+    // FL Studio, a child that shows a window is never killed by the limit: the scan waits for the user (who can also
+    // Stop the scan); the limits run again from the moment the window goes.
+    void windowSeen (int elapsedMs, bool shown) noexcept
+    {
+        if (shown)
+        {
+            lastWork = elapsedMs;
+            lastWindow = elapsedMs;
+        }
+        windowNow = shown;
+    }
+
+    bool waitingForWindow() const noexcept { return waitsForWindow && (windowNow || (seen && last.windows > 0)); }
+
     // true once the child should be killed
     bool expired (int elapsedMs) const noexcept
     {
+        if (waitingForWindow())
+            return false;
         const auto limit = limitMs();
         if (elapsedMs < limit)
             return false;
-        // past the limit: only a child that still works (and not past the cap) gets more time
-        return lastWork < 0 || elapsedMs - lastWork >= stallLimit || elapsedMs >= std::max (limit, capLimit);
+        // past the limit: only a child that still works (and not past the cap) gets more time; the cap counts from the
+        // last window the child showed (the time the user took to answer it is not the plugin's)
+        return lastWork < 0 || elapsedMs - lastWork >= stallLimit || elapsedMs >= std::max (limit, capLimit + std::max (0, lastWindow));
     }
 
     // why it was killed, for scan-failures.log
@@ -100,11 +122,13 @@ public:
 
 private:
     int base, stallLimit, capLimit;
+    bool waitsForWindow;
     int classes = 0;
     ChildActivity last {};
     int lastAt = 0;
     int lastWork = -1;
-    bool seen = false;
+    int lastWindow = -1;
+    bool seen = false, windowNow = false;
 };
 
 // The format a file the scan could not describe belongs to, for the Plugin Manager's "Failed to load" rows (round
@@ -141,5 +165,71 @@ inline std::string lv2Stamp (std::vector<std::pair<std::string, long long>> bund
     for (const auto& [path, newestTtl] : bundles)
         stamp += path + "|" + std::to_string (newestTtl) + "\n";
     return stamp;
+}
+
+// Round 190zb_c (H-scan ac4ab4): FL's fast scan. FL's Plugin Manager (PluginManager.exe form
+// TFLStudioPluginScannerMainForm: ScanBtn "Find installed plugins" + chkVerifyPlugins "Verify plugins", checked, hint
+// "Retrieve more information from each plugin. This can take a long time!") and the "Refresh plugin list (fast scan)"
+// items of FL's Add menu and Browser menu (FLEngine form: Add_RescanPluginsFastMenu, RescanPluginsFastMenu) find the
+// plugin files in the standard and custom folders without loading them: "Fast scan completed|The plugins found in
+// standard and custom search folders have been added to the Browser in |Plugin database\Installed|. Plugins have not
+// been verified as working or categorized." LYNX's fast scan:
+//   - describe: files whose plugins are read from data alone, never run: a VST3 bundle with its moduleinfo.json (JUCE
+//     reads only that file; the usual scan child does it, so the entries are the same a verified scan makes) and JSFX;
+//   - unverified: every other file is listed as "Not verified" (no code of it runs) until a verifying scan looks at it.
+// Round 191k-B (191h D3, FL captures io2035_191h scan/db): FL's fast scan put a new CLAP straight into Installed\Effects\CLAP
+// with its vendor and id (.nfo ps_file_scanflags_0=1, ps_file_vendorname_0, ps_file_idstring_0; FL's log line "[verified from
+// meta data]"): a CLAP's factory lists its plugins' descriptors (name, vendor, id, features: effect or instrument) without
+// making a plugin, so FL reads them. LYNX's scan child reads a CLAP the same way (ClapPluginFormat::findAllTypesForFile:
+// descriptors only, no instance), out of process: a CLAP is described too. An unverified VST2 FL lists under BOTH
+// Installed\Effects\VST and Installed\Generators\VST (+ New), as it cannot tell which it is: the Browser does the same.
+enum class FastScanKind
+{
+    describe,
+    unverified
+};
+
+inline FastScanKind fastScanKind (const std::string& formatName, bool hasModuleInfo) noexcept
+{
+    if ((formatName == "VST3" && hasModuleInfo) || formatName == "JSFX" || formatName == "CLAP")
+        return FastScanKind::describe;
+    return FastScanKind::unverified;
+}
+
+// plugins-unverified.txt: one file a line (sorted, no duplicates, no empty lines), at most `maxUnverified` lines
+inline constexpr std::size_t maxUnverified = 20000;
+
+inline std::vector<std::string> parseUnverified (const std::string& text)
+{
+    std::vector<std::string> files;
+    std::size_t at = 0;
+    while (at < text.size() && files.size() < maxUnverified)
+    {
+        auto end = text.find ('\n', at);
+        if (end == std::string::npos)
+            end = text.size();
+        auto line = text.substr (at, end - at);
+        while (! line.empty() && (line.back() == '\r' || line.back() == ' '))
+            line.pop_back();
+        if (! line.empty())
+            files.push_back (std::move (line));
+        at = end + 1;
+    }
+    std::sort (files.begin(), files.end());
+    files.erase (std::unique (files.begin(), files.end()), files.end());
+    return files;
+}
+
+inline std::string unverifiedText (std::vector<std::string> files)
+{
+    std::sort (files.begin(), files.end());
+    files.erase (std::unique (files.begin(), files.end()), files.end());
+    if (files.size() > maxUnverified)
+        files.resize (maxUnverified);
+    std::string text;
+    for (const auto& f : files)
+        if (! f.empty())
+            text += f + "\n";
+    return text;
 }
 } // namespace lynx::scanpolicy

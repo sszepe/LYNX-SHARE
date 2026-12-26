@@ -27,11 +27,13 @@
 // through the same per-channel ARA path as before, and the insert's chain after the slot hears them. A bypassed slot
 // plays the clips unedited (A/B), as in those hosts.
 
+#include "core/ClipOps.h"
 #include "core/Song.h"
 #include "core/TempoMap.h"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,9 +45,47 @@ struct Region
     int clipIndex = -1;     // in Song::playlist
     double playStart = 0.0, playDuration = 0.0;     // timeline seconds
     double sourceStart = 0.0, sourceDuration = 0.0; // seconds of the source (the sample)
+    double stretch = 1.0; // the clip's stretch (timeline / source; round 190xk: kept for clipToSource)
     bool stretched() const noexcept { return std::abs (playDuration - sourceDuration) > 1.0e-9; }
     bool operator== (const Region&) const = default;
 };
+
+// Round 190xk (gap S7): whether two regions put the same clip at the same place (what the plugin is told). The clip's
+// index in the Playlist is not part of it: a clip deleted or added ahead of it moves every later index, and each such
+// edit made the host tell the plugin about every later region again (Melodyne: 2 s stalls on large songs).
+inline bool samePlace (const Region& a, const Region& b) noexcept
+{
+    return a.clipUid == b.clipUid && a.playStart == b.playStart && a.playDuration == b.playDuration && a.sourceStart == b.sourceStart
+           && a.sourceDuration == b.sourceDuration;
+}
+
+// The regions cut to a sample `sourceSeconds` long (0 = unknown: as they are): a region never reads past the end of its
+// sample; one that starts past it goes, one that runs past it ends with it (the rest of the clip is silent, as it is
+// when the channel's sampler plays it)
+inline void clipToSource (std::vector<Region>& regions, double sourceSeconds)
+{
+    if (sourceSeconds <= 0.0)
+        return;
+    std::erase_if (regions, [sourceSeconds] (const Region& r) { return r.sourceStart >= sourceSeconds; });
+    for (auto& r : regions)
+        if (r.sourceStart + r.sourceDuration > sourceSeconds)
+        {
+            r.sourceDuration = sourceSeconds - r.sourceStart;
+            r.playDuration = r.sourceDuration * r.stretch;
+        }
+}
+
+// Round 190xk (gap S7): how long after the plugin was last told about region changes (which took `lastCostMs` on the UI
+// thread) the next ones may go to it. During a gesture (a clip drag: one edit per mouse move) they are held and sent
+// together, at most four times a second and at most a fifth of the UI thread's time; the drop sends what is left at
+// once. Otherwise a change after a pause goes at once, and a burst (key repeats, an undo after a drop) at most five times
+// a second and at most half of the UI thread's time: an open Melodyne editor redraws for ~0.1 s after each change, which
+// the plugin's model calls (`lastCostMs`) do not show.
+inline double regionUpdateGapMs (double lastCostMs, bool gesture) noexcept
+{
+    const auto cost = std::isfinite (lastCostMs) ? std::max (0.0, lastCostMs) : 0.0;
+    return gesture ? std::max (250.0, 4.0 * cost) : std::max (200.0, 2.0 * cost);
+}
 
 inline double secondsPerTick (const Song& song) noexcept
 {
@@ -53,8 +93,10 @@ inline double secondsPerTick (const Song& song) noexcept
     return 60.0 / (bpm * (double) ppq);
 }
 
-inline std::string sourceId (const ChannelDef& c) { return "lynx-ch-" + std::to_string (c.uid); }
-inline std::string modificationId (const ChannelDef& c) { return "lynx-mod-" + std::to_string (c.uid); }
+inline std::string sourceId (std::uint64_t channelUid) { return "lynx-ch-" + std::to_string (channelUid); }
+inline std::string modificationId (std::uint64_t channelUid) { return "lynx-mod-" + std::to_string (channelUid); }
+inline std::string sourceId (const ChannelDef& c) { return sourceId (c.uid); }
+inline std::string modificationId (const ChannelDef& c) { return modificationId (c.uid); }
 
 // --- ARA on a mixer insert (round 190oq, issue #243) -------------------------------------------------------------------
 // The slot of mixer track `track` that is an ARA insert (a plugin slot with `ara` on, switched on), or -1. The first one
@@ -218,12 +260,12 @@ inline TimeMap timeMap (const Song& song, double untilTick = 0.0)
         last = tempo;
         at += (double) step * 60.0 / (tempo * ppq);
     }
-    // the last stretch (its tempo goes on past the end)
-    const auto end = (double) ((std::int64_t) until / step) * (double) step;
-    if (end > m.ticks.back())
+    // the last stretch (its tempo goes on past the end): one bar of it after the last change. Round 190xk (gap S7): not
+    // up to the song's end, so a clip moved past the end (a longer song) leaves the map, and the plugin's tempo, as it was
+    if (last > 0.0)
     {
-        m.ticks.push_back (end);
-        m.seconds.push_back (at);
+        m.ticks.push_back (m.ticks.back() + 4.0 * ppq);
+        m.seconds.push_back (m.seconds.back() + 4.0 * 60.0 / last);
     }
     if (m.ticks.size() < 2)
     {
@@ -260,20 +302,58 @@ inline std::vector<Region> regionsOf (const Song& song, int channel, double sour
         }
         r.sourceStart = std::max (0.0, ((double) c.offset + (double) c.offsetFraction) * spt / stretch);
         r.sourceDuration = r.playDuration / stretch;
-        if (sourceSeconds > 0.0)
-        {
-            if (r.sourceStart >= sourceSeconds)
-                continue; // (the clip starts past the end of its sample: nothing to play)
-            if (r.sourceStart + r.sourceDuration > sourceSeconds)
-            {
-                // the sample ends inside the clip: the region ends with it (the rest of the clip is silent, as it is when
-                // the channel's sampler plays it)
-                r.sourceDuration = sourceSeconds - r.sourceStart;
-                r.playDuration = r.sourceDuration * stretch;
-            }
-        }
+        r.stretch = stretch;
         out.push_back (r);
     }
+    clipToSource (out, sourceSeconds); // (round 190xk: the same cut AraHost applies to a region list worked out earlier)
+    return out;
+}
+
+// --- the clips' own levels (round 190wp, GAP-ARA-05 / 06) -------------------------------------------------------------
+// What LYNX does to an audio clip after its channel has played it, done to an ARA clip too: the clip's gain and fades
+// (before, an ARA clip ignored both: the plugin renders the regions, and the gain and fades were the sampler's). The
+// plugin renders a channel's regions as one stream, so the clip under the play position gives the level (where clips
+// overlap, the one that starts last, as it is drawn on top).
+struct ClipLevel
+{
+    double start = 0.0, end = 0.0; // timeline seconds (its region's)
+    Clip clip;                     // (gain, fades, start and length in ticks)
+};
+
+struct ClipLevels
+{
+    std::vector<ClipLevel> clips; // by start
+    std::shared_ptr<const TimeMap> map; // (ticks of a tempo map; none = the constant tempo below)
+    double secondsPerTick = 0.0;
+    bool any = false; // some clip has a gain other than 1 or a fade (otherwise nothing to do)
+
+    // the level at `seconds` on the timeline (1 outside every clip)
+    float at (double seconds) const noexcept
+    {
+        for (auto it = clips.rbegin(); it != clips.rend(); ++it)
+            if (seconds >= it->start && seconds < it->end)
+            {
+                const auto tick = map != nullptr && ! map->constant() ? map->ticksAt (seconds)
+                                                                      : (secondsPerTick > 0.0 ? seconds / secondsPerTick : 0.0);
+                return it->clip.gain * clipops::fadePreviewGain (it->clip, tick - (double) it->clip.start);
+            }
+        return 1.0f;
+    }
+};
+
+inline ClipLevels clipLevelsOf (const Song& song, const std::vector<Region>& regions, std::shared_ptr<const TimeMap> map = nullptr)
+{
+    ClipLevels out;
+    out.map = std::move (map);
+    out.secondsPerTick = secondsPerTick (song);
+    for (const auto& r : regions)
+        if (r.clipIndex >= 0 && r.clipIndex < (int) song.playlist.size())
+        {
+            const auto& c = song.playlist[(std::size_t) r.clipIndex];
+            out.clips.push_back ({ r.playStart, r.playStart + r.playDuration, c });
+            out.any = out.any || c.gain != 1.0f || c.effectiveFadeIn() > 0 || c.effectiveFadeOut() > 0;
+        }
+    std::stable_sort (out.clips.begin(), out.clips.end(), [] (const ClipLevel& a, const ClipLevel& b) { return a.start < b.start; });
     return out;
 }
 

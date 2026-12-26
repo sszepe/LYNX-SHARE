@@ -125,6 +125,13 @@ namespace patternclone
         static bool on = true;
         return on;
     }
+    // Issue #456 (round 190wm, LYNX extra "patterns.uniqueClonesChannels", off = FL's rule): Make unique also clones the
+    // channels the pattern plays (core/EditorPolish.h makeClipsUnique). ui-options.txt "uniqueClonesChannels" (message thread)
+    inline bool& uniqueClonesChannels() noexcept
+    {
+        static bool on = false;
+        return on;
+    }
 }
 
 // FL's "Transpose..." (Patterns menu and the Picker's pattern menu: every picked pattern, all channels) and "Transpose
@@ -148,12 +155,30 @@ int deletePatterns (Song& song, std::vector<int> indices);
 void reorderPatterns (Song& song, const std::vector<int>& order);
 enum class PatternSort : std::uint8_t { name, colour };
 void sortPatterns (Song& song, PatternSort by);
+// Round 191i (C-patterns 6d1565): FL's Playlist menu › Picker panel › Sort › Audio (By name / By color / By mixer track
+// number) and › Automations (By name / By color) (FL 2026 main form DFM: EEPickerSortAudioClips* / EEPickerSortAutomations*;
+// REA of FLEngine_x64.dll: both handlers look up the channel filter group "Audio" / "Automation" and call FL's channel sort
+// (0x1042800) for that group). In LYNX the audio clip channels change places among the rows they hold in the Channel rack
+// (the other channels stay where they are); the automations are sorted in the Picker's list and their Channel rack rows
+// take the sorted order in the places the rows held. Stable: equal keys keep their order; uncoloured ones after the coloured.
+enum class ClipSourceSort : std::uint8_t { name, colour, mixerTrack };
+void sortAudioClipChannels (Song& song, ClipSourceSort by);
+void sortAutomations (Song& song, ClipSourceSort by); // (mixerTrack: as name)
+// Puts automation `order[k]` at index k (a permutation of every automation): pattern automation steps, Playlist automation
+// clips, automation lanes (and their track versions) and the arrangements' lane ranges follow.
+void permuteAutomations (Song& song, const std::vector<int>& order);
 // Groups of patterns with the same content (notes, events, length, loops, markers, Loop Starter genre; the name and colour may differ),
 // each group ascending, only groups of two or more.
 std::vector<std::vector<int>> identicalPatterns (const Song& song);
 // Every clip of a duplicate plays the group's first pattern instead, and the duplicates are deleted. Returns how many
 // patterns were removed.
 int mergeIdenticalPatterns (Song& song);
+// Round 190yq (ledger C-patterns 6d1565): FL's Playlist menu › Picker panel › Show empty patterns (EEPatternsShowEmptyMenu,
+// off by default: no 'Checked' in FL's DFM, and FL 2026 starts with it off, capture 190yq g06-g12). With it off FL's
+// picker leaves out a pattern that holds nothing (no notes, events, automation steps or markers), still has its number
+// for a name and the automatic colour, and is not the current pattern: "Pattern 9" goes, a renamed empty "Zed" or the
+// named empty "BELL" stays, and the empty pattern being edited stays. true = such a pattern.
+bool blankPattern (const Song& song, int index);
 
 // --- step sequencer (docs/WORKFLOW_FL.md P2: fill, Euclidean fill, rotate, graph lanes) --------------
 
@@ -164,10 +189,11 @@ int patternSteps (const Song& song, const Pattern& pattern) noexcept;
 // grid, lasts longer than a step, sits on another key than the step key (60) or slides/glides. The Channel
 // Rack then draws a miniature of the notes instead of the steps (as FL does once a channel has piano-roll
 // notes) and a click opens the Piano Roll. LYNX's own rule (FL's exact test is not confirmed).
-bool showsNotePreview (const Pattern& pattern, int channel) noexcept;
+// (round 190y6, issue #451: `unit` = the row's step length, rowgrid::stepTicks; its steps are on its own grid)
+bool showsNotePreview (const Pattern& pattern, int channel, int unit = ticksPerStep) noexcept;
 // The Channel Rack's piano-roll view (FL's "step sequencer / piano roll overview" switch): every channel row shows
 // its notes as a miniature, step patterns included; otherwise only the rows with piano-roll notes do.
-bool showsNotePreview (const Pattern& pattern, int channel, bool pianoRollView) noexcept;
+bool showsNotePreview (const Pattern& pattern, int channel, bool pianoRollView, int unit = ticksPerStep) noexcept;
 
 // Where a row's miniature is drawn (feedback 190bm; FL's Channel rack option "Show complete piano roll preview"):
 // `x` from the left edge of the step grid and `width`, in pixels. The step grid is `gridWidth` wide (the pattern's
@@ -194,11 +220,11 @@ std::pair<int, int> channelKeyRange (const Pattern& pattern, int channel) noexce
 std::vector<bool> euclideanRhythm (int pulses, int steps, int rotation = 0);
 
 // Turns on every `every`-th step of `channel` (from `offset`) over `steps` steps; existing notes stay.
-void fillEverySteps (Pattern& pattern, int channel, int every, int steps, int offset = 0);
+void fillEverySteps (Pattern& pattern, int channel, int every, int steps, int offset = 0, int unit = ticksPerStep);
 
 // Replaces the channel's step notes (notes starting exactly on a step) inside the first `steps` steps by
 // `rhythm`, repeated to fill them. Notes that are off the step grid are left alone.
-void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhythm, int steps);
+void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhythm, int steps, int unit = ticksPerStep);
 
 // FL's ghost steps (issue #11): a step turned on at `step` (0-based, `ticksPerStep` long) after the end of a pattern
 // with a set length makes the pattern long enough for it, rounded up to whole bars of `barTicks`. An automatic length
@@ -219,14 +245,14 @@ std::int64_t notesEnd (const Pattern& pattern) noexcept;
 bool growSetLengthToNotes (Pattern& pattern, std::int64_t endBefore, std::int64_t barTicks) noexcept;
 
 // Moves every note of `channel` by `delta` steps, wrapping inside the first `steps` steps.
-void rotateSteps (Pattern& pattern, int channel, int delta, int steps);
+void rotateSteps (Pattern& pattern, int channel, int delta, int steps, int unit = ticksPerStep);
 
 // True when the pattern has notes the step sequencer can't show as steps (off the step grid, another key
 // or a held length): the Playlist then opens it in the Piano Roll.
 bool hasPianoRollNotes (const Pattern& pattern) noexcept;
 
 // Indices of the channel's notes that start inside step `step` (the cell the rack draws).
-std::vector<int> notesInStep (const Pattern& pattern, int channel, int step);
+std::vector<int> notesInStep (const Pattern& pattern, int channel, int step, int unit = ticksPerStep);
 
 // --- channel organisation ----------------------------------------------------------------------
 

@@ -9,6 +9,15 @@
 #include <cstring>
 
 #include "core/WavPack.h"
+#include "core/FxSleep.h"
+#if defined(__SSE2__) || defined(_M_X64)
+ #include <emmintrin.h> // (round 190zy-B: resample two / four outputs at a time)
+ #include <immintrin.h>
+ #include "core/CpuFeatures.h"
+ #define LYNX_CONV_SSE 1
+#else
+ #define LYNX_CONV_SSE 0
+#endif
 
 namespace lynx
 {
@@ -189,6 +198,71 @@ void selfConvolve (std::vector<float>& l, std::vector<float>& r, float k)
 
 // FL's sample-player sinc resampler (quality "256 points"): a Blackman-like window over ±256 taps, the cutoff lowered
 // to the new rate when shrinking; frames past either end repeat the first / last one
+#if LYNX_CONV_SSE
+// round 190zy-B: resample()'s output loop for the four outputs j … j + 3 (AVX2, picked at run time: the scalar loop's
+// double operations per lane in the same order, "avx2" only, no "fma")
+LYNX_TARGET_AVX2 void resampleFour (const std::vector<float>& l, const std::vector<float>& r, const std::vector<double>& pos, long j, long n, int N,
+                                    double w, double cw, double sw, double cn, double sn, float* ol, float* orr) noexcept
+{
+    double ff[4], s1v[4], c1v[4], s2v[4], c2v[4];
+    long iv[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        const double p = pos[(std::size_t) (j + k)];
+        iv[k] = (long) std::floor (p);
+        ff[k] = p - (double) iv[k] + 1e-25;
+        const double d0 = ff[k] + (double) (N - 1);
+        s1v[k] = std::sin (w * d0), c1v[k] = std::cos (w * d0);
+        s2v[k] = std::sin (pi * d0 / N), c2v[k] = std::cos (pi * d0 / N);
+    }
+    const auto F = _mm256_loadu_pd (ff);
+    auto S1 = _mm256_loadu_pd (s1v), C1 = _mm256_loadu_pd (c1v), S2 = _mm256_loadu_pd (s2v), C2 = _mm256_loadu_pd (c2v);
+    const auto CW = _mm256_set1_pd (cw), SW = _mm256_set1_pd (sw), CN = _mm256_set1_pd (cn), SN = _mm256_set1_pd (sn), PI = _mm256_set1_pd (pi),
+               K36 = _mm256_set1_pd (0.36), K64 = _mm256_set1_pd (0.64), HALF = _mm256_set1_pd (0.5),
+               ABS = _mm256_castsi256_pd (_mm256_set1_epi64x (0x7fffffffffffffffLL)), NEAR = _mm256_set1_pd (0.5);
+    auto accL = _mm256_setzero_pd(), accR = _mm256_setzero_pd();
+    for (int m = -N + 1; m <= N; ++m)
+    {
+        double xl[4], xr[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            const long a = iv[k] + m;
+            const long q = a < 0 ? 0 : (a < n ? a : n - 1);
+            xl[k] = (double) l[(std::size_t) q], xr[k] = (double) r[(std::size_t) q];
+        }
+        const auto D = _mm256_sub_pd (F, _mm256_set1_pd ((double) m));
+        auto SV = S1, CV = C2;
+        if (_mm256_movemask_pd (_mm256_cmp_pd (_mm256_and_pd (D, ABS), NEAR, _CMP_LT_OQ)) != 0)
+        {
+            double dv[4], sv[4], cv[4];
+            _mm256_storeu_pd (dv, D);
+            _mm256_storeu_pd (sv, SV);
+            _mm256_storeu_pd (cv, CV);
+            for (int k = 0; k < 4; ++k)
+                if (std::abs (dv[k]) < 0.5)
+                    sv[k] = std::sin (w * dv[k]), cv[k] = std::cos (pi * dv[k] / N);
+            SV = _mm256_loadu_pd (sv), CV = _mm256_loadu_pd (cv);
+        }
+        const auto H = _mm256_mul_pd (_mm256_mul_pd (_mm256_div_pd (SV, _mm256_mul_pd (PI, D)),
+                                                     _mm256_add_pd (_mm256_add_pd (K36, CV), _mm256_mul_pd (_mm256_mul_pd (K64, CV), CV))),
+                                      HALF);
+        accL = _mm256_add_pd (accL, _mm256_mul_pd (H, _mm256_loadu_pd (xl)));
+        accR = _mm256_add_pd (accR, _mm256_mul_pd (H, _mm256_loadu_pd (xr)));
+        const auto NS1 = _mm256_sub_pd (_mm256_mul_pd (S1, CW), _mm256_mul_pd (C1, SW)), NC1 = _mm256_add_pd (_mm256_mul_pd (C1, CW), _mm256_mul_pd (S1, SW));
+        const auto NS2 = _mm256_sub_pd (_mm256_mul_pd (S2, CN), _mm256_mul_pd (C2, SN)), NC2 = _mm256_add_pd (_mm256_mul_pd (C2, CN), _mm256_mul_pd (S2, SN));
+        S1 = NS1, C1 = NC1, S2 = NS2, C2 = NC2;
+    }
+    double al[4], ar[4];
+    _mm256_storeu_pd (al, accL);
+    _mm256_storeu_pd (ar, accR);
+    for (int k = 0; k < 4; ++k)
+    {
+        ol[j + k] = f32 (al[k]);
+        orr[j + k] = f32 (ar[k]);
+    }
+}
+#endif
+
 void resample (std::vector<float>& l, std::vector<float>& r, double ratio)
 {
     constexpr int N = 256;
@@ -221,7 +295,72 @@ void resample (std::vector<float>& l, std::vector<float>& r, double ratio)
         }
     }
     const double cw = std::cos (w), sw = std::sin (w), cn = std::cos (pi / N), sn = std::sin (pi / N);
-    for (long j = 0; j < nout; ++j)
+    long j0 = 0;
+#if LYNX_CONV_SSE
+    // round 190zy-B (creation: this filter ran ~1 s per new Convolver at a rate other than the impulse's): two outputs at
+    // a time, one per SSE2 lane. Each lane runs the scalar loop below with the same double operations in the same order
+    // (its own read position, rotations and sums; the exact sine / cosine next to the read position worked out per lane
+    // with the same calls), so every output is bit for bit the scalar one.
+    if (cpu::hasAvx2())
+        for (; j0 + 3 < nout; j0 += 4)
+            resampleFour (l, r, pos, j0, n, N, w, cw, sw, cn, sn, ol.data(), orr.data());
+    if (cpu::level() >= cpu::sse2)
+        for (; j0 + 1 < nout; j0 += 2)
+        {
+            double ff[2], s1v[2], c1v[2], s2v[2], c2v[2];
+            long iv[2];
+            for (int k = 0; k < 2; ++k)
+            {
+                const double p = pos[(std::size_t) (j0 + k)];
+                iv[k] = (long) std::floor (p);
+                ff[k] = p - (double) iv[k] + 1e-25;
+                const double d0 = ff[k] + (double) (N - 1);
+                s1v[k] = std::sin (w * d0), c1v[k] = std::cos (w * d0);
+                s2v[k] = std::sin (pi * d0 / N), c2v[k] = std::cos (pi * d0 / N);
+            }
+            const auto F = _mm_loadu_pd (ff);
+            auto S1 = _mm_loadu_pd (s1v), C1 = _mm_loadu_pd (c1v), S2 = _mm_loadu_pd (s2v), C2 = _mm_loadu_pd (c2v);
+            const auto CW = _mm_set1_pd (cw), SW = _mm_set1_pd (sw), CN = _mm_set1_pd (cn), SN = _mm_set1_pd (sn), PI = _mm_set1_pd (pi),
+                       K36 = _mm_set1_pd (0.36), K64 = _mm_set1_pd (0.64), HALF = _mm_set1_pd (0.5), ABS = _mm_castsi128_pd (_mm_set1_epi64x (0x7fffffffffffffffLL)),
+                       NEAR = _mm_set1_pd (0.5);
+            auto accL = _mm_setzero_pd(), accR = _mm_setzero_pd();
+            for (int m = -N + 1; m <= N; ++m)
+            {
+                const long a0 = iv[0] + m, a1 = iv[1] + m;
+                const long q0 = a0 < 0 ? 0 : (a0 < n ? a0 : n - 1), q1 = a1 < 0 ? 0 : (a1 < n ? a1 : n - 1);
+                const auto D = _mm_sub_pd (F, _mm_set1_pd ((double) m));
+                auto SV = S1, CV = C2;
+                if (_mm_movemask_pd (_mm_cmplt_pd (_mm_and_pd (D, ABS), NEAR)) != 0) // next to a read position: exact values
+                {
+                    double dv[2], sv[2], cv[2];
+                    _mm_storeu_pd (dv, D);
+                    _mm_storeu_pd (sv, SV);
+                    _mm_storeu_pd (cv, CV);
+                    for (int k = 0; k < 2; ++k)
+                        if (std::abs (dv[k]) < 0.5)
+                            sv[k] = std::sin (w * dv[k]), cv[k] = std::cos (pi * dv[k] / N);
+                    SV = _mm_loadu_pd (sv), CV = _mm_loadu_pd (cv);
+                }
+                const auto H = _mm_mul_pd (_mm_mul_pd (_mm_div_pd (SV, _mm_mul_pd (PI, D)),
+                                                       _mm_add_pd (_mm_add_pd (K36, CV), _mm_mul_pd (_mm_mul_pd (K64, CV), CV))),
+                                           HALF);
+                accL = _mm_add_pd (accL, _mm_mul_pd (H, _mm_set_pd ((double) l[(std::size_t) q1], (double) l[(std::size_t) q0])));
+                accR = _mm_add_pd (accR, _mm_mul_pd (H, _mm_set_pd ((double) r[(std::size_t) q1], (double) r[(std::size_t) q0])));
+                const auto NS1 = _mm_sub_pd (_mm_mul_pd (S1, CW), _mm_mul_pd (C1, SW)), NC1 = _mm_add_pd (_mm_mul_pd (C1, CW), _mm_mul_pd (S1, SW));
+                const auto NS2 = _mm_sub_pd (_mm_mul_pd (S2, CN), _mm_mul_pd (C2, SN)), NC2 = _mm_add_pd (_mm_mul_pd (C2, CN), _mm_mul_pd (S2, SN));
+                S1 = NS1, C1 = NC1, S2 = NS2, C2 = NC2;
+            }
+            double al[2], ar[2];
+            _mm_storeu_pd (al, accL);
+            _mm_storeu_pd (ar, accR);
+            for (int k = 0; k < 2; ++k)
+            {
+                ol[(std::size_t) (j0 + k)] = f32 (al[k]);
+                orr[(std::size_t) (j0 + k)] = f32 (ar[k]);
+            }
+        }
+#endif
+    for (long j = j0; j < nout; ++j)
     {
         const double p = pos[(std::size_t) j];
         const long i = (long) std::floor (p);
@@ -1406,11 +1545,9 @@ std::optional<Audio> decodeAudio (const std::vector<std::uint8_t>& b)
 bool kernelSupported (const State& s) noexcept
 {
     // envelopes that are not decoded must sit at their defaults: the first and third at 0.5, the fourth flat; the
-    // volume envelope must be flat (the EQ curve is decoded in every form, REA_rodada60 §7 C.7)
+    // volume envelope (flat or shaped, round 190ym) and the EQ curve (REA_rodada60 §7 C.7) are decoded in every form
     double lev = 0.5;
-    if (! flat (s.envelopes[0], lev) || lev != 0.5 || ! flat (s.envelopes[2], lev) || lev != 0.5 || ! flat (s.envelopes[3], lev))
-        return false;
-    return flat (s.envelopes[1], lev);
+    return flat (s.envelopes[0], lev) && lev == 0.5 && flat (s.envelopes[2], lev) && lev == 0.5 && flat (s.envelopes[3], lev);
 }
 
 std::optional<Kernel> buildKernel (const State& s, const Audio& ir, int fs)
@@ -1418,7 +1555,7 @@ std::optional<Kernel> buildKernel (const State& s, const Audio& ir, int fs)
     if (! kernelSupported (s) || ir.rate <= 0.0)
         return std::nullopt;
     double volume = 0.5, eq = 0.5;
-    flat (s.envelopes[1], volume);
+    const bool volumeFlat = flat (s.envelopes[1], volume);
     const bool eqFlat = flat (s.envelopes[4], eq);
 
     std::vector<float> l = ir.l, r = ir.r;
@@ -1427,11 +1564,27 @@ std::optional<Kernel> buildKernel (const State& s, const Audio& ir, int fs)
     if (s.flags[3] != 0)
         if (const auto g = normaliseGain (l, r, ir.rate); g > 0.0f)
             scale (l, g), scale (r, g);
-    // volume envelope (flat): level × 2
-    if (volume != 0.5)
+    // volume envelope: level × 2. A flat one scales the sample; a shaped one (round 190ym, FUN_00867c40 "Processing amp
+    // envelopes") is FL's map stretched over the sample: one iterator step of (map length)/(frames) per frame, the
+    // step taken before the frame's value is read (so frame i sits at (i + 1)/n of the map), the gain (float)(2·level)
+    if (volumeFlat)
     {
-        const float g = (float) volume * 2.0f;
-        scale (l, g), scale (r, g);
+        if (volume != 0.5)
+        {
+            const float g = (float) volume * 2.0f;
+            scale (l, g), scale (r, g);
+        }
+    }
+    else if (! l.empty())
+    {
+        EqCurve env (s.envelopes[1]); // the map with its Δt scaled to a sum of 1: a step of 1/n walks it once
+        const double step = 1.0 / (double) l.size();
+        for (std::size_t i = 0; i < l.size(); ++i)
+        {
+            const auto g = f32 (env.eval (step) * 2.0);
+            l[i] = l[i] * g;
+            r[i] = r[i] * g;
+        }
     }
     // blend knob: self-convolution
     const float blend = (float) s.knobs[2] * 0.001f;
@@ -1764,6 +1917,8 @@ namespace
 {
 class ConvolverEffect final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
     explicit ConvolverEffect (const std::vector<std::uint8_t>& blob)
     {
@@ -1780,6 +1935,7 @@ public:
 
     void prepare (double sampleRate) noexcept override
     {
+        restGuard.prepare (sampleRate); // round 190yf
         const int fs = (int) std::lround (sampleRate);
         if (valid && fs != rate)
         {
@@ -1794,10 +1950,30 @@ public:
         engine.reset();
     }
 
-    void reset() noexcept override { engine.reset(); }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        engine.reset();
+    }
+
+    // Round 190ym (EffectSlot::engineRev 10): a version-15 state's int after the flags is the latency the plug-in reports
+    // to FL's PDC, in the impulse's samples: FL's factory "Linear phase EQ (long compensated)" holds 8192 (its "long
+    // latency" twin is version 11 without it), and FL's /R render of it nulls against LYNX's shifted 8192 samples at
+    // −84 dB (unshifted −0.0 dB). Older slots report none, as before.
+    int latencySamples() const noexcept override
+    {
+        if (engineRev < 10 || ! valid || state.option <= 0 || ir.rate <= 0.0)
+            return 0;
+        const double fs = rate > 0 ? (double) rate : 44100.0;
+        return (int) std::lround ((double) state.option * fs / ir.rate);
+    }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
 
     void process (float* left, float* right, int n, const EffectParams& params, double) noexcept override
     {
+        fxsleep::Pass restPass (restGuard, left, right, n, params, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
         if (! ready)
             return;
         const auto raw = convolver::fromParams (params);
@@ -1817,7 +1993,7 @@ private:
     convolver::Audio ir;
     convolver::Engine engine;
     bool valid = false, ready = false;
-    int rate = 0;
+    int rate = 0, engineRev = 0;
     std::array<int, 4> lastRaw { -99999, 0, 0, 0 };
 };
 
@@ -1834,6 +2010,28 @@ std::string dbText (float g)
 std::unique_ptr<Effect> makeConvolver() { return std::make_unique<ConvolverEffect> (std::vector<std::uint8_t> {}); }
 std::unique_ptr<Effect> makeConvolver (const std::vector<std::uint8_t>& blob) { return std::make_unique<ConvolverEffect> (blob); }
 
+namespace
+{
+// the file of the installation's Impulses folder named as the last component of `flPath` (its top level, then its
+// factory subfolders; FL ships no two impulses with the same name); empty = none
+std::vector<std::uint8_t> impulseByName (const std::string& flPath, const ConvolverFileReader& read)
+{
+    const auto cut = flPath.find_last_of ("\\/");
+    const auto name = cut == std::string::npos ? flPath : flPath.substr (cut + 1);
+    if (name.empty() || name.find ('%') != std::string::npos || ! read)
+        return {};
+    static const char* const folders[] = { "", "Chambers\\", "Corridors\\", "Exteriors\\", "FX\\", "Guitar Cabinet\\",
+                                           "Halls\\", "Real Spaces\\", "Reverb Devices\\", "Sampled\\", "Small Rooms\\",
+                                           "Special\\", "Spring Reverb\\", "Underground\\" };
+    for (const auto* f : folders)
+    {
+        if (auto bytes = read (std::string ("Data\\Patches\\Impulses\\") + f + name); ! bytes.empty())
+            return bytes;
+    }
+    return {};
+}
+} // namespace
+
 std::optional<EffectSlot> convolverFromFl (const std::vector<std::uint8_t>& flState, const ConvolverFileReader& read)
 {
     const auto s = convolver::parseState (flState);
@@ -1849,9 +2047,15 @@ std::optional<EffectSlot> convolverFromFl (const std::vector<std::uint8_t>& flSt
             rel = s->path.substr (fac.size());
         else if (s->path.compare (0, dat.size(), dat) == 0)
             rel = "Data\\" + s->path.substr (dat.size());
-        if (rel.empty() || rel.find ('%') != std::string::npos || ! read)
+        if (! read)
             return std::nullopt;
-        file = read (rel);
+        if (! rel.empty() && rel.find ('%') == std::string::npos)
+            file = read (rel);
+        // round 190ym: a file that is not where the state says (another PC's folder, e.g. the factory "IMP Cabinet
+        // Model B" preset's "%USERPROFILE%\Dropbox\…\IMP Cabinet Model B.wv") is found by its name in FL's Impulses
+        // folder, as FL does: its render of that preset is the installation's copy to the 16-bit LSB
+        if (file.empty())
+            file = impulseByName (s->path, read);
         if (file.empty())
             return std::nullopt;
     }

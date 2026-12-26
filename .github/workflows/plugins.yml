@@ -146,6 +146,9 @@ jobs:
         env:
           LYNX_TEST_MODE: '1'
         run: |
+          # (round 190yh: the windows-2022 image's Git Bash lost unzip in December 2026 (exit 127): 7-Zip, which every
+          # Windows image has, unpacks when unzip is not there)
+          command -v unzip > /dev/null || unzip() { [ "$1" = -q ] && shift; 7z x -bso0 -bsp0 -y "-o$3" "$1"; }
           curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/pluginval_Windows.zip" && unzip -q pv.zip -d pv
           curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o cv.zip "$CLAP_VALIDATOR-windows.zip" && unzip -q cv.zip -d cv
           for t in cv/*.tar.gz; do [ -e "$t" ] && tar xzf "$t" -C cv; done
@@ -179,7 +182,7 @@ jobs:
           apt-get update -q
           apt-get install -y -q gcc-13 g++-13 cmake ninja-build pkg-config file binutils xvfb xauth x11-utils unzip xz-utils \
             fonts-dejavu-core libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev libcurl4 \
+            libxcursor-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl-dev libglib2.0-dev libcurl4 \
             lv2-dev liblilv-dev libxxhash-dev python3-pip
 
       - uses: actions/checkout@v5
@@ -210,7 +213,7 @@ jobs:
         run: |
           pip3 install -q meson
           # (rollup 0.1.33 step 31) a failed fetch is tried again, as the validators' downloads (5 tries, 10 s apart)
-          for i in 1 2 3 4 5; do git clone -q https://git.open-music-kontrollers.ch/~hp/lv2lint "$RUNNER_TEMP/lv2lint-src" && break; rm -rf "$RUNNER_TEMP/lv2lint-src"; sleep 10; done
+          for _ in 1 2 3 4 5; do git clone -q https://git.open-music-kontrollers.ch/~hp/lv2lint "$RUNNER_TEMP/lv2lint-src" && break; rm -rf "$RUNNER_TEMP/lv2lint-src"; sleep 10; done
           git -C "$RUNNER_TEMP/lv2lint-src" checkout -q "$LV2LINT_COMMIT"
           cd "$RUNNER_TEMP/lv2lint-src"
           CC=gcc-13 meson setup build -Dbuild-tests=false -Donline-tests=disabled -Delf-tests=disabled -Dx11-tests=disabled \

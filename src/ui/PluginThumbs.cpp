@@ -1,4 +1,6 @@
 #include "ui/PluginThumbs.h"
+#include "engine/SafeText.h"
+#include "platform/ChildHygiene.h"
 #include "engine/SafeWrite.h"
 
 #include "core/NativeEngines.h"
@@ -333,7 +335,7 @@ juce::File capturedFolder()
 
 juce::String fileNameFor (const std::string& key)
 {
-    auto text = juce::String::fromUTF8 (key.c_str());
+    auto text = lynx::utf8text::toJuce (key);
     for (const auto* prefix : { "lynx:gen:", "lynx:fx:" })
         if (text.startsWith (prefix))
             text = juce::String (juce::String (prefix).contains ("gen") ? "gen-" : "fx-") + text.substring ((int) std::strlen (prefix));
@@ -383,7 +385,7 @@ int renderNative (const juce::File& folder, const juce::StringArray& only, const
         if (editor == nullptr || editor->getWidth() <= 0 || editor->getHeight() <= cropTop)
         {
             if (progress)
-                progress (juce::String::fromUTF8 (key.c_str()) + ": no editor");
+                progress (lynx::utf8text::toJuce (key) + ": no editor");
             return;
         }
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
@@ -406,7 +408,7 @@ int renderNative (const juce::File& folder, const juce::StringArray& only, const
                       + juce::String (juce::Time::getMillisecondCounterHiRes() - t0, 0) + " ms");
     };
     auto wanted = [&] (const std::string& key) {
-        if (! only.isEmpty() && ! only.contains (juce::String::fromUTF8 (key.c_str())))
+        if (! only.isEmpty() && ! only.contains (lynx::utf8text::toJuce (key)))
             return false;
         return ! shot::file (folder.getChildFile (fileNameFor (key))).existsAsFile();
     };
@@ -421,7 +423,7 @@ int renderNative (const juce::File& folder, const juce::StringArray& only, const
         catch (const std::exception& e)
         {
             if (progress)
-                progress (juce::String::fromUTF8 (key.c_str()) + ": failed (" + e.what() + ")");
+                progress (lynx::utf8text::toJuce (key) + ": failed (" + e.what() + ")");
         }
     };
     for (const auto& g : quickpick::generatorEntries (engine))
@@ -470,7 +472,7 @@ juce::String checkEditors (const std::function<void (const juce::String&)>& befo
     int generators = 0, effects = 0;
     juce::StringArray problems;
     auto paint = [&] (const std::string& key, std::unique_ptr<juce::Component> editor) {
-        const auto name = juce::String::fromUTF8 (key.c_str());
+        const auto name = lynx::utf8text::toJuce (key);
         if (editor == nullptr || editor->getWidth() <= 0 || editor->getHeight() <= 0)
         {
             problems.add (name + ": no editor");
@@ -486,14 +488,14 @@ juce::String checkEditors (const std::function<void (const juce::String&)>& befo
     };
     auto guarded = [&] (const std::string& key, const std::function<void()>& open) {
         if (before)
-            before (juce::String::fromUTF8 (key.c_str()));
+            before (lynx::utf8text::toJuce (key));
         try
         {
             open();
         }
         catch (const std::exception& e)
         {
-            problems.add (juce::String::fromUTF8 (key.c_str()) + ": " + e.what());
+            problems.add (lynx::utf8text::toJuce (key) + ": " + e.what());
         }
     };
     for (const auto& g : quickpick::generatorEntries (engine))
@@ -535,6 +537,11 @@ bool rendering()
     return p != nullptr && p->isRunning();
 }
 
+void skipRenderingForChecks()
+{
+    startedOnce = true;
+}
+
 bool ensureRendering (bool again)
 {
     if (rendering())
@@ -550,6 +557,11 @@ bool ensureRendering (bool again)
         p.reset();
         return false;
     }
+    // round 190ye (the selftest's children190th after the Plugin picker opened): JUCE keeps the renderer's pipe open
+    // without close-on-exec, so every program started later (a plugin's helper) inherited it; closed on exec now
+   #if JUCE_STANDALONE_APPLICATION // (the app alone: in LYNX's plugins the descriptors are the host's, and ChildHygiene.cpp is not in them)
+    childhygiene::closeOnExecForOwnDescriptors();
+   #endif
     return true;
 }
 

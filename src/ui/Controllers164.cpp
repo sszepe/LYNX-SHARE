@@ -1,5 +1,7 @@
 #include "ui/Controllers164.h"
+#include "engine/SafeText.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
+#include "ui/WindowHints.h"
 #include "ui/WindowPlaces.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include "ui/SlotWatch.h"
 #include "ui/Theme.h"
 #include "ui/ValueControl.h"
+#include "core/KnobWheel.h" // (issue #457)
 #include "ui/WindowOwner.h"
 
 namespace lynx
@@ -22,7 +25,7 @@ namespace
 {
 juce::String utf8 (const std::string& s)
 {
-    return juce::String::fromUTF8 (s.c_str());
+    return lynx::utf8text::toJuce (s);
 }
 
 const char* const axisNames[] = { "X", "Y", "Z" };
@@ -235,8 +238,11 @@ public:
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
     {
         // FL's X-Y-Z: the wheel moves Z
-        if (axes == 3 && (padArea().contains (e.getPosition()) || zArea().contains (e.getPosition())))
+        // (issue #457, round 190wc: as Settings › "Mouse wheel on knobs and faders" says)
+        if (axes == 3 && (padArea().contains (e.getPosition()) || zArea().contains (e.getPosition())) && ui::wheelTurnsKnobs (e))
             set (xy::level (2), juce::jlimit (0.0f, 1.0f, (float) value (xy::level (2)) + wheel.deltaY * 0.25f));
+        else
+            juce::Component::mouseWheelMove (e, wheel);
     }
 
 private:
@@ -587,7 +593,11 @@ public:
     {
         const auto* controls = locate (engine.getSong());
         const auto i = e.position.y < (float) top ? -1 : controlAt (e.position);
-        if (controls == nullptr || i < 0)
+        // issue #457 (round 190wc): a knob or slider takes the wheel as Settings › "Mouse wheel on knobs and faders" says;
+        // else the panel scrolls under it
+        const auto onControl = controls != nullptr && i >= 0
+                               && ((*controls)[(std::size_t) i].kind == SurfaceControl::Kind::knob || (*controls)[(std::size_t) i].kind == SurfaceControl::Kind::slider);
+        if (controls == nullptr || i < 0 || (onControl && ! ui::wheelTurnsKnobs (e)))
         {
             // empty space: scroll a panel larger than its window (Shift: sideways)
             auto& bar = e.mods.isShiftDown() || (wheel.deltaX != 0.0f && wheel.deltaY == 0.0f) ? hbar : vbar;
@@ -598,7 +608,7 @@ public:
         }
         const auto& c = (*controls)[(std::size_t) i];
         if (c.kind == SurfaceControl::Kind::knob || c.kind == SurfaceControl::Kind::slider)
-            setValue (i, c.value + wheel.deltaY * (flmods::ctrl (e.mods) ? 0.01f : 0.05f), c.valueY);
+            setValue (i, c.value + wheel.deltaY * (flmods::ctrl (e.mods) && knobwheel::ctrlIsFine (knobwheel::mode()) ? 0.01f : 0.05f), c.valueY);
     }
 
 private:
@@ -935,15 +945,15 @@ class ControllerWindow final : public juce::DocumentWindow
 {
 public:
     ControllerWindow (AudioEngine& engine, int track, int slot, const juce::String& title, std::unique_ptr<juce::Component> content)
-        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton),
+        : DocumentWindow (title, theme::colour::bg2, DocumentWindow::closeButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
         setUsingNativeTitleBar (true);
         setContentOwned (content.release(), true);
         setResizable (true, false);
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
     }
 
     void closeButtonPressed() override;

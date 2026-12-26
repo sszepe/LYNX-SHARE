@@ -19,6 +19,15 @@ void createAutomationClip (AudioEngine& engine, const AutomationTarget& target);
 void createAutomationLane (AudioEngine& engine, const AutomationTarget& target, int track = -1);
 // The same with a given name and value (a flat line), for any target (none: an unlinked clip).
 void addAutomationClip (AudioEngine& engine, const AutomationTarget& target, const std::string& name, float value);
+// Issue #315 (round 190y1, a LYNX extra; core/PreFxVolume.h): "Create pre-FX volume automation" on mixer track `track`:
+// Fruity Balance in slot 1 (the one already there is used; a taken slot 1 moves the effects down one slot), then FL's
+// "Create automation clip" on its Volume, named "<track> - Pre-FX volume", as one undo step; opens the clip. Returns the
+// automation's index, -1 when the insert has no free slot (a hint says so).
+int createPreFxVolumeAutomation (AudioEngine& engine, int track);
+// The item's caption for a control's menu (mixer track volume; a channel's volume on an insert names that insert), and
+// the mixer track it acts on; "" / -1 for other controls.
+juce::String preFxVolumeItemText (const AudioEngine& engine, const AutomationTarget& target);
+int preFxVolumeTrackOf (const AudioEngine& engine, const AutomationTarget& target);
 // FL's "Automation Clip" generator (Plugin picker, round 175b): an automation linked to nothing, its clip on a free
 // Playlist track, its editor open.
 void createUnlinkedAutomationClip (AudioEngine& engine);
@@ -26,6 +35,8 @@ void createUnlinkedAutomationClip (AudioEngine& engine);
 // Round 165: shared by the point editor and the Playlist's in-clip editing — a point's value as text (percent, or BPM
 // for the tempo), the copied value of FL's "Copy value" (< 0 = none) and FL's "Type in value..." dialog.
 juce::String automationPointValueText (const AutomationTarget& target, float value);
+// Round 190yl: the same in the target's own unit where its control has one (targetValueTextAt), else the above.
+juce::String automationPointValueText (AudioEngine& engine, const AutomationTarget& target, float value);
 // Round 190em: a target's value `value` (0..1) in the unit its control shows (dB, pan, BPM, a LYNX effect's own unit, a
 // hosted plugin's own text); "" when there is none.
 juce::String targetValueTextAt (AudioEngine& engine, const AutomationTarget& target, float value);
@@ -112,6 +123,8 @@ std::unique_ptr<juce::Component> makeAutomationEditor (AudioEngine& engine, int 
 // The parameter menu's automation and remote-control items; with `headers`, under FL's section titles "Automation" and
 // "Remote control" (REA round 149 [EXEC]: FL's parameter menu).
 void addAutomationItem (juce::PopupMenu& menu, AudioEngine& engine, const AutomationTarget& target, bool headers = false);
+// round 190zp-c (C-automation 911a61): the hint-bar texts of those items (and of the MIDI controller submenu); called by them
+void hintAutomationItems (juce::PopupMenu& menu);
 // Opens the Piano roll with the target's pattern events in its bottom lane (the main window sets it).
 extern std::function<void (const AutomationTarget&)> onEditEventsInPianoRoll;
 

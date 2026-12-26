@@ -52,6 +52,8 @@ Range controlRange (int k);               // FL's raw control range
 int rawFromParam (int k, float v);        // LYNX 0…1 → FL raw (rounded)
 float paramFromRaw (int k, int raw);      // FL raw → LYNX 0…1
 float engineValue (int k, int raw);       // FL's front-end mapping: raw control → the engine's value (ms, dB, …)
+// a slot saved before round 190ym (EffectSlot::engineRev < 10): its 0…1 value as it played, every knob over 0…10000
+float legacyEngineValue (int k, float v);
 std::array<float, count> defaults();      // FL's Default preset
 std::string paramText (int k, float v);   // FL's value texts
 std::string syncedText (int raw);         // the tempo-synced delay time as FL shows it: steps:ticks (16 steps, 48 ticks each)
@@ -84,6 +86,15 @@ public:
     void process (const float* inL, const float* inR, float* outL, float* outR, int n, bool sidechain = false,
                   const float* scL = nullptr, const float* scR = nullptr);
     int latency() const;
+    // Round 190zk (H1): the effect's sleep in silence (core/FxSleep.h). Only for a clean engine (nothing but exact zeros
+    // heard since reset()) after a block of zeros was run with the same values and tempo: true when n more samples of
+    // zeros (main and side input) would leave the whole state as it is except its free counters, which are advanced here
+    // exactly as process() would (the write indexes, the Diffusion's random generator and crossfade, the Bounce's
+    // crossfade and glides, the Delay's time glide, the level glides, the detector's samples since its last trigger);
+    // the output of those samples is exact zeros. False changes nothing: the caller runs process() instead. part() and
+    // envelope() keep the last processed block's values (the caller replays its sends / envelope view itself).
+    bool rest (int n);
+    float restEnvelope() const;            // the detector's envelope e at rest (each sample of a rested block)
     // after process(): the transient (0) / sustain (1) part of the last block, after its tilt and section effect and
     // before its level and on switch (what FL sends to other mixer tracks); and the detector's envelope e per sample
     const float* part (int which, int channel) const;

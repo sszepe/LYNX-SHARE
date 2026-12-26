@@ -1,8 +1,12 @@
 #pragma once
 
+#include <optional>
+
 #include <functional>
 
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#include "engine/PluginHost.h"
 
 namespace lynx
 {
@@ -26,6 +30,20 @@ std::unique_ptr<juce::Component> makeSetupWizardOverlay (AudioEngine& engine, st
 std::unique_ptr<juce::Component> makeSetupWizardContent (AudioEngine& engine, std::function<void (const juce::String&)> onLanguage,
                                                          std::function<void()> onClose, int layoutStyle = 0,
                                                          std::function<void (int)> onLayoutStyle = {});
+
+// Round 190yv (K-onboarding:4.0:ac1f8a): the next wizard made is the welcome card's "More setup": the card has asked for
+// the language and the layout already, so that wizard leaves both out (the audio driver, FL Studio, plugin folders and
+// updates stay). Used once: the wizard made after it (Options › Setup wizard) asks for everything again.
+void setupWizardAfterWelcomeCard();
+// Round 190yv (ac1f8a, tests): whether that wizard (its content, makeSetupWizardContent) shows the Language and Workflow
+// rows, and whether it shows the "no audio device" row with its Audio settings / Continue without audio buttons
+bool setupWizardAsksLanguageForTests (juce::Component& content);
+bool setupWizardShowsNoDeviceForTests (juce::Component& content);
+
+// Issue #529 (round 191c, pictures and checks): the plugin scan's state the next wizards show instead of the running
+// scan's (nullopt: the real one). Returns whether that wizard's scan bar is shown and what it says.
+void setupWizardScanStateForShots (std::optional<PluginHost::ScanState> state);
+bool setupWizardScanBarForTests (juce::Component& content, juce::String& text);
 
 // Whether the wizard was finished or skipped once (%APPDATA%\LYNX\setup-done.txt).
 bool setupWizardDone();

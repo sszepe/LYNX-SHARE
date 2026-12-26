@@ -18,7 +18,7 @@ A project opened from another program's format is an import. `File › Save` the
 
 | Format | Open | Save / Export | Notes |
 |---|---|---|---|
-| `.lynx` | `File › Open...` | `File › Save`, with autosave | LYNX SHARE's own project format (JSON). `File › Save a copy for an older LYNX...` writes a copy that 0.1.27, 0.1.28, 0.1.30, 0.1.31 or 0.1.32 opens, and lists what that version cannot keep |
+| `.lynx` | `File › Open...` | `File › Save`, with autosave | LYNX SHARE's own project format (JSON). `File › Save a copy for an older LYNX...` writes a copy that 0.1.27, 0.1.28, 0.1.29, 0.1.30, 0.1.31 or 0.1.32 opens, and lists what that version cannot keep |
 | `.zip` | `File › Open...` extracts it to a folder and opens the project inside | `File › Export › Zipped loop package...` | Also opens FL Studio's zipped loop package |
 | `.lynxpack` | Opens after a summary. A part is merged into the host's project | `File › Online session › Send project...` | A project or a part sent in an [online session](/wiki/online-sessions/). Third-party plugin parts travel as audio renders plus the plugin settings |
 | `.flp` | `File › Open...` | `File › Export › FL Studio project...`, an FL Studio 2026 project or a zipped loop package | Native plugins play on recreated engines of varying exactness. FLEX packs are never opened. On export, LYNX-only instruments and effects are rendered to audio or swapped for the nearest FL plugin, and modulators are left out. See [Coming from FL Studio](/wiki/coming-from-fl-studio/) |
@@ -37,6 +37,7 @@ A project opened from another program's format is an import. `File › Save` the
 | `.aif`, `.aiff` | As a sample or an audio clip | `File › Export › AIFF file...`, 16-bit or 24-bit | |
 | `.m4a`, `.aac` | As a sample or an audio clip | `File › Export › M4A file...` (`.m4a`) | AAC (and Apple Lossless in `.m4a`). Opened with the system's decoder on Windows and macOS; on Linux with ffmpeg, when it is installed (LYNX SHARE says how to install it otherwise). Listed in the Browser like the other samples. Export: AAC with the system's encoder on Windows and macOS; not offered on Linux |
 | `.wv` | As a sample | No | WavPack samples, as shipped in FL Studio's packs |
+| `.opus`, `.webm`, `.weba`, `.mka` | As a sample or an audio clip | No | Opus (Ogg Opus, also inside `.ogg`) and WebM / Matroska audio with Opus or Vorbis, read by LYNX SHARE itself on every system (no ffmpeg). A `.webm` or `.mkv` with a video track opens as a video instead |
 | `.sf2`, `.sf3` | Played by LYNX Soundfont. A preset also opens as a DirectWave program: `Open in DirectWave` or `Send to the selected DirectWave` in the Browser, or DirectWave's `Open program / bank...` | No | SoundFonts. As a DirectWave program the zones, loops, tuning, the volume envelope, the filter, the modulation envelope and the vibrato are mapped onto DirectWave's controls |
 | `.dwp`, `.dwb` | Double-click in the Browser, a drop on the Channel rack, or DirectWave's `Open program / bank...` | DirectWave's program and bank save | DirectWave programs and banks. The samples are looked for where DirectWave looks for them |
 | `.gig` | As a DirectWave channel | No | GigaStudio instruments: velocity layers, round robin, release-trigger samples, keyswitches, loops, tuning, the amp envelope and compressed samples. Filters, LFOs and crossfades are listed in the import report |
@@ -44,6 +45,8 @@ A project opened from another program's format is an import. `File › Save` the
 | `.ncw` | As a sample or an audio clip | No | Kontakt's compressed samples |
 | `.fst` | From the Browser | No | Preset of an FL Studio native plugin. Only for the plugins LYNX SHARE has an engine for |
 | `.fsc` | Piano roll and Event editor | Piano roll and Event editor | FL Studio score and automation file |
+| `.agr` | The Groove Pool's `Import a groove file...` | No | Ableton Live groove file: the template's note timings and accents, Base, Quantize, Timing, Random and Velocity. A Live set's own Groove Pool comes in with the `.als` |
+| `.scr` | Listed under `Layout` in the typing keyboard's menu, from FL Studio's `Typing to piano` folder and LYNX SHARE's own | No | FL Studio typing-keyboard layout. Partial: the keys' notes and locked keys are read |
 | `.lynxpreset`, `.fxp`, `.fxb`, `.vstpreset` | `Load preset file...` in a hosted plugin's preset menu | `Save preset...` and `Export preset file...` | Third-party plugin presets. `.fxp` and `.fxb` are for VST2 plugins and `.vstpreset` for VST3 plugins, and only while the plugin runs inside LYNX SHARE |
 | Video file | `File › Import › Video file...` puts a video on the Playlist | `Also write a video with this mix` in the export window | Import uses the system decoders on Windows and macOS, and needs FFmpeg on Linux. Export needs FFmpeg |
 
@@ -78,7 +81,7 @@ LYNX.exe --export-flp project.lynx out.flp  write an FL Studio project
 
 - Audio files longer than 30 seconds are streamed from a disk cache.
 - A `.flp`, `.als`, `.flm`, `.dawproject`, `.band`, `.blx` or `.mmp` / `.mmpz` is never written when you save. The export commands write new files.
-- `.wv` files are read only.
+- `.wv`, `.opus`, `.webm`, `.weba` and `.mka` files are read only.
 - A `.zip` is extracted to a folder first, then the project inside is opened.
 - Bitwig Studio's own `.bwproject` files do not open. Export a DAWproject from Bitwig and open that, and go back with `File › Export › DAWproject (.dawproject)...`.
 

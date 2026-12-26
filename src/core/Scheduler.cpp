@@ -14,6 +14,14 @@
 
 namespace lynx
 {
+namespace
+{
+thread_local bool tickFrame = false; // (ScopedTickFrame; blockGrid below)
+} // namespace
+
+ScopedTickFrame::ScopedTickFrame (bool on) noexcept : was (tickFrame) { tickFrame = on; }
+ScopedTickFrame::~ScopedTickFrame() noexcept { tickFrame = was; }
+
 void EventBuffer::add (const NoteEvent& e) noexcept
 {
     if (count < capacity)
@@ -61,6 +69,44 @@ double flSampleOf (double samples) noexcept
     return std::nearbyint (samples);
 }
 
+// Round 190wv (Song::tempoRev 1, a moving tempo held per FL tick): the renderer cuts its blocks where the tempo moves on,
+// and such a block starts between two samples of tick / tps's grid (ScopedTickFrame). A tick's sample then counts from the
+// block's own start, ties upwards (the same rounding on both sides of a tempo stretch's border: the note on a stretch's
+// first tick plays once, in the stretch that holds its sample). A block on a whole sample of tick / tps — every block of
+// a song of one tempo, also with a tempo clip that holds it, and tempoRev 0's block-held tempo — keeps FL's ties to even
+// (flSampleOf), bit for bit as before (the final gold 32: Thief's flat tempo clip moved its off-grid notes and cuts one
+// sample at 183.75 samples per tick). (tickFrame, above)
+
+// The block's first sample on tick / tps's grid: fractional in a tick frame unless within 1e-3 of a whole sample (the
+// renderer's position adds up block by block, so a song of one tempo drifts off its whole samples: ~2e-6 samples after
+// 4 minutes at 150 BPM, past 1e-6 from ~110 s on. A tick frame's piece that starts that near a whole sample rounds as
+// FL's ties to even — the same sample but within 1e-3 of a tie). Worked out once per block and note: the per-event
+// rounding below then only tests the flag (the plugin quality gate: nativebench's instruments, +2.8 instr/sample at
+// 128 when it tested the tick frame and floor (first) per event)
+struct BlockGrid
+{
+    double first;
+    bool fractional;
+};
+
+BlockGrid blockGrid (double start, double tps) noexcept
+{
+    const auto q = start / tps;
+    const auto whole = std::nearbyint (q);
+    if (tickFrame) [[unlikely]]
+        if (std::abs (q - whole) > 1.0e-3)
+            return { q, true };
+    return { whole, false };
+}
+
+// Tick `tick`'s sample in the block that starts at `grid` (blockGrid)
+double sampleInBlock (double tick, double tps, const BlockGrid& grid) noexcept
+{
+    if (grid.fractional) [[unlikely]]
+        return std::floor (tick / tps - grid.first + 0.5);
+    return flSampleOf (tick / tps) - grid.first;
+}
+
 // Emits an event for each repetition of tick `t` (within the pattern) whose sample (FL's rounding) falls in the block
 // [start, end).
 // `roll` (a note with Chance or a Velocity Range, round 187c): repetition k is pass k of its draw (core/NoteChance.h), so
@@ -69,13 +115,16 @@ void emitOccurrences (double t, std::int64_t loopLength, double start, double en
                       NoteEvent event, EventBuffer& out, const chance::Roll* roll = nullptr) noexcept
 {
     const auto len = (double) loopLength;
-    const auto first = std::nearbyint (start / tps); // the block's first sample (start is a whole sample)
     // first repetition k with t + k*len >= start - one sample
     auto k = std::ceil ((start - tps - t) / len);
+    auto tick = t + k * len;
+    if (tick >= end)
+        return; // (most calls: no repetition in this block, nothing to round — round 190wv: the grid only from here)
+    const auto grid = blockGrid (start, tps); // the block's first sample (start is a whole sample, but in a tick frame)
 
-    for (auto tick = t + k * len; tick < end; tick += len, k += 1.0)
+    for (; tick < end; tick += len, k += 1.0)
     {
-        const auto offset = flSampleOf (tick / tps) - first;
+        const auto offset = sampleInBlock (tick, tps, grid);
         if (offset < 0.0 || offset >= (double) numSamples)
             continue;
         event.sampleOffset = (int) offset;
@@ -129,19 +178,19 @@ void emitCurves (const Note& note, double occurrence, std::int64_t length, doubl
     const bool lanes[3] = { c.moves (NoteCurveLane::pitch), c.moves (NoteCurveLane::timbre), c.moves (NoteCurveLane::pressure) };
     if (! lanes[0] && ! lanes[1] && ! lanes[2])
         return;
-    const auto first = std::nearbyint (startTick / tps);
+    const auto first = blockGrid (startTick, tps).first;
     const auto step = std::max (64, (numSamples + 15) / 16);
     const auto from = std::max (0.0, std::floor (occurrence / tps - first) + 1.0);
     const auto to = std::min ((double) numSamples - 1.0, std::ceil (((double) occurrence + (double) length) / tps - first) - 1.0);
     if (to < from)
         return;
-    const auto grid = (std::int64_t) first;
+    const auto grid = (std::int64_t) std::nearbyint (first);
     auto j = (std::int64_t) from;
     if (const auto r = (grid + j) % step; r != 0)
         j += step - (r < 0 ? r + step : r);
     for (; (double) j <= to; j += step)
     {
-        const auto rel = (double) (grid + j) * tps - occurrence;
+        const auto rel = (first + (double) j) * tps - occurrence; // (first = grid but in a tick frame)
         if (rel <= 0.0 || rel >= (double) length)
             continue;
         const auto v = curveValuesAt (note, rel);
@@ -221,7 +270,7 @@ void schedulePatternLoop (const Pattern& pattern,
         const auto tick = linearOrigin + t;
         if (tick < startTick - tps || tick >= endTick)
             return;
-        const auto offset = flSampleOf (tick / tps) - std::nearbyint (startTick / tps);
+        const auto offset = sampleInBlock (tick, tps, blockGrid (startTick, tps));
         if (offset < 0.0 || offset >= (double) numSamples)
             return;
         auto e = event;
@@ -611,10 +660,15 @@ ScheduleIndex makeScheduleIndex (const Song& song)
             bucket *= 2;
         const auto buckets = (std::size_t) (last / bucket + 1);
         auto of = [&] (std::int64_t tick) { return (std::size_t) std::clamp<std::int64_t> (tick < 0 ? 0 : tick / bucket, 0, (std::int64_t) buckets - 1); };
+        // (round 190ys: not the automation clips — every visit of the buckets skips them: scheduleClip plays pattern and
+        // audio clips, the resumes and mute follows audio clips. The automation scenario's 400 were ~85 % of the clips
+        // each block visited, and a tempo automation, which splits blocks at FL's ticks, visited them again per piece)
+        const auto bucketed = [] (const Clip& c) { return c.kind != ClipKind::automation; };
         index.bucketFirst.assign (buckets + 1, 0);
         for (const auto& c : song.playlist)
-            for (auto b = of (c.start); b <= of (c.end() + 1); ++b)
-                ++index.bucketFirst[b + 1];
+            if (bucketed (c))
+                for (auto b = of (c.start); b <= of (c.end() + 1); ++b)
+                    ++index.bucketFirst[b + 1];
         for (std::size_t b = 0; b < buckets; ++b)
             index.bucketFirst[b + 1] += index.bucketFirst[b];
         index.bucketClips.assign (index.bucketFirst.back(), 0);
@@ -622,14 +676,53 @@ ScheduleIndex makeScheduleIndex (const Song& song)
         for (std::size_t i = 0; i < song.playlist.size(); ++i)
         {
             const auto& c = song.playlist[i];
-            for (auto b = of (c.start); b <= of (c.end() + 1); ++b)
-                index.bucketClips[fill[b]++] = (std::uint32_t) i;
+            if (bucketed (c))
+                for (auto b = of (c.start); b <= of (c.end() + 1); ++b)
+                    index.bucketClips[fill[b]++] = (std::uint32_t) i;
         }
         index.bucketTicks = bucket;
         index.clipCount = song.playlist.size();
     }
 
+    // round 190zh: the main swing's clips (a live controller on it is not a clip: the scheduler keeps Song::swing then)
+    for (std::size_t i = 0; i < song.playlist.size(); ++i)
+        if (const auto& c = song.playlist[i]; c.kind == ClipKind::automation && c.automation >= 0 && c.automation < (int) song.automations.size()
+                                               && song.automations[(std::size_t) c.automation].target.kind == AutomationTargetKind::swing)
+            index.swingClips.push_back ((std::uint32_t) i);
+
     return index;
+}
+
+float swingAt (const Song& song, const ScheduleIndex* index, double tick) noexcept
+{
+    if (index == nullptr || index->swingClips.empty())
+        return song.swing;
+    // (Song::targetValueAt's rule over the swing's clips only)
+    const Clip* playing = nullptr;
+    const Clip* ended = nullptr;
+    for (const auto i : index->swingClips)
+    {
+        if (i >= song.playlist.size())
+            continue;
+        const auto& c = song.playlist[i];
+        if (c.kind != ClipKind::automation || c.automation < 0 || c.automation >= (int) song.automations.size() || c.length <= 0 || c.muted
+            || song.isTrackMuted (c.track) || song.automations[(std::size_t) c.automation].target.kind != AutomationTargetKind::swing
+            || tick < (double) c.start)
+            continue;
+        if (tick < (double) c.end())
+        {
+            if (playing == nullptr || c.start > playing->start || (c.start == playing->start && c.automation < playing->automation))
+                playing = &c;
+        }
+        else if (ended == nullptr || c.end() > ended->end() || (c.end() == ended->end() && c.start > ended->start))
+            ended = &c;
+    }
+    float v = std::numeric_limits<float>::quiet_NaN();
+    if (playing != nullptr)
+        v = song.automations[(std::size_t) playing->automation].playAt (tick - (double) playing->start + (double) playing->offset, tick);
+    else if (ended != nullptr)
+        v = song.automations[(std::size_t) ended->automation].playAt ((double) (ended->length + ended->offset), (double) ended->end());
+    return std::isnan (v) ? song.swing : fltarget::swingAmount (v);
 }
 
 namespace
@@ -775,6 +868,11 @@ NoteEvent audioClipNote (const Song& song, const Clip& clip, std::size_t clipInd
                              || (side == 0 && clipops::declickChoice (clip, side) == clipops::declickJoined);
             bits |= (std::uint16_t) ((off ? (side == 0 ? 32 : 64) : 0) | (clipops::manualFade (clip, side) ? (side == 0 ? 128 : 256) : 0));
         }
+        // (round 190yk: a START marked joined seamlessly also sets bit 10 — engine revision 16 holds a sharp end's last
+        // frame under FL's end fade, but not the left piece's that this start continues: FL's render of its own cut
+        // equals the uncut clip)
+        if (clipops::declickChoice (clip, 0) == clipops::declickJoined)
+            bits |= 1024;
         return bits;
     };
     e.fadeShape |= declickBits();
@@ -966,7 +1064,11 @@ void scheduleClip (const Song& song, const Clip& clip, std::size_t clipIndex, do
             if (note.muted || start >= clip.offset + clip.length)
                 continue;
 
-            const auto timing = noteTiming (note, song.swing, channelOf (&song.channels.vec(), note.channel));
+            // round 190zh: a clip on the main swing sets it at the note's place in the song (swingAt; Song::swing without one)
+            const auto swing = index != nullptr && ! index->swingClips.empty()
+                                   ? swingAt (song, index, (double) (clip.start + (start - clip.offset)))
+                                   : song.swing;
+            const auto timing = noteTiming (note, scheduledSwing (swing, song.swingEighths), channelOf (&song.channels.vec(), note.channel));
             auto grooveShift = (std::int64_t) 0;
             auto grooveVelocity = note.velocity;
             if (clipGroove != nullptr)
@@ -979,6 +1081,11 @@ void scheduleClip (const Song& song, const Clip& clip, std::size_t clipIndex, do
             }
             auto on = std::clamp (clip.start + (start - clip.offset) + (timing.start - note.start) + grooveShift, clip.start, clip.end() - 1);
             auto off = std::min (on + timing.length, clip.end());
+            // round 191k-A (ChannelDef::engineRev 32, Song::flRenderStop): FL's render stops one FL tick before the end
+            // of an FL project's song: a note held there is released there
+            if (song.flRenderStop > 0 && on < song.flRenderStop && off > song.flRenderStop)
+                if (const auto* ch = channelOf (&song.channels.vec(), note.channel); ch != nullptr && ch->engineRev >= 32)
+                    off = song.flRenderStop;
 
             // FL's "Play truncated notes in clips" (FUN_010608a0): a note starting before the clip's offset keeps what is
             // left of it from the clip's start (dropped when nothing is left); off: dropped. A held step note has
@@ -1191,6 +1298,69 @@ void scheduleResumedAudio (const Song& song, const std::vector<std::uint8_t>& ch
         out.sortByOffset();
 }
 
+int followPlaylistMutes (const Song& song, double startTick, double tps, EventBuffer& out, const ScheduleIndex* index, bool wrap,
+                         int (*sounding) (void*, int, int), void* context, const TrackMask* skipTracks) noexcept
+{
+    if (tps <= 0.0 || song.playlist.empty() || sounding == nullptr)
+        return 0;
+    auto loop = index != nullptr ? index->songLength : scheduleIndexLength (song);
+    if (! wrap)
+        loop = std::max<std::int64_t> (loop, (std::int64_t) std::ceil (startTick + tps) + 1) * 2;
+    if (loop <= 0)
+        return 0;
+    const auto at = std::fmod (startTick, (double) loop);
+    const auto zoneEnd = song.performanceZoneEnd();
+    int added = 0;
+    // (the clips under the block's first sample: a window of one sample)
+    forClipsInBlock (song, index, loop, at, at + tps, [&] (std::size_t clipIndex) {
+        const auto& clip = song.playlist[clipIndex];
+        if (clip.kind != ClipKind::audio || clip.channel < 0 || clip.channel >= (int) song.channels.size() || clip.length <= 0
+            || ! (at > (double) clip.start && at < (double) clip.end()))
+            return;
+        if (skipTracks != nullptr && clip.track >= 0 && clip.track < scheduleMaskTracks && (*skipTracks)[(std::size_t) clip.track])
+            return;
+        const auto key = audioClipKey (clipIndex);
+        const auto state = sounding (context, clip.channel, key);
+        if (state < 0)
+            return;
+        if (! clipPlaysInSong (song, clip, zoneEnd))
+        {
+            if (state > 0) // muted under the song position: its voice ends now (with its channel's declick)
+            {
+                auto off = audioClipNote (song, clip, clipIndex, tps);
+                off.type = NoteEvent::Type::off;
+                off.sampleOffset = 0;
+                off.startSeconds = 0.0;
+                out.add (off);
+                ++added;
+            }
+        }
+        else if (state == 0 && resumeAudioClipAt (song, clip, clipIndex, at, tps, out)) // un-muted: it goes on from here
+            ++added;
+    });
+    return added;
+}
+
+std::uint64_t playlistMuteSignature (const Song& song) noexcept
+{
+    std::uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h] (std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix ((std::uint64_t) song.playlistTracks.size());
+    for (std::size_t t = 0; t < song.playlistTracks.size(); ++t)
+        if (song.playlistTracks[t].muted)
+            mix (t + 1);
+    mix ((std::uint64_t) (song.auditionLane + 2));
+    mix ((std::uint64_t) (song.auditionComp + 2));
+    mix ((std::uint64_t) song.playlist.size());
+    for (std::size_t c = 0; c < song.playlist.size(); ++c)
+        if (song.playlist[c].muted)
+            mix (c + 0x100000000ull);
+    return h;
+}
+
 void scheduleSongAround (const Song& song, const TrackMask& taken, const TrackMask& givenBack, double startTick, int numSamples,
                          double tps, EventBuffer& out, bool resume, const ScheduleIndex* index, bool wrap, bool chase, bool fill) noexcept
 {
@@ -1230,5 +1400,46 @@ void scheduleSongAround (const Song& song, const TrackMask& taken, const TrackMa
                       &zoneEnd, NotePasses { 0, fill });
     });
     out.sortByOffset();
+}
+
+int followClipsAt (const Song& song, double startTick, double tps, EventBuffer& out, std::int64_t songLength, bool wrap,
+                   int (*sounding) (void*, int, int), void* context) noexcept
+{
+    if (tps <= 0.0 || song.playlist.empty() || sounding == nullptr)
+        return 0;
+    auto loop = songLength;
+    if (! wrap)
+        loop = std::max<std::int64_t> (loop, (std::int64_t) std::ceil (startTick + tps) + 1) * 2;
+    if (loop <= 0)
+        return 0;
+    const auto at = std::fmod (startTick, (double) loop);
+    const auto zoneEnd = song.performanceZoneEnd();
+    int added = 0;
+    for (std::size_t i = 0; i < song.playlist.size(); ++i) // (once per edit that changed audio clips while playing)
+    {
+        const auto& clip = song.playlist[i];
+        if (clip.kind != ClipKind::audio || clip.channel < 0 || clip.channel >= (int) song.channels.size() || at <= (double) clip.start)
+            continue;
+        const auto key = audioClipKey (i);
+        if (at >= (double) clip.end()) // (over: a voice still sounding was cut short behind the play head)
+        {
+            if (sounding (context, clip.channel, key) == 1)
+            {
+                NoteEvent off;
+                off.type = NoteEvent::Type::off;
+                off.channel = clip.channel;
+                off.key = key;
+                off.sampleOffset = 0;
+                out.add (off);
+                ++added;
+            }
+            continue;
+        }
+        if (clip.length <= 0 || ! clipPlaysInSong (song, clip, zoneEnd) || sounding (context, clip.channel, key) != 0)
+            continue;
+        if (resumeAudioClipAt (song, clip, i, at, tps, out))
+            ++added;
+    }
+    return added;
 }
 } // namespace lynx

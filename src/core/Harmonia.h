@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/Simd.h" // (round 190zk: the rotators' replay in silence)
 #include "core/SpectralCore.h"
 
 namespace lynx::harmonia
@@ -143,6 +144,43 @@ public:
         }
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h; HarmoniaFx asks): n samples of zeros as process() would run them, from a
+    // state where every partial's amplitude, its step and its target are zeros and the analysis ring, the last spectrum
+    // and the dry ring hold zeros (nothing heard since reset(), then the guard's hold of zeros).
+    // Such samples write +0 and leave the amplitudes as they are; what moves is replayed with process()'s own operations:
+    // every partial's rotator turns each sample (rotate(): synth's products and sums), each hop runs the analysis (its
+    // renormalisation, modulation phases and random draws, the new frequencies) without the transform, whose spectrum
+    // of zeros excites nothing (the band energy of ±0 bins is +0, as if summed), and the limiter's gain recovers.
+    void rest (int n, const float* p) noexcept
+    {
+        dryPos = (int) (((std::int64_t) dryPos + n) % latencySamples);
+        for (int done = 0; done < n;)
+        {
+            // process() analyses at the sample whose count reaches the hop, before that sample's partials turn
+            const auto toHop = hop - sinceHop;
+            if (toHop > n - done)
+            {
+                rotate (n - done);
+                sinceHop += n - done;
+                break;
+            }
+            rotate (toHop - 1);
+            sinceHop = 0;
+            analyseOf<true> (p);
+            rotate (1);
+            done += toHop;
+        }
+        fill = (int) (((std::int64_t) fill + n) % frameSize);
+        // the limiter on a peak of 0: want = 1, the gain recovers until it stops moving (from there on every sample leaves it)
+        for (int i = 0; i < n; ++i)
+        {
+            const auto next = limGain + (1.0f - limGain) * 0.0002f;
+            if (next == limGain)
+                break;
+            limGain = next;
+        }
+    }
+
     // Dry/Wet: equal power, as Spectral Time's [MEASURED s1 r10]
     static double dryLaw (double w) noexcept { return std::cos (w * spectral::pi * 0.5); }
     static double wetLaw (double w) noexcept { return std::sin (w * spectral::pi * 0.5); }
@@ -157,15 +195,21 @@ private:
         std::array<float, maxPartials> modPhase {}, modValue {}, grain {};
     };
 
-    void analyse (const float* p)
+    void analyse (const float* p) { analyseOf<false> (p); }
+    // (round 190zk: Silent = rest()'s hop — a window of zeros, so no transform and no excitation; the rest as process())
+    template <bool Silent>
+    void analyseOf (const float* p)
     {
-        for (int j = 0; j < frameSize; ++j)
+        if constexpr (! Silent)
         {
-            const auto s = (std::size_t) ((fill + j) % frameSize);
-            work[(std::size_t) j] = spectral::cpx (inL[s] * window[(std::size_t) j], inR[s] * window[(std::size_t) j]);
+            for (int j = 0; j < frameSize; ++j)
+            {
+                const auto s = (std::size_t) ((fill + j) % frameSize);
+                work[(std::size_t) j] = spectral::cpx (inL[s] * window[(std::size_t) j], inR[s] * window[(std::size_t) j]);
+            }
+            fft.run (work.data(), false);
+            spectral::unpack (work.data(), frameSize, specL.data(), specR.data());
         }
-        fft.run (work.data(), false);
-        spectral::unpack (work.data(), frameSize, specL.data(), specR.data());
         const auto binHz = rate / frameSize;
         const auto f0 = frequencyHz (p[frequency]);
         const auto st = stretchOf (p[stretch]);
@@ -228,13 +272,16 @@ private:
                 const auto reach = std::max (1.5, 0.9 * spacing / sh / binHz);
                 const auto k0 = std::max (1, (int) std::ceil (at - reach)), k1 = std::min (frameSize / 2 - 1, (int) std::floor (at + reach));
                 double eL = 0.0, eR = 0.0;
-                for (int k = k0; k <= k1; ++k)
+                if constexpr (! Silent)
                 {
-                    const auto w = 1.0 - std::abs ((double) k - at) / reach;
-                    eL += w * w * std::norm (specL[(std::size_t) k]);
-                    eR += w * w * std::norm (specR[(std::size_t) k]);
+                    for (int k = k0; k <= k1; ++k)
+                    {
+                        const auto w = 1.0 - std::abs ((double) k - at) / reach;
+                        eL += w * w * std::norm (specL[(std::size_t) k]);
+                        eR += w * w * std::norm (specR[(std::size_t) k]);
+                    }
+                    eL = std::sqrt (eL), eR = std::sqrt (eR);
                 }
-                eL = std::sqrt (eL), eR = std::sqrt (eR);
                 const auto t60 = partialT60 (dec, n, hf, lf);
                 const auto g = (float) std::exp (-6.907755 * hopS / t60);
                 auto& tl = b.targetL[(std::size_t) count];
@@ -277,7 +324,34 @@ private:
         {
             const auto n = b.count;
             float sl = 0.0f, sr = 0.0f;
-            for (int i = 0; i < n; ++i)
+            int i = 0;
+            // Round 191a-C (CPU, the same bits): four partials' rotations and amplitude steps in SSE lanes (the scalar
+            // loop's float operations per lane), then their products added to the sums one by one in the partials' order
+            for (; i + 4 <= n; i += 4)
+            {
+                const auto re = _mm_loadu_ps (b.re.data() + i), im = _mm_loadu_ps (b.im.data() + i);
+                const auto wr = _mm_loadu_ps (b.wr.data() + i), wi = _mm_loadu_ps (b.wi.data() + i);
+                const auto nr = _mm_sub_ps (_mm_mul_ps (re, wr), _mm_mul_ps (im, wi));
+                const auto ni = _mm_add_ps (_mm_mul_ps (re, wi), _mm_mul_ps (im, wr));
+                _mm_storeu_ps (b.re.data() + i, nr);
+                _mm_storeu_ps (b.im.data() + i, ni);
+                const auto aL = _mm_add_ps (_mm_loadu_ps (b.ampL.data() + i), _mm_loadu_ps (b.dAmpL.data() + i));
+                const auto aR = _mm_add_ps (_mm_loadu_ps (b.ampR.data() + i), _mm_loadu_ps (b.dAmpR.data() + i));
+                _mm_storeu_ps (b.ampL.data() + i, aL);
+                _mm_storeu_ps (b.ampR.data() + i, aR);
+                alignas (16) float pl[4], pr[4];
+                _mm_store_ps (pl, _mm_mul_ps (ni, aL));
+                _mm_store_ps (pr, _mm_mul_ps (ni, aR));
+                sl += pl[0];
+                sl += pl[1];
+                sl += pl[2];
+                sl += pl[3];
+                sr += pr[0];
+                sr += pr[1];
+                sr += pr[2];
+                sr += pr[3];
+            }
+            for (; i < n; ++i)
             {
                 const auto re = b.re[(std::size_t) i], im = b.im[(std::size_t) i];
                 const auto nr = re * b.wr[(std::size_t) i] - im * b.wi[(std::size_t) i];
@@ -291,6 +365,65 @@ private:
             }
             yl += sl;
             yr += sr;
+        }
+    }
+
+    // Round 190zk: m samples of synth()'s rotations alone (its amplitudes do not move: steps of zero) — the same products
+    // and sums per partial, four partials to a register, each kept in it over the m samples
+    void rotate (int m) noexcept
+    {
+        if (m <= 0)
+            return;
+        for (auto& b : bank)
+        {
+            const auto n = b.count;
+            int i = 0;
+            for (; i + 8 <= n; i += 8) // (two registers at a time: two independent chains per sample)
+            {
+                auto re = _mm_loadu_ps (b.re.data() + i), im = _mm_loadu_ps (b.im.data() + i);
+                auto re2 = _mm_loadu_ps (b.re.data() + i + 4), im2 = _mm_loadu_ps (b.im.data() + i + 4);
+                const auto wr = _mm_loadu_ps (b.wr.data() + i), wi = _mm_loadu_ps (b.wi.data() + i);
+                const auto wr2 = _mm_loadu_ps (b.wr.data() + i + 4), wi2 = _mm_loadu_ps (b.wi.data() + i + 4);
+                for (int t = 0; t < m; ++t)
+                {
+                    const auto nr = _mm_sub_ps (_mm_mul_ps (re, wr), _mm_mul_ps (im, wi));
+                    im = _mm_add_ps (_mm_mul_ps (re, wi), _mm_mul_ps (im, wr));
+                    re = nr;
+                    const auto nr2 = _mm_sub_ps (_mm_mul_ps (re2, wr2), _mm_mul_ps (im2, wi2));
+                    im2 = _mm_add_ps (_mm_mul_ps (re2, wi2), _mm_mul_ps (im2, wr2));
+                    re2 = nr2;
+                }
+                _mm_storeu_ps (b.re.data() + i, re);
+                _mm_storeu_ps (b.im.data() + i, im);
+                _mm_storeu_ps (b.re.data() + i + 4, re2);
+                _mm_storeu_ps (b.im.data() + i + 4, im2);
+            }
+            for (; i + 4 <= n; i += 4)
+            {
+                auto re = _mm_loadu_ps (b.re.data() + i), im = _mm_loadu_ps (b.im.data() + i);
+                const auto wr = _mm_loadu_ps (b.wr.data() + i), wi = _mm_loadu_ps (b.wi.data() + i);
+                for (int t = 0; t < m; ++t)
+                {
+                    const auto nr = _mm_sub_ps (_mm_mul_ps (re, wr), _mm_mul_ps (im, wi));
+                    im = _mm_add_ps (_mm_mul_ps (re, wi), _mm_mul_ps (im, wr));
+                    re = nr;
+                }
+                _mm_storeu_ps (b.re.data() + i, re);
+                _mm_storeu_ps (b.im.data() + i, im);
+            }
+            for (; i < n; ++i)
+            {
+                auto re = b.re[(std::size_t) i], im = b.im[(std::size_t) i];
+                const auto wr = b.wr[(std::size_t) i], wi = b.wi[(std::size_t) i];
+                for (int t = 0; t < m; ++t)
+                {
+                    const auto nr = re * wr - im * wi;
+                    im = re * wi + im * wr;
+                    re = nr;
+                }
+                b.re[(std::size_t) i] = re;
+                b.im[(std::size_t) i] = im;
+            }
         }
     }
 

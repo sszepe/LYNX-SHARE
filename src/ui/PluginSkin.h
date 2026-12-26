@@ -29,7 +29,11 @@ namespace lynx::skin
 // --- colours -------------------------------------------------------------------------------------
 namespace colour
 {
-inline const juce::Colour crimson { 0xffe5383b }; // = theme accent (EQ, filters, LYNX's own default)
+// = the theme's accent (EQ, filters, LYNX's own default). Issue #454 (round 190wm, the owner's decision): it FOLLOWS the
+// accent, also after a live change (a colour role, resolved where it is used); the other families keep their own hue
+// (round 190yn: the role by name, not LiveColour::of (theme::colour::accent), which compared with the accent while statics
+// were initialised; on Windows that ran before the accent's own initialisation, so crimson stayed a fixed red)
+inline const theme::LiveColour crimson = theme::LiveColour::ofRole (theme::LiveColour::Role::accent, juce::Colour (0xffe5383b));
 inline const juce::Colour violet { 0xffa48bff };  // reverbs
 inline const juce::Colour azure { 0xff5aa2ff };   // delays / echoes
 inline const juce::Colour teal { 0xff3fd0c2 };    // modulation
@@ -171,7 +175,14 @@ const char* artName (Art);                 // "Sakura"... (tests, snapshots)
 bool artMotion();
 void setArtMotion (bool);
 bool osReducedMotion();
+// (issue #520, checks only: 0 / 1 stands for the system's answer, -1 asks the system again)
+void setOsReducedMotionForCheck (int value);
 void kickArtLayers(); // the open editors' art layers re-check whether they may move (after a settings change)
+// Round 190zp (audit C-nativeEditorKit 59e176: an idle Gross Beat window painted 12 frames a second, its Themed art's motes):
+// the art moves while the song or pattern plays (the main window tells it, at each change) or while the pointer is over the
+// editor; otherwise it stops on its last frame, as the editors' live displays do. Never told (checks, snapshots): it moves.
+void setArtSongPlaying (bool playing);
+bool artMotionGateOpen();
 juce::String artSelfTest(); // "OK" or what failed: style resolution with art, every art drawn (LYNX --selftest)
 // the style the kit draws in right now (editors set it for their paint with StyleScope)
 Style style();
@@ -226,6 +237,19 @@ struct StyleScope
 // The animated part of an editor's art (falling petals, a pulsing glow, twinkling stars...), a transparent layer
 // over the editor that takes no mouse clicks. It repaints only the small areas that move, at ≤ 30 Hz, and only
 // while the editor is on screen, the style is Themed and artMotion() is on; otherwise it shows a still frame.
+// Round 190zy-A: held by every plugin editor while it lives. The skin's picture caches (canvas layers, knob pictures,
+// bloom sprites, the art's masks, title outlines) are emptied editorCacheReleaseMs after the last holder went (a new
+// editor in between keeps them): the pictures an editor made do not stay for the rest of the session.
+struct EditorCacheUse
+{
+    EditorCacheUse();
+    ~EditorCacheUse();
+    EditorCacheUse (const EditorCacheUse&) = delete;
+    EditorCacheUse& operator= (const EditorCacheUse&) = delete;
+};
+inline constexpr int editorCacheReleaseMs = 20000;
+void releaseEditorCaches(); // (now; the bench and the checks)
+
 class ArtLayer final : public juce::Component, private juce::Timer
 {
 public:

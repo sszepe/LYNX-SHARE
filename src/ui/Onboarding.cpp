@@ -1,4 +1,5 @@
 #include "ui/Onboarding.h"
+#include "engine/SafeText.h"
 
 #include <map>
 
@@ -170,7 +171,7 @@ public:
         using namespace theme::colour;
         const auto lit = over || down || forceHover || hasKeyboardFocus (false);
         const auto box = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (lit ? bg3.overlaidWith (accent.withAlpha (0.12f)) : bg3);
+        g.setColour (lit ? bg3.overlaidWith (accent.withAlpha (theme::alpha::faint)) : bg3);
         g.fillRoundedRectangle (box, theme::radius::lg);
         g.setColour (lit ? accent : border);
         g.drawRoundedRectangle (box, theme::radius::lg, lit ? 1.6f : 1.0f);
@@ -217,7 +218,7 @@ public:
             addAndMakeVisible (tile);
         }
         closeButton.setComponentID ("welcome.close");
-        closeButton.setTooltip (tr ("Skip: keep the FL-style Pattern layout"));
+        closeButton.setTooltip (host.keep ? tr ("Keep my setup") : tr ("Skip: keep the FL-style Pattern layout")); // (round 191u c5)
         styleSecondary (closeButton);
         closeButton.onClick = [this] { pick (Choice::none); };
         addAndMakeVisible (closeButton);
@@ -234,7 +235,7 @@ public:
         int id = 1;
         for (const auto& l : i18n::languages())
         {
-            languageBox.addItem (juce::String::fromUTF8 (l.nativeName), id);
+            languageBox.addItem (lynx::utf8text::toJuce (l.nativeName), id);
             if (i18n::current() == l.id)
                 languageBox.setSelectedId (id, juce::dontSendNotification);
             ++id;
@@ -264,7 +265,7 @@ public:
                 host.moreSetup();
         };
         addAndMakeVisible (moreButton);
-        skipButton.setButtonText (tr ("Skip: keep the FL-style Pattern layout"));
+        skipButton.setButtonText (host.keep ? tr ("Keep my setup") : tr ("Skip: keep the FL-style Pattern layout")); // (round 191u c5)
         skipButton.setComponentID ("welcome.skip");
         styleSecondary (skipButton);
         skipButton.onClick = [this] { pick (Choice::none); };
@@ -352,6 +353,13 @@ public:
         closeButton.setBounds (w - 14 - 30, ui::dialog::accentStrip + 7, 30, 30);
         auto r = getLocalBounds().withTrimmedTop (titleRow + 1).reduced (pad, 0);
         r.removeFromTop (14 + headingHeight + subtitleHeight (w) + 14);
+        const auto textWidth = [] (juce::Button& b) { return juce::roundToInt (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::body), b.getButtonText())) + 30; };
+        if (host.keep) // (round 191u c5, owner decision O3: the card asked again offers Keep my setup first, the choices below it)
+        {
+            auto keepRow = r.removeFromTop (keepRowHeight);
+            skipButton.setBounds (keepRow.withSizeKeepingCentre (juce::jmin (keepRow.getWidth(), textWidth (skipButton) + 40), keepRow.getHeight()));
+            r.removeFromTop (keepRowGap);
+        }
         for (auto* tile : tiles)
         {
             tile->setBounds (r.removeFromTop (tileHeight));
@@ -372,9 +380,9 @@ public:
         scanLabel.setBounds (row);
         r.removeFromTop (12);
         auto buttons = r.removeFromTop (30);
-        const auto textWidth = [] (juce::Button& b) { return juce::roundToInt (juce::GlyphArrangement::getStringWidth (theme::font (theme::type::body), b.getButtonText())) + 30; };
         moreButton.setBounds (buttons.removeFromLeft (juce::jmin (buttons.getWidth() / 2 - 6, textWidth (moreButton))));
-        skipButton.setBounds (buttons.removeFromRight (juce::jmin (buttons.getWidth() - 12, textWidth (skipButton))));
+        if (! host.keep)
+            skipButton.setBounds (buttons.removeFromRight (juce::jmin (buttons.getWidth() - 12, textWidth (skipButton))));
         if (host.updatesShown) // the bottom row (issue #233): the toggle, its note beside it (two lines where it is long)
         {
             r.removeFromTop (updatesGap);
@@ -413,11 +421,11 @@ public:
     }
 
 private:
-    static constexpr int pad = 24, headingHeight = 30, tileGap = 10, updatesGap = 8, updatesRow = 26;
+    static constexpr int pad = 24, headingHeight = 30, tileGap = 10, updatesGap = 8, updatesRow = 26, keepRowHeight = 32, keepRowGap = 12;
 
     juce::String subtitle() const
     {
-        return tr ("LYNX SHARE sets itself up to feel familiar. One click and you're in; change it any time in View > Layout style.");
+        return tr ("LYNX SHARE sets itself up to feel familiar. One click and you're in; change it any time in View › Layout.");
     }
 
     int subtitleHeight (int width) const
@@ -432,7 +440,8 @@ private:
     int fixedHeight (int width) const
     {
         // title row, heading, subtitle, (tiles), divider + setup row + buttons, trademark line
-        return titleRow + 1 + 14 + headingHeight + subtitleHeight (width) + 14 + 4 + 12 + 28 + 12 + 30 + (host.updatesShown ? updatesGap + updatesRow : 0) + 14
+        return titleRow + 1 + 14 + headingHeight + subtitleHeight (width) + 14 + (host.keep ? keepRowHeight + keepRowGap : 0) + 4 + 12 + 28 + 12 + 30
+               + (host.updatesShown ? updatesGap + updatesRow : 0) + 14
                + footerTextHeight (width) + 10;
     }
 
@@ -443,6 +452,12 @@ private:
         picked = true;
         stopTimer();
         applyUpdates();
+        if (c == Choice::none && host.keep) // (round 191u c5: the re-asked card's Keep my setup, ×, Esc)
+        {
+            auto keep = host.keep;
+            keep(); // (may delete this)
+            return;
+        }
         if (host.choose)
             host.choose (c); // (may delete this)
     }
@@ -682,8 +697,11 @@ void Next3Card::show (Choice c, std::uint32_t ticked, bool allDone)
 
 int Next3Card::idealHeight() const
 {
-    return titleRow - 8 + 22 + 10 + (int) rows.size() * (52 + 8) + 34 + (finished ? 40 : 0);
+    return titleRow - 8 + 22 + 10 + noteHeight() + (int) rows.size() * (52 + 8) + 34 + (finished ? 40 : 0);
 }
+
+// round 191u (item d1): the choices that float plugin windows say so under the subtitle
+int Next3Card::noteHeight() const { return *onboarding::next3DetachNote (choice) != 0 ? 18 : 0; }
 
 void Next3Card::paint (juce::Graphics& g)
 {
@@ -695,6 +713,11 @@ void Next3Card::paint (juce::Graphics& g)
     g.setFont (theme::font (theme::type::body));
     g.setColour (cardGrey());
     g.drawFittedText (tr (onboarding::next3Subtitle (choice)), r.removeFromTop (20), juce::Justification::centredLeft, 1, 1.0f);
+    if (const auto h = noteHeight(); h > 0)
+    {
+        g.setColour (cardText());
+        g.drawFittedText (tr (onboarding::next3DetachNote (choice)), r.removeFromTop (h), juce::Justification::centredLeft, 1, 1.0f);
+    }
     if (finished)
     {
         const auto y = getHeight() - 34 - 40;
@@ -711,7 +734,7 @@ void Next3Card::paint (juce::Graphics& g)
 void Next3Card::resized()
 {
     closeButton.setBounds (getWidth() - 14 - 28, ui::dialog::accentStrip + 8, 28, 28);
-    auto r = getLocalBounds().reduced (12, 0).withTrimmedTop (titleRow - 8 + 22 + 10);
+    auto r = getLocalBounds().reduced (12, 0).withTrimmedTop (titleRow - 8 + 22 + 10 + noteHeight());
     for (auto& row : rows)
     {
         row->setBounds (r.removeFromTop (52));
@@ -806,8 +829,24 @@ EmptyHintCard::EmptyHintCard (onboarding::EmptyHint k, std::vector<Button> list,
 
 EmptyHintCard::~EmptyHintCard()
 {
+    watch (nullptr);
+}
+
+void EmptyHintCard::watch (juce::Component* view)
+{
+    if (watched == view)
+        return;
     if (watched != nullptr)
+    {
         watched->removeComponentListener (this);
+        --listening;
+    }
+    watched = view;
+    if (view != nullptr)
+    {
+        view->addComponentListener (this);
+        ++listening;
+    }
 }
 
 int EmptyHintCard::idealHeight() const
@@ -821,25 +860,28 @@ int EmptyHintCard::idealHeight() const
 // (PlaylistComponent::PlayheadCache); as a child the card was painted into that picture, so every wheel step left shifted
 // or stretched copies of it in the view (#313's video: two or three cards side by side). It is placed in view coordinates
 // and follows the view's moves, size and visibility.
+//
+// Round 190ws (crash in 0.1.32-0.1.34: Clip-launch → Pattern or Simple → Clip-launch): the card is a listener of exactly the
+// view in `watched` and of no other component. A view taken out of its parent (the clip grid when Clip-launch is left)
+// used to clear `watched` but leave the card in the view's listener list; the card was then deleted (another layout's
+// hint) and putting the grid back called the freed card. Now a view without a parent stays watched (the card leaves the
+// window and comes back with the view); only attachTo (nullptr), another view or the destructor stop the watch.
 void EmptyHintCard::attachTo (juce::Component* view)
 {
-    if (watched != nullptr && watched != view)
-        watched->removeComponentListener (this);
+    const auto newView = watched != view;
+    watch (view);
     auto* host = view != nullptr ? view->getParentComponent() : nullptr;
-    if (view == nullptr || host == nullptr)
+    if (host == nullptr)
     {
         if (auto* p = getParentComponent())
             p->removeChildComponent (this);
-        watched = nullptr;
         return;
     }
-    const auto fresh = watched != view || getParentComponent() != host;
+    const auto fresh = newView || getParentComponent() != host;
     if (fresh)
     {
         if (auto* p = getParentComponent())
             p->removeChildComponent (this);
-        view->addComponentListener (this);
-        watched = view;
     }
     // right above the view in its parent's z-order (a window docked over the view stays over the card)
     if (fresh || host->getIndexOfChildComponent (this) != host->getIndexOfChildComponent (view) + 1)

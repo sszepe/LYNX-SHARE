@@ -1,4 +1,5 @@
 #include "engine/PipeWireDevice.h"
+#include "engine/SafeText.h"
 
 #if JUCE_LINUX
 
@@ -437,12 +438,12 @@ struct DeviceList
         for (std::size_t i = 0; i < sinks.size(); ++i)
         {
             auto channels = c.channelsOf (sinks[i], true);
-            list.outputs.push_back ({ juce::String::fromUTF8 (outNames[i].c_str()), c.nodes[sinks[i]].name, channels.empty() ? stereo : channels });
+            list.outputs.push_back ({ lynx::utf8text::toJuce (outNames[i]), c.nodes[sinks[i]].name, channels.empty() ? stereo : channels });
         }
         for (std::size_t i = 0; i < sources.size(); ++i)
         {
             auto channels = c.channelsOf (sources[i], false);
-            list.inputs.push_back ({ juce::String::fromUTF8 (inNames[i].c_str()), c.nodes[sources[i]].name, channels.empty() ? stereo : channels });
+            list.inputs.push_back ({ lynx::utf8text::toJuce (inNames[i]), c.nodes[sources[i]].name, channels.empty() ? stereo : channels });
         }
         c.unlock();
         return list;
@@ -523,6 +524,7 @@ public:
         rate = sampleRate > 0 ? (int) sampleRate : (graphRate > 0 ? graphRate : 48000);
         block = bufferSizeSamples > 0 ? bufferSizeSamples : getDefaultBufferSize();
         block = juce::jlimit (16, 8192, block);
+        playbackQuantum = 0; // (round 190xd: the asked buffer until the first cycle)
         connection->lastBlock = block;
         xruns = 0;
 
@@ -604,7 +606,15 @@ public:
     int getCurrentBitDepth() override { return 32; }
     juce::BigInteger getActiveOutputChannels() const override { return activeOut; }
     juce::BigInteger getActiveInputChannels() const override { return activeIn; }
-    int getOutputLatencyInSamples() override { return outputDelay.load(); }
+    // Round 190xd (audit W6 F-pipewire: reported in = one buffer, out = 0, while a null-sink graph's round trip measured two
+    // buffers: takes landed one buffer late unless the user ran the latency ping): the block LYNX hands PipeWire plays one
+    // quantum after it is queued, on top of the graph's delay. The quantum is the last cycle's (PipeWire may run a larger
+    // one than asked when another client wants it), the asked buffer before the first cycle.
+    int getOutputLatencyInSamples() override
+    {
+        const auto quantum = playbackQuantum.load (std::memory_order_relaxed);
+        return outputDelay.load() + (playback.stream != nullptr ? (quantum > 0 ? quantum : block) : 0);
+    }
     int getInputLatencyInSamples() override { return inputDelay.load() + (capture.stream != nullptr ? block : 0); }
     int getXRunCount() const noexcept override { return xruns.load(); }
 
@@ -628,7 +638,7 @@ private:
     {
         juce::StringArray out;
         for (std::size_t i = 0; i < channels.size(); ++i)
-            out.add (juce::String::fromUTF8 (prefs::pipewireChannelName (channels[i], (int) i).c_str()));
+            out.add (lynx::utf8text::toJuce (prefs::pipewireChannelName (channels[i], (int) i)));
         return out;
     }
 
@@ -721,7 +731,7 @@ private:
                 auto& st = *static_cast<Stream*> (data);
                 st.state = state;
                 if (state == PW_STREAM_STATE_ERROR)
-                    st.error = juce::String::fromUTF8 (error != nullptr ? error : "error");
+                    st.error = lynx::utf8text::toJuce (error != nullptr ? error : "error");
                 st.owner->connection->api.threadLoopSignal (st.owner->connection->loop, false);
             };
             e.io_changed = [] (void* data, std::uint32_t id, void* area, std::uint32_t) {
@@ -873,6 +883,7 @@ private:
                 chunk->size = n * sizeof (float);
             }
         b->size = n;
+        playbackQuantum.store ((int) n, std::memory_order_relaxed);
         noteDelay (playback, outputDelay);
         api.streamQueueBuffer (playback.stream, b);
     }
@@ -946,6 +957,7 @@ private:
     std::atomic<std::size_t> fifoWrite { 0 }, fifoRead { 0 };
     std::atomic<bool> captureStarted { false };
     std::atomic<int> xruns { 0 }, outputDelay { 0 }, inputDelay { 0 };
+    std::atomic<int> playbackQuantum { 0 }; // (round 190xd) frames of the last playback cycle
 };
 
 std::shared_ptr<Connection> connectToDaemon();

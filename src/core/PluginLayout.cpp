@@ -13,12 +13,14 @@
 #include <mutex>
 #include <string>
 
+#include "core/DistructorFx.h"
 #include "core/EchoSuite.h"
 #include "core/EngineLayouts.h"
 #include "core/Effects.h"
 #include "core/MaximusFx.h"
 #include "core/MixSuite.h"
 #include "core/MultibandDelayFx.h"
+#include "core/Soundboard.h" // (round 190zv: Soundboard's page shows Ratio / Radius by the object)
 #include "core/StateParams.h"
 #include "core/Toxic.h"
 
@@ -553,6 +555,7 @@ Layout luxeVerb()
     auto& v = l.items;
     const auto tile = [&v] (float cx, float cy, const char* param, const char* caption, float captionY, std::uint32_t style = 0) {
         v.push_back (knob (cx, cy, 34, param, caption, captionY, style | valueAbove));
+        v.back().captionW = 56; // round 190yz (ledger B-LuxeVerb 58bd3b): whole captions as FL's ("BRIGHTNESS", "CHARACTER"; "BRIGHTN…" before)
     };
     const auto fader = [&v] (float cx, const char* param, const char* caption) {
         v.push_back (value (cx - 19, 46, 38, 13, param, 0));
@@ -575,13 +578,13 @@ Layout luxeVerb()
     v.push_back (when (knob (244, 174, 34, "Pre-delay", TR_NOOP ("P. delay"), 200, valueAbove), "Pre-delay sync", 0.0f, 0.5f));
     v.push_back (when (knob (244, 174, 34, "Pre-delay (sync)", TR_NOOP ("P. delay"), 200, valueAbove), "Pre-delay sync", 0.5f, 1.0f));
     v.push_back (toggle (262, 194, 11, 11, "Pre-delay sync", "T", boxed));
-    tile (303, 174, "Mod amount", TR_NOOP ("Mod amp"), 200);
+    tile (303, 174, "Mod amount", TR_NOOP ("Mod amt"), 200);
     tile (363, 174, "Mod frequency", TR_NOOP ("Mod freq"), 200);
     v.push_back (radio (397, 130, 56, 54, "Freeze mode", TR_NOOP ("Normal|Freeze|Sustain")));
     v.push_back (toggle (407, 194, 44, 12, "High quality", TR_NOOP ("HQ")));
 
     v.push_back (section (462, 14, 238, 200, TR_NOOP ("Pitch")));
-    v.push_back (tabs (530, 16, 120, 14, "Pitch type", TR_NOOP ("Feedback|Feedforward")));
+    v.push_back (tabs (506, 16, 160, 14, "Pitch type", TR_NOOP ("Feedback|Feedforward"))); // (round 190yz: "FEEDFORW…" before)
     v.push_back (toggle (672, 16, 22, 12, "Feedback", nullptr));
     // feed-forward shifters
     {
@@ -613,6 +616,7 @@ Layout luxeVerb()
         v.push_back (fb (when (knob (665, 82, 34, "Feedback delay (sync)", TR_NOOP ("Delay"), 108, valueAbove), "Feedback delay sync", 0.5f, 1.0f)));
         v.push_back (fb (toggle (683, 102, 11, 11, "Feedback delay sync", "T", boxed)));
         v.push_back (fb (knob (665, 174, 34, "Feedback reverb mix", TR_NOOP ("Reverb mix"), 200, valueAbove)));
+        v.back().captionW = 60; // (round 190yz: "REVERB …" before)
     }
 
     v.push_back (section (706, 14, 234, 200, TR_NOOP ("Output")));
@@ -630,7 +634,10 @@ Layout luxeVerb()
     tile (150, 309, "Envelope scale", TR_NOOP ("Scale"), 335, bipolar);
     tile (207, 309, "Envelope low cut", TR_NOOP ("Low cut"), 335);
     tile (264, 309, "Envelope offset", TR_NOOP ("Offset"), 335, bipolar);
-    v.push_back (stepper (20, 380, 32, 34, "Envelope sidechain", TR_NOOP ("Sidechain"), 0));
+    // round 190yz (B-LuxeVerb 58149e): the caption as a label wider than the box ("SIDECHA..." was cut to the box's 32 px)
+    v.push_back (label (4, 380, 68, 12, TR_NOOP ("Sidechain")));
+    v.push_back (stepper (20, 392, 32, 22, "Envelope sidechain", TR_NOOP ("Sidechain"), 0));
+    v.back().style |= noCaption;
     tile (93, 399, "Envelope attack", TR_NOOP ("Attack"), 425);
     tile (150, 399, "Envelope decay", TR_NOOP ("Decay"), 425);
     tile (207, 399, "Envelope smoothing", TR_NOOP ("Smooth"), 425);
@@ -953,8 +960,9 @@ Layout fruityWaveShaper()
     v.push_back (toggle (112, 312, 72, 14, "Smooth", TR_NOOP ("Smooth")));
     v.push_back (toggle (112, 332, 72, 14, "HQ", TR_NOOP ("HQ")));
     v.push_back (toggle (190, 332, 60, 14, "Center", TR_NOOP ("Center")));
-    v.push_back (label (188, 312, 60, 14, TR_NOOP ("Oversample"), alignLeft));
-    v.push_back (stepper (250, 310, 24, 18, "Oversampling", nullptr, 4));
+    // (round 190zx, text-fit gate: the 24 px stepper left its value 7 px, "..."; 34 px now, its caption 4 px further left)
+    v.push_back (label (184, 312, 56, 14, TR_NOOP ("Oversample"), alignLeft));
+    v.push_back (stepper (240, 310, 34, 18, "Oversampling", nullptr, 4));
     return l;
 }
 
@@ -1244,6 +1252,7 @@ Layout lynxTune()
     // --- top bar: input
     v.push_back (section (0, 0, 334, 92, TR_NOOP ("INPUT")));
     v.push_back (knob (34, 44, 30, "Tracking", TR_NOOP ("TRACKING"), 70, 0));
+    v.back().captionW = 56; // (round 190yo: whole captions, "TRACKI…" / "THRO…" / "BREA…" before)
     menu (66, 40, 106, "Range", TR_NOOP ("Input type"), TR_NOOP ("Soprano|Alto / Tenor|Low male|Instrument"));
     menu (178, 40, 52, "Key", TR_NOOP ("Key"), "C|C#|D|D#|E|F|F#|G|G#|A|A#|B");
     menu (236, 40, 92, "Scale", TR_NOOP ("Scale"),
@@ -1261,8 +1270,11 @@ Layout lynxTune()
     // round 190bb (issue #103): + BREATH (Breathiness: aspiration noise with the voice's formants), the third knob of
     // the voice-character group; the transpose column moves 16 px right and loses 8 px of width to make room
     v.push_back (knob (506, 60, 22, "Formant shift", TR_NOOP ("SHIFT"), 82, bipolar));
+    v.back().captionW = 36;
     v.push_back (knob (542, 60, 22, "Throat length", TR_NOOP ("THROAT"), 82, 0));
+    v.back().captionW = 36;
     v.push_back (knob (578, 60, 22, "Breathiness", TR_NOOP ("BREATH"), 82, 0));
+    v.back().captionW = 36;
     v.push_back (when (stepper (600, 40, 70, 22, "Transpose", TR_NOOP ("Transpose"), 25), "Transpose in scale", 0.0f, 0.49f));
     v.push_back (when (stepper (600, 40, 70, 22, "Scale transpose", TR_NOOP ("Scale steps"), 15), "Transpose in scale", 0.5f, 1.0f));
     v.push_back (toggle (600, 66, 70, 18, "Transpose in scale", TR_NOOP ("In scale")));
@@ -1376,20 +1388,24 @@ Layout flEmphasis()
     auto& v = l.items;
     v.push_back (section (0, 0, 300, 96, nullptr, boxed));
     v.push_back (knob (50, 38, 34, "Input gain", TR_NOOP ("INPUT GAIN"), 82, showValue));
+    v.back().captionW = 64; // (round 190yo, ledger B-Emphasis 71ec3b: whole captions, "INPUT GA…" / "LINKI…" before)
     v.push_back (knob (150, 38, 44, "Emphasis", TR_NOOP ("EMPHASIS"), 82, showValue));
     v.push_back (knob (250, 38, 34, "Ceiling", TR_NOOP ("CEILING"), 82, showValue));
     v.push_back (display (304, 4, 252, 92, "meter"));
     v.push_back (section (0, 100, 556, 50, nullptr, boxed));
     v.push_back (label (8, 102, 120, 14, TR_NOOP ("MODE"), alignLeft));
-    v.push_back (radio (8, 118, 220, 26, "Mode", TR_NOOP ("Versatile|Loud|Transient|Steady")));
+    // round 190yz (ledger B-Emphasis 71ec3b, FL 2026 capture plugrest2035_190yz/flshots/emph_D-w0.png): MODE and
+    // OVERSAMPLING are drop-down menus in FL ("VERSATILE >", "4X >"), not lists (the four / five stacked options overlapped)
+    v.push_back (menuOf (8, 120, 104, 20, "Mode", nullptr, TR_NOOP ("Versatile|Loud|Transient|Steady")));
     v.push_back (stepper (240, 116, 50, 30, "Envelope order", TR_NOOP ("ENVELOPE"), 4));
     v.push_back (stepper (304, 116, 50, 30, "Hardness", TR_NOOP ("HARDNESS"), 10));
     v.push_back (knob (400, 118, 22, "Linking", TR_NOOP ("LINKING"), 138, showValue));
+    v.back().captionW = 48;
     v.push_back (label (450, 102, 100, 14, TR_NOOP ("CHANNEL MODE"), alignLeft));
     v.push_back (radio (450, 118, 100, 26, "Channel mode", "L/R|M/S"));
     v.push_back (label (4, 154, 100, 16, "EMPHASIS", alignLeft));
     v.push_back (label (110, 154, 96, 14, TR_NOOP ("OVERSAMPLING"), alignLeft));
-    v.push_back (radio (206, 152, 200, 18, "Oversampling", TR_NOOP ("Off|2x|4x|8x|16x")));
+    v.push_back (menuOf (206, 152, 64, 18, "Oversampling", nullptr, TR_NOOP ("Off|2x|4x|8x|16x")));
     v.push_back (toggle (410, 152, 70, 18, "True peak", TR_NOOP ("TRUE PEAK")));
     v.push_back (toggle (484, 152, 72, 18, "Bypass", TR_NOOP ("BYPASS")));
     v.push_back (toggle (4, 174, 104, 18, "Level matching", TR_NOOP ("LEVEL MATCHING")));
@@ -1797,8 +1813,8 @@ Layout vintagePhaser()
     adv (3, "Depth scale", TR_NOOP ("Depth scale"));
     adv (4, "Pull-down", TR_NOOP ("Pull-down"));
     adv (5, "Drive", TR_NOOP ("Drive"), bipolar);
-    adv (6, "Colour gain", TR_NOOP ("Colour gain"));
-    adv (7, "Colour freq.", TR_NOOP ("Colour freq."));
+    adv (6, "Colour gain", TR_NOOP ("Color gain"));
+    adv (7, "Colour freq.", TR_NOOP ("Color freq."));
     adv (8, "Input HP", TR_NOOP ("Input HP"));
     adv (9, "Fdbk HP", TR_NOOP ("Feedback HP"));
     v.push_back (onPage (toggle (230, 140, 110, 14, "Engine V2", TR_NOOP ("Engine V2")), 1));
@@ -2380,6 +2396,180 @@ Layout diptychLayout()
     v.push_back (dial (488, 232, 34, "Noise", TR_NOOP ("Noise")));
     v.push_back (dial (584, 232, 34, "Output", TR_NOOP ("Output"), bipolar));
     return l;
+}
+
+// round 190ya (issue #289): the Surround Panner. The ring on the left (a read-out: the layout's speakers, lit by their gain,
+// and the source); on the right PAN (azimuth, spread), SEND (layout, where the feeds go) and LEVEL (LFE send, level)
+Layout surroundPannerLayout()
+{
+    Layout l;
+    l.width = 470;
+    l.height = 270;
+    auto& v = l.items;
+    v.push_back (display (8, 8, 254, 254, "surroundradar", "Azimuth"));
+    v.push_back (section (270, 8, 192, 86, TR_NOOP ("Pan")));
+    v.push_back (dial (318, 56, 40, "Azimuth", TR_NOOP ("Azimuth"), bipolar));
+    v.push_back (dial (414, 56, 40, "Spread", TR_NOOP ("Spread")));
+    v.push_back (section (270, 100, 192, 76, TR_NOOP ("Send")));
+    v.push_back (tabs (282, 122, 80, 24, "Layout", "5.1|7.1", { 0.0f, 1.0f }));
+    v.push_back (dial (414, 140, 34, "Send to", TR_NOOP ("Send to")));
+    v.push_back (section (270, 182, 192, 80, TR_NOOP ("Level")));
+    v.push_back (dial (318, 226, 36, "LFE", TR_NOOP ("LFE")));
+    v.push_back (dial (414, 226, 36, "Level", TR_NOOP ("Level"), bipolar));
+    return l;
+}
+
+// round 190yz (ledger B-Timeprism bfc905): Timeprism, LYNX's spectral delay / freezer (Live's Spectral Time imports onto
+// it). The reference's grouping left to right [Live 12 Spectral Time panel, /mnt/e/lynx-work/meld190ko/raw/dv-st.png]:
+// FREEZER (Manual / Retrigger, Onsets / Sync, X-Fade, Sensitivity or the sync interval, the fades, the big Freeze key) |
+// DELAY (Time / Notes / 16ths by the Mode menu, Feedback, Shift; Stereo, Mix; Tilt, Spray, Mask) | OUTPUT (Resolution,
+// the processing order, Input, Dry/Wet). The reference's sonogram is not drawn (LYNX has no spectral read-out yet)
+LayoutItem stepped (LayoutItem i, int steps); // (below)
+
+Layout timeprismLayout()
+{
+    Layout l;
+    l.width = 780;
+    l.height = 300;
+    auto& v = l.items;
+    v.push_back (section (8, 8, 250, 284, TR_NOOP ("Freezer")));
+    v.push_back (toggle (20, 32, 108, 20, "Freezer", TR_NOOP ("On")));
+    v.push_back (tabs (20, 60, 108, 20, "Freeze mode", TR_NOOP ("Manual|Retrigger"), { 0.0f, 1.0f }));
+    v.push_back (tabs (20, 86, 108, 20, "Retrigger", TR_NOOP ("Onsets|Sync"), { 0.0f, 1.0f }));
+    v.push_back (dial (74, 146, 40, "X-fade", TR_NOOP ("X-Fade")));
+    v.push_back (toggle (20, 236, 108, 44, "Freeze", TR_NOOP ("Freeze")));
+    v.push_back (when (dial (194, 60, 40, "Sensitivity", TR_NOOP ("Sensitivity")), "Retrigger", 0.0f, 0.5f));
+    v.push_back (when (toggle (146, 32, 100, 20, "Sync units", TR_NOOP ("Beats")), "Retrigger", 0.5f, 1.0f));
+    v.push_back (when (when (dial (194, 84, 40, "Interval", TR_NOOP ("Interval")), "Retrigger", 0.5f, 1.0f), "Sync units", 0.0f, 0.5f));
+    v.push_back (when (when (stepped (dial (194, 84, 40, "Interval beats", TR_NOOP ("Interval")), 22), "Retrigger", 0.5f, 1.0f), "Sync units", 0.5f, 1.0f));
+    v.push_back (tabs (140, 150, 108, 20, "Fade type", TR_NOOP ("Crossfade|Envelope"), { 0.0f, 1.0f }));
+    v.push_back (when (dial (166, 208, 30, "Fade in", TR_NOOP ("Fade in")), "Fade type", 0.5f, 1.0f));
+    v.push_back (when (dial (222, 208, 30, "Fade out", TR_NOOP ("Fade out")), "Fade type", 0.5f, 1.0f));
+    v.push_back (section (266, 8, 330, 284, TR_NOOP ("Delay")));
+    v.push_back (toggle (278, 32, 70, 20, "Delay", TR_NOOP ("On")));
+    v.push_back (label (372, 32, 74, 20, TR_NOOP ("Mode"), alignLeft));
+    v.push_back (menuOf (452, 32, 132, 20, "Time mode", TR_NOOP ("Mode"), TR_NOOP ("Time|Notes|16th|16th T|16th D")));
+    v.push_back (when (dial (320, 100, 44, "Time", TR_NOOP ("Time"), big), "Time mode", 0.0f, 0.125f));
+    v.push_back (when (stepped (dial (320, 100, 44, "Notes", TR_NOOP ("Time"), big), 22), "Time mode", 0.125f, 0.375f));
+    v.push_back (when (stepped (dial (320, 100, 44, "16ths", TR_NOOP ("Time"), big), 16), "Time mode", 0.375f, 1.0f));
+    v.push_back (dial (431, 100, 44, "Feedback", TR_NOOP ("Feedback")));
+    v.push_back (dial (542, 100, 44, "Shift", TR_NOOP ("Shift"), bipolar));
+    v.push_back (dial (300, 210, 34, "Stereo", TR_NOOP ("Stereo")));
+    v.push_back (dial (366, 210, 34, "Delay mix", TR_NOOP ("Mix")));
+    v.push_back (dial (432, 210, 34, "Tilt", TR_NOOP ("Tilt"), bipolar));
+    v.push_back (dial (498, 210, 34, "Spray", TR_NOOP ("Spray")));
+    v.push_back (dial (564, 210, 34, "Mask", TR_NOOP ("Mask"), bipolar));
+    v.push_back (section (604, 8, 168, 284, TR_NOOP ("Output")));
+    v.push_back (label (616, 30, 144, 14, TR_NOOP ("Resolution"), alignLeft));
+    v.push_back (menuOf (616, 46, 144, 20, "Resolution", TR_NOOP ("Resolution"), TR_NOOP ("Low|Mid|High|Ultra")));
+    v.push_back (label (616, 74, 144, 14, TR_NOOP ("Order"), alignLeft));
+    v.push_back (tabs (616, 90, 144, 20, "Order", TR_NOOP ("Frz > Dly|Dly > Frz"), { 0.0f, 1.0f }));
+    v.push_back (dial (650, 160, 40, "Input", TR_NOOP ("Input")));
+    v.push_back (dial (726, 160, 40, "Dry/Wet", TR_NOOP ("Dry/Wet")));
+    return l;
+}
+
+Layout captionsAbove (Layout l); // (below)
+
+// round 190zv (sub-round C2, ledger B-Platter 86673e): Platter, LYNX's record-wear effect (Live's Vinyl Distortion imports
+// onto it). Live's panel, left to right and top to bottom [Live 12 Vinyl Distortion panel shot at 100 %,
+// /mnt/e/lynx-work/fxcap035_190zv/gui/liveshots/live-vinyl-corpus-looper-100.png]: TRACING MODEL — its band picture, then
+// On, the band's drive, Freq, B (the band's width); PINCH — Soft | Hard, Stereo | Mono, its band picture, On, drive,
+// Freq, B; on the right CRACKLE (Volume, Density) over Drive. Live's number boxes are LYNX's number boxes (drag to
+// change, or step with the arrows); the band pictures are LYNX's own, drawn from Platter's own band filters (ui/DesignDisplays.inc "platterband")
+Layout platterLayout()
+{
+    Layout l;
+    l.width = 500;
+    l.height = 340;
+    auto& v = l.items;
+    struct Band
+    {
+        const char *title, *on, *drive, *freq, *width;
+        float y;
+    };
+    v.push_back (label (16, 8, 300, 18, TR_NOOP ("Tracing Model"), alignLeft));
+    v.push_back (label (16, 156, 70, 24, TR_NOOP ("Pinch"), alignLeft));
+    v.push_back (tabs (90, 156, 128, 24, "Hard", "Soft|Hard", { 0.0f, 1.0f })); // (each word translated alone)
+    v.push_back (tabs (232, 156, 148, 24, "Mono", TR_NOOP ("Stereo|Mono"), { 0.0f, 1.0f }));
+    for (const auto& b : { Band { "Tracing", "Tracing", "Tracing drive", "Tracing freq.", "Tracing width", 28 },
+                           Band { "Pinch", "Pinch", "Pinch drive", "Pinch freq.", "Pinch width", 186 } })
+    {
+        v.push_back (display (16, b.y, 364, b.title[0] == 'T' ? 84.0f : 106.0f, "platterband", b.on));
+        const auto row = b.y + (b.title[0] == 'T' ? 92.0f : 114.0f);
+        v.push_back (toggle (16, row, 44, 24, b.on, TR_NOOP ("On"), boxed));
+        v.push_back (stepper (66, row, 52, 24, b.drive, nullptr, 0));
+        v.push_back (label (124, row, 50, 24, TR_NOOP ("Freq")));
+        v.push_back (stepper (178, row, 108, 24, b.freq, nullptr, 0));
+        v.push_back (label (292, row, 22, 24, "B"));
+        v.push_back (stepper (318, row, 62, 24, b.width, nullptr, 0));
+    }
+    v.push_back (section (392, 8, 100, 254, TR_NOOP ("Crackle")));
+    v.push_back (dial (442, 86, 40, "Crackle volume", TR_NOOP ("Volume")));
+    v.push_back (dial (442, 186, 40, "Crackle density", TR_NOOP ("Density")));
+    v.push_back (dial (442, 298, 40, "Drive", TR_NOOP ("Drive")));
+    return captionsAbove (l);
+}
+
+// round 190zv (sub-round C2, ledger B-Soundboard aa2934 / B-LiveCorpus eb6812): Soundboard, LYNX's resonant body (Live's
+// Corpus imports onto it). Live's panel, left to right [the same Live shot]: the object panel — Type and Quality menus
+// over the object's picture, Decay and Material under it, Width / Pos. L / Pos. R beside it — with Bright, Inharm, Ratio
+// and Hit under the panel; Tune and Spread; the Filter (On, Freq, Bdwidth); Bleed, Gain, Dry/Wet. The picture is LYNX's
+// own (ui/DesignDisplays.inc "soundboardbody": the object by Type, the hit point and the two listening points). Live's
+// MIDI input strip, the note box under Tune, Fine (MIDI frequency) and the LFO section have no Soundboard control:
+// not shown. Ratio is Live's knob for the membrane and the plate; a pipe or a tube shows Radius in its place and Opening
+// in the panel [placement not on a capture: CAPTURE REQUEST in the round's NOTES]
+Layout soundboardLayout()
+{
+    Layout l;
+    l.width = 760;
+    l.height = 330;
+    auto& v = l.items;
+    namespace s = soundboard;
+    const auto tubeLo = s::kindValue (s::Kind::pipe) - 0.05f;
+    v.push_back (section (8, 8, 452, 210, nullptr, boxed));
+    // (whole-list translations: the words alone have other senses in the tables, e.g. Tube = a valve, High = treble)
+    v.push_back (menuOf (18, 16, 190, 22, "Type", nullptr, TR_NOOP ("Beam|Marimba|String|Membrane|Plate|Pipe|Tube")));
+    v.push_back (menuOf (220, 16, 90, 22, "Quality", nullptr, TR_NOOP ("Eco|Mid|High|Full")));
+    v.push_back (display (18, 44, 296, 136, "soundboardbody"));
+    v.push_back (label (18, 186, 52, 22, TR_NOOP ("Decay"), alignLeft));
+    v.push_back (stepper (72, 186, 72, 22, "Decay", nullptr, 0));
+    v.push_back (label (150, 186, 70, 22, TR_NOOP ("Material"), alignLeft));
+    v.push_back (stepper (222, 186, 72, 22, "Material", nullptr, 0));
+    v.push_back (when (label (302, 186, 62, 22, TR_NOOP ("Opening"), alignLeft), "Type", tubeLo, 1.0f));
+    v.push_back (when (stepper (366, 186, 84, 22, "Opening", nullptr, 0), "Type", tubeLo, 1.0f));
+    struct Field
+    {
+        float y;
+        const char *param, *caption;
+    };
+    for (const auto& f : { Field { 22, "Width", TR_NOOP ("Width") }, Field { 74, "Listen L", TR_NOOP ("Pos. L") }, Field { 126, "Listen R", TR_NOOP ("Pos. R") } })
+    {
+        v.push_back (label (330, f.y - 6, 120, 18, f.caption));
+        v.push_back (stepper (330, f.y + 12, 120, 20, f.param, nullptr, 0));
+    }
+    v.push_back (dial (66, 262, 36, "Brightness", TR_NOOP ("Bright"), bipolar));
+    v.push_back (dial (170, 262, 36, "Inharmonics", TR_NOOP ("Inharm"), bipolar));
+    {
+        auto ratio = when (dial (274, 262, 36, "Ratio", TR_NOOP ("Ratio")), "Type", 0.0f, tubeLo);
+        ratio.idleParam = "Type"; // (Live greys Ratio out unless the object is a membrane or a plate)
+        ratio.idleMin = 0.0f, ratio.idleMax = s::kindValue (s::Kind::membrane) - 0.05f;
+        v.push_back (ratio);
+    }
+    v.push_back (when (dial (274, 262, 36, "Radius", TR_NOOP ("Radius")), "Type", tubeLo, 1.0f));
+    v.push_back (dial (390, 262, 36, "Hit", TR_NOOP ("Hit")));
+    v.push_back (section (468, 8, 96, 314, nullptr, boxed));
+    v.push_back (dial (516, 62, 40, "Tune", TR_NOOP ("Tune")));
+    v.push_back (slider (Item::hslider, 478, 270, 76, 34, "Spread", TR_NOOP ("Spread"), bipolar));
+    v.push_back (section (572, 8, 88, 314, nullptr, boxed));
+    v.push_back (toggle (582, 16, 68, 22, "Filter", TR_NOOP ("Filter")));
+    v.push_back (dial (616, 150, 36, "Filter freq.", TR_NOOP ("Freq")));
+    v.push_back (dial (616, 262, 36, "Filter width", TR_NOOP ("Bdwidth")));
+    v.push_back (section (668, 8, 84, 314, nullptr, boxed));
+    v.push_back (dial (710, 62, 36, "Bleed", TR_NOOP ("Bleed")));
+    v.push_back (dial (710, 162, 36, "Gain", TR_NOOP ("Gain")));
+    v.push_back (dial (710, 262, 40, "Dry/Wet", TR_NOOP ("Dry/Wet")));
+    return captionsAbove (l);
 }
 
 // round 190fk: Anvil Bus, LYNX's drum-bus processor (the editor draws the forged-steel look, ui/PluginArtEffects.inc).
@@ -4051,6 +4241,8 @@ Layout generated (EffectKind kind)
     const auto rows = (count + columns - 1) / columns;
     constexpr float cellW = 74.0f, cellH = 84.0f;
     l.width = (int) (columns * cellW + 12.0f);
+    if (count == 0) // (round 190zp-a, text-fit gate: "FRUITY HTML …" in 86 px: a plugin without controls shows its whole name)
+        l.width = 240;
     l.height = (int) std::max (60.0f, (float) rows * cellH + 12.0f);
 
     if (count > 0)
@@ -4060,6 +4252,7 @@ Layout generated (EffectKind kind)
         const auto cx = 6.0f + cellW * ((float) (i % columns) + 0.5f);
         const auto cy = 6.0f + cellH * (float) (i / columns) + 26.0f;
         l.items.push_back (knob (cx, cy, 36, info.params[(std::size_t) i].name, info.params[(std::size_t) i].name, cy + 30.0f, showValue));
+        l.items.back().captionW = cellW - 6.0f; // (round 190yo: the caption takes the cell, "TRACING …" / "LFO AMO…" before)
     }
     if (count == 0)
         l.items.push_back (display (6, 6, (float) l.width - 12.0f, (float) l.height - 12.0f, "name"));
@@ -4103,7 +4296,7 @@ const std::vector<EffectKind>& flLayoutKinds()
 const std::vector<EffectKind>& ownLayoutKinds()
 {
     static const std::vector<EffectKind> kinds { EffectKind::ridgeStrip, EffectKind::glowLeveler, EffectKind::hushDeEsser,
-                                                 EffectKind::aether, EffectKind::ember, EffectKind::kilnChannel, EffectKind::fretChannel, EffectKind::shellChannel, EffectKind::strikeShaper, EffectKind::anvilBus, EffectKind::diptych, EffectKind::epochVerb, EffectKind::atrium,
+                                                 EffectKind::aether, EffectKind::ember, EffectKind::kilnChannel, EffectKind::fretChannel, EffectKind::shellChannel, EffectKind::strikeShaper, EffectKind::anvilBus, EffectKind::diptych, EffectKind::surroundPanner, EffectKind::epochVerb, EffectKind::atrium,
                                                  EffectKind::foilPlate, EffectKind::nebula, EffectKind::halo, EffectKind::horizon,
                                                  EffectKind::echoform, EffectKind::spiralEcho, EffectKind::orbit, EffectKind::latticeMod,
                                                  EffectKind::crestCompressor, EffectKind::prismMultiband, EffectKind::sentryGate,
@@ -4113,7 +4306,11 @@ const std::vector<EffectKind>& ownLayoutKinds()
                                                  EffectKind::eq, EffectKind::delay, EffectKind::reverb, EffectKind::limiter, EffectKind::filter,
                                                  EffectKind::distortion, EffectKind::chorus, EffectKind::utility, EffectKind::lofi,
                                                  EffectKind::crossover, EffectKind::pitchShift, EffectKind::freqShift, EffectKind::rhythmGain,
-                                                 EffectKind::volumeGate };
+                                                 EffectKind::volumeGate,
+                                                 // round 190yz
+                                                 EffectKind::timeprism,
+                                                 // round 190zv (sub-round C2)
+                                                 EffectKind::platter, EffectKind::soundboard };
     return kinds;
 }
 
@@ -4123,6 +4320,63 @@ bool generatedOnly = false;
 }
 
 void showGeneratedLayoutsOnly (bool on) { generatedOnly = on; }
+
+// Round 190zp-a (audit C-nativeEditorKit 9c2918, "generic editors are flat knob walls"): Pocket Reverb 2 laid out as FL
+// Studio Mobile's Reverb 2 module draws it (FL 2026's Mobile Rack FX captures plugrest2035_190yz/flshots/rev2_D-w0.png
+// MAIN, ux4035_190zp/raw/flmrev2-tune-c.png TUNE): two pages. MAIN: High Cut and Low Cut faders, Size / Decay over
+// Diffusion / Damping knobs, Dry, ER and Wet faders. TUNE: the Side Input switch, the Delay fader, the Tempo switch, Mod /
+// Bass / Separation over Speed / Cross / Pan knobs. Each caption above its control, the value under it. The other Pocket
+// modules stay one row of knobs: FL's own modules are one row too (flm188i/flshots: Chorus, Compressor...).
+namespace // (round 190zp-a: inside, "pageTabs" is the builder, not the style flag)
+{
+Layout pocketReverb2Layout()
+{
+    Layout l;
+    // (l.fl stays empty: the window keeps LYNX's name, Pocket Reverb 2, as FL's own wrapper calls the module "Reverb 2")
+    l.width = 470;
+    l.height = 200;
+    l.pages = { TR_NOOP ("Main"), TR_NOOP ("Tune") };
+    auto& v = l.items;
+    v.push_back (pageTabs (0, 0, 470, 24, TR_NOOP ("MAIN|TUNE")));
+    v.push_back (section (0, 28, 470, 172, nullptr, boxed));
+    const auto fader = [&v] (float cx, const char* param, const char* caption, int page) {
+        v.push_back (onPage (label (cx - 34, 38, 68, 12, caption), page));
+        v.push_back (onPage (slider (Item::vslider, cx - 12, 54, 24, 112, param, nullptr, noCaption), page));
+        v.push_back (onPage (value (cx - 34, 172, 68, 14, param, 0), page));
+    };
+    const auto dial = [&v] (float cx, float cy, const char* param, const char* caption, int page) {
+        v.push_back (onPage (label (cx - 36, cy - 34, 72, 12, caption), page));
+        v.push_back (onPage (knob (cx, cy, 40, param, nullptr, 0, noCaption), page));
+        v.push_back (onPage (value (cx - 36, cy + 22, 72, 12, param, 0), page));
+    };
+    const auto pill = [&v] (float cx, const char* param, const char* caption, int page) {
+        v.push_back (onPage (label (cx - 34, 38, 68, 12, caption), page));
+        v.push_back (onPage (toggle (cx - 12, 80, 24, 44, param, nullptr, boxed), page));
+        v.push_back (onPage (value (cx - 34, 172, 68, 14, param, 0), page));
+    };
+    // MAIN
+    fader (34, "High cut", TR_NOOP ("High cut"), 0);
+    fader (96, "Low cut", TR_NOOP ("Low cut"), 0);
+    dial (164, 82, "Size", TR_NOOP ("Size"), 0);
+    dial (232, 82, "Decay", TR_NOOP ("Decay"), 0);
+    dial (164, 150, "Diffusion", TR_NOOP ("Diffusion"), 0);
+    dial (232, 150, "Damping", TR_NOOP ("Damping"), 0);
+    fader (306, "Dry", TR_NOOP ("Dry"), 0);
+    fader (372, "ER", TR_NOOP ("ER"), 0);
+    fader (438, "Wet", TR_NOOP ("Wet"), 0);
+    // TUNE
+    pill (40, "Side input", TR_NOOP ("Side input"), 1);
+    fader (104, "Delay", TR_NOOP ("Delay"), 1);
+    pill (168, "Tempo", TR_NOOP ("Tempo"), 1);
+    dial (262, 82, "Mod", TR_NOOP ("Mod"), 1);
+    dial (340, 82, "Bass", TR_NOOP ("Bass"), 1);
+    dial (418, 82, "Separation", TR_NOOP ("Separation"), 1);
+    dial (262, 150, "Speed", TR_NOOP ("Speed"), 1);
+    dial (340, 150, "Crossover", TR_NOOP ("Cross"), 1);
+    dial (418, 150, "Pan", TR_NOOP ("Pan"), 1);
+    return l;
+}
+} // namespace
 
 const Layout& layoutFor (EffectKind kind)
 {
@@ -4179,6 +4433,7 @@ const Layout& layoutFor (EffectKind kind)
         case EffectKind::convolver: l = convolverLayout(); break;
         case EffectKind::flPitchShifter: l = pitchShifterLayout(); break;
         case EffectKind::effector: l = effectorLayout(); break;
+        case EffectKind::pocketReverb2: l = pocketReverb2Layout(); break; // (round 190zp-a)
         case EffectKind::hardcore: l = hardcoreLayout(); break;
         case EffectKind::vocodex: l = vocodexLayout(); break;
         case EffectKind::ridgeStrip: l = withVocalVoicing (ridgeStrip()); break;
@@ -4193,6 +4448,10 @@ const Layout& layoutFor (EffectKind kind)
         case EffectKind::strikeShaper: l = strikeLayout(); break;
         case EffectKind::anvilBus: l = anvilLayout(); break;
         case EffectKind::diptych: l = diptychLayout(); break; // round 190vk
+        case EffectKind::timeprism: l = timeprismLayout(); break; // round 190yz
+        case EffectKind::platter: l = platterLayout(); break; // round 190zv (sub-round C2)
+        case EffectKind::soundboard: l = soundboardLayout(); break; // round 190zv (sub-round C2)
+        case EffectKind::surroundPanner: l = surroundPannerLayout(); break; // round 190ya
         case EffectKind::epochVerb: l = captionsAbove (epochVerbLayout()); break;
         case EffectKind::atrium: l = captionsAbove (atriumLayout()); break;
         case EffectKind::foilPlate: l = captionsAbove (foilPlateLayout()); break;
@@ -4686,13 +4945,53 @@ const Layout& soundgoodizerLayout()
     return l;
 }
 
+// Round 190zj (B-LiveEQThree db04ee, owner decision R2 a of round 190yz): Live's EQ Three face on Prism Multiband, shown
+// for a slot the .als import made from an EQ Three (dyn::prism::eqThreeFace). Live's device as captured
+// (live190gu/screens-live/live-device-eq-three.png, one unit = one pixel of Live's device body at 100 %): GainLow /
+// GainMid / GainHi with their values, the L / M / H keys (lit = the band sounds), FreqLow, the 24 / 48 switch, FreqHi.
+// The controls are Prism's own (B1…B3 level: Prism's −30…+30 dB, Live's knob goes −inf…+6 dB; Crossover 1 / 2; Slope);
+// the kill keys set Prism's band solos (dyn::prism::eqThreeEdit). Live's names stay as Live prints them. The band
+// activity dots over the knobs are not drawn. The "Prism Multiband" key turns the face off: Prism's own page opens.
+const Layout& eqThreeLayout()
+{
+    static const Layout l = [] {
+        Layout x;
+        x.width = 224;
+        x.height = 274;
+        auto& v = x.items;
+        v.push_back (section (0, 0, 224, 248, nullptr, boxed));
+        static const char* const gains[3] { "B1 level", "B2 level", "B3 level" };
+        static const char* const names[3] { "GainLow", "GainMid", "GainHi" };
+        static const char* const kills[3] { "Low kill", "Mid kill", "High kill" };
+        static const char* const keys[3] { "L", "M", "H" };
+        const float cx[3] { 42, 112, 183 };
+        for (int b = 0; b < 3; ++b)
+        {
+            v.push_back (label (cx[b] - 34, 27, 68, 13, names[b]));
+            v.push_back (knob (cx[b], 62, 34, gains[b], nullptr, 0, noCaption));
+            v.push_back (value (cx[b] - 34, 80, 68, 13, gains[b], 0));
+            v.push_back (toggle (cx[b] - 14, 102, 28, 18, kills[b], keys[b], boxed | inverted));
+        }
+        v.push_back (label (8, 174, 68, 13, "FreqLow"));
+        v.push_back (knob (42, 208, 34, "Crossover 1", nullptr, 0, noCaption));
+        v.push_back (value (8, 226, 68, 13, "Crossover 1", 0));
+        v.push_back (tabs (92, 184, 40, 40, "Slope", "24|48", { 0.5f, 1.0f }));
+        v.push_back (label (149, 174, 68, 13, "FreqHi"));
+        v.push_back (knob (183, 208, 34, "Crossover 2", nullptr, 0, noCaption));
+        v.push_back (value (149, 226, 68, 13, "Crossover 2", 0));
+        v.push_back (toggle (52, 252, 120, 18, "EQ Three face", "Prism Multiband", boxed | inverted));
+        return x;
+    }();
+    return l;
+}
+
 bool displayTakesMouse (const char* display)
 {
     if (display == nullptr)
         return false;
     static const char* const ids[] { "eq", "xy", "sgamount", "sgpresets", "prismbands", "emberbands", "tunekeys", "tuneautokey",
                                      "pitchring", "waveshaper", "tssenvelope", "tsssend0", "tsssend1", "maxcurve", "equosend", "lpcurve", "cvcurve", "vxcurve", "vxmapsel", "pitchport",
-                                     "maxbands", "maxspeed", "vocbands" }; // (round 190oa, DP-27 / DP-33)
+                                     "maxbands", "maxspeed", "vocbands", "distrbar" }; // (round 190oa, DP-27 / DP-33; 190zz-A: Distructor's module bar)
     for (const auto* id : ids)
         if (std::strcmp (id, display) == 0)
             return true;
@@ -4787,17 +5086,29 @@ std::vector<std::string> optionLabels (const LayoutItem& item)
     return out;
 }
 
+// round 190zy-A: optionLabels (item).size() without building the strings (optionAt ran it once per option, at every
+// paint of a list box or tab row)
+static int optionCount (const LayoutItem& item) noexcept
+{
+    if (item.options == nullptr)
+        return 0;
+    auto n = 1;
+    for (const char* p = item.options; *p != 0; ++p)
+        n += *p == '|' ? 1 : 0;
+    return n;
+}
+
 float optionValue (const LayoutItem& item, int option)
 {
     if (option >= 0 && option < (int) item.values.size())
         return item.values[(std::size_t) option];
-    const auto n = (int) optionLabels (item).size();
+    const auto n = optionCount (item);
     return n > 1 ? (float) option / (float) (n - 1) : 0.0f;
 }
 
 int optionAt (const LayoutItem& item, float value)
 {
-    const auto n = (int) optionLabels (item).size();
+    const auto n = optionCount (item);
     auto best = 0;
     auto distance = 2.0f;
     for (int o = 0; o < n; ++o)

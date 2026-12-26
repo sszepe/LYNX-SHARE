@@ -1,5 +1,6 @@
 #include "core/RackOps.h"
 #include "core/RackAutomation.h" // round 190oo (PAT-7)
+#include "core/RowGrid.h" // round 190y6 (issue #451)
 #include "core/TrackClips.h"
 
 #include "core/CopyName.h"
@@ -276,6 +277,25 @@ bool movePattern (Song& song, int index, int delta)
 
 // --- pattern hygiene (round 177d) ------------------------------------------------------------------
 
+bool blankPattern (const Song& song, int index)
+{
+    if (index < 0 || index >= (int) song.patterns.size() || index == song.currentPattern)
+        return false;
+    const auto& p = song.patterns[(std::size_t) index];
+    if (! p.notes.empty() || ! p.autoNotes.empty() || ! p.markers.empty() || ! p.loopStarterGenre.empty() || p.colour != 0)
+        return false;
+    for (const auto& lane : p.events)
+        if (! lane.events.empty())
+            return false;
+    // its number for a name: "" (FL's own patterns have none) or "Pattern <digits>" (LYNX's and the import's default)
+    const std::string prefix = "Pattern ";
+    if (p.name.empty())
+        return true;
+    if (p.name.size() <= prefix.size() || p.name.compare (0, prefix.size(), prefix) != 0)
+        return false;
+    return std::all_of (p.name.begin() + (std::ptrdiff_t) prefix.size(), p.name.end(), [] (char c) { return c >= '0' && c <= '9'; });
+}
+
 std::vector<int> unusedPatterns (const Song& song)
 {
     std::vector<char> used (song.patterns.size(), 0);
@@ -406,6 +426,120 @@ void sortPatterns (Song& song, PatternSort by)
     reorderPatterns (song, order);
 }
 
+namespace
+{
+// (round 191i) `positions` (ascending indices) sorted by `key`: the permutation that puts them in that order in their own places
+template <typename Less>
+void sortInPlaces (std::vector<int>& order, const std::vector<int>& positions, Less less)
+{
+    auto sorted = positions;
+    std::stable_sort (sorted.begin(), sorted.end(), less);
+    for (std::size_t k = 0; k < positions.size(); ++k)
+        order[(std::size_t) positions[k]] = sorted[k];
+}
+
+bool colourBefore (std::uint32_t a, std::uint32_t b)
+{
+    if ((a == 0) != (b == 0))
+        return b == 0;
+    return a != 0 && colourKey (a) < colourKey (b);
+}
+} // namespace
+
+void sortAudioClipChannels (Song& song, ClipSourceSort by)
+{
+    std::vector<int> order (song.channels.size()), positions;
+    std::iota (order.begin(), order.end(), 0);
+    for (int c = 0; c < (int) song.channels.size(); ++c)
+        if (song.channels[(std::size_t) c].instrument == InstrumentKind::audioClip)
+            positions.push_back (c);
+    if (positions.size() < 2)
+        return;
+    const auto& ch = song.channels;
+    sortInPlaces (order, positions, [&ch, by] (int a, int b) {
+        const auto& x = ch[(std::size_t) a];
+        const auto& y = ch[(std::size_t) b];
+        switch (by)
+        {
+            case ClipSourceSort::name: return lowered (x.name) < lowered (y.name);
+            case ClipSourceSort::colour: return colourBefore (x.colour, y.colour);
+            case ClipSourceSort::mixerTrack: return (x.mixerTrack <= 0 ? 1 << 20 : x.mixerTrack) < (y.mixerTrack <= 0 ? 1 << 20 : y.mixerTrack);
+        }
+        return false;
+    });
+    permuteChannels (song, order);
+}
+
+void permuteAutomations (Song& song, const std::vector<int>& order)
+{
+    const auto count = (int) song.automations.size();
+    if ((int) order.size() != count)
+        return;
+    std::vector<int> newIndexOf ((std::size_t) count, -1);
+    for (int k = 0; k < count; ++k)
+    {
+        const auto old = order[(std::size_t) k];
+        if (old < 0 || old >= count || newIndexOf[(std::size_t) old] >= 0)
+            return; // (not a permutation)
+        newIndexOf[(std::size_t) old] = k;
+    }
+    const auto remap = [&newIndexOf, count] (int& a) {
+        if (a >= 0 && a < count)
+            a = newIndexOf[(std::size_t) a];
+    };
+    decltype (song.automations) moved;
+    for (const auto old : order)
+        moved.push_back (song.automations[(std::size_t) old]);
+    song.automations = std::move (moved);
+    for (auto& p : song.patterns)
+        if (! p.autoNotes.empty())
+            for (auto& n : p.autoNotes)
+                remap (n.channel);
+    for (auto& track : song.playlistTracks)
+    {
+        for (auto& l : track.lanes)
+            remap (l.automation);
+        for (auto& v : track.versions)
+            for (auto& l : v.lanes)
+                remap (l.automation);
+    }
+    song.forEachClipList ([&remap] (std::vector<Clip>& clips) {
+        for (auto& c : clips)
+            if (c.kind == ClipKind::automation)
+                remap (c.automation);
+    });
+    remap (song.trackRange.laneAutomation); // (the lane ranges: Song::removeAutomation leaves them, a permutation must not)
+    for (auto& r : song.moreRanges)
+        remap (r.laneAutomation);
+}
+
+void sortAutomations (Song& song, ClipSourceSort by)
+{
+    const auto count = (int) song.automations.size();
+    if (count < 2)
+        return;
+    // the rack rows' places (their rackSlot values, in the rack's order) before the sort
+    const auto before = rackauto::rows (song);
+    std::vector<int> slots;
+    for (const auto& r : before)
+        slots.push_back (song.automations[(std::size_t) r.automation].rackSlot);
+    std::vector<int> order ((std::size_t) count), all ((std::size_t) count);
+    std::iota (all.begin(), all.end(), 0);
+    const auto& au = song.automations;
+    sortInPlaces (order, all, [&au, by] (int a, int b) {
+        const auto& x = au[(std::size_t) a];
+        const auto& y = au[(std::size_t) b];
+        return by == ClipSourceSort::colour ? colourBefore (x.colour, y.colour) : lowered (x.name) < lowered (y.name);
+    });
+    permuteAutomations (song, order);
+    // the listed rows take the places in the new order (k-th listed automation -> the k-th place)
+    const auto flags = rackauto::clipFlags (song);
+    std::size_t k = 0;
+    for (int a = 0; a < count && k < slots.size(); ++a)
+        if (flags[(std::size_t) a] != 0)
+            song.automations[(std::size_t) a].rackSlot = slots[k++];
+}
+
 std::vector<std::vector<int>> identicalPatterns (const Song& song)
 {
     std::vector<std::vector<int>> groups;
@@ -473,16 +607,16 @@ int patternSteps (const Song& song, const Pattern& pattern) noexcept
     return std::clamp ((int) (pattern.effectiveLength (song.meter()) / ticksPerStep), 1, 512);
 }
 
-bool showsNotePreview (const Pattern& pattern, int channel) noexcept
+bool showsNotePreview (const Pattern& pattern, int channel, int unit) noexcept
 {
-    return std::any_of (pattern.notes.begin(), pattern.notes.end(), [channel] (const Note& n) {
-        return n.channel == channel && (n.start % ticksPerStep != 0 || n.length > ticksPerStep || n.key != 60 || n.slide || n.porta);
+    return std::any_of (pattern.notes.begin(), pattern.notes.end(), [channel, unit] (const Note& n) {
+        return n.channel == channel && ! rowgrid::isRowStep (n, unit);
     });
 }
 
-bool showsNotePreview (const Pattern& pattern, int channel, bool pianoRollView) noexcept
+bool showsNotePreview (const Pattern& pattern, int channel, bool pianoRollView, int unit) noexcept
 {
-    return pianoRollView || showsNotePreview (pattern, channel);
+    return pianoRollView || showsNotePreview (pattern, channel, unit);
 }
 
 std::pair<int, int> channelKeyRange (const Pattern& pattern, int channel) noexcept
@@ -517,13 +651,13 @@ std::vector<bool> euclideanRhythm (int pulses, int steps, int rotation)
     return out;
 }
 
-void fillEverySteps (Pattern& pattern, int channel, int every, int steps, int offset)
+void fillEverySteps (Pattern& pattern, int channel, int every, int steps, int offset, int unit)
 {
     every = std::max (1, every);
 
     for (int s = std::max (0, offset); s < steps; s += every)
-        if (! pattern.hasStep (channel, s))
-            pattern.toggleStep (channel, s);
+        if (! pattern.hasStep (channel, s, unit))
+            pattern.toggleStep (channel, s, false, unit);
 }
 
 std::int64_t lengthWithStep (std::int64_t lengthTicks, int step, std::int64_t ticksPerStep, std::int64_t barTicks) noexcept
@@ -558,12 +692,12 @@ bool growSetLengthToNotes (Pattern& pattern, std::int64_t endBefore, std::int64_
     return true;
 }
 
-void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhythm, int steps)
+void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhythm, int steps, int unit)
 {
-    const auto end = (std::int64_t) steps * ticksPerStep;
+    const auto end = (std::int64_t) steps * unit;
     auto& notes = pattern.notes;
     notes.erase (std::remove_if (notes.begin(), notes.end(),
-                                 [&] (const Note& n) { return n.channel == channel && n.start < end && n.start % ticksPerStep == 0; }),
+                                 [&] (const Note& n) { return n.channel == channel && n.start < end && n.start % unit == 0; }),
                  notes.end());
 
     if (! rhythm.empty())
@@ -571,7 +705,8 @@ void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhyt
             if (rhythm[(std::size_t) s % rhythm.size()])
             {
                 Note n;
-                n.start = (std::int64_t) s * ticksPerStep;
+                n.start = (std::int64_t) s * unit;
+                n.length = unit; // (round 190y6: one step of the row)
                 n.channel = channel;
                 notes.push_back (n);
             }
@@ -579,13 +714,13 @@ void setStepRhythm (Pattern& pattern, int channel, const std::vector<bool>& rhyt
     pattern.sortNotes();
 }
 
-void rotateSteps (Pattern& pattern, int channel, int delta, int steps)
+void rotateSteps (Pattern& pattern, int channel, int delta, int steps, int unit)
 {
     if (steps <= 0)
         return;
 
-    const auto length = (std::int64_t) steps * ticksPerStep;
-    const auto shift = (std::int64_t) delta * ticksPerStep;
+    const auto length = (std::int64_t) steps * unit;
+    const auto shift = (std::int64_t) delta * unit;
 
     for (auto& n : pattern.notes)
         if (n.channel == channel && n.start < length)
@@ -601,15 +736,15 @@ bool hasPianoRollNotes (const Pattern& pattern) noexcept
     });
 }
 
-std::vector<int> notesInStep (const Pattern& pattern, int channel, int step)
+std::vector<int> notesInStep (const Pattern& pattern, int channel, int step, int unit)
 {
-    const auto from = (std::int64_t) step * ticksPerStep;
+    const auto from = (std::int64_t) step * unit;
     std::vector<int> out;
 
     for (int i = 0; i < (int) pattern.notes.size(); ++i)
     {
         const auto& n = pattern.notes[(std::size_t) i];
-        if (n.channel == channel && n.start >= from && n.start < from + ticksPerStep)
+        if (n.channel == channel && n.start >= from && n.start < from + unit)
             out.push_back (i);
     }
 

@@ -1,5 +1,7 @@
 #include "core/PluginLayout.h"
+#include "engine/SafeText.h"
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
+#include "ui/WindowHints.h"
 #include "ui/SlotWatch.h"
 #include "ui/WindowPlaces.h"
 #include "ui/FacetEqEditor.h"
@@ -21,6 +23,7 @@
 #include "ui/PluginSkin.h"
 #include "ui/Theme.h"
 #include "ui/ValueControl.h"
+#include "core/KnobWheel.h" // (issue #457)
 #include "ui/WindowOwner.h"
 
 namespace lynx
@@ -125,8 +128,12 @@ public:
         if (auto* times = engine.getProcessTimes(); times != nullptr && times->analyzer.key.load() == tapKey())
             times->analyzer.key.store (-1);
         // solo is a listening aid: it never stays on once the editor is gone
-        if (const auto* fx = current(); fx != nullptr && soloBand (fx->params[(std::size_t) soloParam]) >= 0)
-            engine.editSong ([tk = track, sl = slot] (Song& song) { song.mixer[(std::size_t) tk].effects[(std::size_t) sl].params[(std::size_t) soloParam] = 0.0f; }, false);
+        if (const auto* fx = current(); fx != nullptr && (soloBand (fx->params[(std::size_t) soloParam]) >= 0 || fx->params[(std::size_t) auditionParam] != 0.0f))
+            engine.editSong ([tk = track, sl = slot] (Song& song) {
+                auto& p = song.mixer[(std::size_t) tk].effects[(std::size_t) sl].params;
+                p[(std::size_t) soloParam] = 0.0f;
+                p[(std::size_t) auditionParam] = 0.0f; // (round 191k-6: the side chain audition too)
+            }, false);
         ui::hideValueTip();
     }
 
@@ -158,7 +165,8 @@ public:
     juce::Rectangle<float> plotArea() const { return graphArea().withTrimmedRight (64.0f).withTrimmedBottom (20.0f).withTrimmedTop (6.0f); }
     juce::Rectangle<float> panelArea() const
     {
-        const auto w = hasGain (bandShape (selected)) ? 690.0f : 368.0f;
+        // round 191k-6: a dynamic band adds the side chain column (Pro-Q 4's band dynamics panel)
+        const auto w = hasGain (bandShape (selected)) ? (bandDynamic (selected) ? 794.0f : 690.0f) : 368.0f;
         constexpr float h = 118.0f;
         return { juce::jmax (4.0f, plotArea().getCentreX() - w / 2.0f), plotArea().getBottom() - h - 4.0f, w, h };
     }
@@ -180,7 +188,8 @@ public:
     double hzForX (float x) const
     {
         const auto a = plotArea();
-        return minHz * std::pow (maxHz / minHz, juce::jlimit (0.0, 1.0, (double) ((x - a.getX()) / a.getWidth())));
+        // (a window smaller than the plot's margins leaves it no width: 0 / 0 made every point of the curves NaN)
+        return minHz * std::pow (maxHz / minHz, juce::jlimit (0.0, 1.0, (double) ((x - a.getX()) / juce::jmax (1.0f, a.getWidth()))));
     }
     float yForDb (double db) const
     {
@@ -191,7 +200,7 @@ public:
     double dbForY (float y) const
     {
         const auto a = plotArea();
-        return (double) ((a.getCentreY() - y) / (a.getHeight() * 0.5f * 0.92f)) * viewRange();
+        return (double) ((a.getCentreY() - y) / (juce::jmax (1.0f, a.getHeight()) * 0.5f * 0.92f)) * viewRange();
     }
     float yForSpectrum (double db) const
     {
@@ -203,8 +212,17 @@ public:
     float param01 (int p) const
     {
         const auto* fx = current();
-        return fx != nullptr && p >= 0 && p < maxEffectParams ? fx->params[(std::size_t) p] : 0.0f;
+        if (fx == nullptr || p < 0 || p >= maxEffectParams) return 0.0f;
+        // round 191k-6: a band without its own attack / release shows (and starts a drag from) the EQ's
+        if (p >= bandAttackParam0 && p < bandAttackParam0 + bands) return bandAttack (fx->params, p - bandAttackParam0);
+        if (p >= bandReleaseParam0 && p < bandReleaseParam0 + bands) return bandRelease (fx->params, p - bandReleaseParam0);
+        if (sideHighParam (p)) return 1.0f - fx->params[(std::size_t) p]; // (stored as 1 − v: 0 = 20 kHz)
+        return fx->params[(std::size_t) p];
     }
+    bool bandDynamic (int b) const { const auto* fx = current(); return fx != nullptr && b >= 0 && b < bands && isDynamic (fx->params, b); }
+    bool ownTime (int p) const { const auto* fx = current(); return fx != nullptr && p >= 0 && p < maxEffectParams && fx->params[(std::size_t) p] > 0.0f; }
+    static bool bandTimeParam (int p) { return p >= bandAttackParam0 && p < bandReleaseParam0 + bands; }
+    static bool sideHighParam (int p) { return p >= sideHighParam0 && p < sideHighParam0 + bands; }
 
     Shape bandShape (int b) const { return shape (param01 (param (b, 0))); }
     // display settings (saved with the slot, round 128): the graph's ± dB range, the analyser's floor, speed and tilt
@@ -286,7 +304,8 @@ public:
                      phase, analyzer, detector, output, scale, scaleDb, prevBand, nextBand, close, piano, tipSolo, tipRemove,
                      power, placementMenu, tipPower, autoGain, pan,
                      spectral, spectralTilt, match, // round 152
-                     listen, compareMenu }; // round 166f: the comparative EQ's switch
+                     listen, compareMenu, // round 166f: the comparative EQ's switch
+                     sideExt, sideFilter, sideLow, sideHigh, audition }; // round 191k-6: the band's side chain
     struct Control { Ctl type; juce::Rectangle<float> r; int param = -1; int index = 0; };
 
     std::vector<Control> controls() const
@@ -353,10 +372,22 @@ public:
                 {
                     out.push_back ({ Ctl::range, { x - 2.0f, y + 34.0f, 56.0f, 80.0f }, rangeParam0 + b });
                     out.push_back ({ Ctl::threshold, { x + 54.0f, y + 34.0f, 56.0f, 80.0f }, thresholdParam0 + b });
-                    out.push_back ({ Ctl::attack, { x + 110.0f, y + 34.0f, 52.0f, 80.0f }, attackParam });
-                    out.push_back ({ Ctl::release, { x + 162.0f, y + 34.0f, 52.0f, 80.0f }, releaseParam });
+                    // round 191k-6: the band's own attack / release (Pro-Q 4's per-band times; the EQ's until turned)
+                    out.push_back ({ Ctl::attack, { x + 110.0f, y + 34.0f, 52.0f, 80.0f }, bandAttackParam0 + b });
+                    out.push_back ({ Ctl::release, { x + 162.0f, y + 34.0f, 52.0f, 80.0f }, bandReleaseParam0 + b });
+                    // and its side chain, in Pro-Q 4's order: external side chain, filtering Band / Free, the Free
+                    // filter's low / high frequencies (only with Free), audition (held)
+                    const auto sx = x + 222.0f;
+                    out.push_back ({ Ctl::sideExt, { sx, y + 8.0f, 92.0f, 20.0f }, sideChainParam0 + b });
+                    out.push_back ({ Ctl::sideFilter, { sx, y + 34.0f, 92.0f, 22.0f }, sideChainParam0 + b });
+                    if (freeSideChain (current()->params, b))
+                    {
+                        out.push_back ({ Ctl::sideLow, { sx, y + 60.0f, 45.0f, 22.0f }, sideLowParam0 + b });
+                        out.push_back ({ Ctl::sideHigh, { sx + 47.0f, y + 60.0f, 45.0f, 22.0f }, sideHighParam0 + b });
+                    }
+                    out.push_back ({ Ctl::audition, { sx, y + 86.0f, 92.0f, 22.0f }, -1, b });
                 }
-                x += 218.0f;
+                x += isDynamic (current()->params, b) ? 322.0f : 218.0f;
             }
             out.push_back ({ Ctl::q, { x, y + 8.0f, 70.0f, 104.0f }, param (b, 3) });
             x += 78.0f;
@@ -388,7 +419,7 @@ public:
     {
         const auto& mixer = engine.getSong().mixer;
         if (track == 0) return tr ("Master");
-        const auto name = track < (int) mixer.size() ? juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str()) : juce::String();
+        const auto name = track < (int) mixer.size() ? lynx::utf8text::toJuce (mixer[(std::size_t) track].name) : juce::String();
         return name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) });
     }
 
@@ -396,6 +427,18 @@ public:
     {
         ui::ValueSpec spec;
         const auto& in = info();
+        if (const auto* hidden = hiddenParamName (prm)) // round 191k-6: the band's own dynamics
+        {
+            spec.name = trackName() + " - Facet EQ - " + utf8 (hidden);
+            spec.defaultValue = sideHighParam (prm) ? 1.0 : 0.0; // (the EQ's times; 10 Hz / 20 kHz)
+            spec.pixelsForRange = 200.0;
+            const bool high = sideHighParam (prm);
+            spec.toText = [prm, high] (double v) { return utf8 (paramText (prm, high ? 1.0f - (float) v : (float) v).c_str()); };
+            spec.fromText = ui::inverseOf (spec.toText, 0.0, 1.0);
+            if (! high) // (the high edge is stored inverted: no automation target for it)
+                spec.target = AutomationTarget { AutomationTargetKind::effectParam, track, slot, prm };
+            return spec;
+        }
         if (prm < 0 || prm >= (int) in.params.size()) return spec;
         spec.name = trackName() + " - Facet EQ - " + utf8 (in.params[(std::size_t) prm].name);
         spec.defaultValue = in.params[(std::size_t) prm].defaultValue;
@@ -406,7 +449,7 @@ public:
         return spec;
     }
 
-    juce::String valueText (int prm) const { return utf8 (paramText (prm, param01 (prm)).c_str()); }
+    juce::String valueText (int prm) const { return utf8 (paramText (prm, sideHighParam (prm) ? 1.0f - param01 (prm) : param01 (prm)).c_str()); }
 
     // --- editing -------------------------------------------------------------------------------------
 
@@ -417,7 +460,7 @@ public:
         engine.editSong ([tk = track, sl = slot, changes] (Song& song) {
             auto& params = song.mixer[(std::size_t) tk].effects[(std::size_t) sl].params;
             for (const auto& [p, v] : changes)
-                if (p >= 0 && p < maxEffectParams) params[(std::size_t) p] = juce::jlimit (0.0f, 1.0f, v);
+                if (p >= 0 && p < maxEffectParams) params[(std::size_t) p] = juce::jlimit (0.0f, 1.0f, sideHighParam (p) ? 1.0f - v : v);
         }, undoable);
     }
 
@@ -432,7 +475,10 @@ public:
                 const auto scale = juce::jmax (0.01, gainScale (param01 (scaleParam)));
                 set ({ { param (b, 0), shapeValue (sh) }, { param (b, 1), hzValue (f) }, { param (b, 2), sh == Shape::bell ? gainValue (dbForY (at.y) / scale) : 0.5f },
                        { param (b, 3), qValue (1.0) }, { param (b, 4), slopeValue (sh == Shape::bell ? 12 : 24) }, { rangeParam0 + b, 0.5f },
-                       { powerParam0 + b, 0.0f }, { placementParam0 + b, 0.0f } });
+                       { powerParam0 + b, 0.0f }, { placementParam0 + b, 0.0f },
+                       // round 191k-6: a new band starts with the EQ's times and its own region as the side chain
+                       { bandAttackParam0 + b, 0.0f }, { bandReleaseParam0 + b, 0.0f }, { sideChainParam0 + b, 0.0f },
+                       { sideLowParam0 + b, 0.0f }, { sideHighParam0 + b, 1.0f } });
                 selected = b;
                 return;
             }
@@ -512,8 +558,20 @@ public:
         const auto& song = engine.getSong();
         for (int t = 1; t < (int) song.mixer.size(); ++t)
             if (t != track)
-                from.addItem (juce::String (t) + " " + juce::String::fromUTF8 (song.mixer[(std::size_t) t].name.c_str()), true, fx->sidechain == t, [assign, t] { assign (t); });
+                from.addItem (juce::String (t) + " " + lynx::utf8text::toJuce (song.mixer[(std::size_t) t].name), true, fx->sidechain == t, [assign, t] { assign (t); });
         menu.addSubMenu (tr ("Sidechain from"), from);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+    }
+
+    // round 191k-6: the band's side chain filtering — Band (its own region) or Free (the low / high frequencies)
+    void showSideFilterMenu (int b)
+    {
+        const auto* fx = current();
+        if (fx == nullptr || b < 0) return;
+        juce::PopupMenu menu;
+        const bool ext = externalSideChain (fx->params, b), free = freeSideChain (fx->params, b);
+        menu.addItem (tr ("Band"), true, ! free, [this, b, ext] { set ({ { sideChainParam0 + b, sideChainValue (ext, false) } }); });
+        menu.addItem (tr ("Free"), true, free, [this, b, ext] { set ({ { sideChainParam0 + b, sideChainValue (ext, true) } }); });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
     }
 
@@ -539,7 +597,7 @@ public:
     {
         if (! hasTarget()) return {};
         const auto t = current()->sidechain;
-        return juce::String (t) + " " + juce::String::fromUTF8 (engine.getSong().mixer[(std::size_t) t].name.c_str());
+        return juce::String (t) + " " + lynx::utf8text::toJuce (engine.getSong().mixer[(std::size_t) t].name);
     }
     void showCompareMenu (bool thenListen = false)
     {
@@ -566,7 +624,7 @@ public:
         const auto& song = engine.getSong();
         for (int t = 1; t < (int) song.mixer.size(); ++t)
             if (t != track)
-                from.addItem (juce::String (t) + " " + juce::String::fromUTF8 (song.mixer[(std::size_t) t].name.c_str()), true, fx->sidechain == t, [assign, t] { assign (t); });
+                from.addItem (juce::String (t) + " " + lynx::utf8text::toJuce (song.mixer[(std::size_t) t].name), true, fx->sidechain == t, [assign, t] { assign (t); });
         if (! plugui::hostedElsewhere) // (no other tracks around a plugin in another host; Capture below still makes a target)
             menu.addSubMenu (tr ("Target track (sidechain)"), from);
         menu.addItem (tr ("Match the target's level to this track"), true, param01 (targetLevelParam) >= 0.5f,
@@ -832,6 +890,8 @@ public:
                 if (type == Ctl::match) { showMatchMenu(); return; }
                 if (type == Ctl::spectralTilt) return;
                 if (type == Ctl::listen || type == Ctl::compareMenu) { showCompareMenu(); return; } // round 166f
+                if (type == Ctl::sideFilter) { showSideFilterMenu (selected); return; } // round 191k-6
+                if (type == Ctl::sideExt || type == Ctl::audition) return;
                 if (prm >= 0 && type != Ctl::solo && type != Ctl::dynamic && type != Ctl::shapeMenu && type != Ctl::slopeMenu && type != Ctl::power
                     && type != Ctl::autoGain)
                     ui::showValueMenu (*this, &engine, specFor (prm), param01 (prm), [this, prm] (double v) { set ({ { prm, (float) v } }); });
@@ -856,6 +916,18 @@ public:
                 case Ctl::spectral: case Ctl::spectralTilt: set ({ { prm, param01 (prm) >= 0.5f ? 0.0f : 1.0f } }); return;
                 case Ctl::match: showMatchMenu(); return;
                 case Ctl::compareMenu: showCompareMenu(); return; // round 166f
+                // round 191k-6: the band's side chain
+                case Ctl::sideExt:
+                {
+                    const auto& fp = current()->params;
+                    set ({ { prm, sideChainValue (! externalSideChain (fp, selected), freeSideChain (fp, selected)) } });
+                    return;
+                }
+                case Ctl::sideFilter: showSideFilterMenu (selected); return;
+                case Ctl::audition: // held: Pro-Q 4's "Audition Triggering" (a listening aid, not an edit)
+                    set ({ { auditionParam, soloValue (index) } }, false);
+                    auditioning = true;
+                    return;
                 case Ctl::listen:
                 {
                     const auto l = (Listen) juce::jlimit (0, 2, index);
@@ -922,7 +994,7 @@ public:
         {
             const auto spec = specFor (dragParam);
             const auto v = valueDrag.update (e, spec);
-            set ({ { dragParam, (float) v } });
+            set ({ { dragParam, bandTimeParam (dragParam) ? bandTimeValue ((float) v) : (float) v } }); // (round 191k-6: 0 = the EQ's)
             ui::showValueTip (*this, dragRect.toNearestInt(), spec.text (v));
             return;
         }
@@ -959,6 +1031,11 @@ public:
 
     void mouseUp (const juce::MouseEvent&) override
     {
+        if (auditioning) // round 191k-6: the audition lasts while the button is held
+        {
+            auditioning = false;
+            set ({ { auditionParam, 0.0f } }, false);
+        }
         dragging = Drag::none;
         valueDrag.end();
         ui::hideValueTip();
@@ -977,13 +1054,14 @@ public:
     {
         std::vector<Control> all;
         if (const auto* c = controlAt (e.position, all); c != nullptr && c->param >= 0 && c->type != Ctl::phase && c->type != Ctl::power
-            && c->type != Ctl::autoGain && c->type != Ctl::placementMenu && c->type != Ctl::spectral && c->type != Ctl::spectralTilt && c->type != Ctl::match && c->type != Ctl::listen)
+            && c->type != Ctl::autoGain && c->type != Ctl::placementMenu && c->type != Ctl::spectral && c->type != Ctl::spectralTilt && c->type != Ctl::match && c->type != Ctl::listen
+            && c->type != Ctl::sideExt && c->type != Ctl::sideFilter)
         {
             const auto prm = c->param;
             const auto spec = specFor (prm);
             if (const auto v = ui::wheelValue (param01 (prm), e, wheel, spec))
             {
-                set ({ { prm, (float) *v } });
+                set ({ { prm, bandTimeParam (prm) ? bandTimeValue ((float) *v) : (float) *v } });
                 ui::flashValueTip (*this, c->r.toNearestInt(), spec.text (*v));
             }
             return;
@@ -993,7 +1071,8 @@ public:
         auto b = nodeAt (e.position);
         if (b < 0) b = selected;
         if (! bandOn (b) || wheel.deltaY == 0.0f) return;
-        const auto step = (flmods::ctrl (e.mods) ? 0.04 : 0.15) * (wheel.deltaY > 0 ? 1.0 : -1.0);
+        if (! ui::wheelTurnsKnobs (e)) return; // (issue #457, round 190wc: Settings › "Mouse wheel on knobs and faders")
+        const auto step = (flmods::ctrl (e.mods) && knobwheel::ctrlIsFine (knobwheel::mode()) ? 0.04 : 0.15) * (wheel.deltaY > 0 ? 1.0 : -1.0);
         const auto q0 = q (param01 (param (b, 3)));
         set ({ { param (b, 3), qValue (juce::jlimit (0.025, 40.0, q0 * std::exp (step * 2.0))) } });
         ui::flashValueTip (*this, juce::Rectangle<int> (16, 16).withCentre (nodePosition (b).toInt()), "Q " + valueText (param (b, 3)));
@@ -1082,6 +1161,10 @@ public:
                     return h;
                 case Ctl::match: h.text = tr ("EQ match: capture a reference spectrum and this track's, then let Facet place bands that make this track sound like the reference") + " (" + matchStateText() + ")"; h.hasMenu = true; return h;
                 case Ctl::shapeMenu: h.text = tr ("Band shape"); h.hasMenu = true; return h;
+                // round 191k-6: the band's side chain (Pro-Q 4's band dynamics panel)
+                case Ctl::sideExt: h.text = tr ("External side chain: this band triggers on the slot's sidechain track instead of the EQ's input"); return h;
+                case Ctl::sideFilter: h.text = tr ("Side chain filtering: Band (the band's own region) or Free (your own low and high frequencies)"); h.hasMenu = true; return h;
+                case Ctl::audition: h.text = tr ("Hold to audition the signal this band's dynamics trigger on"); return h;
                 case Ctl::slopeMenu: h.text = tr ("Slope"); h.hasMenu = true; return h;
                 default: break;
             }
@@ -1333,6 +1416,19 @@ public:
         const auto themed = skin::style() == skin::Style::themed;
         const auto specColour = themed ? skin::artAccent2 (skin::Art::facet) : colour::accent;
         const auto sumGlow = themed ? skin::artAccent (skin::Art::facet) : colour::accent;
+
+        // round 191k-6: the selected dynamic band's Free side chain range (what its detection hears), behind everything
+        if (bandDynamic (selected) && freeSideChain (fx.params, selected))
+        {
+            const auto x0 = juce::jlimit (plot.getX(), plot.getRight(), xForHz (sideLowHz (fx.params, selected)));
+            const auto x1 = juce::jlimit (plot.getX(), plot.getRight(), xForHz (sideHighHz (fx.params, selected)));
+            const auto span = juce::Rectangle<float> (juce::jmin (x0, x1), plot.getY(), std::abs (x1 - x0), plot.getHeight());
+            g.setColour (bandColour (selected).withAlpha (0.07f));
+            g.fillRect (span);
+            g.setColour (bandColour (selected).withAlpha (0.35f));
+            g.drawVerticalLine ((int) x0, plot.getY(), plot.getBottom());
+            g.drawVerticalLine ((int) x1, plot.getY(), plot.getBottom());
+        }
 
         // grid: frequencies (numbers or a piano keyboard along the bottom)
         g.setFont (font (type::caption));
@@ -1629,7 +1725,9 @@ public:
         {
             g.setColour (colour::textDisabled);
             g.setFont (font (type::body));
-            g.drawText (tr ("Double-click to add a band"), plot, juce::Justification::centred);
+            // round 190ye (ledger C-nativeEditorKit 988144): above the 0 dB line, not over the output curve drawn on it
+            g.drawText (tr ("Double-click to add a band"), plot.withBottom (yForDb (0.0) - 6.0f).withTrimmedTop (plot.getHeight() * 0.25f),
+                        juce::Justification::centredBottom);
         }
     }
 
@@ -1696,6 +1794,25 @@ public:
                 case Ctl::dynamic: drawButton (c.r, tr ("Dynamic"), isDynamic (fx.params, selected), colourB); break;
                 case Ctl::spectral: drawButton (c.r, tr ("Spectral"), isSpectral (fx.params, selected), colourB); break;
                 case Ctl::spectralTilt: drawButton (c.r, tr ("Tilt"), param01 (c.param) >= 0.5f, colourB); break;
+                // round 191k-6: the band's side chain
+                case Ctl::sideExt: drawButton (c.r, tr ("Ext"), externalSideChain (fx.params, selected), colourB); break;
+                case Ctl::sideFilter:
+                {
+                    const bool free = freeSideChain (fx.params, selected);
+                    drawButton (c.r, tr (free ? "Free" : "Band") + juce::String::fromUTF8 (" \xe2\x96\xbe"), free, colourB);
+                    break;
+                }
+                case Ctl::sideLow: case Ctl::sideHigh: // (the frequency short, "200 Hz" / "4.0k", to fit the half-width field)
+                {
+                    const auto hz = c.type == Ctl::sideLow ? sideLowHz (fx.params, selected) : sideHighHz (fx.params, selected);
+                    skin::button (g, c.r, false, c.r.contains (mouse), colourB);
+                    g.setColour (colour::textSecondary);
+                    g.setFont (font (type::small, false));
+                    g.drawText (hz < 1000.0 ? juce::String (juce::roundToInt (hz)) + " Hz" : juce::String (hz / 1000.0, hz < 9950.0 ? 1 : 0) + "k",
+                                c.r.reduced (2.0f, 0.0f), juce::Justification::centred, true);
+                    break;
+                }
+                case Ctl::audition: drawButton (c.r, tr ("Audition"), auditioning && auditionBand (fx.params[(std::size_t) auditionParam]) == selected, colour::warning); break;
                 case Ctl::prevBand: drawArrow (c.r, true); break;
                 case Ctl::nextBand: drawArrow (c.r, false); break;
                 case Ctl::close:
@@ -1717,7 +1834,7 @@ public:
                                                                        { Ctl::attack, TR_NOOP ("ATTACK") }, { Ctl::release, TR_NOOP ("RELEASE") } };
                     const auto bipolar = c.type == Ctl::gain || c.type == Ctl::range;
                     const auto active = dragging == Drag::control && dragParam == c.param;
-                    const auto global = c.type == Ctl::attack || c.type == Ctl::release;
+                    const auto global = (c.type == Ctl::attack || c.type == Ctl::release) && ! ownTime (c.param); // (round 191k-6: the EQ's)
                     const auto knob = knobCircle (c);
                     skin::KnobLook look;
                     look.value = param01 (c.param);
@@ -1766,6 +1883,7 @@ public:
 
 private:
     enum class Drag { none, node, range, control };
+    bool auditioning = false; // round 191k-6: the Audition button is held
 
     int tapKey() const { return track * maxEffectSlots + slot; }
 
@@ -1941,7 +2059,7 @@ class FacetEqWindow final : public juce::DocumentWindow
 {
 public:
     FacetEqWindow (AudioEngine& engine, int track, int slot, const juce::String& title)
-        : DocumentWindow (title, theme::colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
+        : DocumentWindow (title, theme::colour::bg1, DocumentWindow::closeButton | DocumentWindow::minimiseButton, windowhints::addToDesktopNow),
           gone (engine, track, slot, [this] { closeButtonPressed(); })
     {
         setUsingNativeTitleBar (true);
@@ -1953,8 +2071,8 @@ public:
             c->setMaximumSize (2400, 1400);
         }
         centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-        dockOrKeepAbove (*this); // FL's docked plugin window (round 190ev)
+        windowhints::prepare (*this, windowplaces::slotKey (track, slot)); // (round 190xm, issue #487: on the desktop, placed and sized before it is shown)
+        dockOrKeepAbove (*this, true); // FL's docked plugin window (round 190ev) (PR #509: shown once, docked or not)
         if (auto* c = getContentComponent()) skin::playOpenAnimation (*c, skin::styleFor (EffectKind::facetEq)); // round 126: fade / scale in
     }
 
@@ -2053,7 +2171,7 @@ void open (AudioEngine& engine, int track, int slot)
         }
         open.erase (it);
     }
-    const auto name = track == 0 ? tr ("Master") : juce::String::fromUTF8 (mixer[(std::size_t) track].name.c_str());
+    const auto name = track == 0 ? tr ("Master") : lynx::utf8text::toJuce (mixer[(std::size_t) track].name);
     const auto title = juce::String ("Facet EQ - ") + (name.isNotEmpty() ? name : tr ("Insert {0}", { juce::String (track) })) + " ("
                        + tr ("slot {0}", { juce::String (slot + 1) }) + ")";
     open[key] = std::make_unique<FacetEqWindow> (engine, track, slot, title);

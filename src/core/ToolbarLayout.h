@@ -10,11 +10,13 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "core/LayoutStyle.h"
+#include "core/SafeNumbers.h"
 
 #ifndef TR_NOOP
 #define TR_NOOP(text) text // marks the names for translation (ui/I18n.h defines the same)
@@ -148,6 +150,10 @@ struct Pin
     std::string id;
     std::string name;
     bool renamed = false; // the user gave it its own name
+    // round 190xm (LYNX's own): #430 the pin's colour (0xAARRGGBB; 0 = none, the bar's own look); #458 the pin page it is
+    // on (0 = the first)
+    std::uint32_t colour = 0;
+    int page = 0;
     bool operator== (const Pin&) const = default;
 };
 
@@ -162,6 +168,7 @@ inline bool resizable (Group g) noexcept
            || g == Group::worktime;
 }
 constexpr int maxPanelWidth = 900; // (a width set by hand, at 100 %)
+constexpr int maxPinPages = 16;     // (round 190xm, #458)
 
 struct Layout
 {
@@ -182,6 +189,13 @@ struct Layout
     int hintWidth = 0;
     // Round 190ss (#352): the pinned actions, in their order (the Pinned actions panel shows them, else their own row)
     std::vector<Pin> pins;
+    // Round 190xm (#458, LYNX's own): pin pages. `pinPages` pages (1 = no pages, the bar as before; a page may be empty),
+    // the bar shows `pinPage`; a page's pins are the pins with that `page`, in the pins' order. `pinPageNames`: the
+    // user's names ("" = "Page N"). #425: `pinKeys` the pins show their shortcuts (on by default).
+    int pinPages = 1;
+    int pinPage = 0;
+    std::vector<std::string> pinPageNames;
+    bool pinKeys = true;
 
     int widthOf (Group g) const noexcept { return resizable (g) ? widths[(std::size_t) g] : 0; }
     void setWidth (Group g, int px) noexcept
@@ -198,6 +212,112 @@ struct Layout
             if (pins[i].id == id)
                 return (int) i;
         return -1;
+    }
+
+    // round 190xm: the pins and their pages and options from `o` (a preset or Reset keeps the user's pins: #352)
+    void keepPinsOf (const Layout& o)
+    {
+        pins = o.pins;
+        pinPages = o.pinPages;
+        pinPage = o.pinPage;
+        pinPageNames = o.pinPageNames;
+        pinKeys = o.pinKeys;
+    }
+    // --- round 190xm (#458): pin pages ---
+    int pinPageCount() const noexcept
+    {
+        auto n = std::max (1, pinPages);
+        for (const auto& p : pins)
+            n = std::max (n, p.page + 1);
+        return std::min (n, maxPinPages);
+    }
+    int shownPinPage() const noexcept { return std::clamp (pinPage, 0, pinPageCount() - 1); }
+    // the indices into `pins` of the pins on `page`, in order
+    std::vector<int> pinsOnPage (int page) const
+    {
+        std::vector<int> out;
+        const auto last = pinPageCount() - 1;
+        for (std::size_t i = 0; i < pins.size(); ++i)
+            if (std::clamp (pins[i].page, 0, last) == page)
+                out.push_back ((int) i);
+        return out;
+    }
+    std::string pinPageName (int page) const
+    {
+        return page >= 0 && page < (int) pinPageNames.size() ? pinPageNames[(std::size_t) page] : std::string();
+    }
+    void setPinPageName (int page, const std::string& name)
+    {
+        if (page < 0 || page >= maxPinPages)
+            return;
+        if ((int) pinPageNames.size() <= page)
+            pinPageNames.resize ((std::size_t) page + 1);
+        pinPageNames[(std::size_t) page] = name;
+        while (! pinPageNames.empty() && pinPageNames.back().empty())
+            pinPageNames.pop_back();
+    }
+    // a new empty page after the last one, shown; false when there are maxPinPages already
+    bool addPinPage()
+    {
+        const auto n = pinPageCount();
+        if (n >= maxPinPages)
+            return false;
+        pinPages = n + 1;
+        pinPage = n;
+        return true;
+    }
+    // removes `page`: its pins go to the page before it (the first page's to the next one, which becomes the first);
+    // the pages after it move down one. The last page left is never removed.
+    bool removePinPage (int page)
+    {
+        const auto n = pinPageCount();
+        if (n <= 1 || page < 0 || page >= n)
+            return false;
+        for (auto& p : pins)
+        {
+            p.page = std::clamp (p.page, 0, n - 1);
+            if (p.page > page || (p.page == page && page > 0))
+                --p.page;
+        }
+        if (page < (int) pinPageNames.size())
+            pinPageNames.erase (pinPageNames.begin() + page);
+        pinPages = n - 1;
+        if (pinPage >= page && pinPage > 0)
+            --pinPage;
+        pinPage = std::clamp (pinPage, 0, pinPages - 1);
+        return true;
+    }
+    // the page `delta` pages away from the shown one, round (the bar's arrows)
+    void stepPinPage (int delta)
+    {
+        const auto n = pinPageCount();
+        pinPage = ((shownPinPage() + delta) % n + n) % n;
+    }
+    // the pin on the same page `delta` places away from pins[index] (-1: none); Move left / right swap with it
+    int pinNeighbour (int index, int delta) const
+    {
+        if (index < 0 || index >= (int) pins.size())
+            return -1;
+        const auto page = pinsOnPage (std::clamp (pins[(std::size_t) index].page, 0, pinPageCount() - 1));
+        const auto at = (int) (std::find (page.begin(), page.end(), index) - page.begin());
+        const auto to = at + delta;
+        return to >= 0 && to < (int) page.size() ? page[(std::size_t) to] : -1;
+    }
+    // a chip dragged from place `from` to place `to` of `page` (places as after taking it out, as PinnedBar::onMove): the
+    // page's pins keep their slots in `pins`, only their order on the page changes
+    void movePinOnPage (int page, int from, int to)
+    {
+        const auto slots = pinsOnPage (page);
+        if (from < 0 || from >= (int) slots.size() || to < 0 || to >= (int) slots.size() || from == to)
+            return;
+        std::vector<Pin> order;
+        for (const auto i : slots)
+            order.push_back (pins[(std::size_t) i]);
+        const auto moved = order[(std::size_t) from];
+        order.erase (order.begin() + from);
+        order.insert (order.begin() + to, moved);
+        for (std::size_t k = 0; k < slots.size(); ++k)
+            pins[(std::size_t) slots[k]] = order[k];
     }
 
     static Layout makeDefault()
@@ -754,7 +874,7 @@ inline void widthsFromString (Layout& l, const std::string& line)
         if (parts.size() != 2 || parts[1].empty() || parts[1].size() > 4
             || ! std::all_of (parts[1].begin(), parts[1].end(), [] (char c) { return c >= '0' && c <= '9'; }))
             continue;
-        const auto px = std::min (std::stoi (parts[1]), maxPanelWidth);
+        const auto px = std::min (safenum::toInt (parts[1]), maxPanelWidth);
         if (parts[0] == "hint")
             l.hintWidth = px;
         for (int g = 0; g < groupCount; ++g)
@@ -771,8 +891,35 @@ inline std::string pinsToString (const std::vector<Pin>& pins)
         if (! s.empty())
             s += ',';
         s += text::escape (p.id) + ':' + text::escape (p.name) + ':' + (p.renamed ? "1" : "0");
+        // round 190xm: ":<colour>:<page>" only when set (#430, #458): a pin without them is written as before
+        if (p.colour != 0 || p.page > 0)
+        {
+            static constexpr char hex[] = "0123456789ABCDEF";
+            s += ':';
+            if (p.colour != 0)
+                for (int shift = 28; shift >= 0; shift -= 4)
+                    s += hex[(p.colour >> shift) & 15];
+            if (p.page > 0)
+                s += ':' + std::to_string (p.page);
+        }
     }
     return s;
+}
+
+// round 190xm: a number of the pins' texts (digits only, at most `digits` of them; -1 otherwise)
+inline long long pinNumber (const std::string& t, int base, std::size_t digits)
+{
+    if (t.empty() || t.size() > digits)
+        return -1;
+    long long v = 0;
+    for (const auto c : t)
+    {
+        const auto d = c >= '0' && c <= '9' ? c - '0' : base == 16 && c >= 'A' && c <= 'F' ? c - 'A' + 10 : base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0)
+            return -1;
+        v = v * base + d;
+    }
+    return v;
 }
 
 inline std::vector<Pin> pinsFromString (const std::string& line)
@@ -786,16 +933,68 @@ inline std::vector<Pin> pinsFromString (const std::string& line)
         if (parts.size() < 2 || parts[0].empty())
             continue;
         Pin p { text::unescape (parts[0]), text::unescape (parts[1]), parts.size() > 2 && parts[2] == "1" };
+        if (parts.size() > 3) // (round 190xm: colour, page)
+            p.colour = (std::uint32_t) std::max (0LL, pinNumber (parts[3], 16, 8));
+        if (parts.size() > 4)
+            p.page = (int) std::clamp (pinNumber (parts[4], 10, 2), 0LL, (long long) maxPinPages - 1);
         if (std::none_of (pins.begin(), pins.end(), [&p] (const Pin& q) { return q.id == p.id; }))
             pins.push_back (std::move (p));
     }
     return pins;
 }
 
+// round 190xm (#458, #425): the pin pages and options, "pages:3,page:1,keys:0,name0:Mixing" (only what is not the default;
+// "" = one page, the first shown, keys on, no names)
+inline std::string pinOptionsToString (const Layout& l)
+{
+    std::string s;
+    const auto add = [&s] (const std::string& item) { s += (s.empty() ? "" : ",") + item; };
+    if (const auto n = l.pinPageCount(); n > 1)
+        add ("pages:" + std::to_string (n));
+    if (l.shownPinPage() > 0)
+        add ("page:" + std::to_string (l.shownPinPage()));
+    if (! l.pinKeys)
+        add ("keys:0");
+    for (std::size_t i = 0; i < l.pinPageNames.size(); ++i)
+        if (! l.pinPageNames[i].empty())
+            add ("name" + std::to_string (i) + ':' + text::escape (l.pinPageNames[i]));
+    return s;
+}
+
+inline void pinOptionsFromString (Layout& l, const std::string& line)
+{
+    l.pinPages = 1;
+    l.pinPage = 0;
+    l.pinKeys = true;
+    l.pinPageNames.clear();
+    if (line.empty())
+        return;
+    for (const auto& item : text::split (line, ','))
+    {
+        const auto parts = text::split (item, ':');
+        if (parts.size() != 2)
+            continue;
+        const auto& key = parts[0];
+        if (key == "pages")
+            l.pinPages = (int) std::clamp (pinNumber (parts[1], 10, 2), 1LL, (long long) maxPinPages);
+        else if (key == "page")
+            l.pinPage = (int) std::clamp (pinNumber (parts[1], 10, 2), 0LL, (long long) maxPinPages - 1);
+        else if (key == "keys")
+            l.pinKeys = parts[1] != "0";
+        else if (key.rfind ("name", 0) == 0)
+            if (const auto page = pinNumber (key.substr (4), 10, 2); page >= 0 && page < maxPinPages)
+                l.setPinPageName ((int) page, text::unescape (parts[1]));
+    }
+    l.pinPage = l.shownPinPage();
+}
+
 inline std::string toString (const Layout& l)
 {
-    return "v1|" + l.orderToString() + '|' + Layout::iconSizeId (l.iconSize) + '|' + (l.separators ? "1" : "0") + '|' + (l.visible ? "1" : "0") + '|'
-           + (l.oneRow ? "1" : "0") + '|' + (l.grouped ? "1" : "0") + '|' + widthsToString (l) + '|' + pinsToString (l.pins);
+    auto s = "v1|" + l.orderToString() + '|' + Layout::iconSizeId (l.iconSize) + '|' + (l.separators ? "1" : "0") + '|' + (l.visible ? "1" : "0") + '|'
+             + (l.oneRow ? "1" : "0") + '|' + (l.grouped ? "1" : "0") + '|' + widthsToString (l) + '|' + pinsToString (l.pins);
+    if (const auto options = pinOptionsToString (l); ! options.empty()) // (round 190xm: only when set, so older lines stay as they were)
+        s += '|' + options;
+    return s;
 }
 
 // `uiScale` is not in the text: the result keeps `keepScale`
@@ -817,6 +1016,7 @@ inline Layout fromString (const std::string& line, int keepScale = 100)
     l.grouped = part (6) == "1";
     widthsFromString (l, part (7));
     l.pins = pinsFromString (part (8));
+    pinOptionsFromString (l, part (9)); // (round 190xm)
     return l;
 }
 
@@ -831,7 +1031,8 @@ struct UserPreset
 inline bool sameLook (const Layout& a, const Layout& b)
 {
     return a.orderToString() == b.orderToString() && a.iconSize == b.iconSize && a.separators == b.separators && a.oneRow == b.oneRow
-           && a.grouped == b.grouped && a.widths == b.widths && a.hintWidth == b.hintWidth && a.pins == b.pins;
+           && a.grouped == b.grouped && a.widths == b.widths && a.hintWidth == b.hintWidth && a.pins == b.pins
+           && a.pinPageCount() == b.pinPageCount() && a.pinPageNames == b.pinPageNames && a.pinKeys == b.pinKeys; // (round 190xm; the page shown aside)
 }
 
 inline int matchingUserPreset (const std::vector<UserPreset>& presets, const Layout& l)
@@ -1025,7 +1226,7 @@ namespace livebar
 // one 38 px band; every control a 17 px box with 2 px gaps.
 inline constexpr int menuRow = 23, band = 38, box = 17, gap = 2, sectionGap = 14;
 // Live's loop / punch group (loop start, punch-in, loop switch, punch-out, loop length: x 1033..1267 at 1920 px); its
-// transport group is centred together with it
+// transport group is centred together with it (round 190yl: the two boxes too, capture 190yl L2)
 inline constexpr int loopSectionWidth = 234;
 
 enum class Item
@@ -1036,7 +1237,8 @@ enum class Item
     // (round 190oa, DL-58: Live's Automation Arm and Re-Enable Automation after the overdub "+")
     backToArrangement, position, play, stop, record, overdub, automationArm, reEnableAutomation, capture, sessionRecord,
     // after the transport (Live: loop / punch; round 190lx DL-61: Punch-In, Loop, Punch-Out as Live's three switches)
-    punch, loopSwitch, punchOut,
+    // (round 190yl, audit C-liveArrangement 2c7ece: Live's Loop Start and Loop Length boxes around them)
+    loopStart, punch, loopSwitch, punchOut, loopLength,
     // right
     draw, computerKeys, keyMap, midiMap, cpu, more, sessionView, arrangementView,
     count_
@@ -1046,7 +1248,7 @@ inline constexpr int itemCount = (int) Item::count_;
 enum class Section { left, centre, loop, right };
 inline Section sectionOf (Item i) noexcept
 {
-    return i <= Item::key ? Section::left : i <= Item::sessionRecord ? Section::centre : i <= Item::punchOut ? Section::loop : Section::right;
+    return i <= Item::key ? Section::left : i <= Item::sessionRecord ? Section::centre : i <= Item::loopLength ? Section::loop : Section::right;
 }
 
 // Live's measured widths at 100 % (CL-2): the boxes, text fields and glyph buttons.
@@ -1057,8 +1259,9 @@ inline int defaultWidth (Item i) noexcept
         0, 18, 25, 41, 16, 16, 41, 38, 44, 112,
         // back pos play stop rec overdub arm re-enable capture sessionRec (capture 190oa L1: 20 px apart)
         20, 82, 20, 20, 20, 16, 18, 18, 16, 16,
-        // punch-in loop punch-out (capture190ji live-loop-punch-z3: 21 px switches)
-        20, 20, 20,
+        // loopStart punch-in loop punch-out loopLength (capture190ji live-loop-punch-z3: 21 px switches; the boxes fill
+        // Live's 234 px group: 82 + 3 x 20 + 82 + 4 gaps of 2 = 232)
+        82, 20, 20, 20, 82,
         // draw keys keyMap midiMap cpu more session arrangement
         16, 16, 26, 30, 54, 18, 16, 16
     };
@@ -1072,7 +1275,7 @@ inline int priority (Item i) noexcept
     static constexpr std::array<int, itemCount> p {
         58, 42, 50, 100, 38, 38, 60, 80, 75, 70,
         85, 100, 100, 100, 100, 45, 41, 42, 40, 78,
-        35, 36, 35,
+        34, 35, 36, 35, 33,
         55, 52, 30, 30, 65, 100, 100, 100
     };
     return p[(std::size_t) i];

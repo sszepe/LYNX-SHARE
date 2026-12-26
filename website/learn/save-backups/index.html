@@ -8,7 +8,7 @@
 <meta property="og:title" content="Save, versions and backups · LYNX SHARE">
 <meta property="og:description" content="Save your song as a LYNX project, keep each idea as a new version, and get an older state back from the backups LYNX writes while you work.">
 <meta property="og:site_name" content="LYNX SHARE">
-<meta property="og:image" content="https://lynx-share.com/assets/img/hero.webp?v=0.1.34">
+<meta property="og:image" content="https://lynx-share.com/assets/img/hero.webp?v=0.1.35.1">
 <meta property="og:url" content="https://lynx-share.com/learn/save-backups/">
 <meta property="og:locale" content="en_US">
 <meta property="og:locale:alternate" content="zh_CN">
@@ -59,7 +59,7 @@ lang=pick(q)||pick(saved);
 if(!lang){var nl=navigator.languages&&navigator.languages.length?navigator.languages:[navigator.language];for(var i=0;i<nl.length&&!lang;i++)lang=pick(nl[i]);}
 lang=lang||"en";
 if(q&&pick(q))try{localStorage.setItem("lynx-lang",lang);}catch(e){}
-window.LYNX_LANG=lang;window.LYNX_V="183e0d36";
+window.LYNX_LANG=lang;window.LYNX_V="4216713e";
 var F={"ja":"JP","ko":"KR","zh-Hans":"SC","zh-Hant":"TC"};
 (window.LYNX_FONT=function(l){if(!F[l]||document.getElementById("cjk-"+l))return;var k=document.createElement("link");k.id="cjk-"+l;k.rel="stylesheet";
   k.href="https://fonts.googleapis.com/css2?family=Noto+Sans+"+F[l]+":wght@400;500;700&display=swap";document.head.appendChild(k);})(lang);
@@ -70,18 +70,18 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
 })();
 </script>
 <meta name="theme-color" content="#0d0e12">
-<link rel="icon" type="image/png" sizes="64x64" href="/assets/img/favicon.png?v=0.1.26-logo2">
-<link rel="icon" type="image/png" sizes="32x32" href="/assets/img/favicon-32.png?v=0.1.26-logo2">
-<link rel="icon" type="image/png" sizes="16x16" href="/assets/img/favicon-16.png?v=0.1.26-logo2">
-<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png?v=0.1.26-logo2">
+<link rel="icon" type="image/png" sizes="64x64" href="/assets/img/favicon.png?v=0.1.35-logo3">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/img/favicon-32.png?v=0.1.35-logo3">
+<link rel="icon" type="image/png" sizes="16x16" href="/assets/img/favicon-16.png?v=0.1.35-logo3">
+<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png?v=0.1.35-logo3">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/assets/site.css?v=183e0d36">
+<link rel="stylesheet" href="/assets/site.css?v=4216713e">
 </head>
 <body>
 <header class="top"><div class="wrap">
-  <a href="/" class="brand"><img src="/assets/img/logo.png?v=0.1.26-logo2" srcset="/assets/img/favicon-32.png?v=0.1.26-logo2 1x, /assets/img/favicon.png?v=0.1.26-logo2 2x, /assets/img/logo.png?v=0.1.26-logo2 4x" alt="" width="32" height="32">LYNX SHARE</a>
+  <a href="/" class="brand"><img src="/assets/img/logo.png?v=0.1.35-logo3" srcset="/assets/img/favicon-32.png?v=0.1.35-logo3 1x, /assets/img/favicon.png?v=0.1.35-logo3 2x, /assets/img/logo.png?v=0.1.35-logo3 4x" alt="" width="32" height="32">LYNX SHARE</a>
   <nav class="links" aria-label="Site"><a href="/features/" data-i18n="nav.features">Features</a><a href="/learn/" aria-current="page" data-i18n="nav.learn">Learn</a><a href="/why/" data-i18n="nav.why">Why LYNX</a><a href="/instruments-and-effects/" data-i18n="nav.cat">Plugins</a><a href="/updates/" data-i18n="nav.updates">Updates</a><a href="/wiki/" data-i18n="nav.wiki">Wiki</a><a href="/faq/" data-i18n="nav.faq">FAQ</a></nav>
   <div class="navbtns">
     <label class="lang"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/></svg><span id="langCode" aria-hidden="true">EN</span><select id="lang" aria-label="Language" data-i18n-aria="aria.lang"></select></label>
@@ -98,20 +98,25 @@ if(lang!=="en"){h.classList.add("i18n-wait");setTimeout(function(){h.classList.r
 <h2 id="versions-and-backups">Versions and backups</h2>
 <figure><a class="shot" href="/assets/img/learn/save-backups-3.webp"><img src="/assets/img/learn/save-backups-3.webp" alt="The Versions window" loading="lazy" width="840" height="500"></a></figure>
 <ol><li><code>File › Versions...</code> lists the saved versions and the backups of this project, newest first.</li><li>Choose one and click <code>Open as a copy</code>: it opens as a new, unsaved project, and the files stay as they are. <code>Label...</code> adds a note to it.</li><li><code>File › Revert to last backup...</code> replaces the open project with its newest backup. The project file itself only changes when you save.</li></ol>
+<h2 id="save-a-copy-for-an-older-lynx">Save a copy for an older LYNX</h2>
+<p>A friend on an older LYNX SHARE cannot always open a project from a newer one, and a project saved by a newer version may not open after you go back. For both, make a copy for the older version.</p>
+<ol><li>Open the project and choose <code>File › Save a copy for an older LYNX...</code>.</li><li>Under <code>For</code>, pick the release, for example <code>LYNX SHARE 0.1.33</code>. The window lists what that release cannot keep. Sound changes are listed first under <code>May sound different there:</code>, then <code>Left out (the sound stays):</code>. If it says <code>Nothing is lost</code>, the copy holds the whole project.</li><li>Click <code>Save copy...</code> and choose where to save it.</li></ol>
+<p>The open project and its file are not changed. The copy is a normal <code>.lynx</code> file. An effect or instrument the old release does not have becomes a switched-off or plain stand-in in its place, so the slots after it keep their order. The list shows these cases.</p>
+<p>The window offers the releases that changed the project format: 0.1.33, 0.1.32, 0.1.31, 0.1.30, 0.1.28 and 0.1.27. Releases not in the list (0.1.29 and anything before 0.1.27) are not offered.</p>
 <h2 id="move-a-project-to-another-computer">Move a project to another computer</h2>
 <ol><li>Samples and recordings are files beside the <code>.lynx</code>, not inside it. <code>File › Collect all and save</code> copies the ones from outside the project's folder into it and saves; tick <code>File › Always collect and save</code> to do it on every save.</li><li><code>File › Export › Zipped loop package...</code> writes one <code>.zip</code> with the project and every file it uses: copy that file to the other computer.</li><li><code>File › Open the project's folder</code> shows where the project and its files are.</li></ol>
 <p>See also <a href="/wiki/undo-history/">Undo and history</a>.</p></div><nav class="wpn"><a href="/learn/export-mp3/"><span data-i18n="wiki.prev">Previous</span><b data-i18n="lt.export-mp3.t">Export your song as MP3 or WAV</b></a><a href="/learn/simple-loops/" style="text-align:right"><span data-i18n="wiki.next">Next</span><b data-i18n="lt.simple-loops.t">Build a song from loops</b></a></nav></article></div>
 </main>
 <footer><div class="wrap">
-  <a href="/" class="brand" style="font-size:16px"><img src="/assets/img/logo.png?v=0.1.26-logo2" srcset="/assets/img/favicon-32.png?v=0.1.26-logo2 1x, /assets/img/favicon.png?v=0.1.26-logo2 2x, /assets/img/logo.png?v=0.1.26-logo2 4x" alt="" width="26" height="26" style="width:26px;height:26px">LYNX SHARE</a>
+  <a href="/" class="brand" style="font-size:16px"><img src="/assets/img/logo.png?v=0.1.35-logo3" srcset="/assets/img/favicon-32.png?v=0.1.35-logo3 1x, /assets/img/favicon.png?v=0.1.35-logo3 2x, /assets/img/logo.png?v=0.1.35-logo3 4x" alt="" width="26" height="26" style="width:26px;height:26px">LYNX SHARE</a>
   <span>© 2026 · AGPL-3.0</span>
   <span data-i18n="f.logo">Logo by w3teal</span>
   <div class="links2"><a href="https://github.com/Ka1-S/LYNX-SHARE">GitHub</a><a href="https://github.com/Ka1-S/LYNX-SHARE/releases">Releases</a><a href="https://github.com/Ka1-S/LYNX-SHARE/issues">Issues</a><a href="https://discord.gg/7FDWSkKg8j">Discord</a><a href="/#support" data-i18n="f.support">Support</a><a href="/#signing" data-i18n="f.sign">Code signing &amp; privacy</a></div>
   <p class="legal" data-i18n="legal">LYNX SHARE is an independent project, not affiliated with or endorsed by Image-Line, Ableton or BandLab. FL Studio and FL Studio Mobile are trademarks of Image-Line Software; Ableton and Live are trademarks of Ableton AG; BandLab is a trademark of BandLab Technologies.</p>
 </div></footer>
 <script>window.LYNX_EN={"dl.yours":"Your system","aria.step":"{0}, step {1}","ws.none":"Nothing found","ws.ph":"Search the wiki"};</script>
-<script src="/assets/site.js?v=183e0d36" defer></script>
-<script src="/assets/learn.js?v=183e0d36" defer></script>
-<script src="/assets/motion.js?v=183e0d36" defer></script>
+<script src="/assets/site.js?v=4216713e" defer></script>
+<script src="/assets/learn.js?v=4216713e" defer></script>
+<script src="/assets/motion.js?v=4216713e" defer></script>
 </body>
 </html>

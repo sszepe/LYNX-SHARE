@@ -1,4 +1,5 @@
 #include "core/PhysicalModels.h"
+#include "core/FileMemo.h"
 #include "core/Utf8Path.h"
 #include "core/Vfx.h"
 #include "core/DrumParamRanges.h"
@@ -10,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1033,6 +1035,7 @@ public:
             v.active = false;
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     // idle once no voice sounds and the effects' tails have been silent for 3 s (delay lines are up to 2 s)
     bool idle() const noexcept override
     {
@@ -1511,6 +1514,30 @@ public:
             p[i] = std::isfinite (channel.modelParams[i]) ? channel.modelParams[i] : 0.0f;
         mailbox.write (p);
         pitchCents.store (channel.sampler.pitch * 100.0f);
+        endGrid.store (channel.engineRev >= 18, std::memory_order_relaxed); // (round 190yu, see render)
+        flStart.store (channel.engineRev >= 20, std::memory_order_relaxed); // (round 190zf, see noteOn)
+    }
+
+    // Round 190zf (ChannelDef::engineRev 20, fxinst/NOTES.md). engine_x64.dll's voice constructor seeds each of the 99
+    // voices' noise generators from one process-wide generator (x -> x * 0x1c3c718d - 0xaf2c25b) stepped 1000 times per
+    // voice, starting from 0 when the DLL loads, so the first voice's mallet noise starts from that generator's state after
+    // 1000 steps (FL's renders of the noise presets without "noise retrigger": the first hit from -36…-40 to -67 dB)
+    static constexpr std::uint32_t firstVoiceSeed() noexcept
+    {
+        std::uint32_t x = 0;
+        for (int i = 0; i < 1000; ++i)
+            x = x * 0x1c3c718du - 0xaf2c25bu;
+        return x;
+    }
+    // ... and FL hands the voice its velocity as a MIDI value: the note's Init.Vol (LYNX velocity v: (11^(1.28 v) - 1) / 10)
+    // goes back to trunc(127 ln(1 + 10 Init.Vol) / ln 21) in float (host side), and the morph uses sqrt(that / 127)
+    // (REA_rodada28 §2.2; FL's DnB MidTom first hit -45 -> -85 dB)
+    static double flVelocity (float velocity) noexcept
+    {
+        const auto iv = (std::pow (11.0, 1.28 * std::clamp ((double) velocity, 0.0, 1.0)) - 1.0) / 10.0;
+        const auto x = (float) iv * 10.0f + 1.0f;
+        const auto v7 = std::clamp ((int) ((float) std::log ((double) x) * 0.3284587264060974f * 127.0f), 0, 127);
+        return std::sqrt ((double) ((float) v7 * (1.0f / 127.0f)));
     }
 
     // automation (round 168p): the clip's 0…1 over the knob's range, taken at the next hit (as the page's knobs)
@@ -1542,7 +1569,18 @@ public:
         slide = {};
         slide.anchor (NAN); // (the channel porta's glide-in, round 168l; the live pitch is not tracked here)
         mailbox.read (raw);
-        computeParams (std::sqrt (std::clamp ((double) velocity, 0.0, 1.0)));
+        const auto fl20 = flStart.load (std::memory_order_relaxed);
+        if (constexpr auto s0 = firstVoiceSeed(); fl20 && ! hitOnce)
+            seed = s0; // (round 190zf: the first voice's noise state before its first hit)
+        hitOnce = true;
+        if (fl20)
+        {
+            if (! (velocity == flVelIn)) // (round 190zf: FL's law once per velocity, CPU)
+                flVelIn = velocity, flVelOut = flVelocity (velocity);
+            computeParams (flVelOut);
+        }
+        else
+            computeParams (std::sqrt (std::clamp ((double) velocity, 0.0, 1.0)));
         e = amp;
         if (retrig)
             seed = noiseSeed;
@@ -1562,10 +1600,12 @@ public:
         t = 0.0;
         sounding = true;
         silentFor = 0;
+        sinceHit = 0;
     }
 
     void noteOff (int) noexcept override {}
     void allNotesOff() noexcept override { sounding = false; }
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override { return ! sounding; }
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
@@ -1587,6 +1627,28 @@ public:
             slide.advanceFirst ((float) n); // (round 190jv: moved before it renders; FL's steps, core/HostSlide.h)
         if (const auto shift = noteCents + slide.cents; shift != 0.0f) // FL's Final.Pitch: 2^(clamp(T, ±12)/12)
             rate *= std::exp2 (std::clamp ((double) shift / 100.0, -12.0, 12.0) / 12.0);
+        if (endGrid.load (std::memory_order_relaxed))
+        {
+            // Round 190yu (ChannelDef::engineRev 18): the end test runs every 512 samples counted from the hit, not at the
+            // end of each host block. When the voice stops, its loops, noise and resampler hold their state into the next
+            // hit, so a test on the host's block grid made the next hit start from a state that depended on the block
+            // size (ESR −46 dB between blocks 32 and 512); on a grid of the voice's own samples every block size gives
+            // the same samples
+            for (int done = 0; done < n;)
+            {
+                const auto m = std::min (n - done, endEvery - (int) (sinceHit % endEvery));
+                renderResampled (source, rate, hostRate, position, left + done, right + done, m, gl * 0.70710678f, gr * 0.70710678f,
+                                 previous, current);
+                done += m;
+                sinceHit += m;
+                if (sinceHit % endEvery == 0 && gain < 1e-5 && std::abs (current[0]) < 1e-6f)
+                {
+                    sounding = false;
+                    break;
+                }
+            }
+            return;
+        }
         renderResampled (source, rate, hostRate, position, left, right, n, gl * 0.70710678f, gr * 0.70710678f, previous, current);
         // the voice ends when the hold gain has decayed and the bank is quiet
         if (gain < 1e-5 && std::abs (current[0]) < 1e-6f)
@@ -1786,6 +1848,13 @@ private:
     double hostRate = 48000.0, position = 1.0;
     std::array<float, 2> previous {}, current {};
     int silentFor = 0;
+    std::atomic<bool> endGrid { false }; // round 190yu: the end test on the voice's own 512-sample grid (revision 18)
+    std::atomic<bool> flStart { false }; // round 190zf: FL's first noise state and MIDI velocity (revision 20)
+    bool hitOnce = false; // (round 190zf: a note has started since the instrument was made)
+    float flVelIn = std::numeric_limits<float>::quiet_NaN();
+    double flVelOut = 0.0;
+    static constexpr int endEvery = 512;
+    long long sinceHit = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1856,6 +1925,7 @@ std::unique_ptr<BooBassTables> ownBooBassTables()
 }
 
 std::unique_ptr<BooBassTables> loadBooBassTables (const std::string& path);
+std::unique_ptr<BooBassTables> loadBooBassTablesRead (const std::string& path);
 // what a channel plays: FL's multisample; LYNX's own when its path says so or FL's is not on this computer (round 190rh)
 std::unique_ptr<BooBassTables> booBassTablesFor (const std::string& saved)
 {
@@ -1867,7 +1937,28 @@ std::unique_ptr<BooBassTables> booBassTablesFor (const std::string& saved)
     return ownBooBassTables();
 }
 
+// round 190zy-B: what the file gave, kept for the process while it is unchanged (core/FileMemo.h): each usability
+// check and each new instance read and hashed the whole DLL before; a copy of the kept tables is the same data
 std::unique_ptr<BooBassTables> loadBooBassTables (const std::string& path)
+{
+    static std::mutex lock;
+    static std::map<std::string, filememo::Kept<const BooBassTables>> cache;
+    filememo::Stamp stamp;
+    {
+        std::lock_guard<std::mutex> g (lock);
+        if (auto kept = filememo::find (cache, path, stamp))
+            return std::make_unique<BooBassTables> (*kept);
+    }
+    auto made = loadBooBassTablesRead (path);
+    if (made != nullptr)
+    {
+        std::lock_guard<std::mutex> g (lock);
+        filememo::keep (cache, path, stamp, std::make_shared<const BooBassTables> (*made));
+    }
+    return made;
+}
+
+std::unique_ptr<BooBassTables> loadBooBassTablesRead (const std::string& path)
 {
     std::ifstream in (upath::fromUtf8 (path), std::ios::binary);
     if (! in) // FL-style path on a system with '/' separators (the command-line tools on Linux)
@@ -1878,7 +1969,7 @@ std::unique_ptr<BooBassTables> loadBooBassTables (const std::string& path)
     }
     if (! in)
         return nullptr;
-    const std::vector<std::uint8_t> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    const std::vector<std::uint8_t> b = filememo::readAll (in); // (round 190zy-B: at once)
     if (b.size() < 0x1000)
         return nullptr;
     // the decoded builds: the tables' place is known. Another build: found by the six roots (round 190rh), then read by the same
@@ -2014,6 +2105,19 @@ public:
         velocityLevel.store (channel.engineRev >= 5); // (issue #271)
     }
 
+    // round 190y9: automation of the three knobs, FL's parameters 0 / 1 / 2 (Bass, Mid, Treble: ProcessParam's index,
+    // REA_rodada29 §4.5): the clip's 0…1 over the knob's 0…65535, taken as the knobs are (the gains glide to it)
+    void setParameter (int index, float value) noexcept override
+    {
+        if (index < 0 || index >= 3 || ! std::isfinite (value))
+            return;
+        std::array<float, 3> k;
+        if (knobs.read (k))
+            knobNow = k;
+        knobNow[(std::size_t) index] = std::clamp (value, 0.0f, 1.0f) * 65535.0f;
+        setKnobs (knobNow);
+    }
+
     void setNextNoteExpression (float, float cents, bool) noexcept override { nextCents = cents; }
 
     // FL's PITCH knob and main pitch move the sounding note too (round 167a)
@@ -2093,6 +2197,7 @@ public:
     }
 
     void allNotesOff() noexcept override { active = false; }
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override { return ! active; }
 
     // issue #271: a slide note's velocity moves the voice's Final.Vol (one voice: BooBass is monophonic)
@@ -2130,7 +2235,10 @@ private:
     {
         std::array<float, 3> k;
         if (knobs.read (k))
+        {
+            knobNow = k;
             setKnobs (k);
+        }
         if (retired.load() == nullptr)
             if (auto* t = incoming.exchange (nullptr))
             {
@@ -2283,6 +2391,7 @@ private:
     BooBassTables* tables = nullptr; // audio thread
     std::string loadedPath;          // configure() side
     Mailbox<std::array<float, 3>> knobs;
+    std::array<float, 3> knobNow { 32767.0f, 32767.0f, 32767.0f }; // (audio thread: the knobs in use, round 190y9)
     double fs = 44100.0;
     float k44 = 1, fs44 = 1, c1 = 0.025f, c2 = 0.155f, inc0 = 6.0f, rate0 = 0.36f, pa = 0, pb = 0;
     std::array<float, 50> gainCurve {};

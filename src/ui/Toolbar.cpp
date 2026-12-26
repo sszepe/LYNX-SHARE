@@ -1,8 +1,11 @@
 #include "ui/Toolbar.h"
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "ui/FlMods.h" // (issue #393: FL's Ctrl role, ⌘ on a Mac, as the texts say)
+#include "core/KnobWheel.h" // (issue #457)
 #include "core/MixerRows.h"  // round 190so (widemeter::peakText)
 #include "core/ViewExtras.h" // round 190so
+#include "core/TreeListing.h" // round 191p (the RAM readout's process-tree listings)
 #include "ui/WorkflowExtras.h"
 
 #include <juce_dsp/juce_dsp.h>
@@ -20,6 +23,7 @@
 #include "ui/FrameTicker.h"
 #include "ui/HintBar.h"
 #include "ui/I18n.h"
+#include "ui/Notices.h" // round 190wt
 #include "ui/Icons.h"
 #include "ui/PaintAB.h"
 #include "ui/Theme.h"
@@ -156,7 +160,17 @@ SongPositionBar::SongPositionBar (AudioEngine& e) : engine (e)
     setMouseCursor (juce::MouseCursor::PointingHandCursor);
 }
 
-double SongPositionBar::length() const { return loopLength (engine.getSong()); }
+double SongPositionBar::length() const
+{
+    const auto& song = engine.getSong();
+    const auto publish = engine.getPublishCount(), open = engine.getOpenCount();
+    if (publish != lengthPublish || open != lengthOpen || (int) song.mode != lengthMode || song.currentPattern != lengthPattern)
+    {
+        lengthKept = loopLength (song);
+        lengthPublish = publish, lengthOpen = open, lengthMode = (int) song.mode, lengthPattern = song.currentPattern;
+    }
+    return lengthKept;
+}
 double SongPositionBar::position() const { return playheadTicks (engine); }
 
 juce::Rectangle<float> SongPositionBar::track() const
@@ -420,7 +434,7 @@ void TimeDisplay::paintLook (juce::Graphics& g)
     paintCapsuleHover (g, area, isMouseOver(), true); // (the transport capsule's last segment)
     if (linkProgress >= 0.0)
     {
-        g.setColour (colour::accent.withAlpha (0.42f));
+        g.setColour (colour::accent.withAlpha (theme::alpha::half));
         g.fillRect (area.withWidth (juce::roundToInt (area.getWidth() * juce::jlimit (0.0, 1.0, linkProgress))));
     }
     auto f = monoFont (15.0f);
@@ -446,7 +460,7 @@ void TimeDisplay::paint (juce::Graphics& g)
     {
         g.saveState();
         g.reduceClipRegion (area.withWidth (juce::roundToInt (area.getWidth() * juce::jlimit (0.0, 1.0, linkProgress))));
-        g.setColour (colour::accent.withAlpha (0.42f));
+        g.setColour (colour::accent.withAlpha (theme::alpha::half));
         g.fillRoundedRectangle (area.toFloat(), radius::md);
         g.restoreState();
     }
@@ -467,7 +481,7 @@ void TimeDisplay::paint (juce::Graphics& g)
         auto big = monoFont (juce::jmin (40.0f, (float) area.getHeight() * 0.87f));
         const auto caption = mode == Mode::clock ? juce::String ("M:S:CS") : mode == Mode::smpte ? "SMPTE " + juce::String (timecode::rates[smpteRate].name)
                                                                                                  : juce::String ("B:S:T");
-        const auto captionFont = font (9.0f, true);
+        const auto captionFont = font (px (9.0f), true);
         const auto key = Fit { readout.length(), area.getWidth(), area.getHeight(), (int) mode * 64 + smpteRate, (float) theme::textSize() };
         if (key.length != fit.length || key.width != fit.width || key.height != fit.height || key.mode != fit.mode || key.scale != fit.scale)
         {
@@ -632,7 +646,7 @@ void SecondaryTime::paint (juce::Graphics& g)
     const auto caption = m == TimeDisplay::Mode::clock ? juce::String ("M:S:CS") : m == TimeDisplay::Mode::smpte ? juce::String ("SMPTE")
                          : m == TimeDisplay::Mode::beats ? juce::String ("BAR:BEAT:STEP") : juce::String ("B:S:T");
     g.setColour (colour::textSecondary);
-    g.setFont (font (8.0f, true));
+    g.setFont (font (px (8.0f), true));
     g.drawText (caption, area.reduced (6, 0).withTrimmedTop (2).withHeight (10), juce::Justification::topLeft, false);
     const auto readout = shown.isEmpty() ? main.textFor (m) : shown;
     auto f = monoFont (juce::jmin (20.0f, (float) area.getHeight() * 0.5f));
@@ -1005,9 +1019,13 @@ void MasterKnob::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhe
 
     if (kind == Kind::pitch)
     {
+        // issue #457 (round 190wc): Settings › "Mouse wheel on knobs and faders" (Ctrl then turns it by semitones)
+        if (! ui::wheelTurnsKnobs (e))
+            return juce::Component::mouseWheelMove (e, wheel);
         const auto delta = std::abs (wheel.deltaY) >= std::abs (wheel.deltaX) ? wheel.deltaY : -wheel.deltaX;
+        const auto fine = flmods::ctrl (e.mods) && knobwheel::ctrlIsFine (knobwheel::mode());
         if (delta != 0.0f)
-            setValue (value() + (delta > 0.0f ? 1.0 : -1.0) * (wheel.isReversed ? -1.0 : 1.0) * (flmods::ctrl (e.mods) ? 1.0 : 100.0));
+            setValue (value() + (delta > 0.0f ? 1.0 : -1.0) * (wheel.isReversed ? -1.0 : 1.0) * (fine ? 1.0 : 100.0));
         return;
     }
 
@@ -1081,7 +1099,7 @@ void PerformanceMeter::setValues (double cpu01, std::int64_t memoryBytes, int po
 {
     cpu = cpu01;
     cpuSmoothed = cpuSmoothed <= 0.0 ? cpu01 : cpuSmoothed * 0.8 + cpu01 * 0.2;
-    memory = memoryBytes;
+    memory = benchMemory > 0 ? benchMemory : memoryBytes;
     voices = polyphony;
     peakVoices = juce::jmax (peakVoices, polyphony);
     // FL's CPU graph (round 190kn): one point per update, the newest on the right
@@ -1092,16 +1110,19 @@ void PerformanceMeter::setValues (double cpu01, std::int64_t memoryBytes, int po
     // draws the same flat graph update after update)
     const auto graph = graphArea();
     const auto rows = juce::jmax (1.0f, graph.getHeight() - 1.0f);
-    juce::int64 sig = juce::roundToInt (cpuSmoothed * 100.0);
-    sig = sig * 31 + juce::roundToInt (cpuSmoothed * (double) barBox().getWidth());
-    sig = sig * 31 + (juce::int64) (memory / (1024 * 1024));
-    sig = sig * 31 + (secondView == framesPerSecond ? 100000 + fps : voices);
-    sig = sig * 31 + juce::jmin (cpuHistoryCount, 2);
+    // (round 190xd, UBSan: the hash overflowed a signed 64-bit value on every update; unsigned arithmetic wraps by definition,
+    // the same bits as before on every compiler LYNX uses)
+    using U = std::uint64_t;
+    auto sig = (U) (juce::int64) juce::roundToInt (cpuSmoothed * 100.0);
+    sig = sig * 31u + (U) (juce::int64) juce::roundToInt (cpuSmoothed * (double) barBox().getWidth());
+    sig = sig * 31u + (U) (juce::int64) (memory / (1024 * 1024));
+    sig = sig * 31u + (U) (juce::int64) (secondView == framesPerSecond ? 100000 + fps : voices);
+    sig = sig * 31u + (U) (juce::int64) juce::jmin (cpuHistoryCount, 2);
     for (std::size_t i = 0; i < cpuHistory.size(); ++i)
-        sig = sig * 1000003 + (juce::int64) std::round (cpuHistory[i] * rows) * 7 + (juce::int64) i;
-    if (sig != paintedSignature)
+        sig = sig * 1000003u + (U) (juce::int64) std::round (cpuHistory[i] * rows) * 7u + (U) i;
+    if ((juce::int64) sig != paintedSignature)
     {
-        paintedSignature = sig;
+        paintedSignature = (juce::int64) sig;
         repaint();
     }
 }
@@ -1186,8 +1207,221 @@ juce::PopupMenu PerformanceMeter::makeMenu()
 
 void PerformanceMeter::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (e.mods.isLeftButtonDown() && onOpenMonitor) // FL: "Double-Click the CPU panel to open the Plugin Performance Monitor"
+    ++clickSerial; // (round 190zo-C: no breakdown from this double-click's first click)
+    if (e.mods.isLeftButtonDown() && onOpenMonitor) // FL: "Double-Click the CPU panel to open the Plugin performance monitor"
         onOpenMonitor();
+}
+
+// --- round 190zo-C (ledgers M-memory:3.0:79df70, E-streaming:2.0:3771c3): the RAM readout's breakdown -----------------
+namespace
+{
+juce::String megabytes (std::int64_t bytes)
+{
+    return juce::String (juce::roundToInt ((double) std::max<std::int64_t> (0, bytes) / (1024.0 * 1024.0))) + " MB";
+}
+
+// Name and value on one line, what it means under them; Labels, so the text-fit audit reads them
+class MemoryBreakdown final : public juce::Component
+{
+public:
+    MemoryBreakdown (PerformanceMeter& m) : meter (&m)
+    {
+        setName ("memoryBreakdown");
+        title.setText (tr ("Memory"), juce::dontSendNotification);
+        title.setFont (theme::font (theme::type::title, true));
+        title.setColour (juce::Label::textColourId, theme::colour::textPrimary);
+        addAndMakeVisible (title);
+        settings.setButtonText (tr ("Cache settings..."));
+        settings.setName ("cacheSettings");
+        settings.onClick = [this] {
+            const auto open = meter != nullptr ? meter->onOpenCacheSettings : nullptr;
+            if (auto* box = findParentComponentOfClass<juce::CallOutBox>())
+                box->dismiss();
+            if (open)
+                open();
+        };
+        addAndMakeVisible (settings);
+        refresh();
+        startDiskMeasure();
+    }
+
+    void refresh()
+    {
+        if (meter == nullptr)
+            return;
+        auto parts = meter->currentMemoryParts();
+        if (diskBytes >= 0)
+            parts.diskCache = diskBytes;
+        const auto rows = PerformanceMeter::breakdownRows (parts);
+        while (labels.size() < rows.size() * 3)
+        {
+            auto* l = labels.add (new juce::Label());
+            l->setMinimumHorizontalScale (1.0f);
+            addAndMakeVisible (l);
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            auto* name = labels[(int) i * 3];
+            auto* value = labels[(int) i * 3 + 1];
+            auto* note = labels[(int) i * 3 + 2];
+            const auto first = i == 0;
+            name->setText (rows[i][0], juce::dontSendNotification);
+            name->setFont (theme::font (theme::type::body, first));
+            name->setColour (juce::Label::textColourId, theme::colour::textPrimary);
+            name->setName ("row" + juce::String ((int) i));
+            value->setText (rows[i][1], juce::dontSendNotification);
+            value->setFont (theme::font (theme::type::body, first));
+            value->setJustificationType (juce::Justification::centredRight);
+            value->setColour (juce::Label::textColourId, theme::colour::textPrimary);
+            value->setName ("value" + juce::String ((int) i));
+            note->setText (rows[i][2], juce::dontSendNotification);
+            note->setFont (theme::font (theme::type::caption));
+            note->setJustificationType (juce::Justification::topLeft);
+            note->setColour (juce::Label::textColourId, theme::colour::textSecondary);
+            note->setName ("note" + juce::String ((int) i));
+            note->setVisible (rows[i][2].isNotEmpty());
+        }
+        shownRows = (int) rows.size();
+        layOut();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (theme::colour::bg2);
+        g.fillRect (getLocalBounds());
+        g.setColour (theme::colour::textSecondary.withAlpha (0.25f));
+        for (const auto y : separators)
+            g.fillRect (12, y, getWidth() - 24, 1);
+    }
+
+    void resized() override { layOut(); }
+
+private:
+    juce::Component::SafePointer<PerformanceMeter> meter;
+    juce::Label title;
+    juce::TextButton settings;
+    juce::OwnedArray<juce::Label> labels;
+    std::vector<int> separators;
+    int shownRows = 0;
+    std::int64_t diskBytes = -1;
+
+    void layOut()
+    {
+        constexpr int width = 460, pad = 12, valueWidth = 96;
+        const auto lineH = juce::roundToInt (theme::type::body * 1.45f), noteLine = juce::roundToInt (theme::type::caption * 1.35f);
+        int y = pad;
+        title.setBounds (pad, y, width - 2 * pad, juce::roundToInt (theme::type::title * 1.5f));
+        y += title.getHeight() + 4;
+        separators.clear();
+        for (int i = 0; i < shownRows; ++i)
+        {
+            auto* name = labels[i * 3];
+            auto* value = labels[i * 3 + 1];
+            auto* note = labels[i * 3 + 2];
+            name->setBounds (pad - 4, y, width - 2 * pad - valueWidth + 4, lineH);
+            value->setBounds (width - pad - valueWidth, y, valueWidth + 4, lineH);
+            y += lineH;
+            if (note->isVisible())
+            {
+                // the note's lines at this width (two at most)
+                juce::GlyphArrangement ga;
+                ga.addFittedText (note->getFont(), note->getText(), 0.0f, 0.0f, (float) (width - 2 * pad - 8), 1000.0f, juce::Justification::topLeft, 3, 1.0f);
+                const auto lines = juce::jlimit (1, 3, juce::roundToInt (ga.getBoundingBox (0, -1, true).getHeight() / note->getFont().getHeight() + 0.25f));
+                note->setBounds (pad - 4, y - 2, width - 2 * pad + 4, lines * noteLine + 2);
+                y += lines * noteLine;
+            }
+            y += 4;
+            if (i == 0 || i == shownRows - 3) // (the total apart; the disk and the budget apart)
+            {
+                separators.push_back (y);
+                y += 5;
+            }
+        }
+        settings.setBounds (width - pad - 160, y + 4, 160, 26);
+        y += 4 + 26 + pad;
+        if (getWidth() != width || getHeight() != y)
+            setSize (width, y);
+    }
+
+    void startDiskMeasure()
+    {
+        if (meter == nullptr || meter->diskCacheBytes == nullptr)
+            return;
+        juce::Thread::launch ([safe = juce::Component::SafePointer<MemoryBreakdown> (this), measure = meter->diskCacheBytes] {
+            const auto bytes = measure();
+            juce::MessageManager::callAsync ([safe, bytes] {
+                if (safe != nullptr)
+                {
+                    safe->diskBytes = bytes;
+                    safe->refresh();
+                }
+            });
+        });
+    }
+};
+} // namespace
+
+std::vector<std::array<juce::String, 3>> PerformanceMeter::breakdownRows (const MemoryParts& p)
+{
+    std::vector<std::array<juce::String, 3>> rows;
+    const auto total = p.self + p.children;
+    rows.push_back ({ tr ("Total"), megabytes (total), tr ("LYNX SHARE and the processes it started, as the RAM readout counts them") });
+    rows.push_back ({ tr ("Samples in RAM"), megabytes (p.samplesRam + p.stretchedRam),
+                      tr ("{0} samples decoded into memory, with their time-stretched copies", { juce::String (p.samples) }) });
+    const auto mappedIn = p.mappedResident >= 0 ? p.mappedResident : p.mapped;
+    rows.push_back ({ tr ("Samples read from the disk cache"), megabytes (mappedIn),
+                      tr ("{0} long samples mapped from the disk ({1}); the system lets these pages go when it needs memory",
+                          { juce::String (p.mappedCount), megabytes (p.mapped) }) });
+    rows.push_back ({ tr ("Undo history"), megabytes (p.undo), tr ("{0} steps kept (at most 100 steps or 1 GB)", { juce::String (p.undoSteps) }) });
+    const auto rest = p.self - p.samplesRam - p.stretchedRam - std::max<std::int64_t> (0, p.mappedResident) - p.undo;
+    rows.push_back ({ tr ("Plugins, windows and the rest"), megabytes (rest),
+                      tr ("Plugins loaded inside LYNX SHARE, their editors, the engine, fonts and pictures") });
+    rows.push_back ({ tr ("Plugin processes"), megabytes (p.children),
+                      tr ("{0} processes: plugins in a sandbox or a bridge", { juce::String (p.childCount) }) });
+    rows.push_back ({ tr ("Sample copies on disk"), p.diskCache >= 0 ? megabytes (p.diskCache) : tr ("Measuring..."),
+                      tr ("The disk cache, not memory: decoded and stretched copies of samples") });
+    rows.push_back ({ tr ("Samples in RAM at most"), p.ramBudget > 0 ? megabytes (p.ramBudget) : tr ("No limit"),
+                      p.budgetMapped > 0 ? tr ("{0} audio clip samples over it are read from the disk cache", { juce::String (p.budgetMapped) })
+                                         : tr ("Over it, audio clip samples are read from the disk cache instead") });
+    return rows;
+}
+
+PerformanceMeter::MemoryParts PerformanceMeter::currentMemoryParts() const
+{
+    auto parts = memoryParts != nullptr ? memoryParts() : MemoryParts {};
+    if (parts.self <= 0) // (the process figures, unless the caller gave them: shots)
+    {
+        const auto tree = processTreeMemoryBytes (true); // (round 191p: the breakdown lists the processes afresh)
+        parts.self = processMemoryBytes();
+        parts.children = std::max<std::int64_t> (0, tree - parts.self);
+        parts.childCount = childProcessCount();
+    }
+    return parts;
+}
+
+std::unique_ptr<juce::Component> PerformanceMeter::makeMemoryBreakdown()
+{
+    return std::make_unique<MemoryBreakdown> (*this);
+}
+
+void PerformanceMeter::showMemoryBreakdown()
+{
+    auto content = makeMemoryBreakdown();
+    const auto row2 = getScreenBounds().withTrimmedTop (getHeight() / 2);
+    juce::CallOutBox::launchAsynchronously (std::move (content), row2.withWidth (getWidth() * 58 / 100), nullptr);
+}
+
+void PerformanceMeter::mouseUp (const juce::MouseEvent& e)
+{
+    // a click on the RAM readout (the lower row's left part), once it is not the first click of a double-click
+    if (look == toolbarlayout::Look::live || ! e.mods.isLeftButtonDown() || e.mouseWasDraggedSinceMouseDown() || e.getNumberOfClicks() != 1
+        || e.y < getHeight() / 2 || e.x >= getWidth() * 58 / 100)
+        return;
+    const auto serial = ++clickSerial;
+    juce::Timer::callAfterDelay (juce::MouseEvent::getDoubleClickTimeout() + 20, [safe = juce::Component::SafePointer<PerformanceMeter> (this), serial] {
+        if (safe != nullptr && safe->clickSerial == serial && safe->isShowing())
+            safe->showMemoryBreakdown();
+    });
 }
 
 void PerformanceMeter::setRealtime (std::uint64_t over, std::uint64_t late, double peak, const juce::StringArray& units, int device)
@@ -1478,7 +1712,7 @@ void LinkToggle::paint (juce::Graphics& g)
     g.fillRoundedRectangle (main.toFloat(), radius::sm);
     if (on)
     {
-        g.setColour (colour::accent.withAlpha (0.55f));
+        g.setColour (colour::accent.withAlpha (theme::alpha::line));
         g.drawRoundedRectangle (main.toFloat().reduced (0.5f), radius::sm, 1.0f);
     }
     g.setColour (on ? colour::accent : (over ? colour::textPrimary : colour::textSecondary));
@@ -1662,7 +1896,7 @@ void KeyPanel::paint (juce::Graphics& g)
         g.setColour (isMouseOver (true) ? colour::bg5 : colour::bg4);
         g.fillRoundedRectangle (area, area.getHeight() / 2.0f);
         const auto none = text.isEmpty();
-        auto f = font (15.0f, ! none);
+        auto f = font (px (15.0f), ! none);
         const auto shown = none ? tr ("Key") : text;
         for (int i = 0; i < 8 && textcache::stringWidth (f, shown) > area.getWidth() - 20.0f; ++i)
             f = f.withHeight (f.getHeight() * 0.92f);
@@ -1788,6 +2022,9 @@ ui::Hint PerformanceMeter::hintAt (juce::Point<int> p)
         // (round 190ok, D1: the smart-disable tip first while it holds, so the hint bar's two lines show it)
         h.text = smartTipText.isNotEmpty() ? smartTipText + "  " : juce::String();
         h.text << tr ("CPU: how much of the audio deadline the processing takes; near 100% the sound breaks up");
+        if (bufferSamples > 0 && bufferRate > 0.0) // (round 190xv, pro audit DET:47: the deadline itself)
+            h.text << "  " << tr ("Audio buffer: {0} samples = {1} ms at {2} Hz",
+                                  { juce::String (bufferSamples), juce::String (1000.0 * bufferSamples / bufferRate, 1), juce::String (juce::roundToInt (bufferRate)) });
         if (underruns > 0)
             h.text << "  " << tr ("{0} underruns (the sound broke up; red number)", { juce::String ((juce::int64) underruns) });
         if (overDeadline > 0 || lateCalls > 0)
@@ -1813,6 +2050,8 @@ ui::Hint PerformanceMeter::hintAt (juce::Point<int> p)
     else if (p.x < getWidth() * 58 / 100)
     {
         h.text = tr ("RAM: memory used by LYNX SHARE (samples, plugins, undo history)");
+        if (look != toolbarlayout::Look::live) // (round 190zo-C)
+            h.text << "  " << tr ("[LMB] what the memory is made of");
         h.value = juce::String ((double) memory / (1024.0 * 1024.0), 0) + " MB";
     }
     else
@@ -2119,7 +2358,7 @@ void OutputMonitor::paintDisplay (juce::Graphics& g, bool software)
     if (const auto values = valuesArea(); ! values.isEmpty())
     {
         area.removeFromRight (values.getWidth() + 2.0f);
-        const auto valueFont = font (9.0f, true);
+        const auto valueFont = font (px (9.0f), true);
         g.setFont (valueFont);
         for (int side = 0; side < 2; ++side)
         {
@@ -2350,7 +2589,9 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
         auto& b = tabButtons[(std::size_t) i];
         b.setButtonText (tr (tabNames[i]));
         b.setClickingTogglesState (false);
-        b.setConnectedEdges (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+        // (round 190zx, issue #525: the tabs stand 4 px apart, so none is joined to another; marked "connected" on both
+        // sides they lost the theme's rounded corners that every other button has)
+        b.setConnectedEdges (0);
         b.onClick = [this, i] { showTab (i); };
         addAndMakeVisible (b);
     }
@@ -2416,11 +2657,22 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
     downButton.onClick = [this] { move (1); };
     resetButton.onClick = [this] {
         auto d = toolbarlayout::Layout::makeDefault();
-        d.pins = layout.pins; // (the pinned actions are the user's: Unpin removes them)
+        d.keepPinsOf (layout); // (the pinned actions are the user's: Unpin removes them)
         d.uiScale = layout.uiScale;
+        const auto before = layout;
         layout = d;
         rebuild();
         changed();
+        // round 190wt (audit W3 UX-customize-D01): a reset acted at once with no way back; the notice undoes it
+        ui::notify ({ ui::Notice::Kind::done, tr ("The toolbar is back to its default layout."), {}, tr ("Undo"),
+                      [safe = juce::Component::SafePointer<CustomizePanel> (this), before] {
+                          if (safe == nullptr)
+                              return;
+                          safe->layout = before;
+                          safe->rebuild();
+                          safe->changed();
+                      },
+                      10000, "toolbar.reset" });
     };
     oneRowSwitch.setButtonText (tr ("One row (FL single line)"));
     groupedSwitch.setButtonText (tr ("Grouped look (framed panels, steady spacing)"));
@@ -2458,6 +2710,8 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
     pinUpButton.setButtonText (tr ("Move up"));
     pinDownButton.setButtonText (tr ("Move down"));
     pinRemoveButton.setButtonText (tr ("Unpin"));
+    pinBar.setAutoHide (false);
+    pinBar.addListener (this); // (issue #460)
     pinAddButton.onClick = [this] {
         if (host.openPalette)
             host.openPalette();
@@ -2472,9 +2726,8 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
         if (! juce::isPositiveAndBelow (selectedPin, (int) layout.pins.size()) || ! juce::isPositiveAndBelow (to, (int) layout.pins.size()))
             return;
         std::swap (layout.pins[(std::size_t) selectedPin], layout.pins[(std::size_t) to]);
-        selectedPin = to;
         changed();
-        refreshPins();
+        selectPin (to); // (issue #460: and keeps it in view)
     };
     pinUpButton.onClick = [movePin] { movePin (-1); };
     pinDownButton.onClick = [movePin] { movePin (1); };
@@ -2482,9 +2735,8 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
         if (! juce::isPositiveAndBelow (selectedPin, (int) layout.pins.size()))
             return;
         layout.pins.erase (layout.pins.begin() + selectedPin);
-        selectedPin = juce::jmax (0, juce::jmin (selectedPin, (int) layout.pins.size() - 1));
         changed();
-        refreshPins();
+        selectPin (juce::jmax (0, juce::jmin (selectedPin, (int) layout.pins.size() - 1)));
     };
 
     // --- Track header ---
@@ -2503,6 +2755,14 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
     roomSwitch.setButtonText (tr ("Wide linked track headers show an I/O column (LYNX)"));
     const std::pair<juce::ToggleButton*, const char*> switches[] { { &insertsSwitch, "playlist.trackInserts" }, { &metersSwitch, "playlist.wideMeters" },
                                                                     { &roomSwitch, "playlist.headerRoom" } };
+    // issue #476 (round 190wm): the I/O column's one-click way to the Mixer routing (off: a plain click selects the track)
+    ioClickSwitch.setButtonText (tr ("A click on the I/O column opens the Mixer routing (LYNX)"));
+    ioClickSwitch.onClick = [this] {
+        if (host.setExtra)
+            host.setExtra ("playlist.ioOneClick", ioClickSwitch.getToggleState());
+        if (host.headerChanged)
+            host.headerChanged();
+    };
     for (const auto& [button, id] : switches)
         button->onClick = [this, b = button, id] {
             if (host.setExtra)
@@ -2528,7 +2788,7 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
     for (auto* c : std::initializer_list<juce::Component*> { &presetBox, &saveAsButton, &updateButton, &renameButton, &deleteButton, &upButton, &downButton,
                                                              &resetButton, &oneRowSwitch, &groupedSwitch, &separatorsSwitch, &iconSizeBox, &scaleBox,
                                                              &pinPlaceBox, &pinAddButton, &pinRenameButton, &pinUpButton, &pinDownButton, &pinRemoveButton,
-                                                             &insertsSwitch, &metersSwitch, &roomSwitch, &volumeAsBox, &headerDefaultButton })
+                                                             &pinBar, &insertsSwitch, &metersSwitch, &roomSwitch, &ioClickSwitch, &volumeAsBox, &headerDefaultButton })
         addChildComponent (c);
     for (auto& c : headerChecks)
         addChildComponent (c);
@@ -2543,16 +2803,38 @@ CustomizePanel::CustomizePanel (Host h, int startTab) : host (std::move (h))
     showTab (juce::jlimit (0, tabCount - 1, startTab));
 }
 
+juce::String CustomizePanel::pinKeysOf (const std::string& id)
+{
+    // (round 190xm, #425: asked once per pin, not on every paint; a pin of a menu item builds its menu)
+    for (const auto& [pin, keys] : pinKeyCache)
+        if (pin == id)
+            return keys;
+    pinKeyCache.push_back ({ id, host.pinKeys != nullptr ? host.pinKeys (id) : juce::String() });
+    return pinKeyCache.back().second;
+}
+
+juce::String CustomizePanel::pinPlaceOf (const std::string& id)
+{
+    for (const auto& [pin, place] : pinPlaceCache)
+        if (pin == id)
+            return place;
+    pinPlaceCache.push_back ({ id, host.pinPlace != nullptr ? host.pinPlace (id) : juce::String() });
+    return pinPlaceCache.back().second;
+}
+
 void CustomizePanel::refresh()
 {
     if (host.layout)
         layout = host.layout();
+    pinKeyCache.clear(); // (round 190xm: the shortcuts may have changed too)
+    pinPlaceCache.clear();
     rebuild();
 }
 
 void CustomizePanel::showTab (int t)
 {
     tab = t;
+    hoverRow = -1; // (round 190xt)
     for (int i = 0; i < tabCount; ++i)
         tabButtons[(std::size_t) i].setToggleState (i == tab, juce::dontSendNotification);
     const auto on = [this] (std::initializer_list<juce::Component*> parts, int page) {
@@ -2567,7 +2849,8 @@ void CustomizePanel::showTab (int t)
     for (int i = 0; i < widthBoxes.size(); ++i)
         widthBoxes[i]->setVisible (tab == 0 && i < (int) layout.entries.size() && toolbarlayout::resizable (layout.entries[(std::size_t) i].group));
     on ({ &pinPlaceBox, &pinAddButton, &pinRenameButton, &pinUpButton, &pinDownButton, &pinRemoveButton }, 1);
-    on ({ &insertsSwitch, &metersSwitch, &roomSwitch, &volumeAsBox, &headerDefaultButton }, 2);
+    pinBar.setVisible (tab == 1 && (int) layout.pins.size() > pinRowsShown()); // (issue #460)
+    on ({ &insertsSwitch, &metersSwitch, &roomSwitch, &ioClickSwitch, &volumeAsBox, &headerDefaultButton }, 2);
     for (auto& c : headerChecks)
         c.setVisible (tab == 2);
     if (tab == 2)
@@ -2588,8 +2871,42 @@ juce::Rectangle<int> CustomizePanel::listArea() const
 
 juce::Rectangle<int> CustomizePanel::pinListArea() const
 {
+    // issue #460 (round 190wc): every row the page has room for (it was 12 at most, with more room below), whole rows
     auto r = pageArea().withTrimmedTop (40 + 30 + 24);
-    return r.withHeight (juce::jmin (r.getHeight() - 8, 12 * rowHeight)).withTrimmedRight (130);
+    return r.withHeight (juce::jmax (3, (r.getHeight() - 8) / rowHeight) * rowHeight).withTrimmedRight (130);
+}
+
+int CustomizePanel::pinRowsShown() const { return juce::jmax (1, pinListArea().getHeight() / rowHeight); }
+
+void CustomizePanel::scrollPinsTo (int first)
+{
+    const auto most = juce::jmax (0, (int) layout.pins.size() - pinRowsShown());
+    first = juce::jlimit (0, most, first);
+    auto list = pinListArea();
+    pinBar.setBounds (list.removeFromRight (10).reduced (0, 2));
+    pinBar.setRangeLimits (0.0, (double) juce::jmax ((int) layout.pins.size(), pinRowsShown()), juce::dontSendNotification);
+    pinBar.setCurrentRange ((double) first, (double) pinRowsShown(), juce::dontSendNotification);
+    pinBar.setVisible (tab == 1 && most > 0);
+    if (first != pinScroll)
+    {
+        pinScroll = first;
+        repaint (pinListArea());
+    }
+}
+
+void CustomizePanel::selectPin (int index)
+{
+    if (layout.pins.empty())
+        index = 0;
+    selectedPin = juce::jlimit (0, juce::jmax (0, (int) layout.pins.size() - 1), index);
+    // the selected row stays in view (Move up / down, the arrow keys, Unpin)
+    if (selectedPin < pinScroll)
+        scrollPinsTo (selectedPin);
+    else if (selectedPin >= pinScroll + pinRowsShown())
+        scrollPinsTo (selectedPin - pinRowsShown() + 1);
+    else
+        scrollPinsTo (pinScroll);
+    refreshPins();
 }
 
 void CustomizePanel::refreshPresetBox()
@@ -2603,7 +2920,7 @@ void CustomizePanel::refreshPresetBox()
         presetBox.addSeparator();
         presetBox.addSectionHeading (tr ("User presets"));
         for (int i = 0; i < (int) presets.size(); ++i)
-            presetBox.addItem (juce::String::fromUTF8 (presets[(std::size_t) i].name.c_str()), toolbarlayout::presetCount + 1 + i);
+            presetBox.addItem (lynx::utf8text::toJuce (presets[(std::size_t) i].name), toolbarlayout::presetCount + 1 + i);
     }
     const auto mine = toolbarlayout::matchingUserPreset (presets, layout);
     const auto factory = toolbarlayout::matchingPreset (layout);
@@ -2665,6 +2982,7 @@ void CustomizePanel::rebuild()
 
 void CustomizePanel::refreshPins()
 {
+    scrollPinsTo (pinScroll); // (issue #460: the pins may be fewer or more now)
     const auto any = ! layout.pins.empty();
     for (auto* b : { &pinRenameButton, &pinRemoveButton })
         b->setEnabled (any && host.renamePin != nullptr);
@@ -2683,6 +3001,7 @@ void CustomizePanel::refreshHeader()
     insertsSwitch.setToggleState (host.extraOn && host.extraOn ("playlist.trackInserts"), juce::dontSendNotification);
     metersSwitch.setToggleState (host.extraOn && host.extraOn ("playlist.wideMeters"), juce::dontSendNotification);
     roomSwitch.setToggleState (host.extraOn && host.extraOn ("playlist.headerRoom"), juce::dontSendNotification);
+    ioClickSwitch.setToggleState (host.extraOn && host.extraOn ("playlist.ioOneClick"), juce::dontSendNotification); // (issue #476)
 }
 
 void CustomizePanel::select (toolbarlayout::Group g)
@@ -2771,6 +3090,7 @@ void CustomizePanel::resized()
             b->setBounds (side.removeFromTop (28));
             side.removeFromTop (6);
         }
+        scrollPinsTo (pinScroll); // (issue #460: the bar and the scroll follow the list's height)
     }
     // Track header
     {
@@ -2781,7 +3101,7 @@ void CustomizePanel::resized()
         auto row = r.removeFromTop (30).reduced (0, 2);
         volumeAsBox.setBounds (row.withWidth (juce::jmin (row.getWidth(), 340)));
         r.removeFromTop (10);
-        for (auto* t : { &insertsSwitch, &metersSwitch, &roomSwitch })
+        for (auto* t : { &insertsSwitch, &metersSwitch, &roomSwitch, &ioClickSwitch })
             t->setBounds (r.removeFromTop (26));
         r.removeFromTop (12);
         headerDefaultButton.setBounds (r.removeFromTop (28).removeFromLeft (200));
@@ -2815,9 +3135,14 @@ void CustomizePanel::paint (juce::Graphics& g)
         g.drawText (tr ("Menu and hint bar (always first)"), first.withTrimmedLeft (28), juce::Justification::centredLeft);
         if (layout.hintWidth > 0)
             g.drawText (juce::String (layout.hintWidth) + " px", first.withTrimmedLeft (first.getWidth() - 92), juce::Justification::centredLeft);
+        if (hoverRow >= 0 && hoverRow < (int) layout.entries.size() && hoverRow != layout.indexOf (selected)) // (round 190xt: hover tint)
+        {
+            g.setColour (colour::textPrimary.withAlpha (0.06f));
+            g.fillRoundedRectangle (list.withY (list.getY() + hoverRow * rowHeight).withHeight (rowHeight).reduced (2).toFloat(), radius::md);
+        }
         if (const auto at = layout.indexOf (selected); at >= 0)
         {
-            g.setColour (colour::accent.withAlpha (0.18f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::wash));
             g.fillRoundedRectangle (list.withY (list.getY() + at * rowHeight).withHeight (rowHeight).reduced (2).toFloat(), radius::md);
         }
         auto bottom = page.withTop (listArea().getBottom() + 12 + 3 * 24 + 8);
@@ -2841,23 +3166,56 @@ void CustomizePanel::paint (juce::Graphics& g)
             g.setColour (colour::textDisabled);
             g.drawFittedText (tr ("Nothing pinned yet"), list, juce::Justification::centred, 1);
         }
-        for (int i = 0; i < (int) layout.pins.size() && (i + 1) * rowHeight <= list.getHeight(); ++i)
+        // issue #460 (round 190wc): the rows from pinScroll on; room for the scroll bar while it shows
+        if (pinBar.isVisible())
+            list.removeFromRight (12);
+        for (int i = pinScroll; i < (int) layout.pins.size() && (i - pinScroll + 1) * rowHeight <= list.getHeight(); ++i)
         {
-            const auto row = list.withY (list.getY() + i * rowHeight).withHeight (rowHeight);
-            if (i == selectedPin)
+            const auto row = list.withY (list.getY() + (i - pinScroll) * rowHeight).withHeight (rowHeight);
+            if (i == hoverRow && i != selectedPin) // (round 190xt: hover tint)
             {
-                g.setColour (colour::accent.withAlpha (0.18f));
+                g.setColour (colour::textPrimary.withAlpha (0.06f));
                 g.fillRoundedRectangle (row.reduced (2).toFloat(), radius::md);
             }
-            g.setColour (colour::textPrimary);
-            g.drawText (juce::String::fromUTF8 (layout.pins[(std::size_t) i].name.c_str()), row.reduced (10, 0).withTrimmedRight (row.getWidth() / 2),
+            if (i == selectedPin)
+            {
+                g.setColour (colour::accent.withAlpha (theme::alpha::wash));
+                g.fillRoundedRectangle (row.reduced (2).toFloat(), radius::md);
+            }
+            // round 190xm: the pin's colour as a mark at the row's left (#430), its shortcut at the right (#425), its page (#458)
+            const auto& pin = layout.pins[(std::size_t) i];
+            if (pin.colour != 0)
+            {
+                g.setColour (juce::Colour (pin.colour));
+                g.fillRoundedRectangle (row.reduced (3, 5).withWidth (4).toFloat(), 1.5f);
+            }
+            // round 190zc-W (C-customize e8394c, UX-customize-D02): the right column says where the action is in the user's
+            // language (it showed the internal id, "menu:File > Export > ..." or "pattern.next"), and a pin whose action
+            // isn't there now is greyed with that reason, as its chip is
+            const auto place = host.pinPlace != nullptr ? pinPlaceOf (pin.id) : juce::String();
+            const auto dead = host.pinPlace != nullptr && place.isEmpty();
+            g.setColour (dead ? colour::textDisabled : colour::textPrimary);
+            g.drawText (lynx::utf8text::toJuce (pin.name), row.reduced (10, 0).withTrimmedRight (row.getWidth() / 2),
                         juce::Justification::centredLeft, true);
-            g.setColour (colour::textSecondary);
+            g.setColour (dead ? colour::warning : colour::textSecondary);
             g.setFont (font (type::small));
-            auto id = juce::String::fromUTF8 (layout.pins[(std::size_t) i].id.c_str());
-            if (id.startsWith ("menu:"))
-                id = id.substring (5);
-            g.drawText (id, row.reduced (10, 0).withTrimmedLeft (row.getWidth() / 2), juce::Justification::centredLeft, true);
+            auto id = dead ? tr ("not available now") : place;
+            if (host.pinPlace == nullptr)
+            {
+                id = lynx::utf8text::toJuce (pin.id);
+                if (id.startsWith ("menu:"))
+                    id = id.substring (5);
+            }
+            if (layout.pinPageCount() > 1)
+                id = tr ("Page {0}", { juce::String (juce::jlimit (0, layout.pinPageCount() - 1, pin.page) + 1) }) + " · " + id;
+            auto idArea = row.reduced (10, 0).withTrimmedLeft (row.getWidth() / 2);
+            if (const auto keys = pinKeysOf (pin.id); keys.isNotEmpty())
+            {
+                const auto w = juce::jmin (idArea.getWidth() / 2, juce::roundToInt (textcache::stringWidth (font (type::small), keys)) + 4);
+                g.drawText (keys, idArea.removeFromRight (w), juce::Justification::centredRight, true);
+                idArea.removeFromRight (8);
+            }
+            g.drawText (id, idArea, juce::Justification::centredLeft, true);
             g.setFont (font (type::body));
         }
     }
@@ -2865,6 +3223,37 @@ void CustomizePanel::paint (juce::Graphics& g)
     {
         g.drawFittedText (tr ("What the linked Playlist track headers show (Playlist tracks linked to mixer tracks: Settings › LYNX extras). FL's own track headers keep FL's look."),
                           page.withHeight (36), juce::Justification::topLeft, 2, 1.0f);
+    }
+}
+
+void CustomizePanel::mouseMove (const juce::MouseEvent& e)
+{
+    // round 190xt (audit C-customize): the hovered row of the Panels list (tab 0) or the Pinned actions list (tab 1)
+    auto row = -1;
+    if (tab == 0)
+    {
+        auto list = listArea();
+        list.removeFromTop (rowHeight);
+        if (list.contains (e.getPosition()))
+            if (const auto r = (e.y - list.getY()) / rowHeight; r >= 0 && r < (int) layout.entries.size())
+                row = r;
+    }
+    else if (tab == 1 && pinListArea().contains (e.getPosition()))
+        if (const auto r = (e.y - pinListArea().getY()) / rowHeight; juce::isPositiveAndBelow (r, (int) layout.pins.size()))
+            row = r;
+    if (row != hoverRow)
+    {
+        hoverRow = row;
+        repaint (tab == 0 ? listArea() : pinListArea());
+    }
+}
+
+void CustomizePanel::mouseExit (const juce::MouseEvent&)
+{
+    if (hoverRow >= 0)
+    {
+        hoverRow = -1;
+        repaint (tab == 0 ? listArea() : pinListArea());
     }
 }
 
@@ -2883,18 +3272,78 @@ void CustomizePanel::mouseDown (const juce::MouseEvent& e)
     }
     else if (tab == 1 && pinListArea().contains (e.getPosition()))
     {
-        const auto row = (e.y - pinListArea().getY()) / rowHeight;
+        const auto row = pinScroll + (e.y - pinListArea().getY()) / rowHeight; // (issue #460: scrolled)
         if (juce::isPositiveAndBelow (row, (int) layout.pins.size()))
-        {
-            selectedPin = row;
-            refreshPins();
-        }
+            selectPin (row);
     }
+}
+
+void CustomizePanel::dragTo (int row)
+{
+    const auto at = layout.indexOf (selected);
+    row = juce::jlimit (0, juce::jmax (0, (int) layout.entries.size() - 1), row);
+    if (at < 0 || row == at || ! layout.move (selected, row - at))
+        return;
+    dragMoved = true;
+    rebuild();
+    select (selected);
+}
+
+void CustomizePanel::mouseDrag (const juce::MouseEvent& e)
+{
+    if (tab != 0 || e.mouseWasClicked())
+        return;
+    auto list = listArea();
+    list.removeFromTop (rowHeight);
+    if (! list.withTrimmedTop (-rowHeight * 2).withTrimmedBottom (-rowHeight * 2).contains (e.getMouseDownPosition()))
+        return;
+    setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+    dragTo ((e.y - list.getY()) / rowHeight);
+}
+
+void CustomizePanel::mouseUp (const juce::MouseEvent&)
+{
+    setMouseCursor (juce::MouseCursor::NormalCursor);
+    if (std::exchange (dragMoved, false))
+        changed();
+}
+
+bool CustomizePanel::dragRowForCheck (int fromRow, int toRow)
+{
+    if (! juce::isPositiveAndBelow (fromRow, (int) layout.entries.size()))
+        return false;
+    select (layout.entries[(std::size_t) fromRow].group);
+    dragTo (toRow);
+    const auto moved = std::exchange (dragMoved, false);
+    if (moved)
+        changed();
+    return moved;
+}
+
+void CustomizePanel::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
+{
+    // issue #460 (round 190wc): the wheel scrolls the Pinned actions list (three rows a notch; a trackpad by its distance)
+    if (tab == 1 && pinListArea().contains (e.getPosition()) && (int) layout.pins.size() > pinRowsShown())
+    {
+        const auto delta = std::abs (wheel.deltaY) >= std::abs (wheel.deltaX) ? wheel.deltaY : wheel.deltaX;
+        const auto rows = wheel.isSmooth ? -juce::roundToInt (delta * 8.0f) : (delta < 0.0f ? 3 : delta > 0.0f ? -3 : 0);
+        scrollPinsTo (pinScroll + (wheel.isReversed ? -rows : rows));
+        return;
+    }
+    juce::Component::mouseWheelMove (e, wheel);
 }
 
 bool CustomizePanel::keyPressed (const juce::KeyPress& key)
 {
     const auto up = key.getKeyCode() == juce::KeyPress::upKey, down = key.getKeyCode() == juce::KeyPress::downKey;
+    if (tab == 1 && (up || down) && ! layout.pins.empty()) // (issue #460: the arrows walk the pins, the list follows)
+    {
+        if (key.getModifiers().isAltDown())
+            (up ? pinUpButton : pinDownButton).triggerClick();
+        else
+            selectPin (selectedPin + (up ? -1 : 1));
+        return true;
+    }
     if (tab != 0 || (! up && ! down))
         return false;
 
@@ -2958,8 +3407,15 @@ EditOverlay::EditOverlay (Host h, int height) : host (std::move (h)), toolbarHei
         const auto now = host.layout();
         l.iconSize = now.iconSize;
         l.uiScale = now.uiScale;
-        l.pins = now.pins; // (round 190ss: the pinned actions are the user's)
+        l.keepPinsOf (now); // (round 190ss: the pinned actions are the user's)
         apply (l);
+        // round 190wt (audit W3 UX-customize-D01): the reset can be undone from its notice
+        ui::notify ({ ui::Notice::Kind::done, tr ("The toolbar is back to its default layout."), {}, tr ("Undo"),
+                      [safe = juce::Component::SafePointer<EditOverlay> (this), now] {
+                          if (safe != nullptr)
+                              safe->apply (now);
+                      },
+                      10000, "toolbar.reset" });
     };
     ui::setHint (resetButton, tr ("Every panel back, in the default order"));
     doneButton.setButtonText (tr ("Done"));
@@ -2994,7 +3450,7 @@ void EditOverlay::fillPresetBox()
     {
         presetBox.addSectionHeading (tr ("User presets"));
         for (int i = 0; i < (int) presets.size(); ++i)
-            presetBox.addItem (juce::String::fromUTF8 (presets[(std::size_t) i].name.c_str()), userPresetId + i);
+            presetBox.addItem (lynx::utf8text::toJuce (presets[(std::size_t) i].name), userPresetId + i);
     }
     const auto layout = host.layout();
     if (const auto mine = toolbarlayout::matchingUserPreset (presets, layout); mine >= 0)
@@ -3178,7 +3634,7 @@ void EditOverlay::paint (juce::Graphics& g)
             continue;
         const auto isDragged = dragging && ! pressedInTray && pressedGroup == i;
         const auto hot = hoverPanel == i && ! dragging;
-        g.setColour (isDragged ? colour::accent.withAlpha (0.10f) : colour::bg4.withAlpha (hot ? 0.35f : 0.15f));
+        g.setColour (isDragged ? colour::accent.withAlpha (theme::alpha::faint) : colour::bg4.withAlpha (hot ? 0.35f : 0.15f));
         g.fillRoundedRectangle (r, radius::md);
         g.setColour (isDragged || hot ? colour::accent : colour::borderStrong);
         g.drawRoundedRectangle (r, radius::md, isDragged ? 1.5f : 1.0f);
@@ -3507,7 +3963,8 @@ void SignatureBox::paint (juce::Graphics& g)
         return;
     }
     paintCapsuleHover (g, getLocalBounds(), isMouseOver() && isEnabled(), true); // (the tempo capsule's last segment)
-    g.setFont (theme::font (15.0f, true));
+    // (round 190zp-a: the size follows Text size, and a larger one steps down to the capsule's width; 15 px at 100 %)
+    g.setFont (theme::fitToWidth (theme::font (theme::px (15.0f), true), t, (float) getWidth() - 6.0f, 11.0f));
     g.setColour (isEnabled() ? theme::colour::textPrimary : theme::colour::textDisabled); // (round 190jj: greyed while recording)
     g.drawText (t, getLocalBounds(), juce::Justification::centred, false);
 }
@@ -3649,7 +4106,7 @@ void QuantBox::mouseDown (const juce::MouseEvent& e)
 
 ui::Hint QuantBox::hintAt (juce::Point<int>)
 {
-    return { tr ("Launch quantisation: when a launched clip starts"), {}, false, true };
+    return { tr ("Launch quantization: when a launched clip starts"), {}, false, true };
 }
 
 void SaveStatus::set (toolbarlayout::SaveState newState, const juce::String& newText)
@@ -3672,21 +4129,11 @@ void SaveStatus::paint (juce::Graphics& g)
         g.setColour (colour::bg4);
         g.fillRoundedRectangle (pill, pill.getHeight() / 2.0f);
     }
-    auto content = pill.reduced (10.0f, 0.0f);
-    const auto iconBox = content.removeFromLeft (14.0f).withSizeKeepingCentre (14.0f, 14.0f);
-    switch (state)
-    {
-        case SaveState::saved: icons::draw (g, Icon::cloudCheck, iconBox.withSizeKeepingCentre (18.0f, 18.0f), colour::ledOn); break;
-        case SaveState::backedUp: icons::draw (g, Icon::cloud, iconBox.withSizeKeepingCentre (18.0f, 18.0f), colour::textSecondary); break;
-        case SaveState::unsaved:
-            g.setColour (colour::warning);
-            g.fillEllipse (iconBox.withSizeKeepingCentre (8.0f, 8.0f));
-            break;
-        case SaveState::fresh: icons::draw (g, Icon::cloud, iconBox.withSizeKeepingCentre (18.0f, 18.0f), colour::textDisabled); break;
-    }
-    content.removeFromLeft (6.0f);
+    // issue #442 (round 190xm): no icon (the cloud read as an upload that never happens, and a disk would sit beside the
+    // Save button's): the words say it, in the warning colour while there are unsaved changes
+    const auto content = pill.reduced (10.0f, 0.0f);
     g.setFont (font (type::small));
-    g.setColour (state == SaveState::fresh ? colour::textSecondary : colour::textPrimary);
+    g.setColour (state == SaveState::fresh ? colour::textSecondary : state == SaveState::unsaved ? colour::warning : colour::textPrimary);
     g.drawFittedText (text, content.toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
 }
 
@@ -3711,6 +4158,8 @@ ui::Hint SaveStatus::hintAt (juce::Point<int>)
  #include <windows.h>
  #include <psapi.h>
  #include <tlhelp32.h>
+#elif JUCE_LINUX
+ #include <unistd.h> // getpid (round 190yf)
 #endif
 
 std::int64_t lynx::toolbar::PerformanceMeter::processPrivateBytes()
@@ -3773,6 +4222,114 @@ std::int64_t lynx::toolbar::PerformanceMeter::processMemoryBytes()
 #else
     return 0;
 #endif
+}
+
+namespace
+{
+int treeChildren = 0; // (round 190zo-C: how many helper processes the last listing found)
+int treeListings = 0; // (round 191p: the process-tree listings so far; the self-test counts them)
+}
+
+namespace juce { extern std::atomic<juce::uint32> lynxChildProcessStarts; } // (JUCE fix 510, round 191p: programs started)
+
+int lynx::toolbar::PerformanceMeter::processTreeListings()
+{
+    return treeListings;
+}
+
+int lynx::toolbar::PerformanceMeter::childProcessCount()
+{
+    return treeChildren;
+}
+
+// round 190yf (M-memory): the process tree's working set. The descendants (bridged plugin hosts and other helpers this
+// process started, and theirs) are listed; their working sets are read on every call.
+// Round 191p: listed again only when the tree can have changed (core/TreeListing.h): after this process started a
+// program, every 30 s, and afresh for the breakdown (`fresh`), not every 2 s (on Windows each listing cost ~23 M cycles,
+// the empty project's idle regression vs 0.1.34). A helper that ended is dropped at the read that finds it gone.
+std::int64_t lynx::toolbar::PerformanceMeter::processTreeMemoryBytes (bool fresh)
+{
+    auto total = processMemoryBytes();
+#if JUCE_WINDOWS || JUCE_LINUX
+    static std::vector<std::int64_t> children;
+    static juce::uint32 listedAt = 0, startsThen = 0;
+    static bool listed = false;
+    const auto now = juce::Time::getMillisecondCounter();
+    const auto starts = juce::lynxChildProcessStarts.load (std::memory_order_relaxed);
+    if (treelisting::due (listed, fresh, starts, startsThen, now - listedAt))
+    {
+        listed = true;
+        listedAt = now;
+        startsThen = starts;
+        ++treeListings;
+        children.clear();
+        std::vector<std::pair<std::int64_t, std::int64_t>> parentOf; // (pid, parent pid)
+   #if JUCE_WINDOWS
+        const auto snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W entry {};
+            entry.dwSize = sizeof (entry);
+            for (auto ok = Process32FirstW (snap, &entry); ok; ok = Process32NextW (snap, &entry))
+                parentOf.emplace_back ((std::int64_t) entry.th32ProcessID, (std::int64_t) entry.th32ParentProcessID);
+            CloseHandle (snap);
+        }
+        const auto self = (std::int64_t) GetCurrentProcessId();
+   #else
+        for (const auto& dir : juce::File ("/proc").findChildFiles (juce::File::findDirectories, false))
+        {
+            const auto pid = dir.getFileName().getLargeIntValue();
+            if (pid <= 0 || dir.getFileName() != juce::String (pid))
+                continue;
+            // /proc/<pid>/stat: "pid (name) state ppid ..."; the name may hold spaces, so read after its last ')'. Trimmed
+            // (round 191p): fromTokens keeps the empty token before the leading space, which made [1] the state letter, so
+            // no helper was ever found here
+            const auto stat = dir.getChildFile ("stat").loadFileAsString();
+            const auto rest = juce::StringArray::fromTokens (stat.fromLastOccurrenceOf (")", false, false).trim(), " ", "");
+            if (rest.size() > 1)
+                parentOf.emplace_back ((std::int64_t) pid, rest[1].getLargeIntValue());
+        }
+        const auto self = (std::int64_t) getpid();
+   #endif
+        // the descendants, breadth first (a pid seen once only: a recycled pid cannot loop)
+        std::vector<std::int64_t> frontier { self };
+        while (! frontier.empty() && children.size() < 256)
+        {
+            std::vector<std::int64_t> next;
+            for (const auto& [pid, parent] : parentOf)
+                if (pid != self && std::find (frontier.begin(), frontier.end(), parent) != frontier.end()
+                    && std::find (children.begin(), children.end(), pid) == children.end())
+                {
+                    children.push_back (pid);
+                    next.push_back (pid);
+                }
+            frontier = std::move (next);
+        }
+    }
+    for (auto it = children.begin(); it != children.end();)
+    {
+        auto alive = false;
+   #if JUCE_WINDOWS
+        if (const auto h = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) *it))
+        {
+            DWORD code = 0;
+            alive = GetExitCodeProcess (h, &code) && code == STILL_ACTIVE; // (round 191p: an ended helper is dropped)
+            PROCESS_MEMORY_COUNTERS counters {};
+            if (alive && GetProcessMemoryInfo (h, &counters, sizeof (counters)))
+                total += (std::int64_t) counters.WorkingSetSize;
+            CloseHandle (h);
+        }
+   #else
+        const auto fields = juce::StringArray::fromTokens (juce::File ("/proc/" + juce::String (*it) + "/statm").loadFileAsString(), " ", "");
+        alive = fields.size() > 1; // (round 191p: an ended helper is dropped)
+        if (alive)
+            total += (std::int64_t) fields[1].getLargeIntValue() * 4096;
+   #endif
+        it = alive ? it + 1 : children.erase (it);
+    }
+    treeChildren = (int) children.size();
+#endif
+    return total;
 }
 
 // --- round 190ss (#306): the working time panel ----------------------------------------------------------------------
@@ -3856,18 +4413,35 @@ ui::Hint WorkTimePanel::hintAt (juce::Point<int>)
 }
 
 // --- round 190ss (#352): the pinned actions ----------------------------------------------------------------------------
-void PinnedBar::setPins (const std::vector<toolbarlayout::Pin>& pins)
+void PinnedBar::setPins (const std::vector<toolbarlayout::Pin>& pins, std::vector<int> indices)
 {
     juce::StringArray n, i;
+    std::vector<juce::Colour> c;
     for (const auto& p : pins)
     {
-        n.add (juce::String::fromUTF8 (p.name.c_str()));
-        i.add (juce::String::fromUTF8 (p.id.c_str()));
+        n.add (lynx::utf8text::toJuce (p.name));
+        i.add (lynx::utf8text::toJuce (p.id));
+        c.push_back (p.colour != 0 ? juce::Colour (p.colour) : juce::Colours::transparentBlack);
     }
-    if (n == names && i == ids)
+    if (indices.size() != pins.size())
+    {
+        indices.resize (pins.size());
+        for (std::size_t k = 0; k < indices.size(); ++k)
+            indices[k] = (int) k;
+    }
+    if (n == names && i == ids && indices == pinIndex)
+    {
+        if (c != colours) // (round 190xm, #430: only a colour changed)
+        {
+            colours = std::move (c);
+            repaint();
+        }
         return;
+    }
     names = n;
     ids = i;
+    colours = std::move (c);
+    pinIndex = std::move (indices);
     states.assign ((std::size_t) names.size(), {});
     hover = pressed = -1;
     layoutChips();
@@ -3888,36 +4462,91 @@ void PinnedBar::setRows (int r)
 void PinnedBar::setStates (std::vector<State> s)
 {
     s.resize ((std::size_t) names.size());
-    bool same = s.size() == states.size();
+    bool same = s.size() == states.size(), sameKeys = same;
     for (std::size_t i = 0; same && i < s.size(); ++i)
-        same = s[i].enabled == states[i].enabled && s[i].lit == states[i].lit;
+        same = s[i].enabled == states[i].enabled && s[i].lit == states[i].lit && s[i].keys == states[i].keys;
+    for (std::size_t i = 0; sameKeys && i < s.size(); ++i)
+        sameKeys = s[i].keys == states[i].keys;
     states = std::move (s);
+    if (! sameKeys) // (#425: a shortcut changes the chip's width)
+        layoutChips();
     if (! same)
         repaint();
 }
 
+void PinnedBar::setPages (int count, int shown, juce::StringArray n)
+{
+    count = juce::jlimit (1, toolbarlayout::maxPinPages, count);
+    shown = juce::jlimit (0, count - 1, shown);
+    if (count == pageCount && shown == pageShown && n == pageNames)
+        return;
+    pageCount = count;
+    pageShown = shown;
+    pageNames = std::move (n);
+    layoutChips();
+    repaint();
+}
+
+void PinnedBar::setShowKeys (bool on)
+{
+    if (on == showKeys)
+        return;
+    showKeys = on;
+    layoutChips();
+    repaint();
+}
+
 static juce::Font chipFont() { return theme::font (theme::type::small); }
+static juce::Font chipKeyFont() { return theme::font (theme::type::caption); } // (round 190xm, #425)
 
 static int chipWidth (const juce::String& name)
 {
     return juce::jlimit (36, 220, juce::roundToInt (textcache::stringWidth (chipFont(), name)) + 18);
 }
 
+// round 190xm (#425): the room the shortcut takes after the name (its text, a pixel or two to spare, and the gap before it;
+// 0: none). The text's own room is chipKeyWidth - 8.
+static int chipKeyWidth (const juce::String& keys)
+{
+    return keys.isEmpty() ? 0 : (int) std::ceil (textcache::stringWidth (chipKeyFont(), keys)) + 2 + 8;
+}
+
+// round 190xm: the row's caption and the room before the first chip (64 px, more for a longer translation: "ANGEHEFTET")
+int PinnedBar::captionLead() const
+{
+    return juce::jmax (64, (int) std::ceil (textcache::stringWidth (theme::font (theme::type::caption - 1.0f, true), tr ("PINNED"))) + 2 + 22);
+}
+
+// the page control's width for `count` pages (#458): two arrows and the page numbers (from 7 pages: "3/12" instead)
+static int pageControlWidthFor (int count, int rows)
+{
+    if (count <= 1)
+        return 0;
+    if (rows == 2)
+        return 40;
+    const auto numbers = count <= 6 ? count * 20 : juce::roundToInt (textcache::stringWidth (chipKeyFont(), "16/16")) + 12;
+    return 18 + 2 + numbers + 2 + 18;
+}
+
+int PinnedBar::pageControlWidth() const { return pageControlWidthFor (pageCount, rows); }
+
 int PinnedBar::idealWidth (int) const
 {
-    const auto lead = rows == 1 && caption ? 64 : 0; // (the row's "PINNED" caption)
+    const auto lead = rows == 1 && caption ? captionLead() : 0; // (the row's "PINNED" caption)
+    const auto pagesW = pageControlWidth() > 0 ? pageControlWidth() + 6 : 0;
+    const auto keyW = [this] (int i) { return showKeys && i < (int) states.size() ? chipKeyWidth (states[(std::size_t) i].keys) : 0; };
     if (rows == 1)
     {
-        auto w = lead;
-        for (const auto& n : names)
-            w += chipWidth (n) + 6;
-        return names.isEmpty() ? 120 : w;
+        auto w = lead + pagesW;
+        for (int i = 0; i < names.size(); ++i)
+            w += chipWidth (names[i]) + keyW (i) + 6;
+        return names.isEmpty() ? 120 + pagesW : w;
     }
     // two rows: the chips in order, top, bottom, top...
     int top = 0, bottom = 0;
     for (int i = 0; i < names.size(); ++i)
-        (i % 2 == 0 ? top : bottom) += chipWidth (names[i]) + 4;
-    return names.isEmpty() ? 120 : juce::jmax (60, juce::jmax (top, bottom));
+        (i % 2 == 0 ? top : bottom) += chipWidth (names[i]) + keyW (i) + 4;
+    return names.isEmpty() ? 120 + pagesW : juce::jmax (60, juce::jmax (top, bottom) + pagesW);
 }
 
 void PinnedBar::resized() { layoutChips(); }
@@ -3925,15 +4554,49 @@ void PinnedBar::resized() { layoutChips(); }
 void PinnedBar::layoutChips()
 {
     chips.clear();
+    keyShown.clear();
     moreChip = {};
+    pageArea = {};
+    pageParts.clear();
     firstCut = -1;
     const auto h = rows == 1 ? juce::jmin (24, getHeight() - 4) : juce::jmax (12, (getHeight() - 6) / 2);
-    const auto lead = rows == 1 && caption ? 64 : 0;
+    const auto lead = rows == 1 && caption ? captionLead() : 0;
+    // #458: the page control at the right end (arrows round a page's number), the chips left of it
+    auto room = getWidth();
+    if (const auto pw = pageControlWidth(); pw > 0)
+    {
+        room = juce::jmax (lead + 40, getWidth() - pw - 6);
+        pageArea = { getWidth() - pw - 2, rows == 1 ? (getHeight() - h) / 2 : 2, pw, rows == 1 ? h : getHeight() - 4 };
+        auto r = pageArea;
+        if (rows == 1)
+        {
+            pageParts.push_back ({ -10, r.removeFromLeft (18) });
+            const auto next = r.removeFromRight (18);
+            r.reduce (2, 0);
+            if (pageCount <= 6)
+                for (int p = 0; p < pageCount; ++p)
+                    pageParts.push_back ({ -100 - p, r.removeFromLeft (20).reduced (1, 0) });
+            else
+                pageParts.push_back ({ -100 - pageShown, r });
+            pageParts.push_back ({ -11, next });
+        }
+        else
+        {
+            auto top = r.removeFromTop (r.getHeight() / 2);
+            pageParts.push_back ({ -10, top.removeFromLeft (top.getWidth() / 2).reduced (1) });
+            pageParts.push_back ({ -11, top.reduced (1) });
+            pageParts.push_back ({ -100 - pageShown, r.reduced (1) });
+        }
+    }
     int x = lead, x2 = 0;
     for (int i = 0; i < names.size(); ++i)
     {
-        // (a chip is never wider than the panel: a long name is squeezed or cut, so a panel never shows only a » chip)
-        const auto w = juce::jmin (chipWidth (names[i]), juce::jmax (36, getWidth() - lead - (names.size() > 1 ? 30 : 0)));
+        const auto keyW = showKeys && i < (int) states.size() ? chipKeyWidth (states[(std::size_t) i].keys) : 0;
+        const auto full = chipWidth (names[i]) + keyW;
+        // (a chip is never wider than the panel: a long name is squeezed or cut, so a panel never shows only a » chip;
+        // round 190xm: a squeezed chip leaves its shortcut out first)
+        const auto w = juce::jmin (full, juce::jmax (36, room - lead - (names.size() > 1 ? 30 : 0)));
+        keyShown.push_back (keyW > 0 && w == full);
         if (rows == 1)
         {
             chips.push_back ({ x, (getHeight() - h) / 2, w, h });
@@ -3949,7 +4612,7 @@ void PinnedBar::layoutChips()
     // the chips that do not fit go into a "»" chip's menu at the right end (nothing hidden silently, as the toolbar's »)
     constexpr int moreWidth = 26;
     for (std::size_t i = 0; i < chips.size(); ++i)
-        if (chips[i].getRight() > getWidth() - (i + 1 < chips.size() ? moreWidth + 4 : 0))
+        if (chips[i].getRight() > room - (i + 1 < chips.size() ? moreWidth + 4 : 0))
         {
             firstCut = (int) i;
             break;
@@ -3957,9 +4620,9 @@ void PinnedBar::layoutChips()
     if (firstCut >= 0)
     {
         const auto& last = chips[(std::size_t) firstCut];
-        moreChip = { juce::jmin (last.getX(), getWidth() - moreWidth), last.getY(), moreWidth, last.getHeight() };
+        moreChip = { juce::jmin (last.getX(), room - moreWidth), last.getY(), moreWidth, last.getHeight() };
         if (rows == 2 && firstCut + 1 < (int) chips.size()) // (a two-row panel: the » on the row that ran out)
-            moreChip.setX (getWidth() - moreWidth);
+            moreChip.setX (room - moreWidth);
     }
 }
 
@@ -3976,6 +4639,74 @@ int PinnedBar::chipAt (juce::Point<int> p) const
     return -1;
 }
 
+int PinnedBar::pagePartAt (juce::Point<int> p) const
+{
+    for (const auto& [part, r] : pageParts)
+        if (r.contains (p))
+            return part;
+    return -1;
+}
+
+juce::Rectangle<int> PinnedBar::pagePartBounds (int part) const
+{
+    for (const auto& [id, r] : pageParts)
+        if (id == part)
+            return r;
+    return {};
+}
+
+bool PinnedBar::keyRoomForCheck (int chip) const
+{
+    if (! keyShownForCheck (chip) || ! juce::isPositiveAndBelow (chip, (int) states.size()))
+        return false;
+    const auto& keys = states[(std::size_t) chip].keys;
+    return (float) (chipKeyWidth (keys) - 8) >= textcache::stringWidth (chipKeyFont(), keys) + 1.0f
+           && chips[(std::size_t) chip].getWidth() >= chipWidth (names[chip]) + chipKeyWidth (keys);
+}
+
+float PinnedBar::flashLevelForCheck (int chip) const
+{
+    const auto pin = pinIndexOf (chip);
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    for (const auto& [index, start] : flashes)
+        if (index == pin)
+            return (float) juce::jlimit (0.0, 1.0, 1.0 - (now - start) / 1000.0);
+    return 0.0f;
+}
+
+void PinnedBar::flash (int pin)
+{
+    // #438 (round 190xm): the chip lights in the accent and fades over a second (a timer only while a chip fades)
+    flashes.erase (std::remove_if (flashes.begin(), flashes.end(), [pin] (const auto& f) { return f.first == pin; }), flashes.end());
+    flashes.push_back ({ pin, juce::Time::getMillisecondCounterHiRes() });
+    if (! isTimerRunning())
+        startTimerHz (30);
+    repaint();
+}
+
+void PinnedBar::timerCallback()
+{
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    flashes.erase (std::remove_if (flashes.begin(), flashes.end(), [now] (const auto& f) { return now - f.second >= 1000.0; }), flashes.end());
+    if (flashes.empty())
+        stopTimer();
+    for (std::size_t i = 0; i < chips.size(); ++i) // (only the chips that fade, and the one that just stopped)
+        repaint (chips[i].expanded (2));
+}
+
+static void drawPageArrow (juce::Graphics& g, juce::Rectangle<float> r, bool left, juce::Colour c)
+{
+    const auto centre = r.getCentre();
+    juce::Path p;
+    const auto s = 3.5f;
+    if (left)
+        p.addTriangle (centre.x + s * 0.6f, centre.y - s, centre.x + s * 0.6f, centre.y + s, centre.x - s * 0.7f, centre.y);
+    else
+        p.addTriangle (centre.x - s * 0.6f, centre.y - s, centre.x - s * 0.6f, centre.y + s, centre.x + s * 0.7f, centre.y);
+    g.setColour (c);
+    g.fillPath (p);
+}
+
 void PinnedBar::paint (juce::Graphics& g)
 {
     using namespace theme;
@@ -3990,15 +4721,48 @@ void PinnedBar::paint (juce::Graphics& g)
         }
         g.setColour (colour::textSecondary);
         g.setFont (font (type::caption - 1.0f, true));
-        g.drawText (tr ("PINNED"), juce::Rectangle<int> (10, 0, 52, getHeight()), juce::Justification::centredLeft, true);
+        g.drawText (tr ("PINNED"), juce::Rectangle<int> (10, 0, captionLead() - 12, getHeight()), juce::Justification::centredLeft, true);
+    }
+    // #458: the page control (‹ 1 2 3 ›): the shown page's number lit in the accent, as a lit pin
+    for (const auto& [part, r] : pageParts)
+    {
+        const auto box = r.toFloat().reduced (0.5f);
+        const auto under = hover == part || dragPage == part;
+        if (part <= -100)
+        {
+            const auto page = -100 - part;
+            const auto current = page == pageShown;
+            g.setColour (current ? colour::accentMuted : (under ? colour::bg5 : colour::bg3));
+            g.fillRoundedRectangle (box, radius::sm);
+            g.setColour (current || dragPage == part ? colour::accent : colour::borderStrong);
+            g.drawRoundedRectangle (box, radius::sm, 1.0f);
+            g.setColour (current || under ? colour::textPrimary : colour::textSecondary);
+            g.setFont (chipKeyFont());
+            const auto text = pageCount > 6 || rows == 2 ? juce::String (pageShown + 1) + "/" + juce::String (pageCount) : juce::String (page + 1);
+            g.drawFittedText (text, r, juce::Justification::centred, 1, 1.0f);
+        }
+        else
+        {
+            if (under)
+            {
+                g.setColour (colour::bg5);
+                g.fillRoundedRectangle (box, radius::sm);
+            }
+            drawPageArrow (g, box, part == -10, under ? colour::textPrimary : colour::textSecondary);
+        }
     }
     g.setFont (chipFont());
-    if (names.isEmpty()) // (the panel shown with nothing pinned yet: how to pin)
+    if (names.isEmpty()) // (the panel shown with nothing pinned yet: how to pin; #458: an empty page says so)
     {
         g.setColour (colour::textSecondary);
-        g.drawFittedText (tr ("Pin actions from the command palette"), getLocalBounds().reduced (4, 2), juce::Justification::centred, 2, 1.0f);
+        auto area = getLocalBounds().reduced (4, 2).withTrimmedLeft (rows == 1 && caption ? captionLead() : 0);
+        if (! pageArea.isEmpty())
+            area.setRight (pageArea.getX() - 4);
+        g.drawFittedText (pageCount > 1 ? tr ("This page is empty: pin actions from the command palette") : tr ("Pin actions from the command palette"), area,
+                          rows == 1 && caption ? juce::Justification::centredLeft : juce::Justification::centred, 2, 1.0f);
         return;
     }
+    const auto now = flashes.empty() ? 0.0 : juce::Time::getMillisecondCounterHiRes();
     for (std::size_t i = 0; i < chips.size(); ++i)
     {
         const auto r = chips[i];
@@ -4017,14 +4781,55 @@ void PinnedBar::paint (juce::Graphics& g)
         auto box = r.toFloat().reduced (0.5f);
         if (dragging && (int) i == pressed)
             box = box.translated (0.0f, 1.0f);
-        g.setColour (st.lit ? colour::accentMuted : (under ? colour::bg5 : colour::bg3));
+        // #430: the pin's own colour tints the chip and marks its left edge (lit: the accent's fill, the colour's edge)
+        const auto own = i < colours.size() ? colours[i] : juce::Colours::transparentBlack;
+        const auto coloured = ! own.isTransparent();
+        auto fill = st.lit ? colour::accentMuted : (under ? colour::bg5 : colour::bg3);
+        if (coloured && ! st.lit)
+            fill = fill.interpolatedWith (own.withAlpha (1.0f), under ? 0.42f : 0.30f);
+        g.setColour (fill);
         g.fillRoundedRectangle (box, radius::sm);
-        g.setColour (st.lit ? colour::accent : colour::borderStrong);
+        // #438: a run lights the chip in the accent and fades it out (~1 s)
+        float level = 0.0f;
+        if (! flashes.empty())
+            for (const auto& [pin, start] : flashes)
+                if (pin == pinIndexOf ((int) i))
+                    level = (float) juce::jlimit (0.0, 1.0, 1.0 - (now - start) / 1000.0);
+        if (level > 0.0f)
+        {
+            g.setColour (colour::accent.withAlpha (0.85f * level * level));
+            g.fillRoundedRectangle (box, radius::sm);
+        }
+        if (coloured)
+        {
+            g.saveState();
+            juce::Path clip;
+            clip.addRoundedRectangle (box, radius::sm);
+            g.reduceClipRegion (clip);
+            g.setColour (own.withAlpha (st.enabled ? 1.0f : colour::disabledAlpha)); // (round 191d, NOTES-SWEEP C8; was 0.5)
+            g.fillRect (box.withWidth (4.0f));
+            g.restoreState();
+        }
+        g.setColour (st.lit || level > 0.0f ? colour::accent : (coloured ? own.withAlpha (0.75f) : colour::borderStrong));
         g.drawRoundedRectangle (box, radius::sm, 1.0f);
-        g.setColour (! st.enabled ? colour::textDisabled : st.lit || under ? colour::textPrimary : colour::textPrimary.withAlpha (0.88f));
-        g.drawFittedText (names[(int) i], r.reduced (8, 0), juce::Justification::centred, 1, 1.0f);
+        const auto light = fill.getPerceivedBrightness() > 0.62f && level < 0.3f; // (a light own colour: dark text)
+        const auto textColour = light ? juce::Colours::black.withAlpha (st.enabled ? 0.85f : 0.45f)
+                                      : (! st.enabled ? colour::textDisabled : st.lit || under || level > 0.0f ? colour::textPrimary : colour::textPrimary.withAlpha (0.88f));
+        auto text = r.reduced (8, 0); // (the colour's 4 px stripe sits in the left padding)
+        // #425: the shortcut after the name, dimmer (as the command palette's right column)
+        if (i < keyShown.size() && keyShown[i])
+        {
+            const auto keyArea = text.removeFromRight (chipKeyWidth (st.keys) - 8);
+            text.removeFromRight (8);
+            g.setFont (chipKeyFont());
+            g.setColour (light ? juce::Colours::black.withAlpha (0.6f) : (st.enabled ? colour::textSecondary : colour::textDisabled));
+            g.drawText (st.keys, keyArea.withTrimmedLeft (-4), juce::Justification::centredRight, false); // (right-aligned: half the gap spare)
+            g.setFont (chipFont());
+        }
+        g.setColour (textColour);
+        g.drawFittedText (names[(int) i], text, juce::Justification::centred, 1, 1.0f);
     }
-    if (dragging && dragTo >= 0 && dragTo <= (int) chips.size() && ! chips.empty())
+    if (dragging && dragTo >= 0 && dragTo <= (int) chips.size() && ! chips.empty() && dragPage == -1)
     {
         const auto x = dragTo < (int) chips.size() ? chips[(std::size_t) dragTo].getX() - 3 : chips.back().getRight() + 3;
         g.setColour (colour::accent);
@@ -4041,7 +4846,10 @@ void PinnedBar::mouseEnter (const juce::MouseEvent& e)
 
 void PinnedBar::mouseMove (const juce::MouseEvent& e)
 {
-    if (const auto at = moreChip.contains (e.getPosition()) ? -2 : chipAt (e.getPosition()); at != hover)
+    auto at = moreChip.contains (e.getPosition()) ? -2 : chipAt (e.getPosition());
+    if (at == -1)
+        at = pagePartAt (e.getPosition());
+    if (at != hover)
     {
         hover = at;
         repaint();
@@ -4050,7 +4858,7 @@ void PinnedBar::mouseMove (const juce::MouseEvent& e)
 
 void PinnedBar::mouseExit (const juce::MouseEvent&)
 {
-    if (hover >= 0)
+    if (hover != -1)
     {
         hover = -1;
         repaint();
@@ -4065,11 +4873,23 @@ void PinnedBar::mouseDown (const juce::MouseEvent& e)
             onMore (firstCut);
         return;
     }
+    if (const auto part = pagePartAt (e.getPosition()); part != -1) // #458
+    {
+        if (e.mods.isPopupMenu())
+        {
+            if (onPageMenu != nullptr)
+                onPageMenu();
+        }
+        else if (onPage != nullptr)
+            onPage (part == -10 ? (pageShown + pageCount - 1) % pageCount : part == -11 ? (pageShown + 1) % pageCount
+                    : pageCount > 6 || rows == 2 ? (pageShown + 1) % pageCount : -100 - part); // (a "3/12" box: the next one)
+        return;
+    }
     const auto at = chipAt (e.getPosition());
     if (e.mods.isPopupMenu())
     {
         if (at >= 0 && onMenu != nullptr)
-            onMenu (at);
+            onMenu (pinIndexOf (at));
         else if (at < 0 && onBarMenu != nullptr)
             onBarMenu();
         return;
@@ -4077,6 +4897,7 @@ void PinnedBar::mouseDown (const juce::MouseEvent& e)
     pressed = at;
     dragging = false;
     dragTo = -1;
+    dragPage = -1;
 }
 
 void PinnedBar::mouseDrag (const juce::MouseEvent& e)
@@ -4084,6 +4905,10 @@ void PinnedBar::mouseDrag (const juce::MouseEvent& e)
     if (pressed < 0 || (! dragging && e.getDistanceFromDragStart() < 5))
         return;
     dragging = true;
+    // #458: over a page's number (not the shown one), the pin goes to that page
+    auto page = pagePartAt (e.getPosition());
+    if (page > -100 || -100 - page == pageShown || pageCount > 6 || rows == 2)
+        page = -1;
     int to = (int) chips.size();
     for (std::size_t i = 0; i < chips.size(); ++i)
         if (e.x < chips[i].getCentreX())
@@ -4091,9 +4916,10 @@ void PinnedBar::mouseDrag (const juce::MouseEvent& e)
             to = (int) i;
             break;
         }
-    if (to != dragTo)
+    if (to != dragTo || page != dragPage)
     {
         dragTo = to;
+        dragPage = page;
         repaint();
     }
 }
@@ -4105,9 +4931,15 @@ void PinnedBar::mouseUp (const juce::MouseEvent& e)
     if (dragging)
     {
         dragging = false;
-        const auto to = dragTo;
-        dragTo = -1;
+        const auto to = dragTo, page = dragPage;
+        dragTo = dragPage = -1;
         repaint();
+        if (page <= -100)
+        {
+            if (onPinToPage != nullptr)
+                onPinToPage (pinIndexOf (from), -100 - page);
+            return;
+        }
         if (onMove != nullptr && to >= 0 && to != from && to != from + 1)
             onMove (from, to > from ? to - 1 : to);
         return;
@@ -4116,20 +4948,182 @@ void PinnedBar::mouseUp (const juce::MouseEvent& e)
     {
         if (juce::isPositiveAndBelow (from, (int) states.size()) && ! states[(std::size_t) from].enabled)
             return;
-        onRun (from);
+        onRun (pinIndexOf (from));
     }
+}
+
+void PinnedBar::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
+{
+    // #458: the wheel over the page control turns the pages
+    if (pageCount > 1 && pageArea.expanded (2).contains (e.getPosition()) && onPage != nullptr)
+    {
+        const auto delta = std::abs (wheel.deltaY) >= std::abs (wheel.deltaX) ? wheel.deltaY : -wheel.deltaX;
+        if (delta != 0.0f)
+            onPage ((pageShown + ((delta > 0.0f) != wheel.isReversed ? pageCount - 1 : 1)) % pageCount);
+        return;
+    }
+    juce::Component::mouseWheelMove (e, wheel);
 }
 
 ui::Hint PinnedBar::hintAt (juce::Point<int> p)
 {
     if (moreChip.contains (p))
         return { tr ("More pinned actions: the ones this row has no room for"), {}, false, true };
+    if (const auto part = pagePartAt (p); part != -1) // #458
+    {
+        const auto pageText = [this] (int page) {
+            const auto name = pageNames[page];
+            return tr ("Page {0} of {1}", { juce::String (page + 1), juce::String (pageCount) }) + (name.isNotEmpty() ? ": " + name : juce::String());
+        };
+        if (part == -10 || part == -11)
+            return { (part == -10 ? tr ("Previous pin page") : tr ("Next pin page")) + "  " + tr ("[LMB] [Wheel] turn the page  [RMB] pages menu"), pageText (pageShown), false, true };
+        return { pageText (-100 - part) + "  " + tr ("[LMB] show  drag a pin here to move it  [RMB] pages menu"), {}, false, true };
+    }
     const auto at = chipAt (p);
     if (at < 0)
         return { tr ("Pinned actions: right-click a row of the command palette › Pin to toolbar to add one  [RMB] pinned actions menu"), {}, false, true };
     const auto st = juce::isPositiveAndBelow (at, (int) states.size()) ? states[(std::size_t) at] : State {};
     if (! st.enabled)
         return { tr ("{0}: can't run now", { names[at] }) + (st.why.isNotEmpty() ? " (" + st.why + ")" : juce::String()), {}, false, true };
-    return { tr ("Pinned: {0}  [LMB] run  drag to move  [RMB] rename, unpin", { names[at] }), st.lit ? tr ("on") : juce::String(), false, true };
+    // #425: its shortcut in the hint too (the chip may have no room for it)
+    const auto value = st.keys.isNotEmpty() ? (st.lit ? tr ("on") + "   " : juce::String()) + st.keys : (st.lit ? tr ("on") : juce::String());
+    return { tr ("Pinned: {0}  [LMB] run  drag to move  [RMB] rename, unpin", { names[at] }), value, false, true };
+}
+
+// --- Live's Loop Start / Loop Length boxes (round 190yl, audit C-liveArrangement 2c7ece) ------------------------------------
+
+LoopField::LoopField (AudioEngine& e, Kind k) : engine (e), kind (k)
+{
+    setRepaintsOnMouseActivity (true);
+    setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+    setTitle (k == Kind::start ? tr ("Loop Start") : tr ("Loop Length"));
+    setComponentID (k == Kind::start ? "liveLoopStart" : "liveLoopLength");
+}
+
+juce::String LoopField::format (std::int64_t ticks, bool length, std::int64_t bar, std::int64_t beat)
+{
+    bar = std::max<std::int64_t> (1, bar);
+    beat = std::max<std::int64_t> (1, beat);
+    const auto sixteenth = std::max<std::int64_t> (1, ppq / 4);
+    ticks = std::max<std::int64_t> (0, ticks);
+    const auto bars = ticks / bar, inBar = ticks % bar;
+    const auto beats = inBar / beat, sixteenths = (inBar % beat) / sixteenth;
+    const auto base = length ? 0 : 1;
+    return juce::String (bars + base) + ". " + juce::String (beats + base) + ". " + juce::String (sixteenths + base);
+}
+
+std::optional<std::int64_t> LoopField::parse (const juce::String& text, bool length, std::int64_t bar, std::int64_t beat)
+{
+    auto parts = juce::StringArray::fromTokens (text.trim(), ".:, ", {});
+    parts.removeEmptyStrings();
+    if (parts.isEmpty() || parts.size() > 3)
+        return std::nullopt;
+    const auto base = length ? 0 : 1;
+    std::int64_t numbers[3] { base, base, base };
+    for (int i = 0; i < parts.size(); ++i)
+    {
+        if (! parts[i].containsOnly ("0123456789"))
+            return std::nullopt;
+        numbers[i] = parts[i].getLargeIntValue();
+        if (numbers[i] < base)
+            return std::nullopt;
+    }
+    const auto sixteenth = std::max<std::int64_t> (1, ppq / 4);
+    return (numbers[0] - base) * std::max<std::int64_t> (1, bar) + (numbers[1] - base) * std::max<std::int64_t> (1, beat)
+         + (numbers[2] - base) * sixteenth;
+}
+
+std::int64_t LoopField::value() const
+{
+    const auto& song = engine.getSong();
+    if (! song.hasLoop()) // (Live always has a loop brace: shown as bar 1, four bars, until it is set)
+        return kind == Kind::start ? 0 : 4 * song.barTicks();
+    return kind == Kind::start ? song.loopStart : song.loopEnd - song.loopStart;
+}
+
+void LoopField::set (std::int64_t ticks)
+{
+    const auto& song = engine.getSong();
+    const auto start = song.hasLoop() ? song.loopStart : 0, length = song.hasLoop() ? song.loopEnd - song.loopStart : 4 * song.barTicks();
+    const auto newStart = kind == Kind::start ? std::max<std::int64_t> (0, ticks) : start;
+    const auto newLength = kind == Kind::length ? std::max<std::int64_t> (ppq / 4, ticks) : length;
+    if (song.hasLoop() && newStart == song.loopStart && newStart + newLength == song.loopEnd)
+        return;
+    engine.editSong (undonames::Action::timeSelection, [newStart, newLength] (Song& s) {
+        s.loopStart = newStart;
+        s.loopEnd = newStart + newLength;
+    });
+    update();
+}
+
+juce::String LoopField::textForSnapshot() const
+{
+    const auto& song = engine.getSong();
+    return format (value(), kind == Kind::length, song.barTicks(), song.beatTicks());
+}
+
+void LoopField::update()
+{
+    if (const auto t = textForSnapshot(); t != shown)
+    {
+        shown = t;
+        repaint();
+    }
+}
+
+void LoopField::paint (juce::Graphics& g)
+{
+    const auto area = getLocalBounds();
+    const auto text = textForSnapshot(); // (what update() compares; read here too so the first paint has it)
+    paintLiveBox (g, area, isMouseOver());
+    if (engine.getSong().hasLoop())
+        paintLiveText (g, text, area.withTrimmedRight (4), false, juce::Justification::centredRight);
+    else
+    {
+        g.setColour (live::text.withMultipliedAlpha (theme::colour::disabledAlpha));
+        g.setFont (theme::font (theme::type::caption));
+        g.drawFittedText (text, area.withTrimmedRight (4).reduced (3, 0), juce::Justification::centredRight, 1, 1.0f);
+    }
+}
+
+void LoopField::mouseDown (const juce::MouseEvent& e)
+{
+    // the part under the mouse: the text is right-aligned "B. b. s", so the right third is the sixteenths
+    const auto x = e.position.x / (float) juce::jmax (1, getWidth());
+    dragPart = x < 0.55f ? 0 : x < 0.78f ? 1 : 2;
+    dragFrom = value();
+}
+
+void LoopField::mouseDrag (const juce::MouseEvent& e)
+{
+    const auto& song = engine.getSong();
+    const std::int64_t step = dragPart == 0 ? song.barTicks() : dragPart == 1 ? song.beatTicks() : ppq / 4;
+    const auto steps = (std::int64_t) (-e.getDistanceFromDragStartY() / 6); // (one step every 6 px, up = more)
+    set (dragFrom + steps * step);
+}
+
+void LoopField::mouseDoubleClick (const juce::MouseEvent&) { typeIn(); }
+
+void LoopField::typeIn()
+{
+    const auto length = kind == Kind::length;
+    auto* w = new juce::AlertWindow (length ? tr ("Loop Length") : tr ("Loop Start"), tr ("Bars. beats. sixteenths"), juce::MessageBoxIconType::NoIcon);
+    w->addTextEditor ("value", textForSnapshot().removeCharacters (" "));
+    w->addButton (tr ("OK"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<LoopField> (this), w, length] (int r) {
+        if (r != 1 || safe == nullptr)
+            return;
+        const auto& song = safe->engine.getSong();
+        if (const auto t = parse (w->getTextEditorContents ("value"), length, song.barTicks(), song.beatTicks()))
+            safe->set (*t);
+    }), true);
+}
+
+ui::Hint LoopField::hintAt (juce::Point<int>)
+{
+    return { kind == Kind::start ? tr ("Loop Start: drag up or down on the bars, beats or sixteenths; double-click to type")
+                                 : tr ("Loop Length: drag up or down on the bars, beats or sixteenths; double-click to type"),
+             {}, false, false };
 }
 } // namespace lynx::toolbar

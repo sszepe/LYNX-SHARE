@@ -1,5 +1,6 @@
 ---
-source: cac8c5d026
+source: a41bc0cfe2
+review: machine-translated parts (.agr and .scr rows, round 190zx), native review due in 0.1.36
 ---
 LYNX SHARE speichert Projekte als `.lynx`-Dateien. Es öffnet auch Projekte anderer Programme, lädt die gängigen Audiodateien und exportiert Audio, MIDI und Projekte für andere Programme. Die Tabelle listet jedes Format von 0.1.33 alpha.
 
@@ -16,7 +17,7 @@ Ein Projekt, das aus dem Format eines anderen Programms geöffnet wurde, ist ein
 
 | Format | Öffnen | Speichern / Exportieren | Hinweise |
 |---|---|---|---|
-| `.lynx` | `Datei › Öffnen...` | `Datei › Speichern`, mit Autosave | Das eigene Projektformat von LYNX SHARE (JSON). `Datei › Eine Kopie für ein älteres LYNX speichern...` schreibt eine Kopie, die 0.1.27, 0.1.28, 0.1.30, 0.1.31 oder 0.1.32 öffnet, und listet auf, was diese Version nicht behalten kann |
+| `.lynx` | `Datei › Öffnen...` | `Datei › Speichern`, mit Autosave | Das eigene Projektformat von LYNX SHARE (JSON). `Datei › Eine Kopie für ein älteres LYNX speichern...` schreibt eine Kopie, die 0.1.27, 0.1.28, 0.1.29, 0.1.30, 0.1.31 oder 0.1.32 öffnet, und listet auf, was diese Version nicht behalten kann |
 | `.zip` | `Datei › Öffnen...` entpackt es in einen Ordner und öffnet das Projekt darin | `Datei › Exportieren › Gezipptes Loop-Paket...` | Öffnet auch das gezippte Loop-Paket von FL Studio |
 | `.lynxpack` | Öffnet sich nach einer Zusammenfassung. Ein Part wird in das Projekt des Hosts eingefügt | `Datei › Online-Session › Projekt senden...` | Ein Projekt oder ein Part, der in einer [Online-Session](/wiki/online-sessions/) gesendet wurde. Parts mit Plugins von Drittanbietern reisen als Audio-Renders plus Plugin-Einstellungen |
 | `.flp` | `Datei › Öffnen...` | `Datei › Exportieren › FL Studio-Projekt...`, ein FL-Studio-2026-Projekt oder ein gezipptes Loop-Paket | Native Plugins laufen auf nachgebauten Engines unterschiedlicher Genauigkeit. FLEX-Packs werden nie geöffnet. Beim Export werden Instrumente und Effekte nur für LYNX in Audio gerendert oder durch das nächstliegende FL-Plugin ersetzt, und Modulatoren werden weggelassen. Siehe [Umstieg von FL Studio](/wiki/coming-from-fl-studio/) |
@@ -35,6 +36,7 @@ Ein Projekt, das aus dem Format eines anderen Programms geöffnet wurde, ist ein
 | `.aif`, `.aiff` | Als Sample oder Audioclip | `Datei › Exportieren › AIFF-Datei...`, 16-Bit oder 24-Bit | |
 | `.m4a`, `.aac` | Als Sample oder Audioclip | `Datei › Exportieren › M4A-Datei...` (`.m4a`) | AAC (und Apple Lossless in `.m4a`). Geöffnet mit dem Decoder des Systems unter Windows und macOS; unter Linux mit ffmpeg, wenn es installiert ist (sonst sagt LYNX SHARE, wie man es installiert). Im Browser wie die anderen Samples aufgelistet. Export: AAC mit dem Encoder des Systems unter Windows und macOS; unter Linux nicht angeboten |
 | `.wv` | Als Sample | Nein | WavPack-Samples, wie sie in den Packs von FL Studio mitkommen |
+| `.opus`, `.webm`, `.weba`, `.mka` | Als Sample oder Audioclip | Nein | Opus (Ogg Opus, auch in `.ogg`) und WebM- / Matroska-Audio mit Opus oder Vorbis, von LYNX SHARE selbst auf jedem System gelesen (kein ffmpeg). Eine `.webm` oder `.mkv` mit Videospur öffnet sich stattdessen als Video |
 | `.sf2`, `.sf3` | Wird von LYNX Soundfont gespielt. Ein Preset öffnet sich auch als DirectWave-Programm: `In DirectWave öffnen` oder `An das ausgewählte DirectWave senden` im Browser oder `Programm / Bank öffnen...` von DirectWave | Nein | SoundFonts. Als DirectWave-Programm werden Zonen, Loops, Stimmung, die Lautstärkehüllkurve, der Filter, die Modulationshüllkurve und das Vibrato auf die Regler von DirectWave übertragen |
 | `.dwp`, `.dwb` | Doppelklick im Browser, ein Ablegen auf dem Channel Rack oder `Programm / Bank öffnen...` von DirectWave | Speichern von Programm und Bank in DirectWave | DirectWave-Programme und -Bänke. Die Samples werden dort gesucht, wo DirectWave sie sucht |
 | `.gig` | Als DirectWave-Kanal | Nein | GigaStudio-Instrumente: Velocity-Layer, Round Robin, Release-Trigger-Samples, Keyswitches, Loops, Stimmung, die Amp-Hüllkurve und komprimierte Samples. Filter, LFOs und Crossfades stehen im Importbericht |
@@ -42,6 +44,8 @@ Ein Projekt, das aus dem Format eines anderen Programms geöffnet wurde, ist ein
 | `.ncw` | Als Sample oder Audioclip | Nein | Die komprimierten Samples von Kontakt |
 | `.fst` | Aus dem Browser | Nein | Preset eines nativen FL-Studio-Plugins. Nur für die Plugins, für die LYNX SHARE eine Engine hat |
 | `.fsc` | Piano Roll und Event-Editor | Piano Roll und Event-Editor | Score- und Automationsdatei von FL Studio |
+| `.agr` | `Groove-Datei importieren...` im Groove Pool | Nein | Groove-Datei von Ableton Live: Notentimings und Akzente der Vorlage, Base, Quantize, Timing, Random und Velocity. Der eigene Groove Pool eines Live-Sets kommt mit der `.als` |
+| `.scr` | Unter `Layout` im Menü der Schreibtastatur, aus dem Ordner `Typing to piano` von FL Studio und dem eigenen von LYNX SHARE | Nein | Layout der Schreibtastatur von FL Studio. Teilweise: Die Noten der Tasten und gesperrte Tasten werden gelesen |
 | `.lynxpreset`, `.fxp`, `.fxb`, `.vstpreset` | `Preset-Datei laden...` im Preset-Menü eines gehosteten Plugins | `Preset speichern...` und `Preset-Datei exportieren...` | Presets von Plugins von Drittanbietern. `.fxp` und `.fxb` gelten für VST2-Plugins und `.vstpreset` für VST3-Plugins, und nur solange das Plugin in LYNX SHARE läuft |
 | Videodatei | `Datei › Importieren › Videodatei...` legt ein Video in die Playlist | `Auch ein Video mit diesem Mix schreiben` im Export-Fenster | Der Import nutzt unter Windows und macOS die Decoder des Systems und braucht unter Linux FFmpeg. Der Export braucht FFmpeg |
 
@@ -76,7 +80,7 @@ LYNX.exe --export-flp project.lynx out.flp  write an FL Studio project
 
 - Audiodateien über 30 Sekunden werden aus einem Festplatten-Cache gestreamt.
 - Eine `.flp`, `.als`, `.flm`, `.dawproject`, `.band`, `.blx` oder `.mmp` / `.mmpz` wird beim Speichern nie geschrieben. Die Exportbefehle schreiben neue Dateien.
-- `.wv`-Dateien werden nur gelesen.
+- `.wv`-, `.opus`-, `.webm`-, `.weba`- und `.mka`-Dateien werden nur gelesen.
 - Eine `.zip` wird zuerst in einen Ordner entpackt, dann wird das Projekt darin geöffnet.
 - Die eigenen `.bwproject`-Dateien von Bitwig Studio lassen sich nicht öffnen. Exportiere in Bitwig ein DAWproject und öffne dieses, und für den Rückweg nimm `Datei › Exportieren › DAWproject (.dawproject)...`.
 

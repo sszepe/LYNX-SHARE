@@ -1,4 +1,6 @@
 #include "core/Harmor.h"
+#include "core/DetMath.h" // round 190zq-A2: own maths at ChannelDef::engineRev 23
+#include "core/FlCalls.h" // round 190zu-A: FL's calls at ChannelDef::engineRev 23 (FL imports)
 #include "core/HarmorResynth.h"
 #include "core/HostSlide.h"
 #include "core/HarmlessFx.h"
@@ -33,10 +35,10 @@ namespace
 {
 constexpr int bankSize = 520;          // positions: 0 self-oscillation, 1 Sub 1, 2 Sub 3, 3 Sub 4, 4…519 harmonics 1…516
 constexpr double pi = 3.141592653589793;
-const double ln2 = std::log (2.0);
-const double ln001 = std::log (0.01);
-const double log2Of440 = std::log2 (440.0);
-const double x0Log = std::log2 (440.0 * std::pow (2.0, -57.0 / 12.0)); // log2 16.3516 Hz
+const double ln2 = dm::log (2.0);
+const double ln001 = dm::log (0.01);
+const double log2Of440 = dm::log2 (440.0);
+const double x0Log = dm::log2 (440.0 * dm::pow (2.0, -57.0 / 12.0)); // log2 16.3516 Hz
 constexpr double log2Of13081 = 7.031359713524659;
 constexpr double zth = 5.960464477539063e-08;
 constexpr std::uint32_t u32mask = 0xffffffffu;
@@ -107,7 +109,7 @@ T pairwiseSum (const T* a, std::size_t n) noexcept
 inline double fastExp (double x) noexcept
 {
     if (! (x > -700.0 && x < 700.0))
-        return std::exp (x);
+        return dm::exp (x);
     const double ln2hi = 6.93147180369123816490e-01, ln2lo = 1.90821492927058770002e-10;
     const auto n = rnd (x * 1.4426950408889634);
     const auto r = (x - n * ln2hi) - n * ln2lo;
@@ -125,7 +127,7 @@ inline double fastExp (double x) noexcept
 inline double fastLog (double x) noexcept
 {
     if (! (x >= 2.2250738585072014e-308 && x < 1e300))
-        return std::log (x);
+        return dm::log (x);
     std::uint64_t bits;
     std::memcpy (&bits, &x, 8);
     auto e = (int) ((bits >> 52) & 0x7ff) - 1023;
@@ -160,7 +162,7 @@ inline double powInt (double k, int m) noexcept
 double g3 (double x) noexcept
 {
     x = f32 (x);
-    return x == 1.0 ? 1.0 : f32 (f32 (std::exp (x * f32 (std::log (3.0))) - 1.0) * 0.5);
+    return x == 1.0 ? 1.0 : f32 (f32 (dm::exp (x * f32 (dm::log (3.0))) - 1.0) * 0.5);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -375,9 +377,9 @@ std::optional<std::vector<std::uint8_t>> upgradeOldState (const std::vector<std:
             for (std::size_t i = 343; i < 386; ++i)
             {
                 const auto x = (double) (float) ((float) p[i] * 0.001f);
-                const auto t = std::exp (x * std::log (41.0));
-                const auto y = std::log ((double) (float) (t - 1.0) * 37.5 * 0.0511 + 1.0);
-                p[i] = (std::int32_t) std::nearbyint (y * (1.0 / std::log (2.0)) * 111.11111111111111);
+                const auto t = dm::exp (x * dm::log (41.0));
+                const auto y = dm::log ((double) (float) (t - 1.0) * 37.5 * 0.0511 + 1.0);
+                p[i] = (std::int32_t) std::nearbyint (y * (1.0 / dm::log (2.0)) * 111.11111111111111);
             }
         const auto sizeAt = out.size();
         put (0);
@@ -504,6 +506,21 @@ std::optional<StateData> parseCurrent (const std::vector<std::uint8_t>& d)
     }
     if (! S.hasGlobal)
         return std::nullopt;
+    // Round 190yg (190yb's finding): a damaged state's plain parameter far outside its knob's range made the voice / filter
+    // / effects maths non-finite (2^30 in part 8, 11, 12, 39, 52, 54, 55, 57, 60, 69 and global 11, 12, 17, 19, 28, 33, 38),
+    // and two global words crashed the rack (26: a reverb buffer, 43: a vector past max_size). Each plain parameter is held
+    // to the raw range FL's ProcessParam gives it (harmor::flParamRange, read from the DLL, REA_rodada190pr H2); at both
+    // ends of every range the render is finite. Part parameter 32 keeps its value: FL's own "FX Inferno" stores 9 (range
+    // −1…8). Every factory preset (326) renders bit for bit as before.
+    for (int part = 0; part < 2; ++part)
+        if (S.parts[(std::size_t) part].present)
+            for (int i = 0; i < 386; ++i)
+                if (i != 32 && harmor::flParamInState (i))
+                    if (const auto r = harmor::flParamRange (i))
+                        S.parts[(std::size_t) part].p[(std::size_t) i] = std::clamp (S.parts[(std::size_t) part].p[(std::size_t) i], r->first, r->second);
+    for (int i = 0; i < 53; ++i)
+        if (const auto r = harmor::flParamRange (772 + i))
+            S.g[(std::size_t) i] = std::clamp (S.g[(std::size_t) i], r->first, r->second);
     return S;
 }
 
@@ -541,7 +558,7 @@ struct Curve
             length += dx[i];
         }
         c = centre;
-        const auto LN1M = std::log (1000001.0);
+        const auto LN1M = dm::log (1000001.0);
         for (std::size_t i = 1; i < n; ++i)
         {
             const auto t = T[i];
@@ -551,7 +568,7 @@ struct Curve
             if (m >= 3 && m <= 6)
             {
                 const auto v = f32 (1.0 - std::fabs (t) * 0.6);
-                N = rndi (f32 (std::exp (v * LN1M) - 1.0) * 0.001);
+                N = rndi (f32 (dm::exp (v * LN1M) - 1.0) * 0.001);
                 if (m == 3 && t >= 0.0)
                     N += 1;
             }
@@ -567,11 +584,11 @@ struct Curve
             {
                 if (t != 0.0)
                 {
-                    auto q = f32 (std::exp (f32 (std::fabs (t)) * LN1M) - 1.0);
+                    auto q = f32 (dm::exp (f32 (std::fabs (t)) * LN1M) - 1.0);
                     q = t > 0.0 ? q : -q;
                     k10 = q;
                     k14 = f32 (1.0 / std::fabs (q));
-                    k18 = f32 (std::log (std::fabs (q) + 1.0));
+                    k18 = f32 (dm::log (std::fabs (q) + 1.0));
                 }
             }
             else if (m == 3)
@@ -685,7 +702,7 @@ struct Curve
             }
             case 0:
                 if (k10 != 0.0)
-                    return f32 (k10 > 0.0 ? 1.0 - (std::exp ((1.0 - t) * k18) - 1.0) * k14 : (std::exp (t * k18) - 1.0) * k14);
+                    return f32 (k10 > 0.0 ? 1.0 - (dm::exp ((1.0 - t) * k18) - 1.0) * k14 : (dm::exp (t * k18) - 1.0) * k14);
                 return f32 (t);
             case 2: return 0.0; // hold
             case 3: return (double) (float) (double) rndi (t * k10 - k18) * k14;
@@ -693,14 +710,14 @@ struct Curve
             case 6:
             {
                 if (s < 0)
-                    return f32 ((std::sin ((t * k10 + 0.75) * k14) + 1.0) * 0.5);
+                    return f32 ((dm::sin ((t * k10 + 0.75) * k14) + 1.0) * 0.5);
                 const auto v = t * k10 - 0.5;
                 const auto r = rnd (v - 0.5);
                 return f32 (std::fabs ((v - r) * 2.0 - 1.0));
             }
             case 9:
             {
-                const auto g = s < 1 ? (1.0 - std::cos (t * 1.5707963705062866)) : std::sin (t * 1.5707963705062866);
+                const auto g = s < 1 ? (1.0 - dm::cos (t * 1.5707963705062866)) : dm::sin (t * 1.5707963705062866);
                 return f32 (t - (t - g) * k10);
             }
             case 4:
@@ -736,7 +753,7 @@ struct Curve
                 auto f = [&] (double x) {
                     if (k10 == 0.0)
                         return x;
-                    return k10 > 0.0 ? 1.0 - (std::exp ((1.0 - x) * k18) - 1.0) * k14 : (std::exp (x * k18) - 1.0) * k14;
+                    return k10 > 0.0 ? 1.0 - (dm::exp ((1.0 - x) * k18) - 1.0) * k14 : (dm::exp (x * k18) - 1.0) * k14;
                 };
                 if (t < 0.5)
                     return f32 (f (t * 2.0) * 0.5);
@@ -873,7 +890,7 @@ std::vector<double> harmonicPositions (double length)
     std::vector<double> xs (516);
     const auto L = length / 9.0;
     for (int i = 0; i < 516; ++i)
-        xs[(std::size_t) i] = std::log2 ((double) (i + 1)) * L;
+        xs[(std::size_t) i] = dm::log2 ((double) (i + 1)) * L;
     return xs;
 }
 
@@ -918,6 +935,8 @@ struct EnvDef
             scale[(std::size_t) i] = f32 (kn[(std::size_t) i] / 128.0);
         rate = r;
         const auto n = c.size();
+        if (sus >= n || loop >= n - 1) // (round 190yb: a damaged state's points past the end: none)
+            sus = sus >= n ? -1 : sus, loop = loop >= n - 1 ? -1 : loop;
         rel = sus >= 0 ? sus : (loop >= 0 ? n - 1 : -1);
         weights();
         // arpeggio markers act when one lies at or before the sustain point and the loop has a length (+0x8d, +0x8c)
@@ -1155,11 +1174,11 @@ struct LfoGen
     {
         const auto ten = knobs[1], skew = knobs[2], pw = knobs[3];
         const auto x = f32 (std::abs (ten) * f32 (0.0078125));
-        auto d5 = f32 (std::exp (x * std::log (21.0)) - 1.0) * 0.05;
-        d5 = std::exp (f32 (d5) * std::log (999999984306749440.0));
+        auto d5 = f32 (dm::exp (x * dm::log (21.0)) - 1.0) * 0.05;
+        d5 = dm::exp (f32 (d5) * dm::log (999999984306749440.0));
         T = f32 (f32 (d5 - 1.0) * sgn ((double) ten));
         if (T != 0.0)
-            k3 = f32 (1.0 / std::fabs (T)), k4 = f32 (std::log (std::fabs (T) + 1.0));
+            k3 = f32 (1.0 / std::fabs (T)), k4 = f32 (dm::log (std::fabs (T) + 1.0));
         const auto sk = f32 (skew * f32 (0.00390625));
         const auto p = f32 (pw * f32 (0.0078125));
         uni = (flags & 4) != 0;
@@ -1203,8 +1222,8 @@ struct LfoGen
             if (T == 0.0)
                 return a;
             if (T > 0.0)
-                return 1.0 - (std::exp ((1.0 - a) * k4) - 1.0) * k3;
-            return (std::exp (a * k4) - 1.0) * k3;
+                return 1.0 - (dm::exp ((1.0 - a) * k4) - 1.0) * k3;
+            return (dm::exp (a * k4) - 1.0) * k3;
         };
         if (! uni)
         {
@@ -1281,7 +1300,7 @@ struct Art
             lfoEnv.build (lp, 0.5, lrate, false);
             gen.build (lp.lfo, lp.lfo2, flags);
             const auto v = f32 (lp.lfo[0] * 1.52587890625e-05);
-            const auto inc = f32 (std::exp (f32 (v) * std::log (10001.0)) - 1.0) * 6871947.6736 * lrate;
+            const auto inc = f32 (dm::exp (f32 (v) * dm::log (10001.0)) - 1.0) * 6871947.6736 * lrate;
             lfoInc98 = (double) rndi (std::min (inc, 805306368.0));
             lfoInc = (flags & 8) != 0 ? 0.0 : lfoInc98;
         }
@@ -1492,7 +1511,7 @@ const double ln10over20 = 0.115129255; // float32 runtime constant (0x92bff8)
 double dbOf2 (double x) noexcept // float(exp(float(f32(x·−72)·f32(ln10/20))))
 {
     const auto a = (float) (x * -72.0);
-    return f32 (std::exp ((double) (a * (float) ln10over20)));
+    return f32 (dm::exp ((double) (a * (float) ln10over20)));
 }
 double p16 (double x) noexcept
 {
@@ -1545,7 +1564,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (1024, s);
         for (int i = 0; i < 1024; ++i)
         {
-            const auto c = std::cos ((1.0 - i * s) * pi) + 1.0;
+            const auto c = dm::cos ((1.0 - i * s) * pi) + 1.0;
             const auto v = code == 4 ? 1.0 - c * 0.5 : c * 0.5;
             t[(std::size_t) i] = (float) (v * v);
         }
@@ -1556,7 +1575,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (2048, s);
         for (int i = 0; i < 2048; ++i)
         {
-            const auto c = std::cos ((1.0 - i * s) * twoPi) + 1.0;
+            const auto c = dm::cos ((1.0 - i * s) * twoPi) + 1.0;
             const auto v = code == 5 ? 1.0 - c * 0.5 : c * 0.5;
             t[(std::size_t) i] = (float) (v * v);
         }
@@ -1568,7 +1587,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         for (int i = 0; i < 1024; ++i)
         {
             const auto x = 1.0 - i * s;
-            t[(std::size_t) i] = (float) (f32 (std::exp (f32 (x) * std::log (1001.0))) - 1.0);
+            t[(std::size_t) i] = (float) (f32 (dm::exp (f32 (x) * dm::log (1001.0))) - 1.0);
             t[(std::size_t) i] = (float) ((double) t[(std::size_t) i] * 0.00075 + x * 0.25);
         }
         T = Table (std::move (t), 0, 1, 0);
@@ -1578,7 +1597,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (4096, s);
         for (int i = 0; i < 4096; ++i)
         {
-            const auto c = (std::cos ((1.0 - i * s) * 25.132741228718345) + 1.0) * 0.5;
+            const auto c = (dm::cos ((1.0 - i * s) * 25.132741228718345) + 1.0) * 0.5;
             t[(std::size_t) i] = (float) (c * c);
         }
         T = Table (std::move (t), 0.5 * 4095, 1, 1);
@@ -1590,7 +1609,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (N, s);
         for (int i = 0; i < N; ++i)
         {
-            const auto c = std::cos ((1.0 - i * s * 0.5) * pi);
+            const auto c = dm::cos ((1.0 - i * s * 0.5) * pi);
             if (code == 8)
                 t[(std::size_t) i] = (float) (1.0 - (c + 1.0));
             else
@@ -1606,8 +1625,8 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (1024, s);
         for (int i = 0; i < 1024; ++i)
         {
-            const auto a = 1.0 - (std::cos ((1.0 - i * s) * 9.42477796076938) + 1.0) * 0.5;
-            t[(std::size_t) i] = (float) (a * (1.0 - (std::cos ((1.0 - i * s) * pi) + 1.0) * 0.5));
+            const auto a = 1.0 - (dm::cos ((1.0 - i * s) * 9.42477796076938) + 1.0) * 0.5;
+            t[(std::size_t) i] = (float) (a * (1.0 - (dm::cos ((1.0 - i * s) * pi) + 1.0) * 0.5));
         }
         T = Table (std::move (t), 0, 1, 0);
     }
@@ -1618,7 +1637,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         for (int i = 0; i < N; ++i)
             if (i < half)
             {
-                const auto v = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.25;
+                const auto v = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.25;
                 t[(std::size_t) i] = (float) (v * v);
             }
             else
@@ -1633,9 +1652,9 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (1024, s);
         for (int i = 0; i < 1024; ++i)
         {
-            const auto c = std::cos ((1.0 - i * s) * pi);
+            const auto c = dm::cos ((1.0 - i * s) * pi);
             const auto a = (float) ((1.0 - (c + 1.0) * 0.5) * 18.0 + -18.0);
-            t[(std::size_t) i] = (float) std::exp ((double) (a * (float) ln10over20));
+            t[(std::size_t) i] = (float) dm::exp ((double) (a * (float) ln10over20));
         }
         T = Table (std::move (t), 0, 1, 0);
     }
@@ -1644,8 +1663,8 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (4096, s);
         for (int i = 0; i < 4096; ++i)
         {
-            const auto a = (std::cos ((1.0 - i * s) * 37.69911184307752) + 1.0) * 0.5;
-            const auto b = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
+            const auto a = (dm::cos ((1.0 - i * s) * 37.69911184307752) + 1.0) * 0.5;
+            const auto b = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
             t[(std::size_t) i] = (float) (a * a * b * b + b * 0.125);
         }
         T = Table (std::move (t), 0.5 * 4095, 1, 1);
@@ -1657,7 +1676,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         s = 0.5 / M;
         for (int i = 0; i < M; ++i)
         {
-            auto v = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
+            auto v = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
             v = v * v;
             t[(std::size_t) i] = t[(std::size_t) (N - 1 - i)] = (float) v;
         }
@@ -1668,14 +1687,14 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (1024, s);
         for (int i = 0; i < 1024; ++i)
         {
-            const auto c = std::cos ((1.0 - i * s) * twoPi);
+            const auto c = dm::cos ((1.0 - i * s) * twoPi);
             if (code == 100)
                 t[(std::size_t) i] = (float) ((1.0 - (c + 1.0) * 0.5) * 7.0 - 1.0);
             else
             {
                 auto v = (1.0 - (c + 1.0) * 0.5) * 6.8 - 0.8;
                 if (i > 512)
-                    v = v - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 3.0;
+                    v = v - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 3.0;
                 t[(std::size_t) i] = (float) v;
             }
         }
@@ -1688,8 +1707,8 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         const auto d16 = s * 9.42477796076938;
         for (int i = 0; i < N; ++i)
         {
-            const auto d30 = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
-            t[(std::size_t) i] = (float) (std::cos ((i - N / 2) * d16) * d30 * 6.25);
+            const auto d30 = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
+            t[(std::size_t) i] = (float) (dm::cos ((i - N / 2) * d16) * d30 * 6.25);
         }
         T = Table (std::move (t), 0.5 * (N - 1), 1, 0);
     }
@@ -1701,7 +1720,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         s = 0.5 / M;
         for (int i = 0; i < M; ++i)
         {
-            auto v = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
+            auto v = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
             v = code == 102 ? v * 5.8 : v * v * 5.4;
             t[(std::size_t) i] = (float) v;
             t[(std::size_t) (N - 1 - i)] = (float) v;
@@ -1723,7 +1742,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (N, s);
         for (int i = 0; i < N; ++i)
         {
-            const auto v = 1.0 - (std::cos ((1.0 - i * s) * 12.566370614359172) + 1.0) * 0.5;
+            const auto v = 1.0 - (dm::cos ((1.0 - i * s) * 12.566370614359172) + 1.0) * 0.5;
             t[(std::size_t) i] = (float) (v * v * 6.2);
         }
         T = Table (std::move (t), 0.5 * (N - 1), 1, 0);
@@ -1733,7 +1752,7 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         const int N = 682;
         auto t = mk (N, s);
         for (int i = 0; i < N; ++i)
-            t[(std::size_t) i] = (float) (-(1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5) * 8.0);
+            t[(std::size_t) i] = (float) (-(1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5) * 8.0);
         T = Table (std::move (t), 0.5 * (N - 1), 1, 0);
     }
     else if (code == 107)
@@ -1742,10 +1761,10 @@ std::optional<Table> shapeTable (int code, const Curve* curve)
         auto t = mk (N, s);
         for (int i = 0; i < N; ++i)
         {
-            const auto d31 = 1.0 - (std::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
+            const auto d31 = 1.0 - (dm::cos ((1.0 - i * s) * twoPi) + 1.0) * 0.5;
             const auto d30 = (i - h) * 2 * s * 2 * pi;
-            const auto sc = i == h ? 1.0 : std::sin (d30) / d30;
-            const auto p = d31 == 0.0 ? 0.0 : std::pow (d31, 0.00125);
+            const auto sc = i == h ? 1.0 : dm::sin (d30) / d30;
+            const auto p = d31 == 0.0 ? 0.0 : dm::pow (d31, 0.00125);
             t[(std::size_t) i] = (float) (-sc * p * 10.0);
         }
         T = Table (std::move (t), 0.5 * (N - 1), 1, 0);
@@ -1816,12 +1835,12 @@ GlobalEq globalEq (const Curve& curve, float mix)
     auto d = (double) tab[240] * 0.5;
     auto st = 1.0 / 240.0;
     for (int i = 0; i < 240; ++i)
-        tab[(std::size_t) i] = (float) ((std::cos ((1.0 - i * st) * pi) + 1.0) * d);
+        tab[(std::size_t) i] = (float) ((dm::cos ((1.0 - i * st) * pi) + 1.0) * d);
     d = (double) tab[2400] * 0.5;
     const int M = N - 0x961;
     st = 1.0 / M;
     for (int i = 1; i <= M; ++i)
-        tab[(std::size_t) (2400 + i)] = (float) ((std::cos (i * st * pi) + 1.0) * d);
+        tab[(std::size_t) (2400 + i)] = (float) ((dm::cos (i * st * pi) + 1.0) * d);
     tab.resize ((std::size_t) N);
     for (auto& v : tab)
     {
@@ -1834,7 +1853,7 @@ GlobalEq globalEq (const Curve& curve, float mix)
     while (i >= 1 && tab[(std::size_t) i] <= 0.0f)
         --i;
     GlobalEq g;
-    g.fmax = f32 (std::pow (2.0, x0Log + i / 240.0));
+    g.fmax = f32 (dm::pow (2.0, x0Log + i / 240.0));
     zeroCut (tab, zth);
     const auto k = trimTable (tab);
     o = f32 (o - k);
@@ -1890,7 +1909,7 @@ PhaserInfo phaserInfo (int code) noexcept
 double l72f (double d) noexcept
 {
     const auto a = (float) (d * -72.0);
-    return f32 (std::exp ((double) (a * (float) (std::log (10.0) / 20.0)))) * (1.0 - std::pow (d, 16.0));
+    return f32 (dm::exp ((double) (a * (float) (dm::log (10.0) / 20.0)))) * (1.0 - dm::pow (d, 16.0));
 }
 
 std::vector<float> phaserTable (int code)
@@ -1902,50 +1921,50 @@ std::vector<float> phaserTable (int code)
     {
         auto& v = T[(std::size_t) i];
         if (code == 200)
-            v = std::sin (th (i, 3 * N / 4)) + 1.0;
+            v = dm::sin (th (i, 3 * N / 4)) + 1.0;
         else if (code == 201)
         {
             const auto a = std::fabs (1.0 - ((i + N / 2) % N) * (2.0 / N));
             v = a * a;
         }
         else if (code == 202)
-            v = std::sin (i * pi / N);
+            v = dm::sin (i * pi / N);
         else if (code == 203)
         {
-            const auto s = std::sin (th (i, 3 * N / 4)) * 0.5 + 0.5;
-            v = std::pow (std::pow (s, 3.0), 2.0);
+            const auto s = dm::sin (th (i, 3 * N / 4)) * 0.5 + 0.5;
+            v = dm::pow (dm::pow (s, 3.0), 2.0);
         }
         else if (code == 204)
             v = l72f (1.0 - std::fabs (1.0 - ((i + N / 2) % N) * (2.0 / N)));
         else if (code == 205)
         {
-            const auto s = std::pow (std::sin (th (i, 3 * N / 4)) * 0.5 + 0.5, 2.0);
+            const auto s = dm::pow (dm::sin (th (i, 3 * N / 4)) * 0.5 + 0.5, 2.0);
             v = l72f (1.0 - s * s);
         }
         else if (code == 206)
         {
-            const auto a = 1.0 - (std::sin (th (i, N / 4)) * 0.5 + 0.5);
+            const auto a = 1.0 - (dm::sin (th (i, N / 4)) * 0.5 + 0.5);
             const auto t1 = l72f (a);
-            const auto b = std::sin (th (i, 3 * N / 4)) * 0.5 + 0.5;
+            const auto b = dm::sin (th (i, 3 * N / 4)) * 0.5 + 0.5;
             const auto t2 = l72f (1.0 - b * b);
             v = f32 (t1) + t2 * 4.0;
         }
         else if (code == 209)
-            v = std::sin (th (i, 3 * N / 4));
+            v = dm::sin (th (i, 3 * N / 4));
     }
     if (code == 207)
     {
         const auto l50 = 1.0 / (N - 1);
         for (int i = 0; i < N; ++i)
-            T[(std::size_t) ((i + N / 8) % N)] = (std::sin ((4 * i * l50 + 0.75) * 2.0 * pi) + 1.0) * (1.0 - i * l50);
+            T[(std::size_t) ((i + N / 8) % N)] = (dm::sin ((4 * i * l50 + 0.75) * 2.0 * pi) + 1.0) * (1.0 - i * l50);
     }
     if (code == 208)
         for (int i = 0; i < N / 2; ++i)
         {
-            const auto s = std::sin (((i + 3 * N / 8) % N) * (4.0 * pi / N));
-            const auto e = std::exp (f32 (1.0 - std::fabs (s)) * std::log (1000001.0));
+            const auto s = dm::sin (((i + 3 * N / 8) % N) * (4.0 * pi / N));
+            const auto e = dm::exp (f32 (1.0 - std::fabs (s)) * dm::log (1000001.0));
             const auto f = (1.0 - f32 (e - 1.0) / 1000000.0) * sgn (s) + 1.0;
-            T[(std::size_t) (i + N / 4)] = std::pow (f, 3.0);
+            T[(std::size_t) (i + N / 4)] = dm::pow (f, 3.0);
         }
     std::vector<double> sq ((std::size_t) N);
     for (int i = 0; i < N; ++i)
@@ -2159,7 +2178,7 @@ ImageData parseImage (const std::vector<std::uint8_t>& t)
     return im;
 }
 
-inline float expF (float x) noexcept { return (float) std::exp ((double) x); }     // IPP Exp_32f (taken as correctly rounded)
+inline float expF (float x) noexcept { return (float) dm::exp ((double) x); }     // IPP Exp_32f (taken as correctly rounded)
 
 // IPP's 11-bit vector functions, which Harmor calls at precision "Average" (plugin +0x1150 Exp_32f_A11, +0x1158
 // Ln_32f_A11; A24 above) — measured black-box on FL's dsp_ippv2_x64.dll (REA_rodada165g-flbeta165h §3): the AVX2
@@ -2171,7 +2190,7 @@ inline float fma32 (float a, float b, float c) noexcept { return (float) ((doubl
 inline float ippExpA11 (float x) noexcept
 {
     if (! (x > -87.3f && x < 88.7f)) // denormal / overflow range (and NaN): IPP's own handling is not modelled
-        return (float) std::exp ((double) x);
+        return (float) dm::exp ((double) x);
     const auto n = std::nearbyint (x * 0x1.715476p+0f);  // round(x·log2 e)
     const auto r = fma32 (-n, 0x1.62e430p-1f, x);        // x − n·ln 2
     const auto q = fma32 (fma32 (fma32 (0x1.52c758p-3f, r, 0x1.01e5acp-1f), r, 0x1.0007bcp+0f), r, 1.0f);
@@ -2181,7 +2200,7 @@ inline float ippExpA11 (float x) noexcept
 inline float ippLnA11 (float x) noexcept
 {
     if (! (x >= 1.17549435e-38f && x <= 3.40282347e+38f)) // zero, negative, denormal, inf, NaN
-        return (float) std::log ((double) x);
+        return (float) dm::log ((double) x);
     std::int32_t bits;
     std::memcpy (&bits, &x, 4);
     const auto e = (bits - 0x3f2aaaab) >> 23; // x = 2^e·m, m in [2/3, 4/3)
@@ -2217,7 +2236,7 @@ struct Image
     std::array<float, bankSize> fmask {};   // image freq local mask (part +0x180)
     int fmaskSt = 0, fmaskN = 0;
 
-    static float pix2ampK() noexcept { return (float) (std::log (256.0) / 255.0); }
+    static float pix2ampK() noexcept { return (float) (dm::log (256.0) / 255.0); }
 
     // FUN_007981f0: (256^(pix/255) − 1) / 255 for one column
     void pix2amp (const float* col, float* out) const noexcept
@@ -2359,9 +2378,9 @@ struct Image
         }
         else
         {
-            k30 = (float) (std::log (x + 1.0) * 0.00392156862745098);
+            k30 = (float) (dm::log (x + 1.0) * 0.00392156862745098);
             k34 = (float) (1.0 / x);
-            const auto fv = (float) ((std::exp ((double) (170.0f * k30)) - 1.0) * (double) k34);
+            const auto fv = (float) ((dm::exp ((double) (170.0f * k30)) - 1.0) * (double) k34);
             k34 = (float) (((double) k38 * 0.192113518714905) / (x * (double) fv));
         }
     }
@@ -2554,7 +2573,7 @@ struct Image
         std::array<float, 9> win {};
         std::array<double, 9> wd {};
         for (int i = 0; i < 9; ++i)
-            win[(std::size_t) i] = (float) (0.5 - std::cos (6.283185307179586 / 8.0 * i) * 0.5), wd[(std::size_t) i] = win[(std::size_t) i];
+            win[(std::size_t) i] = (float) (0.5 - dm::cos (6.283185307179586 / 8.0 * i) * 0.5), wd[(std::size_t) i] = win[(std::size_t) i];
         const auto g = (float) (1.0 / (double) (float) pairwiseSum (wd.data(), 9));
         std::vector<float> pad ((std::size_t) cols + 8);
         for (int i = 0; i < cols + 8; ++i)
@@ -2583,8 +2602,8 @@ struct Image
         }
         if (! (f0 > 2.0f))
             f0 = 2.0f;
-        const auto fac = (float) std::exp ((double) x * -0.0008333333333333334 * ln2);
-        const auto c = (float) (1.0 - std::exp (-4.6051701859880918 / (double) (f0 * 3.0f)));
+        const auto fac = (float) dm::exp ((double) x * -0.0008333333333333334 * ln2);
+        const auto c = (float) (1.0 - dm::exp (-4.6051701859880918 / (double) (f0 * 3.0f)));
         float* env = tmp;            // n + 1
         float* fine = tmp + n + 1;   // n
         float* outp = fine + n;      // n
@@ -2822,8 +2841,8 @@ struct Part
             v[1] = v[4];
             const auto L = c.length / 9.0;
             const double sub0 = submode == 0 ? 0.5 : 0.0, sub1 = submode == 0 ? 1.5 : 0.0;
-            v[2] = (float) c.valueAt (std::log2 (sub0 + 1.0) * L);
-            v[3] = (float) c.valueAt (std::log2 (sub1 + 1.0) * L);
+            v[2] = (float) c.valueAt (dm::log2 (sub0 + 1.0) * L);
+            v[3] = (float) c.valueAt (dm::log2 (sub1 + 1.0) * L);
         }
         v[0] = 1.0f;
         return v;
@@ -2864,8 +2883,8 @@ struct Part
             auto& a = arts[(std::size_t) i];
             if (v < 1001)
             {
-                const auto Nn = (fs * (std::exp (v * 0.009 * ln2) - 1.0)) / (B * 51.1);
-                a.smooth = Nn > 0.0 ? f32 (std::exp (ln001 / Nn)) : 0.0;
+                const auto Nn = (fs * (dm::exp (v * 0.009 * ln2) - 1.0)) / (B * 51.1);
+                a.smooth = Nn > 0.0 ? f32 (dm::exp (ln001 / Nn)) : 0.0;
             }
             else
                 a.smooth = 1.0;
@@ -2883,7 +2902,7 @@ struct Part
                 ratio[(std::size_t) (4 + i)] = 1.0 + (double) i * d;
         else
         {
-            const auto qd = std::pow (2.0, d * 0.125);
+            const auto qd = dm::pow (2.0, d * 0.125);
             double v = 1.0;
             for (int i = 0; i < 516; ++i)
             {
@@ -2899,26 +2918,26 @@ struct Part
         buildTimbre (pd);
         auto geq = globalEq (Curve (shp[17].pts), pd.Fl (0x30));
         geqT = std::move (geq.table);
-        const auto neglog2d = f32 (-(std::log (d) * 1.4426950408889634));
+        const auto neglog2d = f32 (-(dm::log (d) * 1.4426950408889634));
         if (pmode == 0)
         {
-            l2fmax = f32 (std::log (geq.fmax) * 1.4426950408889634);
-            k19c = f32 (std::exp (neglog2d * ln2) * 8.0);
+            l2fmax = f32 (dm::log (geq.fmax) * 1.4426950408889634);
+            k19c = f32 (dm::exp (neglog2d * ln2) * 8.0);
         }
-        fmax = f32 (geq.fmax * std::exp ((double) (0.0625f + (float) neglog2d) * ln2));
+        fmax = f32 (geq.fmax * dm::exp ((double) (0.0625f + (float) neglog2d) * ln2));
         const auto& g = S.g;
         main = g3 (g[11] * 0.001);
         abmix = g[10];
         mainLfo = f32 (g[15] * milli);
         modx = f32 (g[0] * 0.001953125), mody = f32 (g[1] * 0.001953125), modz = f32 (g[2] * 0.001953125);
         // X/Y/Z smoothed per control block (FUN_008826b0), 100 ms; off when global misc +0x39 is 0
-        xyzC = S.gmisc[0x39] != 0 ? (float) std::exp (-4.6051701859880918 / ((fs * 0.1) / B)) : 0.0f;
+        xyzC = S.gmisc[0x39] != 0 ? (float) dm::exp (-4.6051701859880918 / ((fs * 0.1) / B)) : 0.0f;
         {
             // note start delay [DECOMP FUN_00879540 parameter 2]: p < 0: (2^(−p/48) − 1)/255 s, p ≥ 0: p·0.3125/tempo
             // (float tempo), in float, times the integer sample rate
             const auto pd = p[2];
             const auto sec = pd >= 0 ? (float) ((double) pd * 0.3125 / (double) (float) bpm)
-                                     : (float) ((std::exp ((double) pd * -0.020833333333333332 * ln2) - 1.0) * 0.00392156862745098);
+                                     : (float) ((dm::exp ((double) pd * -0.020833333333333332 * ln2) - 1.0) * 0.00392156862745098);
             delaySmp = sec * (float) (int) fs;
         }
         {
@@ -2935,22 +2954,22 @@ struct Part
                 const auto w = (float) (1.0 / (double) (N + 1) * 3.141592653589793);
                 fadeIn.resize ((std::size_t) N);
                 for (int i = 0; i < N; ++i)
-                    fadeIn[(std::size_t) i] = (float) (((double) (float) std::cos ((double) ((float) (N - i) * w)) + 1.0) * 0.5);
+                    fadeIn[(std::size_t) i] = (float) (((double) (float) dm::cos ((double) ((float) (N - i) * w)) + 1.0) * 0.5);
             }
         }
         misc47 = pd.I (0x47);
         {
             const auto x = f32 (std::abs (glideV) * milli);
-            const auto gv = x == 1.0 ? 1.0 : f32 ((std::exp (x * f32 (std::log (7.0))) - 1.0) * f32 (1.0 / 6.0));
+            const auto gv = x == 1.0 ? 1.0 : f32 ((dm::exp (x * f32 (dm::log (7.0))) - 1.0) * f32 (1.0 / 6.0));
             const auto N = std::max (1.0, f32 (gv * 25.0) * 0.001 * fs);
-            glide = f32 (std::exp (ln001 / N));
-            glideHz = glideV < 1 ? 0.0 : f32 (ln001 / (N * std::exp (0.057762265046662105 * 3.0) * 308.0));
+            glide = f32 (dm::exp (ln001 / N));
+            glideHz = glideV < 1 ? 0.0 : f32 (ln001 / (N * dm::exp (0.057762265046662105 * 3.0) * 308.0));
         }
         mainpitch = (double) g[14];
         const auto p41 = p[41] != 0 ? p[41] : 1;
         const auto pr = p[40] > 0 ? p[40] / (p41 * 10000.0) : 1.0;
-        pitch = f32 (mainpitch + (std::log (pr) * 1.4426950408889634 * 1200.0 - 1200.0));
-        part30 = std::log (pr) * 1.4426950408889634 * 1200.0 - 1200.0;
+        pitch = f32 (mainpitch + (dm::log (pr) * 1.4426950408889634 * 1200.0 - 1200.0));
+        part30 = dm::log (pr) * 1.4426950408889634 * 1200.0 - 1200.0;
         phase0 = f32 (p[0] * milli);
         {
             const auto x1 = f32 (p[1] * milli);
@@ -2968,13 +2987,13 @@ struct Part
         pitchamt = f32 (p[44] * 2.0);
         blurOn = pd.misc[0x46] != 0;
         auto tbcoef = [&] (int v) {
-            const auto Nn = ((std::exp ((double) ((float) v * 0.01f) * ln2) - 1.0) * 0.001 * fs) / B;
-            return ! (Nn > 0.0) ? 0.0f : (float) std::exp (-4.6051701859880918 / Nn);
+            const auto Nn = ((dm::exp ((double) ((float) v * 0.01f) * ln2) - 1.0) * 0.001 * fs) / B;
+            return ! (Nn > 0.0) ? 0.0f : (float) dm::exp (-4.6051701859880918 / Nn);
         };
         tbA = tbcoef (p[21]), tbD = tbcoef (p[22]);
         {
             const auto x8 = (float) p[8] * 0.0009765625f;
-            protAmt = x8 == 1.0f ? 1.0f : (float) ((std::exp ((double) (x8 * 2.39789534f)) - 1.0) * (double) 0.1f);
+            protAmt = x8 == 1.0f ? 1.0f : (float) ((dm::exp ((double) (x8 * 2.39789534f)) - 1.0) * (double) 0.1f);
         }
         lvl248 = (float) p[9] * 0.0009765625f;
         blurMix = (float) ((double) ((long long) p[20] * p[20]) * 1e-06);
@@ -2985,8 +3004,8 @@ struct Part
                 blurShape[(std::size_t) side] = { 0.0f, 0.0f };
             else
             {
-                const auto e = std::exp ((double) ((float) q * 0.001f) * std::log (1000001.0)) - 1.0;
-                blurShape[(std::size_t) side] = { (float) std::log ((double) (float) e + 1.0), (float) (1.0 / (double) (float) e) };
+                const auto e = dm::exp ((double) ((float) q * 0.001f) * dm::log (1000001.0)) - 1.0;
+                blurShape[(std::size_t) side] = { (float) dm::log ((double) (float) e + 1.0), (float) (1.0 / (double) (float) e) };
             }
         }
         {
@@ -3031,16 +3050,16 @@ struct Part
         nuni = std::min (std::max (1, p[34]), 9);
         unitype = p[35];
         uniGain = nuni < 2 ? 1.0
-                           : f32 (1.0 - (double) ((float) f32 (std::exp (f32 (1.0 - f32 (1.0 / nuni)) * std::log (3.0)) - 1.0) * 0.5f));
+                           : f32 (1.0 - (double) ((float) f32 (dm::exp (f32 (1.0 - f32 (1.0 / nuni)) * dm::log (3.0)) - 1.0) * 0.5f));
         uniPh = f32 (p[39] * milli);
         uniInv = p[36] > 0;
         uniPan = p[37] < 0xc1 ? f32 (p[37] * 0.005208333333333333) : f32 ((p[37] - 0xc0) * 0.046875 + 1.0);
-        uniS = f32 (f32 (std::exp ((double) ((float) p[38] * 0.00390625f) * std::log (41.0)) - 1.0) * 1.875);
+        uniS = f32 (f32 (dm::exp ((double) ((float) p[38] * 0.00390625f) * dm::log (41.0)) - 1.0) * 1.875);
         uniTable();
         {
             double pt = 0.0;
             if (p[49] < 0)
-                pt = (fs * (std::exp (p[49] * -0.015625 * ln2) - 1.0)) / (B * 42.0);
+                pt = (fs * (dm::exp (p[49] * -0.015625 * ln2) - 1.0)) / (B * 42.0);
             else
                 pt = ((fs * p[49]) * 0.3125) / (bpm * B);
             portaT = p[47] != 0 ? f32 (pt) : f32 (-pt);
@@ -3048,7 +3067,7 @@ struct Part
             portaLim = p[50];
         }
         tremD = f32 (p[17] * milli);
-        tremRate = f32 (std::exp ((6.0 - p[18] * 0.001) * ln2) * (1.0 / fs));
+        tremRate = f32 (dm::exp ((6.0 - p[18] * 0.001) * ln2) * (1.0 / fs));
         {
             auto g19 = p[19] * 0.001;
             if (std::fabs (g19) >= 1.0)
@@ -3056,7 +3075,7 @@ struct Part
             tremGap = f32 (f32 (g19) * pi);
         }
         vibDepth = f32 (p[45] * 0.1);
-        vibRate = f32 (std::exp ((3.0 - f32 (p[46] * milli)) * ln2) * (1.0 / fs));
+        vibRate = f32 (dm::exp ((3.0 - f32 (p[46] * milli)) * ln2) * (1.0 / fs));
         {
             // harmonic randomness (FUN_008895a0): curve 0x2f rendered like a timbre, centre 0.5, trimmed on 0, × 8 ln 2
             const Curve c (shp[4].pts, 0.5);
@@ -3114,7 +3133,7 @@ struct Part
             if (c == 3)
                 b69 = false;
         }
-        hzS = f32 (std::exp ((double) ((float) p[29] * 0.00390625f) * ln2) * 1.3310003559094952);
+        hzS = f32 (dm::exp ((double) ((float) p[29] * 0.00390625f) * ln2) * 1.3310003559094952);
         hzW = f32 (p[28] * milli);
         phCode = pd.I (0x28);
         if (p[76] > 0)
@@ -3163,7 +3182,7 @@ struct Part
         phW = f32 (p[78] * 0.0001);
         {
             const auto tpo = (double) ((float) bpm / (float) (fs * 3840.0));
-            phRate = sgn (p[80]) * std::exp ((double) ((float) std::abs (p[80]) * 0.001f) * ln2) * tpo;
+            phRate = sgn (p[80]) * dm::exp ((double) ((float) std::abs (p[80]) * 0.001f) * ln2) * tpo;
         }
         prismK = f32 (p[26] * milli);
         prismMul = pd.I (0x0c);
@@ -3187,8 +3206,8 @@ struct Part
                     prismTab[(std::size_t) (4 + i)] = v[(std::size_t) i];
                 prismTab[1] = prismTab[4];
                 const auto L = c.length / 9.0;
-                prismTab[2] = c.valueAt (std::log2 (sub0 + 1.0) * L);
-                prismTab[3] = c.valueAt (std::log2 (sub0 + 1.0) * L); // FUN_008890d0 reads the Sub 3 position for both
+                prismTab[2] = c.valueAt (dm::log2 (sub0 + 1.0) * L);
+                prismTab[3] = c.valueAt (dm::log2 (sub0 + 1.0) * L); // FUN_008890d0 reads the Sub 3 position for both
             }
             prismTab[0] = 0.0;
             for (auto& v : prismTab)
@@ -3209,22 +3228,22 @@ struct Part
                 pv[1] = pv[4];
                 const auto L = c.length / 9.0;
                 const double sub0 = submode == 0 ? 0.5 : 0.0, sub1 = submode == 0 ? 1.5 : 0.0;
-                pv[2] = (float) c.valueAt (std::log2 (sub0 + 1.0) * L);
-                pv[3] = (float) c.valueAt (std::log2 (sub1 + 1.0) * L);
+                pv[2] = (float) c.valueAt (dm::log2 (sub0 + 1.0) * L);
+                pv[3] = (float) c.valueAt (dm::log2 (sub1 + 1.0) * L);
             }
             pv[0] = 1.0f;
             pkTab[0] = 1.0f;
             for (int i = 1; i < bankSize; ++i)
-                pkTab[(std::size_t) i] = (float) (1.0 / std::exp (f32 (f32 (pv[(std::size_t) i] - 1.0f) * 16.0) * ln2));
+                pkTab[(std::size_t) i] = (float) (1.0 / dm::exp (f32 (f32 (pv[(std::size_t) i] - 1.0f) * 16.0) * ln2));
             pkBase = ln001 * B / fs;
             // the DLL's own table (part +0x258) holds the reciprocal 2^((v − 1)·16); the pluck blend (mode 5) multiplies
             // timbre 2 by it (at least 2^-16, FUN_0088f310)
             pkTabDll[0] = 1.0f;
             for (int i = 1; i < bankSize; ++i)
-                pkTabDll[(std::size_t) i] = (float) std::exp (f32 (f32 (pv[(std::size_t) i] - 1.0f) * 16.0) * ln2);
+                pkTabDll[(std::size_t) i] = (float) dm::exp (f32 (f32 (pv[(std::size_t) i] - 1.0f) * 16.0) * ln2);
             if (blend == 5)
             {
-                const auto lo = (float) std::exp (ln2 * -16.0);
+                const auto lo = (float) dm::exp (ln2 * -16.0);
                 for (std::size_t i = 0; i < bankSize; ++i)
                     T2[i] = std::max (T2raw[i] * pkTabDll[i], lo);
             }
@@ -3235,7 +3254,7 @@ struct Part
             for (int i = 0; i < 9; ++i)
             {
                 const auto w2 = dv[(std::size_t) i] * 2.0f;
-                hzDist[(std::size_t) i] = w2 == 1.0f ? 1.0 : (double) ((float) (std::exp ((double) w2 * 1.0986123085021973) - 1.0) * 0.5f);
+                hzDist[(std::size_t) i] = w2 == 1.0f ? 1.0 : (double) ((float) (dm::exp ((double) w2 * 1.0986123085021973) - 1.0) * 0.5f);
             }
         }
         {
@@ -3264,7 +3283,7 @@ struct Part
             // below the note; the resynthesis step (part +0x164 blocks of +0x168 samples, FUN_00879540 / 0x878e18)
             const auto p41 = p[41] != 0 ? p[41] : 1;
             const auto pr = p[40] > 0 ? p[40] / (p41 * 10000.0) : 1.0;
-            part30 = std::log (pr) * 1.4426950408889634 * 1200.0 + img->k148;
+            part30 = dm::log (pr) * 1.4426950408889634 * 1200.0 + img->k148;
             pitch = f32 (mainpitch + part30);
             rs164 = (int) std::max (1LL, rndi (176.0 / (double) B));
             rs168 = B * rs164;
@@ -3351,13 +3370,13 @@ struct Part
                 x = 0.000244140625f;
             im->k38 = (float) (1.0 / (double) x);
         }
-        im->setGainScale (std::exp (p[88] * 0.016 * ln2) - 1.0);
+        im->setGainScale (dm::exp (p[88] * 0.016 * ln2) - 1.0);
         im->toff = p[83] * 9.5367431640625e-07;
         {
             const auto v = (float) std::abs (p[82]) * 0.001f;
             const auto d16 = (double) v * (double) v;
             const auto d13 = (d16 * 2.0 * fs) / B;
-            im->smCoef = d13 > 0.0 ? (float) std::exp (-4.6051701859880918 / d13) : 0.0f;
+            im->smCoef = d13 > 0.0 ? (float) dm::exp (-4.6051701859880918 / d13) : 0.0f;
             if (p[82] == 0)
                 im->smThr = 0.0f;
             else if (p[82] < 0)
@@ -3366,7 +3385,7 @@ struct Part
                 im->smThr = (float) ((d16 * 250.0) / std::max ((double) im->cols, 5.960464477539063e-08));
         }
         // speed: columns per control block (+0x138 = B / (100 ms · fs) at fine speed 1)
-        im->speed = p[84] * 0.0001 * std::exp (p[85] * 0.0001 * ln2) * (B / (im->msCol * 0.001 * fs));
+        im->speed = p[84] * 0.0001 * dm::exp (p[85] * 0.0001 * ln2) * (B / (im->msCol * 0.001 * fs));
         im->interpGain = p[87], im->interpFreq = p[91], im->fmode = p[90];
         im->gmix = (float) p[89] * 0.001f;
         im->fmix = (float) p[94] * 0.001f;
@@ -3393,7 +3412,7 @@ struct Part
                 std::array<float, bankSize> v {};
                 c.renderAt (xs.data(), 516, v.data());
                 for (int i = 0; i < bankSize; ++i)
-                    im->t78[(std::size_t) i] = (float) ((i + 1) * std::exp ((double) (-v[(std::size_t) i] * 2.0f) * ln2));
+                    im->t78[(std::size_t) i] = (float) ((i + 1) * dm::exp ((double) (-v[(std::size_t) i] * 2.0f) * ln2));
                 im->hasT78 = true;
             }
         }
@@ -3519,7 +3538,7 @@ struct Part
             c.renderAt (xs.data(), 516, v.data() + 4);
             v[1] = v[4];
             const auto L = c.length / 9.0;
-            double x2 = std::log2 (sub0 + 1.0) * L, x3 = std::log2 (sub1 + 1.0) * L;
+            double x2 = dm::log2 (sub0 + 1.0) * L, x3 = dm::log2 (sub1 + 1.0) * L;
             float r2 = 0.0f, r3 = 0.0f;
             c.renderAt (&x2, 1, &r2);
             c.renderAt (&x3, 1, &r3);
@@ -3639,7 +3658,7 @@ struct Part
         fl.adaptEnv = p[(std::size_t) (51 + o)] > 0;
         fl.hz = p[(std::size_t) (53 + o)] != 0;
         fl.w = f32 (p[(std::size_t) (54 + o)] * 0.004);
-        const auto W = f32 (0.6666666666666666 / std::exp ((1.0 - fl.w) * ln2));
+        const auto W = f32 (0.6666666666666666 / dm::exp ((1.0 - fl.w) * ln2));
         const auto a = f32 (W * fl.tab.eL), b = f32 (W * fl.tab.eR);
         const double lo0 = 6.19802618, hi0 = 14.1146927;
         fl.lo = f32 (lo0 - f32 (a - sgn (a) * std::min (a, 1.0)));
@@ -3653,13 +3672,13 @@ struct Part
         fl.rhz = p[(std::size_t) (58 + o)] != 0;
         fl.rw = f32 (p[(std::size_t) (59 + o)] * 0.004);
         fl.rofsOct = f32 (p[(std::size_t) (60 + o)] * 0.0008333333333333334);
-        fl.rofsF = f32 (std::exp (fl.rofsOct * ln2));
+        fl.rofsF = f32 (dm::exp (fl.rofsOct * ln2));
         fl.radapt = p[(std::size_t) (61 + o)] >= 1;
         const auto S = fl.hasRtab ? fl.rtab.S : 1024.0;
         if (! fl.rhz)
-            fl.k0 = ! fl.radapt ? S : f32 (S * std::exp (0.057762265046662105 * -27.0) * 440.0);
+            fl.k0 = ! fl.radapt ? S : f32 (S * dm::exp (0.057762265046662105 * -27.0) * 440.0);
         else
-            fl.k0 = ! fl.radapt ? f32 (S * 0.000375) : f32 (S * 0.000375 * std::exp (0.057762265046662105 * -15.0) * 440.0);
+            fl.k0 = ! fl.radapt ? f32 (S * 0.000375) : f32 (S * 0.000375 * dm::exp (0.057762265046662105 * -15.0) * 440.0);
     }
 };
 
@@ -3681,6 +3700,7 @@ struct Patch
     std::vector<float> declick;
     std::vector<std::string> fallbacks;
     std::shared_ptr<harmor::FxHook> rack; // the effects rack (this patch's own instance), null when every unit is off
+    std::vector<double> rackKey;          // the rack's settings (round 190xs: a live edit that keeps them keeps the rack running)
 };
 
 // Round 190pr: FL's automation of the parameters harmor::automatable lists, as FL's ProcessParam stores them [DECOMP
@@ -3715,6 +3735,7 @@ public:
         rack.process (l, r, fl, fr, n, voices);
     }
     void advance (int n) noexcept override { rack.advance (n); }
+    int latency() const noexcept override { return rack.latency(); }
 
 private:
     hlfx::HarmorRack rack;
@@ -3745,10 +3766,10 @@ std::shared_ptr<Patch> buildPatch (const StateData& S, double fs, double bpm, co
         {
             auto m = f32 (p.abmix * milli);
             m = p.k == 0 ? m : f32 (1.0 - m);
-            mk = f32 (f32 (std::min (std::max (f32 (std::cos (m * 1.5707963267948966)), 0.0), 1.0)) * 0.5625);
+            mk = f32 (f32 (std::min (std::max (f32 (dm::cos (m * 1.5707963267948966)), 0.0), 1.0)) * 0.5625);
         }
         const auto x = f32 (std::abs (p.p[11]) * milli);
-        const auto gp = x == 1.0 ? 1.0 : f32 ((std::exp (x * f32 (std::log (3.0))) - 1.0) * 0.5);
+        const auto gp = x == 1.0 ? 1.0 : f32 ((dm::exp (x * f32 (dm::log (3.0))) - 1.0) * 0.5);
         p.gain = f32 (f32 (f32 (mk * p.main) * gp) * sgn (p.p[11]));
         if (p.enabled)
         {
@@ -3762,15 +3783,15 @@ std::shared_ptr<Patch> buildPatch (const StateData& S, double fs, double bpm, co
         if (P->present[(std::size_t) k])
             maxrk = std::max (maxrk, P->parts[(std::size_t) k].maxMapRandArt);
     P->maxrk = std::max (maxrk, 0);
-    P->coef = f32 (std::exp (ln001 / (0.015 * fs)));
+    P->coef = f32 (dm::exp (ln001 / (0.015 * fs)));
     {
         const auto x = (double) ((float) S.g[12] * 0.001f);
-        P->masterTarget = x == 1.0 ? 1.0 : f32 ((std::exp ((double) ((float) x * 1.09861231f)) - 1.0) * (double) 0.5f);
+        P->masterTarget = x == 1.0 ? 1.0 : f32 ((dm::exp ((double) ((float) x * 1.09861231f)) - 1.0) * (double) 0.5f);
     }
     const auto nr = std::max (1, (int) rndi (10.0 * 0.001 * fs));
     P->declick.resize ((std::size_t) nr);
     for (int i = 1; i <= nr; ++i)
-        P->declick[(std::size_t) i - 1] = (float) ((1.0 + std::cos (f32 (i * f32 (pi / (nr + 1))))) * 0.5);
+        P->declick[(std::size_t) i - 1] = (float) ((1.0 + dm::cos (f32 (i * f32 (pi / (nr + 1))))) * 0.5);
     P->e8 = (int) rndi (fs * 0.1);
     P->kfade = (float) (1.0 / (P->e8 + 1));
     P->legato = S.g[4] > 0;
@@ -3807,6 +3828,11 @@ std::shared_ptr<Patch> buildPatch (const StateData& S, double fs, double bpm, co
         auto hook = std::make_shared<RackHook> (rs);
         if (hook->enabled())
             P->rack = std::move (hook);
+        P->rackKey.assign (rs.g.begin(), rs.g.end());
+        P->rackKey.insert (P->rackKey.end(), rs.order.begin(), rs.order.end());
+        P->rackKey.insert (P->rackKey.end(), { (double) rs.distortion, (double) rs.precision, rs.fs, rs.bpm, (double) rs.compMix,
+                                                (double) (S.GI (52) > 0 ? 1 : 0) });
+        P->rackKey.insert (P->rackKey.end(), compState.begin(), compState.end());
     }
     return P;
 }
@@ -3972,13 +3998,12 @@ struct TopFade
     TopFade()
     {
         for (int j = 0; j < 66; ++j)
-            v[(std::size_t) j] = (float) ((std::cos ((j - 1) * pi / 65.0) + 1.0) * 0.5);
+            v[(std::size_t) j] = (float) ((dm::cos ((j - 1) * pi / 65.0) + 1.0) * 0.5);
     }
 };
 const TopFade& topFade()
 {
-    static const TopFade t;
-    return t;
+    return detmath::perScope<TopFade>(); // (round 190zu: one per maths, whoever asks first)
 }
 
 struct Record
@@ -4088,6 +4113,57 @@ public:
     }
 
     const Patch* patch() const noexcept { return P; }
+
+    // Round 190xs (B4 part 2; open since REA_rodada170i3c §3.1): a live edit (a knob of the editor) builds a new patch.
+    // When it has the playing one's layout (the parts, unison voices, the articulators' curves, the tables the records
+    // index), the sounding records go on with the new patch's values instead of stopping dead with a click (setPatch).
+    // Only while something sounds: a song's render, a load or an edit in silence still restart as before. False: the
+    // caller restarts with setPatch.
+    bool swapPatchKeepingVoices (const Patch* p) noexcept
+    {
+        if (P == nullptr || p == nullptr || p == P || liveCount == 0 || ! sameLayout (*P, *p))
+            return false;
+        for (auto& r : records)
+            if (r.used)
+                for (std::size_t k = 0; k < r.arts.size(); ++k)
+                    if (r.arts[k].a != nullptr)
+                    {
+                        r.arts[k].a = &p->parts[(std::size_t) r.part].arts[k]; // (the same articulator of the new patch)
+                        r.arts[k].cached.fill (false);                          // (its maps may have changed)
+                    }
+        P = p;
+        fx = p->rack.get();
+        return true;
+    }
+
+    static bool sameLayout (const Patch& a, const Patch& b) noexcept
+    {
+        if (a.fs != b.fs || a.B != b.B || a.prec != b.prec || a.monoMode != b.monoMode || a.vrmode != b.vrmode || a.maxrk != b.maxrk
+            || a.legato != b.legato || a.present != b.present || a.act != b.act || a.actCount != b.actCount || a.declick.size() != b.declick.size())
+            return false;
+        for (std::size_t k = 0; k < 2; ++k)
+        {
+            const auto& x = a.parts[k];
+            const auto& y = b.parts[k];
+            if (x.B != y.B || x.prec != y.prec || x.nuni != y.nuni || x.unitype != y.unitype || x.hrSt != y.hrSt || x.hrCnt != y.hrCnt
+                || x.protEnd != y.protEnd || x.protSt != y.protSt || x.clipSt != y.clipSt || x.clipCnt != y.clipCnt || x.clipC != y.clipC
+                || x.chainLen != y.chainLen || x.firstF != y.firstF || x.phTab.size() != y.phTab.size() || x.fadeIn.size() != y.fadeIn.size()
+                || (x.img == nullptr) != (y.img == nullptr) || x.arts.size() != y.arts.size() || x.arts.size() < 43)
+                return false;
+            if (x.img != nullptr && (x.img->cols != y.img->cols || x.img->rows != y.img->rows || x.img->stride != y.img->stride))
+                return false;
+            for (std::size_t i = 0; i < x.arts.size(); ++i)
+            {
+                const auto& u = x.arts[i];
+                const auto& v = y.arts[i];
+                if (u.hasEnv != v.hasEnv || u.envGlobal != v.envGlobal || u.lfoOn != v.lfoOn || u.lfoGlobal != v.lfoGlobal
+                    || u.env.c.size() != v.env.c.size() || u.lfoEnv.c.size() != v.lfoEnv.c.size() || u.env.arp.size() != v.env.arp.size()
+                    || u.lfoEnv.arp.size() != v.lfoEnv.arp.size())
+                    return false;
+            }
+        }
+        return true;
+    }
 
     // a new patch (same layout or not): voices stop, the plugin-wide state restarts as at state load
     void setPatch (const Patch* p) noexcept
@@ -4286,7 +4362,7 @@ public:
                 for (int i = 0; i < p.hrCnt; ++i) // (exp through the plugin's IPP pointer +0x1150: A11 at precision 0)
                 {
                     const auto e = hrr[(std::size_t) i] * p.hrTab[(std::size_t) (p.hrSt + i)];
-                    v.hr[(std::size_t) (p.hrSt + i)] = P->prec == 0 ? ippExpA11 (e) : (float) std::exp ((double) e);
+                    v.hr[(std::size_t) (p.hrSt + i)] = P->prec == 0 ? ippExpA11 (e) : (float) dm::exp ((double) e);
                 }
                 v.note = slot;
                 if (nt.nv < (int) nt.voices.size())
@@ -4869,7 +4945,7 @@ private:
         else
         {
             v.gcnt = -1;
-            v.gc = (float) std::exp (ln001 / (lc * 0.70710678118654746));
+            v.gc = (float) dm::exp (ln001 / (lc * 0.70710678118654746));
             v.gx = a;
             for (int i = 0; i < 8; ++i)
                 v.gy[(std::size_t) i] = v.gy[(std::size_t) i] + a[(std::size_t) i];
@@ -5018,7 +5094,7 @@ private:
 
         auto cents = (double) (((float) v.fpitch + (float) p.pitch) + v.gy[2]);
         if (p.vibDepth != 0.0)
-            cents = f32 (cents + std::sin ((double) ((float) v.vibph * 6.28318548f)) * p.vibDepth * A[25]);
+            cents = f32 (cents + dm::sin ((double) ((float) v.vibph * 6.28318548f)) * p.vibDepth * A[25]);
         cents = f32 (cents + f32 (p.pitchamt * A[24]));
         const auto a4 = f32 (f32 (v.uDet * A[26]) * A[26]);
         const auto pv = f32 (p.prismK * A[23]);
@@ -5047,12 +5123,12 @@ private:
             v.v1b0 = f32 (cents + a4);
             const auto l2 = f32 (log2Of440 + (f32 (f32 (cents * f32 (0.01)) + 60.0) - 57.0) * 0.08333333333333333);
             v.l2f0 = l2;
-            const auto f0 = f32 (std::exp (l2 * ln2));
+            const auto f0 = f32 (dm::exp (l2 * ln2));
             auto f0fs = f32 (f0 * (1.0 / fs));
             v.f0 = f0, v.f0fs32 = f0fs;
             if (p.unitype < 4 && ! p.hasUniTab && ! imu)
-                f0fs = f32 (f0fs * std::exp (a4 * 0.0008333333333333334 * ln2));
-            double q = p.pmode == 0 ? f32 ((p.l2fmax - std::log (f0) * 1.4426950408889634) * p.k19c) : f32 (p.fmax / f0);
+                f0fs = f32 (f0fs * dm::exp (a4 * 0.0008333333333333334 * ln2));
+            double q = p.pmode == 0 ? f32 ((p.l2fmax - dm::log (f0) * 1.4426950408889634) * p.k19c) : f32 (p.fmax / f0);
             if (p.prismMul > 0 && v.prism != 0.0)
             {
                 auto fv = f32 (1.0 - std::fabs (v.prism));
@@ -5125,7 +5201,7 @@ private:
                     }
                     else
                     {
-                        const auto d = (std::exp (f32 (x * 16.0) * ln2) * 2.0 - 2.0) * std::exp (v.uDet * 0.00057762265046662107);
+                        const auto d = (dm::exp (f32 (x * 16.0) * ln2) * 2.0 - 2.0) * dm::exp (v.uDet * 0.00057762265046662107);
                         d32 = (p.phase0 + d) - rnd (d);
                     }
                 }
@@ -5259,7 +5335,7 @@ private:
         // self-oscillation partial (position 0): filter-1 cutoff × 2^(p60/1200)
         const auto hz0 = (float) f32 (v.fc[0] * p.filt[0].rofsF);
         v.hz[0] = hz0;
-        v.l2[0] = hz0 > 0.0f ? (float) f32 (std::log ((double) hz0)) * 1.44269502f : 0.0f;
+        v.l2[0] = hz0 > 0.0f ? (float) f32 (dm::log ((double) hz0)) * 1.44269502f : 0.0f;
         const auto f0n = (double) hz0 * (1.0 / fs);
         if (f0n != v.f[0])
             v.f[0] = f0n;
@@ -5596,7 +5672,7 @@ private:
         if (p.p[23] != 0)
         {
             const auto x8 = (float) ((double) ((float) p.p[23] * (float) A[22]) * 0.0001);
-            W = (float) ((double) (float) (std::exp ((double) x8 * std::log (17.0)) - 1.0) * 15.9375 + 1.0);
+            W = (float) ((double) (float) (dm::exp ((double) x8 * dm::log (17.0)) - 1.0) * 15.9375 + 1.0);
         }
         if (v.hbValid && (double) W == v.hbW)
             return false;
@@ -5662,7 +5738,7 @@ private:
             if (! v.bpValid || v2 != v.bpV || n != v.bpN)
             {
                 v.bpValid = true, v.bpV = v2, v.bpN = n;
-                const auto t1c8 = (float) (std::exp ((double) ((v2 - 1.0f) * 17.0f) * ln2) * 20000.0);
+                const auto t1c8 = (float) (dm::exp ((double) ((v2 - 1.0f) * 17.0f) * ln2) * 20000.0);
                 const auto f5 = (float) (p.pkBase / ((double) t1c8 + 0.25));
                 pluckRates (p, A, n, f5, v.bpDec.data());
             }
@@ -5820,12 +5896,12 @@ private:
         const auto r = f32 (f32 (fl.r * milli) * A[8 + f]);
         if (f == 0)
             v.r1 = r;
-        const auto fc = f32 (std::exp (L * ln2));
+        const auto fc = f32 (dm::exp (L * ln2));
         v.fc[f] = fc;
         const int prec = P->prec;
         if (fl.tab.flag && v.fcarry != 0.0)
         {
-            auto sc = f32 (std::exp ((1.0 - f32 (fl.w * A[6 + f])) * ln2) * fl.tab.S);
+            auto sc = f32 (dm::exp ((1.0 - f32 (fl.w * A[6 + f])) * ln2) * fl.tab.S);
             hzarr (v);
             const bool masked = fl.mask.flag;
             const auto mS = (float) fl.mask.S, mO = (float) fl.mask.o;
@@ -5859,7 +5935,7 @@ private:
         if (r > 0.0 && fl.hasRtab && fl.rtab.flag && v.fcarry != 0.0)
         {
             const auto k0 = ! fl.radapt ? fl.k0 : f32 (fl.k0 / v.f0);
-            const auto wr = f32 (k0 * std::exp ((1.0 - f32 (fl.rw * A[10 + f])) * ln2));
+            const auto wr = f32 (k0 * dm::exp ((1.0 - f32 (fl.rw * A[10 + f])) * ln2));
             hzarr (v);
             float k1 = (float) wr, k2 = 0.0f;
             const float* x = nullptr;
@@ -5870,7 +5946,7 @@ private:
             }
             else
             {
-                const auto d13 = f32 (fc * fl.rofsF) * std::exp (f32 (A[12 + f] * 8.0) * ln2) * wr;
+                const auto d13 = f32 (fc * fl.rofsF) * dm::exp (f32 (A[12 + f] * 8.0) * ln2) * wr;
                 k2 = (float) f32 (fl.rtab.o - d13);
                 x = v.hz.data();
             }
@@ -5929,7 +6005,7 @@ private:
         if (lw != v.nzW)
         {
             v.nzW = lw;
-            const auto d = std::exp ((double) (lw * 0.25f) * std::log (801.0));
+            const auto d = dm::exp ((double) (lw * 0.25f) * dm::log (801.0));
             v.nzLen = 9999.0 / ((d - 1.0) * 1.2475056689342403 + 1.9954648526077097);
             v.nzRate = p.B * 0.1000100010001 * (1.0 / p.fs) * v.nzLen;
         }
@@ -6100,7 +6176,7 @@ private:
             if (vv != v.pkPrev)
             {
                 v.pkPrev = vv;
-                v.pkT = vv < 1.0 ? f32 (std::exp (f32 (f32 (vv - 1.0) * 17.0) * ln2) * 20000.0) : -1.0;
+                v.pkT = vv < 1.0 ? f32 (dm::exp (f32 (f32 (vv - 1.0) * 17.0) * ln2) * 20000.0) : -1.0;
                 if (v.pkT < 0.0)
                     v.pkRate.fill (1.0f);
                 else
@@ -6111,7 +6187,7 @@ private:
                 if (v.pkIc < n)
                 {
                     for (int i = v.pkIc; i < n; ++i)
-                        v.pkLev[(std::size_t) i] = v.pkC < 1 ? 1.0f : (float) std::pow ((double) v.pkRate[(std::size_t) i], v.pkC);
+                        v.pkLev[(std::size_t) i] = v.pkC < 1 ? 1.0f : (float) dm::pow ((double) v.pkRate[(std::size_t) i], v.pkC);
                     v.pkIc = n;
                 }
             }
@@ -6145,13 +6221,13 @@ private:
         if (sc == 0)
         {
             x = v.l2.data();
-            k = std::exp (f32 (f32 (f32 (p.phW - 1.0) * 8.0) + f32 (A[17] * 2.0)) * ln2) * 12.0 * (double) f1c;
+            k = dm::exp (f32 (f32 (f32 (p.phW - 1.0) * 8.0) + f32 (A[17] * 2.0)) * ln2) * 12.0 * (double) f1c;
             base = base - key * k;
         }
         else if (sc == 1)
         {
             x = v.hz.data();
-            k = std::exp (f32 (f32 (f32 (p.phW - 1.0) + A[17]) * 8.0) * ln2) * 0.005 * (double) f1c;
+            k = dm::exp (f32 (f32 (f32 (p.phW - 1.0) + A[17]) * 8.0) * ln2) * 0.005 * (double) f1c;
             base = base - (double) ((float) key * f18);
         }
         else
@@ -6198,7 +6274,7 @@ private:
             if (freq)
             {
                 const auto e = masked ? (Mv * Pv) * e3 : Pv * e3;
-                const auto g = P->prec >= 1 ? std::exp ((double) e * ln2) : (double) ippExpA11 (e * (float) ln2);
+                const auto g = P->prec >= 1 ? dm::exp ((double) e * ln2) : (double) ippExpA11 (e * (float) ln2);
                 v.f[(std::size_t) i] = v.f[(std::size_t) i] * g;
             }
             else if (masked)
@@ -6341,14 +6417,14 @@ private:
                 if (std::fabs (d - (v.f[u - 1] - v.f[u - 2])) <= 1e-13 * std::fabs (f))
                 {
                     if (! rot || std::fabs (d - rf) > 1e-13 * std::fabs (d))
-                        rc = std::cos (twoPi * d), rs = std::sin (twoPi * d), rf = d, rot = true;
+                        rc = dm::cos (twoPi * d), rs = dm::sin (twoPi * d), rf = d, rot = true;
                     const auto pc = 0.5 * v.oscC[u - 1], ps = v.oscS[u - 1];
                     cw = pc * rc - ps * rs, sw = pc * rs + ps * rc;
                     have = true;
                 }
             }
             if (! have)
-                cw = std::cos (twoPi * f), sw = std::sin (twoPi * f);
+                cw = dm::cos (twoPi * f), sw = dm::sin (twoPi * f);
             if (! resync && i < v.oscTop && std::fabs (v.oscS[u]) > 1.0e-3)
             {
                 // new frequency, same phase: cos θ from the running pair, then the pair for the new step
@@ -6359,8 +6435,8 @@ private:
             else
             {
                 const auto ph = v.ph[u];
-                v.osc0[u] = std::sin (twoPi * ph);
-                v.osc1[u] = std::sin (twoPi * (ph - f));
+                v.osc0[u] = dm::sin (twoPi * ph);
+                v.osc1[u] = dm::sin (twoPi * (ph - f));
             }
             v.oscC[u] = 2.0 * cw;
             v.oscS[u] = sw;
@@ -6409,7 +6485,7 @@ private:
         }
         const auto gg = f32 (g * f32 (1.4142135381698608));
         const auto t = (1.0 + pan) * 0.7853981633974483;
-        l = f32 (std::cos (t) * gg), r = f32 (std::sin (t) * gg);
+        l = f32 (dm::cos (t) * gg), r = f32 (dm::sin (t) * gg);
     }
 
     void renderRecord (Record& v, int n) noexcept
@@ -6578,7 +6654,7 @@ private:
                 const auto w = 2.0 * pi * p.tremRate;
                 for (int i = 0; i < n; ++i)
                 {
-                    const auto c = (float) (0.55 * std::cos (w * i + th));
+                    const auto c = (float) (0.55 * dm::cos (w * i + th));
                     auto g = c + 0.55f;
                     g = g * g;
                     g = 0.21f - g;
@@ -6681,8 +6757,14 @@ public:
 
     ~HarmorInstrument() override = default;
 
+    // round 190zq-A2: from ChannelDef::engineRev 23 the engine's maths run through core/DetMath.h (the same bits on
+    // every OS): each entry point below holds the switch for its thread (configure() sets it from the channel)
+    std::atomic<bool> ownMath { false };
+    detmath::Scope mathScope() const noexcept { return detmath::Scope (ownMath.load (std::memory_order_relaxed)); }
+
     void prepare (double sr) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         rate = sr;
         preparedRate.store (sr);
         std::shared_ptr<const Patch> next;
@@ -6697,6 +6779,7 @@ public:
                     current = buildPatch (*S, sr, bpm, compState);
                 }
             retired.reset();
+            reportedLatency.store (engineRev >= 10 && current != nullptr && current->rack != nullptr ? current->rack->latency() : 0);
         }
         engine.setPoolSize (current.get());
         engine.setPatch (current.get());
@@ -6706,7 +6789,18 @@ public:
 
     void configure (const ChannelDef& channel, double songBpm) noexcept override
     {
+        ownMath.store (channel.engineRev >= 23, std::memory_order_relaxed); // round 190zq-A2: own maths from revision 23 (core/DetMath.h)
+        const auto math = mathScope(); // round 190zq-A2
         const auto b = songBpm > 0.0 ? songBpm : 120.0;
+        // round 190zu-A (E-determinism 242d6c; ChannelDef::engineRev 23, an imported FL project's channel: flOrigin): FL's
+        // calls of one tick of the project's PPQ while the song plays (core/FlCalls.h, as SimSynth / Sawer: an export
+        // renders whole calls, live play the host's blocks). FL's render test "Harmor" against FL: −20.1 / −21.7 / −31.9 /
+        // −23.5 dB ESR at host blocks 64 / 128 / 256 / 512 before, −76.4 dB at every block size with them; the 10-preset
+        // bank: Default −31.4 / −23.6 → −69.7, Dub steppy −25.7 / −20.9 → −28.5, none worse, every one the same samples
+        // at any block. LYNX_HARMOR_FLCALLS=0 switches them off (measurements)
+        static const bool callsOn = [] { const char* e = std::getenv ("LYNX_HARMOR_FLCALLS"); return e == nullptr || std::atoi (e) != 0; }();
+        flCalls.store (callsOn && channel.engineRev >= 23 && ! channel.flOrigin.empty(), std::memory_order_relaxed);
+        callTempo.store (b, std::memory_order_relaxed);
         pitchCents.store (channel.sampler.pitch * 100.0f);
         const std::lock_guard<std::mutex> lock (mutex);
         retired.reset();
@@ -6725,6 +6819,9 @@ public:
         }
         if (channel.pluginState == state && b == bpm && comp == compState && channel.engineRev == engineRev)
             return;
+        // round 190xs: only the state changed (an edit of the editor's knobs): the sounding notes may go on with the new
+        // patch (take); a new tempo, compressor or revision restarts the engine as before (a song's render stays the same)
+        const bool edit = b == bpm && comp == compState && channel.engineRev == engineRev;
         state = channel.pluginState;
         engineRev = channel.engineRev;
         compState = std::move (comp);
@@ -6735,7 +6832,14 @@ public:
             if (auto S = parseState (state))
             {
                 S->engineRev = engineRev;
-                built = buildPatch (*S, preparedRate.load(), bpm, compState);
+                auto fresh = buildPatch (*S, preparedRate.load(), bpm, compState);
+                // round 190xs: an edit that leaves the effects rack's settings as they are keeps the running rack (its
+                // delay / reverb tails go on), as FL's own rack does
+                const auto& playing = pending != nullptr ? pending : current;
+                if (edit && fresh != nullptr && playing != nullptr && fresh->rack != nullptr && playing->rack != nullptr && fresh->fs == playing->fs
+                    && fresh->rackKey == playing->rackKey)
+                    fresh->rack = playing->rack;
+                built = std::move (fresh);
             }
         }
         catch (...)
@@ -6743,11 +6847,18 @@ public:
             built.reset();
         }
         pending = std::move (built);
+        pendingIsEdit = edit && (pendingIsEdit || ! hasPending.load()); // (a restart still waiting stays a restart)
+        // round 190xs (ChannelDef::engineRev 10 on): the rack compressor's latency goes to the host, which compensates it as
+        // FL does (FL's /R renders start 153 samples earlier than LYNX's with compression type 2: Piano, Bonze, Tronic_2…)
+        reportedLatency.store (engineRev >= 10 && pending != nullptr && pending->rack != nullptr ? pending->rack->latency() : 0);
         hasPending.store (true);
     }
 
+    int latencySamples() const noexcept override { return reportedLatency.load(); }
+
     void setNextNoteExpression (float pan, float cents, bool) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         nextPan = pan;
         nextCents = cents;
     }
@@ -6755,6 +6866,7 @@ public:
     // FL's PITCH knob and main pitch move the sounding notes too (round 167a)
     void setChannelPitchNow (float knob, float rest) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         live.set (knob, rest);
         engine.followPitch (live.now());
     }
@@ -6762,12 +6874,14 @@ public:
     bool followsChannelPorta() const noexcept override { return true; } // (round 168l: HostSlide::anchor)
     void slideTo (int key, float cents, float samples) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         take();
         engine.slideTo (100.0 * std::clamp (key, 0, 127) - 6000.0 + (double) pitchCents.load() + (double) cents, samples);
     }
 
     void noteOn (int key, float velocity) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         take();
         const auto vel = std::clamp ((double) velocity, 0.0, 1.0);
         const auto knob = pitchCents.load();
@@ -6776,7 +6890,7 @@ public:
         // round 190pr: Harmor never asks the host to unlink the velocity (no voice event 6 at TriggerVoice [EXEC: hm.exe's
         // host log]), so FL's Final.Vol is Init.Vol × the channel volume (Lightning's "sub bass": velocity 128 / 88 notes
         // +6.3 / −2.8 dB against 100 in FL's render, LYNX before: the same level); engine revision < 3: Init.Vol 1
-        const auto initVol = engineRev >= 3 ? (std::pow (11.0, 1.28 * vel) - 1.0) / 10.0 : 1.0;
+        const auto initVol = engineRev >= 3 ? (dm::pow (11.0, 1.28 * vel) - 1.0) / 10.0 : 1.0;
         engine.setLynxNote (engine.noteOn (key, vel, channelVol * initVol, (double) nextPan + channelPan, fpitch, (double) nextPan, initVol),
                             startingNoteId());
         nextPan = 0.0f;
@@ -6785,28 +6899,31 @@ public:
 
     void noteOff (int key) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         take();
         // (round 190ej: the note's own; FL's Harmor plays on the other note of the key [EXEC: /R render])
         if (const auto i = engine.findPressed (key, endingNoteId()); i >= 0)
             engine.noteOff (i);
     }
 
-    void allNotesOff() noexcept override { engine.allNotesOff(); }
+    void allNotesOff() noexcept override { const auto math = mathScope(); engine.allNotesOff(); }
 
     // FL's slide notes move the sounding notes' Init.Vol (issue #236; round 190pr, engine revision 3 on: Harmor's level
     // follows it through FL's link velocity, as Sytrus' and Ogun's do)
     void voiceProperty (int key, int prop, float value) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (engineRev < 3 || prop != 0 /* vfx::Prop::velocity */ || ! std::isfinite (value))
             return;
         take();
-        engine.setNoteInitVol (key, (std::pow (11.0, 1.28 * std::clamp ((double) value, 0.0, 1.0)) - 1.0) / 10.0, channelVol);
+        engine.setNoteInitVol (key, (dm::pow (11.0, 1.28 * std::clamp ((double) value, 0.0, 1.0)) - 1.0) / 10.0, channelVol);
     }
 
     // FL's automation (clips, pattern events) of the parameters harmor::automatable lists, value = FL's normalised one;
     // projects saved before round 190pr (engine revision < 3) keep ignoring it (round 190pr)
     void setParameter (int index, float value) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         if (engineRev < 3 || ! harmor::automatable (index) || ! std::isfinite (value))
             return;
         take();
@@ -6817,10 +6934,19 @@ public:
         applyAutomated (index, raw);
     }
 
-    bool idle() const noexcept override { return engine.idle() && engine.rackQuiet(); }
+    // (round 190zj: reads no transport call; round 190zu-A: but FL's calls do, when on)
+    std::uint8_t transportNeeds() const noexcept override
+    {
+        return flCalls.load (std::memory_order_relaxed) ? (std::uint8_t) (transportAll | transportAsOne) : (std::uint8_t) transportNone;
+    }
+    void setSongPlaying (bool playing, int ppqOfSong) noexcept override { calls.setSongPlaying (playing, ppqOfSong); }
+    void setSongTempo (double tempo) noexcept override { calls.setSongTempo (tempo); }
+    void setSongPosition (double ticks) noexcept override { calls.setSongPosition (ticks); }
+    bool idle() const noexcept override { return engine.idle() && engine.rackQuiet() && calls.drained(); }
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        const auto math = mathScope(); // round 190zq-A2
         take();
         const auto vol = std::sqrt (((double) gl * gl + (double) gr * gr) * 0.5);
         auto pan = vol > 0.0 ? std::atan2 ((double) gr, (double) gl) * (4.0 / pi) - 1.0 : 0.0;
@@ -6831,6 +6957,20 @@ public:
             channelVol = vol, channelPan = pan;
             engine.setChannelLevels (vol, pan);
         }
+        // round 190zu-A (revision 23, FL imports; see configure): FL's calls of one PPQ tick while the song plays
+        if (calls.playing() && flCalls.load (std::memory_order_relaxed))
+        {
+            calls.render (left, right, n, rate, callTempo.load (std::memory_order_relaxed), [this] (float* l, float* r, int len) { renderPiece (l, r, len); });
+            return;
+        }
+        const auto rest = calls.stopped (left, right, n); // (the rest of a call when the song has just stopped)
+        if (rest < n)
+            renderPiece (left + rest, right + rest, n - rest);
+    }
+
+private:
+    void renderPiece (float* left, float* right, int n) noexcept
+    {
         for (int done = 0; done < n; done += Engine::maxHostBlock)
         {
             const auto m = std::min (Engine::maxHostBlock, n - done);
@@ -6841,7 +6981,6 @@ public:
         }
     }
 
-private:
     // a patch built by configure() replaces the playing one (the old one is released on the UI thread)
     void take() noexcept
     {
@@ -6856,7 +6995,9 @@ private:
         retired = std::move (current);
         current = std::move (pending);
         pending.reset();
-        engine.setPatch (current.get());
+        // (round 190xs: an edit of the state keeps the sounding notes when the new patch has the same layout)
+        if (! pendingIsEdit || ! engine.swapPatchKeepingVoices (current.get()))
+            engine.setPatch (current.get());
         reapplyAutomation();
     }
 
@@ -6885,6 +7026,8 @@ private:
     std::mutex mutex;
     std::shared_ptr<const Patch> current, pending, retired;
     std::atomic<bool> hasPending { false };
+    std::atomic<int> reportedLatency { 0 };
+    bool pendingIsEdit = false; // (under `mutex`: the pending patch comes from an edit of the state only, round 190xs)
     std::atomic<double> preparedRate { 44100.0 };
     std::atomic<float> pitchCents { 0.0f };
     LiveChannelPitch live; // (audio thread)
@@ -6892,6 +7035,9 @@ private:
     int engineRev = 1;
     double bpm = 120.0, rate = 44100.0, channelVol = 1.0, channelPan = 0.0;
     float nextPan = 0.0f, nextCents = 0.0f;
+    std::atomic<bool> flCalls { false };          // round 190zu-A: FL's calls (configure: revision 23, FL imports)
+    std::atomic<double> callTempo { 120.0 };      // (their tempo when the song gives none)
+    FlCalls calls;
 };
 } // namespace
 

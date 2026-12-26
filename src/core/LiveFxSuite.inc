@@ -6,13 +6,42 @@ namespace
 class CorrodeFx final : public Effect
 {
 public:
-    void prepare (double rate) noexcept override { engine.prepare (rate); }
-    void reset() noexcept override { engine.reset(); }
+    void prepare (double rate) noexcept override
+    {
+        engine.prepare (rate);
+        restGuard.prepare (rate); // round 190zk
+        zeroRun = 0;
+    }
+    void reset() noexcept override
+    {
+        engine.reset();
+        restGuard.reset(); // round 190zk
+        zeroRun = 0;
+    }
     int latencySamples() const noexcept override { return engine.latency(); }
-    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override { engine.process (l, r, n, p.data()); }
+    void setEngineRev (int rev) noexcept override { engine.setRevision (rev); } // (round 190yu: the sinc read from 18)
+    // Round 190zk (exact sleep, core/FxSleep.h): asleep in silence, bit for bit. A skipped block carries the noise, the
+    // glide, the phase and the write position on (corrode::Engine::rest); after sound the lines hold zeros again once a
+    // whole line's length of zeros has gone in, and the device is back at rest (Guard::rested)
+    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip())
+        {
+            engine.rest (n, p.data());
+            return;
+        }
+        const auto silentIn = fxsleep::zeros (l, r, n);
+        engine.process (l, r, n, p.data());
+        zeroRun = silentIn ? zeroRun + n : 0;
+        if (zeroRun >= corrode::Engine::lineSize())
+            restGuard.rested();
+    }
 
 private:
     corrode::Engine engine;
+    fxsleep::Guard restGuard;
+    long long zeroRun = 0; // zeros in since the last sound (samples)
 };
 } // namespace
 
@@ -46,10 +75,26 @@ namespace
 {
 class SoundboardFx final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
-    void prepare (double rate) noexcept override { engine.prepare (rate); }
-    void reset() noexcept override { engine.reset(); }
-    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override { engine.process (l, r, n, p.data()); }
+    void prepare (double rate) noexcept override
+    {
+        restGuard.prepare (rate); // round 190yf
+        engine.prepare (rate);
+    }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        engine.reset();
+    }
+    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
+        engine.process (l, r, n, p.data());
+    }
 
 private:
     soundboard::Engine engine;
@@ -102,10 +147,26 @@ namespace
 {
 class PlatterFx final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190yf: core/FxSleep.h
+
 public:
-    void prepare (double rate) noexcept override { engine.prepare (rate); }
-    void reset() noexcept override { engine.reset(); }
-    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override { engine.process (l, r, n, p.data()); }
+    void prepare (double rate) noexcept override
+    {
+        restGuard.prepare (rate); // round 190yf
+        engine.prepare (rate);
+    }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190yf
+        engine.reset();
+    }
+    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0); // round 190yf: asleep in silence, bit for bit
+        if (restPass.skip())
+            return;
+        engine.process (l, r, n, p.data());
+    }
 
 private:
     platter::Engine engine;
@@ -141,6 +202,10 @@ std::string platterParamText (int param, float v)
         case p::tracingWidth:
         case p::pinchWidth: return fmt ("%.2f", p::bandQ (v));
         case p::crackleDensity: return fmt ("%.1f", p::density (v));
+        case p::drive:
+        case p::tracingDrive:
+        case p::pinchDrive:
+        case p::crackleVolume: return fmt ("%.2f", (double) v); // (round 190zv: Live's 0.00 … 1.00, as its panel prints them)
         default: return fmt ("%.0f%%", v * 100.0);
     }
 }
@@ -151,11 +216,36 @@ namespace
 {
 class TimeprismFx final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+
 public:
-    void prepare (double rate) noexcept override { engine.prepare (rate); }
-    void reset() noexcept override { engine.reset(); }
+    void prepare (double rate) noexcept override
+    {
+        restGuard.prepare (rate); // round 190zk
+        engine.prepare (rate);
+    }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190zk
+        engine.reset();
+    }
     int latencySamples() const noexcept override { return engine.latency(); }
-    void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override { engine.process (l, r, n, p.data(), bpm); }
+    // Round 191k-A: from EffectSlot::engineRev 32 the frames' work is spread over a hop, one hop more of latency
+    // (timeprism::Engine::setRevision)
+    void setEngineRev (int rev) noexcept override { engine.setRevision (rev); }
+    // Round 190zk: asleep in silence, bit for bit — a skipped block moves only what moves with time
+    // (timeprism::Engine::rest); settings where the freezer would read a zero's sign or start a freeze run every block
+    // (timeprism::Engine::restable). Only a fresh device sleeps: after sound the delay's ring keeps its echoes.
+    void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm);
+        if (restPass.skip() && engine.restable (p.data()))
+        {
+            engine.rest (n, p.data());
+            return;
+        }
+        engine.process (l, r, n, p.data(), bpm);
+    }
 
 private:
     timeprism::Engine engine;
@@ -163,11 +253,33 @@ private:
 
 class HarmoniaFx final : public Effect
 {
+    fxsleep::Guard restGuard; // round 190zk: core/FxSleep.h
+
 public:
-    void prepare (double rate) noexcept override { engine.prepare (rate); }
-    void reset() noexcept override { engine.reset(); }
+    void prepare (double rate) noexcept override
+    {
+        restGuard.prepare (rate); // round 190zk
+        engine.prepare (rate);
+    }
+    void reset() noexcept override
+    {
+        restGuard.reset(); // round 190zk
+        engine.reset();
+    }
     int latencySamples() const noexcept override { return engine.latency(); }
-    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override { engine.process (l, r, n, p.data()); }
+    // Round 190zk: asleep in silence, bit for bit — a skipped block turns the partials' rotators and runs the analysis'
+    // clock as process() would (harmonia::Engine::rest). Only a fresh device sleeps: after sound the partials' amplitudes
+    // stop at ~6e-36 (their glide step flushes to zero first), so the output never comes back to exact zeros.
+    void process (float* l, float* r, int n, const EffectParams& p, double) noexcept override
+    {
+        fxsleep::Pass restPass (restGuard, l, r, n, p, 0.0);
+        if (restPass.skip())
+        {
+            engine.rest (n, p.data());
+            return;
+        }
+        engine.process (l, r, n, p.data());
+    }
 
 private:
     harmonia::Engine engine;
@@ -217,6 +329,14 @@ std::string timeprismParamText (int param, float v)
             return m[t::stepOf (v, 5)];
         }
         case t::sixteenths: return fmt ("%.0f", (double) (1 + t::stepOf (v, 16)));
+        case t::divisions:
+        case t::intervalBeats:
+        {
+            // round 190yz: Live's beat menu names (divisionBeats' order, 1/64 ... 8 Bars); was a plain percentage
+            static const char* const d[22] { "1/64", "1/48", "1/32", "1/24", "1/16", "1/12", "1/8", "1/6", "3/16", "1/4", "5/16",
+                                             "1/3", "3/8", "1/2", "3/4", "1 Bar", "1.5 Bars", "2 Bars", "3 Bars", "4 Bars", "6 Bars", "8 Bars" };
+            return d[t::stepOf (v, 22)];
+        }
         case t::tilt: return fmt ("%+.2f", t::tiltOf (v));
         case t::spray: return fmt ("%.0f ms", t::sprayOf (v) * 1000.0);
         case t::mask: return fmt ("%+.0f%%", t::maskOf (v) * 100.0);

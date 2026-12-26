@@ -52,6 +52,7 @@ struct Asset
 {
     std::string name, url; // url = browser_download_url
     std::int64_t size = 0;
+    std::string digest; // GitHub's "sha256:<hex>" of the file, when the API gives it (round 190xc)
 };
 
 struct Release
@@ -68,6 +69,18 @@ std::vector<Release> parseReleases (const std::string& json, std::string* error 
 
 // The newest non-draft release newer than `running`, or -1.
 int newestIndex (const std::vector<Release>& releases, const Version& running);
+
+// --- crash fixes a release names (round 190xd) --------------------------------------------------------------------
+// After a crash the start-up dialog offers the update, and says "fixed in <version>" when a newer release names that
+// crash. A release names the crash classes it fixes with lines in its notes (inside an HTML comment, which GitHub does
+// not show): "fixes-crash: <version> <frame> [<frame> ...]", e.g. "fixes-crash: 0.1.34 LYNX+0x1eda915 LYNX.exe+0xe6563".
+// <version> is the version that crashed (its stage ignored: "0.1.34" = "0.1.34-beta"); a <frame> is a module+offset as
+// that version's crash files list it ("N: LYNX.exe+0xe6563"), taken from the crash review (RELEASE-CHECKLIST, Quality
+// gates). A frame matches a whole module+offset of the crash text (case-insensitive, never a prefix of a longer offset).
+bool fixesCrash (const Release& release, const Version& crashed, const std::string& crashText);
+// The release to offer after a crash of `running`: the newest newer non-draft release that names the crash (`named` true),
+// else the newest newer one (`named` false); -1 when no newer release is known.
+int releaseForCrash (const std::vector<Release>& releases, const Version& running, const std::string& crashText, bool& named);
 
 // --- build flavours ---------------------------------------------------------------------------------------------
 enum class Flavour
@@ -144,6 +157,44 @@ private:
 // `actual` (any case) equals `expected` and both are 64 hex digits.
 bool checksumMatches (const std::string& expected, const std::string& actual);
 
+// --- signed checksums (round 190zt, audit J-updater 7bb084 / I-updateCheck a271b0) ----------------------------------
+// SHA256SUMS.txt comes from the same release as the download, so on its own it only catches a damaged download. Since
+// 0.1.35 the release also carries SHA256SUMS.txt.minisig, made at release time with the owner's minisign key (Ed25519;
+// scripts/release/sign-sums.sh), and LYNX SHARE trusts a checksum only after that signature checks out with the public
+// key compiled in here. No signature, a bad one or one from another key: nothing is installed (or, for the tar.gz,
+// offered), whatever the checksum says.
+//
+// The trusted comment (signed too) names the release: "timestamp:<unix>\tfile:SHA256SUMS.txt\ttag:<tag>", and the tag
+// must be the release's own, so a genuine SHA256SUMS.txt of an older release can't be passed off as a newer one's.
+constexpr const char* releasePublicKey = "RWR95O34LJLpkq7cy7mzSjRuXqqUNw6RGTP7GoG+iqNiVEL0ihMSH4eT"; // key id 92E9922CF8EDE47D
+// "SHA256SUMS.txt.minisig" (minisign's own name for it), else "SHA256SUMS.minisig"; -1 when the release has neither
+int signatureAsset (const std::vector<Asset>& assets);
+// The tag a trusted comment names ("tag:<tag>" among its tab-separated fields), "" when none
+std::string signedTag (const std::string& trustedComment);
+
+enum class SumsCheck
+{
+    ok,
+    noSignature,       // the release has no SHA256SUMS.txt.minisig
+    badSignatureFile,  // not a minisign signature LYNX reads (or not Ed25519)
+    wrongKey,          // signed, but not with LYNX SHARE's key
+    badSignature,      // SHA256SUMS.txt (or its trusted comment) was changed after it was signed
+    otherRelease,      // a good signature for another release's SHA256SUMS.txt (its trusted comment names another tag)
+    noLine             // signed, but SHA256SUMS.txt has no line for the file
+};
+const char* sumsCheckId (SumsCheck) noexcept; // "ok", "no-signature", "bad-signature-file", "wrong-key", "bad-signature", "other-release", "no-line"
+
+struct SignedChecksum
+{
+    SumsCheck status = SumsCheck::noSignature;
+    std::string expected;       // the file's SHA-256 (lower-case hex) when ok
+    std::string trustedComment; // when the signature checked out
+};
+// Checks `sumsBytes` (SHA256SUMS.txt exactly as downloaded) against `minisigText` (nullptr: the release has none) with
+// `publicKey` (base64, default: LYNX SHARE's), that the trusted comment names `tag`, then looks up `fileName`.
+SignedChecksum signedChecksumFor (const std::string& sumsBytes, const std::string* minisigText, const std::string& fileName,
+                                  const std::string& tag, const std::string& publicKey = releasePublicKey);
+
 // --- release notes ----------------------------------------------------------------------------------------------
 struct NoteLine
 {
@@ -166,11 +217,41 @@ struct Settings
     // or saves an update); Help › "Go back to <version>..." offers it. Empty: none recorded (an update made by a
     // version without this field, or none yet).
     std::string previous;
+    // Round 190xr (audit I-updateCheck: a silently failed automatic check was invisible until a manual one): when the
+    // last automatic check could not reach or read the release list, and why (one line). A good check clears both.
+    std::int64_t lastFailMs = 0;
+    std::string lastFailure;
+    // Round 190zb_b (audit I-updateCheck 5f5fb5 / L-releaseProcess 4cdb7c): the update channel the user chose in Settings ›
+    // General › Updates, "stable" or "beta"; empty = never chosen, the build's own channel (defaultChannel below). Written
+    // only once the user picks one (an older LYNX ignores the line).
+    std::string channel;
 };
 Settings parseSettings (const std::string& text);
 std::string formatSettings (const Settings&);
 // (Every version since 0.1.21 reads updates.txt line by line and ignores keys it does not know; "skipped" is read by
 // all of them, so a version left by going back is skipped in the older version too.)
+
+// --- update channel (round 190zb_b) ---------------------------------------------------------------------------------
+// Stable: only the releases GitHub does not mark as a pre-release. Beta: every release, pre-releases included (what every
+// LYNX SHARE up to 0.1.34 offered: all its releases so far are pre-releases, "-alpha" and "-beta").
+enum class Channel { stable, beta };
+const char* channelId (Channel) noexcept; // "stable", "beta"
+// "stable" / "beta" (any case); anything else = nullopt-like: `fallback`
+Channel channelFromId (const std::string& id, Channel fallback);
+// The channel of a build whose user never chose one. `runningStage` is the build's release stage (CMake's
+// LYNX_RELEASE_STAGE: "alpha", "beta", "rc.1"; empty for a final release). A build with a stage IS a pre-release, its user
+// installed a test version, so it follows beta (unchanged behaviour for everyone on 0.1.34-beta and older); a final
+// build follows stable, so a user on a stable version is never pushed to a beta.
+Channel defaultChannel (const std::string& runningStage);
+// The channel in force: the user's choice when there is one, else defaultChannel
+Channel effectiveChannel (const Settings& settings, const std::string& runningStage);
+// Whether `release` belongs to `channel` (drafts never do)
+bool onChannel (const Release& release, Channel channel);
+// The releases of `channel`, in their order (the update check, the crash dialog's offer; going back is not filtered)
+std::vector<Release> releasesOnChannel (std::vector<Release> releases, Channel channel);
+// The settings after the user picked `chosen` in Settings: saved only when it differs from the channel in force (so a
+// user who never touches it keeps following the build's default, also after a stable release)
+Settings withChannel (Settings settings, Channel chosen, const std::string& runningStage);
 
 // Whether the bar shows `release`: a manual check always, an automatic one unless that version (or a newer one)
 // was skipped.
@@ -242,6 +323,14 @@ struct InstallEntry
 const std::vector<InstallEntry>& installEntries();
 // The entries a version older than them doesn't install (empty when `installed` is not valid).
 std::vector<std::string> entriesNewerThan (const Version& installed);
+
+// --- keeping the installed version until the new one is in (round 191h-C, audit J-updater bbb0dc) -----------------
+// The Windows helper (--apply-update) moves the install folder's own entries aside before the installer runs and puts
+// them back when it fails (an exit code other than 0, or no end within its time): the version that was installed keeps
+// working. "Its own entries" are the names the installer listed in installed-files.txt (since 0.1.31; one top-level
+// name per line, CRLF); a name with a path separator, a drive, "." or ".." is never one (the list is a file in a
+// user-writable folder), and without a list the names every installer writes (resources/installer/InstalledFiles.nsh).
+std::vector<std::string> ownedInstallNames (const std::string& installedFilesText);
 
 // An automatic check reuses the cached release list for this long (GitHub allows 60 unauthenticated calls an hour
 // per address; LYNX started many times a day asks once every few hours).

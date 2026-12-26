@@ -1126,6 +1126,9 @@ struct Engine::Impl
     float sr = 44100.0f, invSr = 1.0f / 44100.0f, bpm = 120.0f;
     float smoothK = 0.0f, limUp = 0.0f, limDown = 0.0f, twoPiOverSr = 0.0f;
     std::array<Voice, kVoices> voices;
+    // round 190zk (A-LiveSampler, silence): false once a scan found no voice playing; only initVoice starts a voice, so
+    // until it runs again none is (the 256-voice scan of every idle() call cost ~10 000 instructions a block)
+    bool maybeActive = true;
     LfoState progLfo[2];
     DelayFx delayFx;
     ChorusFx chorusFx;
@@ -1218,6 +1221,7 @@ struct Engine::Impl
         v.lfo[1] = keep[1];
         v.la = la; v.lb = lb; v.va = va; v.vb = vb;
         v.start = true;
+        maybeActive = true; // (round 190zk: Engine::active() scans again)
         v.zone = zi;
         v.prevNote = lastNote;
         v.note = note;
@@ -2027,9 +2031,12 @@ void Engine::reset()
 
 bool Engine::active() const
 {
+    if (! d->maybeActive)
+        return false;
     for (const auto& v : d->voices)
         if (v.playing())
             return true;
+    d->maybeActive = false;
     return false;
 }
 
@@ -2321,7 +2328,12 @@ namespace
 std::vector<std::uint8_t> wavOf (const Zone& z)
 {
     const auto bytes = (std::size_t) (z.bits == 16 ? 2 : 4);
-    const auto frames = (std::size_t) std::max<std::int64_t> (0, z.frames);
+    // round 190wx (L-2): the frame count is a 64-bit number from the file. (frames + 512) × bytes × channels wrapped,
+    // passed the size check with a tiny buffer, and the copy wrote 2^62 frames of file bytes past it (heap overflow).
+    // A count larger than the embedded bytes can hold is refused before any product is formed.
+    if (z.frames < 0 || (std::uint64_t) z.frames > z.embedded.size())
+        return {};
+    const auto frames = (std::size_t) z.frames;
     const auto block = (frames + 512) * bytes;
     if (z.embedded.empty() || z.channels < 1 || z.channels > 2 || (z.bits != 16 && z.bits != 32)
         || block * (std::size_t) z.channels != z.embedded.size() || ! (z.rate >= 1000.0f && z.rate <= 384000.0f))
@@ -2510,6 +2522,7 @@ public:
         notes.clear();
     }
 
+    std::uint8_t transportNeeds() const noexcept override { return transportNone; } // (round 190zj: reads no transport call)
     bool idle() const noexcept override { return ! engine.active() && ! engine.ringing(); } // (round 190aj: the effects' tail)
 
     void render (float* left, float* right, int n, float gl, float gr) noexcept override

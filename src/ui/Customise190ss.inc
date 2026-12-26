@@ -21,6 +21,47 @@
 
 namespace lynx
 {
+namespace
+{
+// Issue #459 (round 190wc): a pin as a menu item (the » chip's menu, the toolbar's "⋯" and overflow submenus). A click or
+// Enter runs it; a right-click opens the pin's own menu (Run, Rename..., Move, Unpin), as a right-click on its chip does.
+// JUCE runs a menu item on the release of any button, so the item notes which button pressed it (`rightClick`, read by
+// the item's action). A greyed pin is never run by the menu: its right-click opens the pin's menu from here.
+class PinMenuItem final : public juce::PopupMenu::CustomComponent
+{
+public:
+    PinMenuItem (juce::String t, bool enabled, bool ticked, std::shared_ptr<bool> right, std::function<void()> menu)
+        : juce::PopupMenu::CustomComponent (true), text (std::move (t)), active (enabled), tick (ticked), rightClick (std::move (right)),
+          openMenu (std::move (menu))
+    {
+    }
+    void getIdealSize (int& width, int& height) override
+    {
+        getLookAndFeel().getIdealPopupMenuItemSize (text, false, theme::menus::itemHeight(), width, height);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        getLookAndFeel().drawPopupMenuItem (g, getLocalBounds(), false, active, active && isItemHighlighted(), tick, false, text, {}, nullptr, nullptr);
+    }
+    void mouseDown (const juce::MouseEvent& e) override { *rightClick = e.mods.isPopupMenu(); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (active || ! e.mods.isPopupMenu() || ! openMenu)
+            return;
+        juce::PopupMenu::dismissAllActiveMenus();
+        juce::MessageManager::callAsync (openMenu);
+    }
+    // the checks: a press of the item as a mouse button would make it (true = the right one)
+    void pressFor (bool right) { *rightClick = right; }
+
+private:
+    juce::String text;
+    bool active, tick;
+    std::shared_ptr<bool> rightClick;
+    std::function<void()> openMenu;
+};
+} // namespace
+
 // A one-line text box (the generator presets' "Save preset" box, ui/GeneratorPresetMenu)
 void MainComponent::askText (juce::Component& owner, const juce::String& title, const juce::String& initial, std::function<void (const juce::String&)> done)
 {
@@ -68,26 +109,8 @@ void MainComponent::initCustomise()
             safe->showPinMenu (i);
     };
     pinnedBar.onBarMenu = [safe] {
-        if (safe == nullptr)
-            return;
-        juce::PopupMenu menu;
-        menu.addItem (tr ("Pinned actions..."), [safe] {
-            if (safe != nullptr)
-                safe->showCustomize (1);
-        });
-        menu.addItem (tr ("Open the command palette to pin more"), [safe] {
-            if (safe != nullptr)
-                safe->showActionSearch();
-        });
-        menu.addSeparator();
-        menu.addItem (tr ("Show them as a toolbar panel"), true, safe->toolbarLayout.isShown (toolbarlayout::Group::pinned), [safe] {
-            if (safe == nullptr)
-                return;
-            auto layout = safe->toolbarLayout;
-            layout.setShown (toolbarlayout::Group::pinned, ! layout.isShown (toolbarlayout::Group::pinned));
-            safe->setToolbarLayout (layout);
-        });
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&safe->pinnedBar).withMousePosition());
+        if (safe != nullptr)
+            safe->pinnedBarMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&safe->pinnedBar).withMousePosition());
     };
     pinnedBar.onWantStates = [safe] {
         if (safe != nullptr)
@@ -96,12 +119,9 @@ void MainComponent::initCustomise()
     pinnedBar.onMove = [safe] (int from, int to) {
         if (safe == nullptr)
             return;
+        // (round 190xm, #458: the places on the shown page; the other pages' pins keep theirs)
         auto layout = safe->toolbarLayout;
-        if (! juce::isPositiveAndBelow (from, (int) layout.pins.size()) || ! juce::isPositiveAndBelow (to, (int) layout.pins.size()))
-            return;
-        const auto pin = layout.pins[(std::size_t) from];
-        layout.pins.erase (layout.pins.begin() + from);
-        layout.pins.insert (layout.pins.begin() + to, pin);
+        layout.movePinOnPage (layout.shownPinPage(), from, to);
         safe->setToolbarLayout (layout);
     };
     pinnedBar.onMore = [safe] (int first) {
@@ -109,11 +129,31 @@ void MainComponent::initCustomise()
             return;
         juce::PopupMenu menu;
         const auto all = safe->pinnedActionsMenu();
+        // (round 190xm, #458: the shown page's pins from the chip `first` on; the menu has one item per pin, in order)
+        const auto onPage = safe->toolbarLayout.pinsOnPage (safe->toolbarLayout.shownPinPage());
         int index = 0;
         for (juce::PopupMenu::MenuItemIterator it (all); it.next();)
-            if (it.getItem().action != nullptr && index++ >= first)
-                menu.addItem (it.getItem());
+            if (it.getItem().action != nullptr)
+                if (const auto at = std::find (onPage.begin(), onPage.end(), index++); at != onPage.end() && at - onPage.begin() >= first)
+                    menu.addItem (it.getItem());
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&safe->pinnedBar).withMousePosition());
+    };
+    // round 190xm (#458): the pin pages
+    pinnedBar.onPage = [safe] (int page) {
+        if (safe != nullptr)
+            safe->showPinPage (page);
+    };
+    pinnedBar.onPageMenu = [safe] {
+        if (safe != nullptr)
+            safe->showPinPagesMenu();
+    };
+    pinnedBar.onPinToPage = [safe] (int pin, int page) {
+        if (safe == nullptr || ! juce::isPositiveAndBelow (pin, (int) safe->toolbarLayout.pins.size()))
+            return;
+        auto layout = safe->toolbarLayout;
+        layout.pins[(std::size_t) pin].page = juce::jlimit (0, layout.pinPageCount() - 1, page);
+        safe->setToolbarLayout (layout);
+        ui::postHint ({ tr ("Moved to page {0}: {1}", { juce::String (page + 1), lynx::utf8text::toJuce (layout.pins[(std::size_t) pin].name) }) }, 2500);
     };
     // the palette's row menu and its pins
     ActionSearchOverlay::rowMenuHook() = [safe] (juce::PopupMenu& menu, const actionsearch::Entry& e) {
@@ -121,7 +161,7 @@ void MainComponent::initCustomise()
             return;
         const auto pinned = safe->isPinned (e.id);
         // (issue #429, round 190vm: one name, the tick shows the state)
-        menu.addItem (tr ("Pin to toolbar"), true, pinned, [safe, id = e.id, name = juce::String::fromUTF8 (e.text.c_str())] {
+        menu.addItem (tr ("Pin to toolbar"), true, pinned, [safe, id = e.id, name = lynx::utf8text::toJuce (e.text)] {
             if (safe != nullptr)
                 safe->pinAction (id, name);
         });
@@ -150,7 +190,7 @@ void MainComponent::writeUserPresets()
 {
     if (! persistent)
         return;
-    userPresetsFile().replaceWithText (juce::String::fromUTF8 (toolbarlayout::presetsToText (userPresets).c_str()));
+    userPresetsFile().replaceWithText (lynx::utf8text::toJuce (toolbarlayout::presetsToText (userPresets)));
 }
 
 void MainComponent::addPresetItems (juce::PopupMenu& presets)
@@ -169,7 +209,7 @@ void MainComponent::addPresetItems (juce::PopupMenu& presets)
     {
         presets.addSectionHeader (tr ("User presets"));
         for (int i = 0; i < (int) userPresets.size(); ++i)
-            presets.addItem (juce::String::fromUTF8 (userPresets[(std::size_t) i].name.c_str()), true, mine == i, [this, i] {
+            presets.addItem (lynx::utf8text::toJuce (userPresets[(std::size_t) i].name), true, mine == i, [this, i] {
                 if (juce::isPositiveAndBelow (i, (int) userPresets.size()))
                     setToolbarLayout (toolbarlayout::applyUserPreset (toolbarLayout, userPresets[(std::size_t) i]));
             });
@@ -184,7 +224,7 @@ void MainComponent::savePresetAs (std::function<void()> then)
 {
     readUserPresets();
     const auto mine = toolbarlayout::matchingUserPreset (userPresets, toolbarLayout);
-    const auto initial = mine >= 0 ? juce::String::fromUTF8 (userPresets[(std::size_t) mine].name.c_str()) : tr ("My toolbar");
+    const auto initial = mine >= 0 ? lynx::utf8text::toJuce (userPresets[(std::size_t) mine].name) : tr ("My toolbar");
     askText (*this, tr ("Save preset as"), initial, [safe = juce::Component::SafePointer<MainComponent> (this), then] (const juce::String& name) {
         if (safe == nullptr)
             return;
@@ -200,7 +240,7 @@ void MainComponent::savePresetAs (std::function<void()> then)
                 then();
         };
         const auto exists = std::any_of (safe->userPresets.begin(), safe->userPresets.end(),
-                                         [&name] (const auto& p) { return juce::String::fromUTF8 (p.name.c_str()).equalsIgnoreCase (name); });
+                                         [&name] (const auto& p) { return lynx::utf8text::toJuce (p.name).equalsIgnoreCase (name); });
         if (! exists)
             return store();
         juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, tr ("Save preset as"),
@@ -217,7 +257,7 @@ void MainComponent::deleteUserPreset (int index)
     readUserPresets();
     if (! juce::isPositiveAndBelow (index, (int) userPresets.size()))
         return;
-    const auto name = juce::String::fromUTF8 (userPresets[(std::size_t) index].name.c_str());
+    const auto name = lynx::utf8text::toJuce (userPresets[(std::size_t) index].name);
     userPresets.erase (userPresets.begin() + index);
     writeUserPresets();
     if (toolbarEditor != nullptr)
@@ -238,6 +278,7 @@ void MainComponent::pinAction (const std::string& id, const juce::String& name)
     else
     {
         layout.pins.push_back ({ id, name.toStdString(), false });
+        layout.pins.back().page = layout.shownPinPage(); // (round 190xm, #458: on the page shown)
         layout.visible = true;
         ui::postHint ({ tr ("Pinned to the toolbar: {0}", { name }) }, 3000);
     }
@@ -261,6 +302,7 @@ PaletteItem MainComponent::resolvePaletteEntry (const std::string& id)
         // (round 190ss: the path is English since the coordinator's review; a name of the bar is matched by its English key)
         const auto path = juce::String::fromUTF8 (id.c_str() + 5);
         const auto top = path.upToFirstOccurrenceOf (" > ", false, false);
+        const juce::ScopedValueSetter<bool> indexingNames (indexingMenusForPalette, true); // (round 190xw: PATTERNS too)
         const auto names = getMenuBarNames();
         auto index = -1;
         for (int i = 0; i < names.size() && index < 0; ++i)
@@ -268,7 +310,6 @@ PaletteItem MainComponent::resolvePaletteEntry (const std::string& id)
                 index = i;
         if (index >= 0)
         {
-            const juce::ScopedValueSetter<bool> indexing (indexingMenusForPalette, true);
             addMenuItems (items, getMenuForIndex (index, names[index]), names[index]);
             menuBar.getProperties().set ("lynxOneColumnMenu", false); // (as the palette: getMenuForIndex set it for the View menu)
         }
@@ -318,6 +359,8 @@ PaletteItem MainComponent::resolvePaletteEntry (const std::string& id)
             {
                 PaletteItem p;
                 p.entry = std::move (e);
+                if (const auto on = keyActionOn (id); on >= 0) // (round 190xm, #438: a window it opens is open: the pin is lit)
+                    p.entry.state = (on == 1 ? tr ("on") : tr ("off")).toStdString();
                 const juce::Component::SafePointer<MainComponent> safe (this);
                 p.run = [safe, id] { return safe != nullptr && safe->runAction (id); };
                 return p;
@@ -334,13 +377,15 @@ void MainComponent::runPin (int index)
         migratePins();
     if (! juce::isPositiveAndBelow (index, (int) toolbarLayout.pins.size()))
         return;
+    ++pinsRun190wc;
     const auto pin = toolbarLayout.pins[(std::size_t) index];
     auto item = resolvePaletteEntry (pin.id);
-    const auto name = juce::String::fromUTF8 (pin.name.c_str());
+    const auto name = lynx::utf8text::toJuce (pin.name);
     if (item.run == nullptr || ! item.entry.enabled || ! item.run())
         ui::postHint ({ tr ("{0}: can't run now", { name }), {}, false, false }, 3000);
     else
     {
+        pinnedBar.flash (index); // (round 190xm, #438: the chip lights in the accent and fades)
         auto& recent = ActionSearchOverlay::recentIds(); // (as a run from the palette: it goes first there)
         recent.erase (std::remove (recent.begin(), recent.end(), pin.id), recent.end());
         recent.insert (recent.begin(), pin.id);
@@ -390,12 +435,15 @@ void MainComponent::refreshPinStates()
     if (! std::exchange (pinsMigrated, true))
         migratePins();
     std::vector<toolbar::PinnedBar::State> states;
-    for (const auto& pin : toolbarLayout.pins)
+    // (round 190xm: the shown page's pins only, #458; with their shortcuts, #425)
+    for (const auto index : toolbarLayout.pinsOnPage (toolbarLayout.shownPinPage()))
     {
+        const auto& pin = toolbarLayout.pins[(std::size_t) index];
         const auto item = resolvePaletteEntry (pin.id);
         toolbar::PinnedBar::State st;
         st.enabled = item.run != nullptr && item.entry.enabled;
         st.lit = item.entry.state == tr ("on").toStdString();
+        st.keys = lynx::utf8text::toJuce (item.entry.keys).upToFirstOccurrenceOf ("   ", false, false).trim(); // (the first one)
         if (item.run == nullptr)
             st.why = tr ("this action isn't there now: its menu item, LYNX extra or setting may be off");
         else if (! item.entry.enabled)
@@ -404,6 +452,7 @@ void MainComponent::refreshPinStates()
     }
     pinnedBar.setStates (std::move (states));
     pinStatesStamp = engine.getPublishCount();
+    pinWindowsStamp = toolWindowsStamp(); // (round 190xm, #438)
 }
 
 juce::PopupMenu MainComponent::pinnedActionsMenu()
@@ -415,11 +464,23 @@ juce::PopupMenu MainComponent::pinnedActionsMenu()
     {
         const auto& pin = toolbarLayout.pins[(std::size_t) i];
         const auto item = resolvePaletteEntry (pin.id);
-        juce::PopupMenu::Item entry (juce::String::fromUTF8 (pin.name.c_str()));
+        juce::PopupMenu::Item entry (lynx::utf8text::toJuce (pin.name));
         entry.isEnabled = item.run != nullptr && item.entry.enabled;
         entry.isTicked = item.entry.state == tr ("on").toStdString();
-        entry.action = [safe = juce::Component::SafePointer<MainComponent> (this), i] {
+        // issue #459 (round 190wc): a right-click opens the pin's menu, as on its chip, instead of running it
+        const juce::Component::SafePointer<MainComponent> safe (this);
+        const auto openMenu = [safe, i] {
             if (safe != nullptr)
+                safe->showPinMenu (i);
+        };
+        auto right = std::make_shared<bool> (false);
+        entry.customComponent = new PinMenuItem (entry.text, entry.isEnabled, entry.isTicked, right, openMenu);
+        entry.action = [safe, i, right, openMenu] {
+            if (safe == nullptr)
+                return;
+            if (std::exchange (*right, false))
+                openMenu();
+            else
                 safe->runPin (i);
         };
         menu.addItem (std::move (entry));
@@ -452,7 +513,7 @@ void MainComponent::showPinMenu (int index)
     menu.addItem (tr ("Rename..."), [safe, index, edit] {
         if (safe == nullptr)
             return;
-        askText (*safe, tr ("Rename the pinned action"), juce::String::fromUTF8 (safe->toolbarLayout.pins[(std::size_t) index].name.c_str()),
+        askText (*safe, tr ("Rename the pinned action"), lynx::utf8text::toJuce (safe->toolbarLayout.pins[(std::size_t) index].name),
                  [edit, index] (const juce::String& name) {
                      edit ([index, name] (toolbarlayout::Layout& l) {
                          l.pins[(std::size_t) index].name = name.toStdString();
@@ -460,9 +521,13 @@ void MainComponent::showPinMenu (int index)
                      });
                  });
     });
-    menu.addItem (tr ("Move left"), index > 0, false, [edit, index] { edit ([index] (toolbarlayout::Layout& l) { std::swap (l.pins[(std::size_t) index], l.pins[(std::size_t) index - 1]); }); });
-    menu.addItem (tr ("Move right"), index + 1 < count, false,
-                  [edit, index] { edit ([index] (toolbarlayout::Layout& l) { std::swap (l.pins[(std::size_t) index], l.pins[(std::size_t) index + 1]); }); });
+    // (round 190xm, #458: beside it on its page)
+    const auto left = toolbarLayout.pinNeighbour (index, -1), right = toolbarLayout.pinNeighbour (index, 1);
+    juce::ignoreUnused (count);
+    menu.addItem (tr ("Move left"), left >= 0, false, [edit, index, left] { edit ([index, left] (toolbarlayout::Layout& l) { std::swap (l.pins[(std::size_t) index], l.pins[(std::size_t) left]); }); });
+    menu.addItem (tr ("Move right"), right >= 0, false,
+                  [edit, index, right] { edit ([index, right] (toolbarlayout::Layout& l) { std::swap (l.pins[(std::size_t) index], l.pins[(std::size_t) right]); }); });
+    addPinItems190xm (menu, index); // (round 190xm: #430 Set color, #458 Move to page)
     menu.addSeparator();
     menu.addItem (tr ("Unpin"), [edit, index] { edit ([index] (toolbarlayout::Layout& l) { l.pins.erase (l.pins.begin() + index); }); });
     menu.addSeparator();
@@ -473,7 +538,12 @@ void MainComponent::showPinMenu (int index)
         if (safe != nullptr)
             safe->showCustomize (1);
     });
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&pinnedBar).withMousePosition());
+    // (issue #459: also from a menu, while the pins' row or panel may be hidden: then at the mouse only)
+    auto options = juce::PopupMenu::Options().withMousePosition();
+    if (pinnedBar.isShowing())
+        options = options.withTargetComponent (&pinnedBar);
+    lastPinMenu190wc = index;
+    menu.showMenuAsync (options);
 }
 
 void MainComponent::placePinnedRow()
@@ -495,9 +565,37 @@ void MainComponent::placePinnedRow()
         pinnedBar.setVisible (false);
 }
 
+// the pinned bar's own right-click menu (round 190zp-c: a builder, so the checks read it)
+juce::PopupMenu MainComponent::pinnedBarMenu()
+{
+    const juce::Component::SafePointer<MainComponent> safe (this);
+    juce::PopupMenu menu;
+    menu.addItem (tr ("Pinned actions..."), [safe] {
+        if (safe != nullptr)
+            safe->showCustomize (1);
+    });
+    menu.addItem (tr ("Open the command palette to pin more"), [safe] {
+        if (safe != nullptr)
+            safe->showActionSearch();
+    });
+    menu.addSeparator();
+    safe->addPinPageItems (menu); // (round 190xm: #458 the pages, #425 the shortcuts)
+    menu.addSeparator();
+    menu.addItem (tr ("Show them as a toolbar panel"), true, safe->toolbarLayout.isShown (toolbarlayout::Group::pinned), [safe] {
+        if (safe == nullptr)
+            return;
+        auto layout = safe->toolbarLayout;
+        layout.setShown (toolbarlayout::Group::pinned, ! layout.isShown (toolbarlayout::Group::pinned));
+        safe->setToolbarLayout (layout);
+    });
+    return menu;
+}
+
 // --- #306 ----------------------------------------------------------------------------------------------------------------
 
-void MainComponent::showWorkTimeMenu()
+void MainComponent::showWorkTimeMenu() { workTimeMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&workTimePanel)); }
+
+juce::PopupMenu MainComponent::workTimeMenu() // (round 190zp-c: a builder, so the checks read it)
 {
     juce::PopupMenu menu;
     menu.addSectionHeader (tr ("Working time") + ": " + toolbar::WorkTimePanel::format (engine.workSecondsNow()));
@@ -521,7 +619,7 @@ void MainComponent::showWorkTimeMenu()
         layout.setShown (toolbarlayout::Group::worktime, false);
         setToolbarLayout (layout);
     });
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&workTimePanel));
+    return menu;
 }
 
 // --- #307 ----------------------------------------------------------------------------------------------------------------
@@ -540,7 +638,7 @@ void MainComponent::openPlayedInstrument()
         return;
     }
     rack.toggleEditor (channel, true);
-    ui::postHint ({ tr ("The instrument the typing keyboard plays: {0}", { juce::String::fromUTF8 (channels[(std::size_t) channel].name.c_str()) }) }, 2500);
+    ui::postHint ({ tr ("The instrument the typing keyboard plays: {0}", { lynx::utf8text::toJuce (channels[(std::size_t) channel].name) }) }, 2500);
 }
 
 // --- hand widths ---------------------------------------------------------------------------------------------------------

@@ -88,6 +88,13 @@ struct State
 };
 
 std::optional<State> parseState (const std::vector<std::uint8_t>& bytes);
+// Round 190wp: FL's state of version 2 or 3 (12 of the 21 factory presets: Elderly, Helium, Droplets, Old school,
+// Sidechained carrier…) rewritten in the version-5 layout parseState reads, as FL's loader fills it (REA_rodada20
+// §4.2.1, REA_rodada35 §12.2): version 2 has 19 controls (control 7, Car noise HP, absent: 58000); both have a 0x20-byte
+// options block (the seven i32, then L-R encoding, MIN TIMES, TO MOD, THREADED; the subtractive flag stays 1, TO NOISE /
+// FROM CAR / FROM CONSONANTS 0) and no map option bytes (maps 3 and 4 follow the pitch shift, as a new instance). Any
+// other state is returned unchanged (version 4 is not in the data; its layout is not confirmed).
+std::vector<std::uint8_t> upgradeState (const std::vector<std::uint8_t>& bytes);
 
 // --- map editing (FL's own layout, so FL export/import stay valid; the slot state may carry the install-data trailer)
 std::vector<MapPoint> mapPoints (const Map& map);
@@ -121,6 +128,11 @@ public:
     // nothing taken) when the layouts differ.
     bool takeOver (const Engine& old) noexcept;
     void process (const float* own, const float* mod, const float* car, float* out, int n) noexcept;
+    // Round 190zk (sleep in silence): whether process() of n silent frames now passes the own input through its closed
+    // tail bypass (every signal state frozen), its counter far from wrapping; idle (n) then makes exactly the changes
+    // those calls would (the bypass counter, the snap), whatever the calls' block sizes
+    bool idleSafe (int n) const noexcept;
+    void idle (int n) noexcept;
     // Round 190pt: FL's band set-up again for new controls (`state` differs from the prepared one in `params` only), as
     // FL's ProcessParam runs it for every control but a few [DECOMP Vocodex_x64.dll FUN_00853e80 → FUN_00851dd0]: every
     // signal state starts cleared, so take the running one over (takeOver) right after. Allocates nothing unless a hold
@@ -153,6 +165,8 @@ public:
 // modulator).
 std::unique_ptr<Carrier> makeInternalCarrier (const State& state);
 std::unique_ptr<Carrier> makeInternalCarrier (const State& state, const std::vector<std::uint8_t>& sytrusState);
+// round 190zf (EffectSlot::engineRev 20): the synth's running time `leadIn` samples on when the keys start (FL's: 16)
+std::unique_ptr<Carrier> makeInternalCarrier (const State& state, const std::vector<std::uint8_t>& sytrusState, int leadIn);
 
 // Data files of the user's FL installation that Vocodex loads at run time, appended by LYNX after FL's state in
 // EffectSlot::state (our own trailer: records, then their byte count and the tag "LXVXDATA")

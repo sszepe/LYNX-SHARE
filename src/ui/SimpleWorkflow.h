@@ -2,7 +2,7 @@
 
 // The Simple workflow (View › Layout style, round 184a; design: /mnt/e/lynx-work/simple184a/DESIGN.md): one window with
 // the tracks and the timeline. This object owns the style's own parts: slice S3's New track chooser (the home screen of
-// an empty project and the "Add track" button in the Playlist's title bar) and, in later slices, the dock for the
+// an empty project; the Playlist's round "+" buttons open it, issue #455) and, in later slices, the dock for the
 // selected track and the Finish dock. MainComponent makes it the first time the style is chosen and keeps it for the
 // session, so in Pattern and Clip-launch workflow nothing of it exists (the selftest checks `instances` stays 0).
 
@@ -41,11 +41,14 @@ public:
         // round 190jr (B15): a BandLab project (.blx) picked or dropped in the Simple layout opens as the project
         std::function<void (const juce::File&)> openProject;
         std::function<void()> showReferenceMatch;
+        std::function<void()> showMaster;
+        std::function<void (const juce::File&)> showReferenceMatchWith; // round 190zc-W (f58db3): on a dropped file                  // round 190zc-W: the Mixer on the Master (the Finish dock's "no room")
         std::function<void (Song song)> startFrom;
         std::function<void (int track)> trackAdded;        // a track was added (select it, scroll to it)
         // round 190t
         std::function<juce::File()> sampleFolder;          // where the Sampler tile's file dialog starts (the Browser's samples)
         std::function<void (int format)> exportAudio;      // the Export window on one format (0 WAV, 1 MP3): the Finish dock
+        std::function<void (int format)> exportQuick;      // round 190xt: the Finish dock's rows save at once in that format
         std::function<void()> exportOtherApps;             // File › Export › For other apps
         std::function<juce::String()> saveStatus;          // "Backed up 2 min ago", "Not saved yet"... (round 190iv: the top bar shows it)
         std::function<void()> saveStatusChanged;           // round 190iv: the song changed; the top bar's status may have
@@ -93,6 +96,8 @@ public:
     // New-track chooser, as the round + and + Add track) and the Channel rack's sound list, each sound picked making a new
     // Instrument (a sample: Sampler) track, as the chooser's Instrument tile does.
     void addTrackMenuItems (juce::PopupMenu& menu);
+    // round 191u (round 2, item a1): a track playing `c`, as Add track's instrument list adds one (false: not added)
+    bool addInstrumentTrack (ChannelDef c);
     void hideChooser();
     bool isChooserShowing() const noexcept;
     // "Start from" (round 190ch, ui/StartFromPanel.h): LYNX's demo song and the templates, with a preview, over the
@@ -159,6 +164,8 @@ public:
     // the dock shows a Sampler track's Pads tab the typing keys V B N M / F G H J / R T Y U / 4 5 6 7 play its pads:
     // `padChannelForKey` gives the pad channel a key plays (−1: not a pad key now).
     bool addPads();
+    // round 190zp-B (20e675): a Sampler track with starter kit `genreId` on its pads (a New project starter kit template)
+    bool addStarterKit (const std::string& genreId);
     int padChannelForKey (int keyCode);
     // round 190fo: files and folders as the Import tile and a drop bring them in (tests, --reabl190foshot)
     void addFilesForCheck (const juce::Array<juce::File>& files) { addFiles (files, 0); }
@@ -193,11 +200,14 @@ private:
     void offerProjectKey (int root, bool minor); // a keyed loop came into a project without a key
     // round 190kx: a dropped loop the analysis cache didn't know: analysed on a worker, then fitted / keyed
     void applyLoopAnalysis (const juce::File& file, std::shared_ptr<const SampleData> data, bool fit, bool key);
+    void applyLoopKey (const juce::File& file, std::shared_ptr<const SampleData> data, bool offer); // (round 190wr)
 
     AudioEngine& engine;
     Host host;
     bool active = false;
     std::string dismissedFor; // the project (Song::projectId) whose chooser was closed by hand
+    std::string firstTrackFor; // round 190xw: the project whose first track was selected on open (once per project)
+    void selectFirstTrackOnOpen();
     std::unique_ptr<juce::Component> startFrom, lyricsButton; // round 190ch
     std::unique_ptr<juce::Component> automationButton;        // round 190jr
     std::unique_ptr<juce::Component> loopsButton;             // round 190lx (DS-42)
@@ -205,7 +215,7 @@ private:
     std::unique_ptr<juce::Button> tunerButton;                // round 190ke
     juce::Component::SafePointer<juce::Component> tunerBox;   // the open tuner's call-out (null: closed)
     std::unique_ptr<Chooser> chooser;
-    std::unique_ptr<juce::Component> addButton, finishButton, titleTools;
+    std::unique_ptr<juce::Component> finishButton, titleTools; // (issue #455: no "+ Add track" in the title bar)
     std::unique_ptr<juce::Component> finishDock;
     std::unique_ptr<SimpleDock> dock;
     std::unique_ptr<FirstSongTour> tour; // round 190dv

@@ -12,12 +12,14 @@
 #include <array>
 #include <cfenv>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #ifdef LP_DEBUG
 #include <cstdio>
 #endif
 
 #include "core/DelphiMath.h"
+#include "core/FxSleep.h"
 #include "core/Inflate.h"
 #include "core/Instruments.h"
 
@@ -332,6 +334,8 @@ std::shared_ptr<const State> parse (const std::vector<std::uint8_t>& blob)
         for (auto& p : u.p)
             p = r.i32();
         u.mode = r.i32();
+        if (u.mode > 5) // (round 190yb: FL's modes are 0…5; a larger one addressed more filter stages than a unit has)
+            return nullptr;
         u.type = r.i32();
         u.flat = r.u8() != 0;
         u.enabled = r.u8() != 0;
@@ -763,6 +767,21 @@ struct Engine::Impl
         if (S)
             s = *S;
         load();
+    }
+
+    // (round 190yy) after a copy from `from`: the active articulator list points into this engine's units, not from's
+    void rebase (const Impl& from) noexcept
+    {
+        for (auto& a : activeArts)
+            for (std::size_t k = 0; k < u.size(); ++k)
+            {
+                const auto at = (std::uintptr_t) a, first = (std::uintptr_t) from.u[k].art.data();
+                if (at >= first && at < first + sizeof (from.u[k].art))
+                {
+                    a = u[k].art.data() + (at - first) / sizeof (ArtRt);
+                    break;
+                }
+            }
     }
 
     // ---------------------------------------------------------------------------------------- setup
@@ -1827,6 +1846,31 @@ struct Engine::Impl
                 v->assign (need, 0.0f);
     }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): with no articulator running (no envelope, LFO or map: every control
+    // is its base value, so every coefficient, ramp target and pan gain is a constant and the ramps stand at them after
+    // the hold) and the follower at 0, block() of zeros changes nothing but its counters: each kernel, half-band stage
+    // and the centre filter hold +0 (flushed after every block) and every output sum ends in + +0. rest() carries on
+    // the silence countdown and the control ticks (controlTick: the Mod X / Y smoothing, the follower's peak) as block()
+    // runs them.
+    bool restable() const noexcept { return activeArts.empty() && ! firstTick && follEnv == 0.0f; }
+    void rest (int n) noexcept
+    {
+        silence -= n; // (zeros are below the silence threshold)
+        int left = n * factor;
+        while (left > 0)
+        {
+            if (counter < 1)
+            {
+                counter = tickN;
+                controlTick();
+            }
+            const int seg = std::min (left, counter);
+            counter -= seg;
+            left -= seg;
+            firstTick = false;
+        }
+    }
+
     void block (const float* x, float* y, int n)
     {
         const int ni = n * factor;
@@ -1998,6 +2042,24 @@ void Engine::render (const float* in, float* out, int n) noexcept
     if (n > 0)
         d->block (in, out, n);
 }
+bool Engine::restable() const noexcept { return d->restable(); }
+void Engine::rest (int n) noexcept
+{
+    if (n > 0)
+        d->rest (n);
+}
+void Engine::keepStart()
+{
+    start = std::make_unique<Impl> (*d);
+    start->rebase (*d);
+}
+void Engine::restart() noexcept
+{
+    if (start == nullptr)
+        return;
+    *d = *start; // (the vectors keep their storage: no allocation once they have run at this size)
+    d->rebase (*start);
+}
 
 // ----------------------------------------------------------------------------------------- slot parameters
 namespace
@@ -2081,7 +2143,7 @@ float valueFromRaw (int k, int raw) noexcept
 class PhilterEffect final : public Effect
 {
 public:
-    explicit PhilterEffect (const EffectSlot& slot) : state (parse (slot.state)), last (slot.params)
+    explicit PhilterEffect (const EffectSlot& slot) : state (parse (slot.state)), last (slot.params), loaded (slot.params)
     {
         if (! state)
             return;
@@ -2098,6 +2160,7 @@ public:
     void prepare (double sr) noexcept override
     {
         sampleRate = (int) std::lround (sr);
+        restGuard.prepare (sr); // round 190zk
         if (! engine)
             return;
         render = offlineRendering();
@@ -2105,6 +2168,8 @@ public:
         engine->setRate (sampleRate);
         lastTicks = -1.0;
         playing = false;
+        engine->keepStart(); // (round 190yy: for transportReset)
+        preparedRender = render;
     }
 
     void reset() noexcept override
@@ -2113,14 +2178,42 @@ public:
             engine->setPlaying (false, 0.0);
         playing = false;
         lastTicks = -1.0;
+        restGuard.reset(); // round 190zk (filters and ramps are kept: FreshOnly)
+    }
+
+    // Round 190yy (d16fe6): FL's "Reset plugins on transport" (and Stop sound) gives the plugin as newly loaded — engine,
+    // controls, tempo and the render's silent run before the first sample — so playback from there is the export's
+    // samples (a playback runs the plugin while stopped and its smoothing, LFO / envelope clocks and follower moved). An
+    // export resets a plugin that has not run yet: nothing changes there
+    void transportReset() noexcept override
+    {
+        if (! engine)
+            return;
+        engine->restart();
+        restGuard.reset(); // round 190zk: the engine as prepared, which has heard nothing
+        restGuard.rested();
+        render = preparedRender;
+        last = loaded;
+        lastBpm = -1.0;
+        primed = false;
+        playing = false;
+        lastTicks = -1.0;
     }
 
     void setSongPosition (double ticks) noexcept override { songTicks = ticks; }
+    void setEngineRev (int rev) noexcept override { engineRev = rev; }
 
+    // Round 190zk (exact sleep, core/FxSleep.h): a block the guard skips runs every step of process() but the engine's
+    // render, which Engine::rest replaces (its proof there). With an articulator running the engine moves its ramps
+    // and coefficients with its envelopes / LFOs: the guard is woken each block (never skips), only tracking sound. A
+    // render-mode switch (not in the parameters) runs the block.
     void process (float* l, float* r, int n, const EffectParams& p, double bpm) noexcept override
     {
         if (! engine || n <= 0)
             return;
+        if (! engine->restable() || offlineRendering() != render)
+            restGuard.wake();
+        fxsleep::Pass restPass (restGuard, l, r, n, p, bpm);
         if (offlineRendering() != render)
         {
             render = ! render;
@@ -2139,6 +2232,26 @@ public:
         {
             lastBpm = bpm;
             engine->setTempo (bpm);
+        }
+        // Round 190yu (EffectSlot::engineRev 18): FL's render runs the plugin on silence before the song's first sample
+        // (1024...1792 samples, varying between FL runs; 1536 the most common) and then flushes it at play start: the
+        // flush runs the plugin's rate set-up again (filter and oversampler states, ramps and gains back to their start,
+        // articulators re-synced) while the control smoothing, the LFO / envelope clocks and the follower keep what the
+        // silence moved. With FL's run length all 10 factory presets of the bank null at -63...-88 dB
+        if (! primed)
+        {
+            primed = true;
+            if (engineRev >= 18)
+            {
+                if ((int) io.size() < 2 * 512)
+                    io.resize (2 * 512);
+                for (int done = 0; done < warmUpSamples; done += 512)
+                {
+                    std::fill (io.begin(), io.begin() + 2 * 512, 0.0f);
+                    engine->render (io.data(), io.data(), std::min (512, warmUpSamples - done));
+                }
+                engine->setRate (sampleRate);
+            }
         }
         // LYNX's transport: a moving song position is FL's "playing"; a position that does not follow the previous
         // block is a jump (FL re-syncs the envelopes and LFOs to the song position)
@@ -2161,6 +2274,11 @@ public:
         }
         lastTicks = songTicks;
         expected = songTicks + (double) n * bpm / 60.0 * 960.0 / (double) sampleRate;
+        if (restPass.skip() && engine->restable())
+        {
+            engine->rest (n);
+            return;
+        }
         if ((int) io.size() < 2 * n)
             io.resize ((std::size_t) (2 * n));
         for (int i = 0; i < n; ++i)
@@ -2179,11 +2297,14 @@ public:
 private:
     std::shared_ptr<const State> state;
     std::unique_ptr<Engine> engine;
-    EffectParams last {};
+    EffectParams last {}, loaded {}; // (loaded: the slot's controls at construction, round 190yy)
     std::vector<float> io;
     int sampleRate = 44100;
-    bool render = false, playing = false;
+    static constexpr int warmUpSamples = 1536;
+    bool render = false, playing = false, primed = false, preparedRender = false;
+    int engineRev = 0;
     double songTicks = 0.0, lastTicks = -1.0, expected = 0.0, lastBpm = -1.0;
+    fxsleep::Guard restGuard { fxsleep::Guard::FreshOnly {} }; // round 190zk
 };
 
 const char* const kUnitFields[5] = { "cutoff", "resonance", "envelope amount", "pan", "volume" };

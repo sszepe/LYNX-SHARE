@@ -1,9 +1,11 @@
 # LYNX SHARE on Linux
 
 LYNX SHARE plays through **PipeWire** directly when it runs (Ubuntu 22.10+, Fedora 34+, Debian 12, current Arch / Manjaro
-and most other current distributions), else through **JACK** (a running JACK server) or **ALSA**. Nothing extra has to
-be installed: LYNX SHARE loads `libpipewire-0.3.so.0`, `libjack.so.0` and `libdbus-1.so.3` from the system only when they are
-there.
+and most other current distributions), else through **JACK** (a running JACK server) or **ALSA**. LYNX SHARE loads
+`libpipewire-0.3.so.0`, `libjack.so.0` and `libdbus-1.so.3` from the system only when they are available.
+
+The AppImage and `.tar.gz` use GIO (`libgio-2.0.so.0`) from the host's GLib runtime package. They do not require
+Flatpak or the Freedesktop SDK. The Flatpak package gets GIO from its Freedesktop runtime.
 
 ## Choosing the driver
 
@@ -97,8 +99,10 @@ on or off later, and LYNX SHARE updates the entry when the AppImage file moves. 
 ## Flatpak
 
 `resources/linux/com.lynx_share.LYNX.flatpak.yml` (by TheAifam5, PR #382) packs a released
-`LYNX-<version>-linux-x86_64.tar.gz` into a Flatpak; nothing is compiled. It is not on Flathub, and the release
-workflow does not build it. To build and install it for your user:
+`LYNX-<version>-linux-x86_64.tar.gz` into a Flatpak; nothing is compiled. It is not on Flathub. Since 0.1.35 the
+release workflow builds it for x86_64 and aarch64 and attaches `LYNX-<version>-linux-<arch>.flatpak` to each GitHub
+release (PR #434); install one with `flatpak install --user LYNX-<version>-linux-x86_64.flatpak`. To build and
+install it yourself for your user:
 
 ```
 mkdir lynx-flatpak && cd lynx-flatpak
@@ -111,7 +115,20 @@ flatpak-builder --user --install --force-clean build com.lynx_share.LYNX.flatpak
 flatpak run com.lynx_share.LYNX
 ```
 
-To update, build it again from the new release's tarball.
+If you install from a Flatpak remote, LYNX SHARE shows **Install update** when Flatpak reports an available update.
+Select it to install the update and see progress while you keep working. When the bar asks you to restart, close and
+reopen LYNX SHARE when you're ready. If the in-app install fails, use your software center or run
+`flatpak update com.lynx_share.LYNX`.
+
+The local build above does not have an update remote. To update that installation, repeat the build and install steps
+with the new release's tarball.
+
+**A future Flathub submission (round 190xc):** a Flatpak meant for Flathub must not carry *Get from a link*'s
+downloader, like the Microsoft Store package. (LYNX's own signed Flatpak remote, PR #435, ships the GitHub tarball
+with the downloader, as a site build.) The manifest above repacks the released tarball, which is a GitHub build with the
+downloader, so a Flathub build has to compile LYNX itself with `-DLYNX_DOWNLOADER=OFF` (CMake; the same switch as
+`LYNX_DOWNLOADER=0 scripts/build-windows-zig.sh` for the Store). That build has no downloader, no JavaScript runtime
+and none of their words or network use; the Opus / WebM reader stays. The AppImage and the tarball keep the downloader.
 
 The Flatpak uses X11, including XWayland on Wayland desktops. In *Options › Audio settings*, use the native PipeWire
 driver or the JACK driver through PipeWire's JACK compatibility layer. The Flatpak runtime supplies PipeWire's JACK
@@ -136,6 +153,23 @@ anyway, give the app read-only access to the host system with
 `flatpak override --user --filesystem=host-os:ro com.lynx_share.LYNX`, then add `/run/host/usr/lib/vst3` (or
 `.../clap`, `.../lv2`, `/run/host/usr/local/lib/...`) in *Options › Plugins*. Plugins built by a distribution use its
 libraries, and the runtime may lack some of them, so not every one of those plugins loads.
+
+### H.264 video export
+
+The Freedesktop runtime supplies `ffmpeg` inside the Flatpak. The `codecs-extra` runtime extension supplies
+the `libx264` encoder that **Export video** in ZGameEditor Visualizer uses for MP4. Installing FFmpeg on the
+host does not supply that encoder to the sandbox.
+
+If you installed LYNX from a `.flatpak` bundle and the export log says `Unknown encoder 'libx264'`, install the
+extension from Flathub in the same scope as your Freedesktop 26.08 runtime, then retry the export:
+
+```sh
+# Per-user runtime
+flatpak install --user flathub org.freedesktop.Platform.codecs-extra//26.08-extra
+
+# System-wide runtime
+flatpak install --system flathub org.freedesktop.Platform.codecs-extra//26.08-extra
+```
 
 ## Building from source
 

@@ -1,9 +1,11 @@
 #include "ui/MenuEditorPage.h"
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 
 #include "ui/HintBar.h"
 #include "ui/I18n.h"
 #include "ui/MenuCustomUi.h"
+#include "ui/Notices.h" // round 190wt
 #include "ui/Theme.h"
 
 namespace lynx
@@ -18,7 +20,7 @@ MenuEditorPage::MenuEditorPage (Host h) : host (std::move (h))
 {
     setWantsKeyboardFocus (true);
     menuLabel.setText (tr ("Menu"), juce::dontSendNotification);
-    colourLabel.setText (tr ("Colour"), juce::dontSendNotification);
+    colourLabel.setText (tr ("Color"), juce::dontSendNotification);
     for (auto* l : { &menuLabel, &colourLabel })
     {
         l->setFont (theme::font (theme::type::small, true));
@@ -72,7 +74,7 @@ MenuEditorPage::MenuEditorPage (Host h) : host (std::move (h))
     ui::setHint (downButton, tr ("Moves the item down in the menu (Alt+Down)"));
     ui::setHint (addSepButton, tr ("Adds a separator under the chosen item"));
     ui::setHint (removeSepButton, tr ("Removes a separator you added (the menu's own separators can be hidden)"));
-    ui::setHint (colourBox, tr ("The colour of the item's text in the menu"));
+    ui::setHint (colourBox, tr ("The color of the item's text in the menu"));
     ui::setHint (resetButton, tr ("This menu and its submenus as LYNX builds them"));
     ui::setHint (resetAllButton, tr ("Every menu as LYNX builds it"));
     for (auto* c : std::initializer_list<juce::Component*> { &upButton, &downButton, &addSepButton, &removeSepButton, &resetButton, &resetAllButton,
@@ -93,7 +95,7 @@ juce::StringArray MenuEditorPage::menuIds() const
 {
     juce::StringArray ids;
     for (const auto& m : menus)
-        ids.add (juce::String::fromUTF8 (m.id.c_str()));
+        ids.add (lynx::utf8text::toJuce (m.id));
     return ids;
 }
 
@@ -220,7 +222,7 @@ juce::String MenuEditorPage::rowText (int i) const
     const auto& r = rows[(std::size_t) i];
     if (r.separator)
         return menucustom::isUserSeparator (r.key) ? tr ("Separator (yours)") : tr ("Separator");
-    auto text = juce::isPositiveAndBelow (r.live, texts.size()) ? texts[r.live] : juce::String::fromUTF8 (r.key.c_str());
+    auto text = juce::isPositiveAndBelow (r.live, texts.size()) ? texts[r.live] : lynx::utf8text::toJuce (r.key);
     if (r.live >= 0 && r.live < (int) isSubmenu.size() && isSubmenu[(std::size_t) r.live])
         text += juce::String::fromUTF8 ("  \xe2\x80\xba");
     return text;
@@ -286,22 +288,43 @@ void MenuEditorPage::setSelectedColour (int colour)
     commit();
 }
 
+// Round 190wt (audit W3 UX-customize-D01): "Reset this menu" / "Reset all menus" acted at once with no confirm and no undo,
+// while the Shortcut manager asks first. The reset stays one click (as LYNX's other resets); its notice undoes it.
+void MenuEditorPage::offerUndo (const juce::String& text, menucustom::Store before)
+{
+    ui::notify ({ ui::Notice::Kind::done, text, {}, tr ("Undo"),
+                  [safe = juce::Component::SafePointer<MenuEditorPage> (this), before = std::move (before)] {
+                      menuui::store() = before;
+                      menuui::save();
+                      if (safe == nullptr)
+                          return;
+                      if (safe->host.changed)
+                          safe->host.changed();
+                      safe->reload();
+                  },
+                  10000, "menus.reset" });
+}
+
 void MenuEditorPage::resetMenu()
 {
+    auto before = menuui::store();
     menuui::store().reset (menuId);
     menuui::save();
     if (host.changed)
         host.changed();
     reload();
+    offerUndo (tr ("This menu is back to LYNX's own."), std::move (before));
 }
 
 void MenuEditorPage::resetAll()
 {
+    auto before = menuui::store();
     menuui::store() = {};
     menuui::save();
     if (host.changed)
         host.changed();
     reload();
+    offerUndo (tr ("Every menu is back to LYNX's own."), std::move (before));
 }
 
 void MenuEditorPage::refreshButtons()
@@ -362,7 +385,7 @@ void MenuEditorPage::paint (juce::Graphics& g)
 {
     g.setFont (theme::font (theme::type::small, true));
     g.setColour (theme::colour::textSecondary);
-    g.drawFittedText (trKeys ("Hide, move or colour the items of a menu, or add separators. Hidden items still run from the command palette ({0}) and from their shortcuts. Saved for you, not in the project.", { ui::keytext::action ("view.commandPalette") }),
+    g.drawFittedText (trKeys ("Hide, move or color the items of a menu, or add separators. Hidden items still run from the command palette ({0}) and from their shortcuts. Saved for you, not in the project.", { ui::keytext::action ("view.commandPalette") }),
                       getLocalBounds().withHeight (36), juce::Justification::topLeft, 2, 1.0f);
 }
 
@@ -391,7 +414,7 @@ void MenuEditorPage::paintListBoxItem (int i, juce::Graphics& g, int width, int 
     const auto& r = rows[(std::size_t) i];
     if (isSelected)
     {
-        g.setColour (theme::colour::accent.withAlpha (0.18f));
+        g.setColour (theme::colour::accent.withAlpha (theme::alpha::wash));
         g.fillRect (0, 0, width, height);
     }
     // the check box: shown (a user separator has none: it is removed, not hidden)

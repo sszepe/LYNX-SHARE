@@ -1,4 +1,5 @@
 #include "ui/ClipAudioPanel.h"
+#include "engine/SafeText.h"
 
 #include <cmath>
 #include <limits>
@@ -99,20 +100,23 @@ public:
         }
         // the clip's audio under the envelope, faint (Live draws the sample there): min / max per 2 px of its content
         if (c->channel >= 0 && c->channel < (int) song.channels.size())
-            if (const auto data = engine.getSampleLibrary().findLoaded (juce::String::fromUTF8 (song.channels[(std::size_t) c->channel].samplePath.c_str()));
-                data != nullptr && ! data->left.empty())
+            if (const auto data = engine.getSampleLibrary().findLoaded (lynx::utf8text::toJuce (song.channels[(std::size_t) c->channel].samplePath));
+                data != nullptr && data->frames() > 0)
             {
+                // (round 190zo-D: through the accessors: a sample over 30 s is read from the mapped disk cache)
+                const auto frames = (std::int64_t) data->frames();
+                const auto* l = data->leftData();
                 const auto& ch = song.channels[(std::size_t) c->channel];
-                const auto perTick = clipops::framesPerTick (ch, (double) data->left.size(), data->sampleRate, song.bpm) / juce::jmax (0.01, c->stretch);
+                const auto perTick = clipops::framesPerTick (ch, (double) frames, data->sampleRate, song.bpm) / juce::jmax (0.01, c->stretch);
                 g.setColour (colour::textSecondary.withAlpha (0.22f));
                 for (float x = area.getX(); x < area.getRight(); x += 2.0f)
                 {
                     const auto f0 = (std::int64_t) (xToTick (*c, x) * perTick), f1 = (std::int64_t) (xToTick (*c, x + 2.0f) * perTick);
                     float lo = 0.0f, hi = 0.0f;
-                    for (auto f = juce::jmax<std::int64_t> (0, f0); f < f1 && f < (std::int64_t) data->left.size(); f += juce::jmax<std::int64_t> (1, (f1 - f0) / 64))
+                    for (auto f = juce::jmax<std::int64_t> (0, f0); f < f1 && f < frames; f += juce::jmax<std::int64_t> (1, (f1 - f0) / 64))
                     {
-                        lo = juce::jmin (lo, data->left[(std::size_t) f]);
-                        hi = juce::jmax (hi, data->left[(std::size_t) f]);
+                        lo = juce::jmin (lo, l[f]);
+                        hi = juce::jmax (hi, l[f]);
                     }
                     if (hi > lo)
                         g.fillRect (x, area.getCentreY() - hi * area.getHeight() * 0.5f, 2.0f, juce::jmax (1.0f, (hi - lo) * area.getHeight() * 0.5f));
@@ -143,7 +147,7 @@ public:
             fill.lineTo (area.getRight(), area.getBottom());
             fill.lineTo (area.getX(), area.getBottom());
             fill.closeSubPath();
-            g.setColour (colour::accent.withAlpha (0.16f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::wash));
             g.fillPath (fill);
         }
         g.setColour (colour::accent);
@@ -632,6 +636,9 @@ public:
             s->setSliderStyle (juce::Slider::LinearBar); // (a number box dragged sideways, as Live's st / ct boxes)
             s->setDoubleClickReturnValue (true, 0.0);
             s->setColour (juce::Slider::trackColourId, colour::bg4);
+            // round 190zp-B (0a0a99; Live 12 capture 190zp raw/lv-pitch-set-x4.png): Live writes "+3" / "-20" / "0"
+            s->textFromValueFunction = [] (double v) { const auto n = juce::roundToInt (v); return (n > 0 ? "+" : "") + juce::String (n); };
+            s->valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("+-0123456789").getDoubleValue(); };
             s->onValueChange = [this] {
                 const auto pitch = (float) juce::jlimit (-48.0, 48.0, semitones.getValue() + cents.getValue() / 100.0);
                 if (warpmodes::proTransposes (sampler())) // (round 190ik: Complex Pro / Texture transpose offline)
@@ -659,7 +666,13 @@ public:
             editClip ([on = fade.getToggleState(), tempo = engine.getSong().bpm] (Clip& c) { clipsample::setEdgeFades (c, on, tempo); });
         };
 
-        for (auto* b : { &warp, &reverse, &fade })
+        // round 190yt (LYNX's own, off by default): Complex / Complex Pro splice the hits back unstretched
+        transients.setButtonText (tr ("Transients"));
+        transients.setClickingTogglesState (true);
+        transients.setTooltip (tr ("Transients (LYNX): Complex and Complex Pro keep the drum hits sharp, putting each hit back unstretched. Off by default; the render takes about twice as long"));
+        transients.onClick = [this] { editMode ([on = transients.getToggleState()] (Song& s, int c) { warpmodes::setComplexTransients (s, c, on); }); };
+
+        for (auto* b : { &warp, &reverse, &fade, &transients })
         {
             b->setColour (juce::TextButton::buttonOnColourId, colour::accent);
             b->setColour (juce::TextButton::textColourOnId, colour::onAccent);
@@ -667,7 +680,7 @@ public:
         for (auto* c : std::initializer_list<juce::Component*> { &warp, &mode, bpm.get(), &halve, &twice, &gain, &pitchKnob, &semitones, &cents, &reverse, &edit, &fade })
             addAndMakeVisible (*c);
         for (auto* c : std::initializer_list<juce::Component*> { &preserve, &loopMode, envelope.get(), grainTones.get(), grainTexture.get(), flux.get(),
-                                                                 proFormants.get(), proEnvelope.get(), &beatsLaw, &warpLaw })
+                                                                 proFormants.get(), proEnvelope.get(), &beatsLaw, &warpLaw, &transients })
             addChildComponent (*c);
 
         editor = makeAudioEditorPanel (engine, channel, -1, true);
@@ -850,6 +863,14 @@ public:
             flux->setBounds (row3);
             proEnvelope->setBounds (row3);
             beatsLaw.setBounds (row3.isEmpty() ? row3 : row3.withTrimmedTop (3)); // (Beats, projects saved before its newest law only)
+            // (round 190yt: Complex / Complex Pro's Transients switch in a row of its own under the mode's settings)
+            if (transients.isVisible() && left.getHeight() >= 23)
+            {
+                left.removeFromTop (3);
+                transients.setBounds (take (20));
+            }
+            else
+                transients.setBounds ({});
             // (round 190ik: Texture / Complex Pro, projects saved before 190ik: beside the Flux / Envelope label, whose row is free there)
             warpLaw.setBounds (modeLabel2.withTrimmedLeft (modeLabel2.getWidth() / 2 + 2).withTrimmedBottom (2));
         }
@@ -1002,6 +1023,13 @@ private:
                 flux->setBounds (row3);
                 proEnvelope->setBounds (row3);
                 beatsLaw.setBounds (row3);
+                if (transients.isVisible() && left.getHeight() >= row + 3) // (round 190yt)
+                {
+                    left.removeFromTop (3);
+                    transients.setBounds (take (row));
+                }
+                else
+                    transients.setBounds ({});
             }
             // the right part: Gain over its rail and dB, then Pitch, its knob, "st" and the st | ct fields at the bottom
             gainLabel = right.removeFromTop (row);
@@ -1183,6 +1211,9 @@ private:
         if (proMode)
             mode.setSelectedId (complexProId, n);
         flux->setVisible (texture && warpmodes::textureFluxPlays (s.warpModes));
+        // (round 190yt) Complex and Complex Pro
+        transients.setVisible (warped && s.keepPitch && s.stretchMethod == StretchMethod::complex);
+        transients.setToggleState (s.warpModes.complexTransients, n);
         proFormants->setVisible (pro);
         proEnvelope->setVisible (pro);
         warpLawShown = warpLawShown || ((texture || proMode) && s.warpModes.warpLaw == WarpModeSettings::warpLawClassic);
@@ -1215,7 +1246,7 @@ private:
         const auto& song = engine.getSong();
         if (! juce::isPositiveAndBelow (channel, (int) song.channels.size()))
             return;
-        const juce::File file (juce::String::fromUTF8 (song.channels[(std::size_t) channel].samplePath.c_str()));
+        const juce::File file (lynx::utf8text::toJuce (song.channels[(std::size_t) channel].samplePath));
         juce::AudioFormatManager formats;
         formats.registerBasicFormats();
         double rate = 0.0;
@@ -1234,13 +1265,13 @@ private:
             fileSeconds = (double) (data->isMapped() ? data->mappedFrames : data->left.size()) / data->sampleRate;
         }
         if (file.getFileName().isNotEmpty())
-            titleText = juce::String::fromUTF8 (clipsample::infoText (file.getFileName().toStdString(), rate, bits, channels).c_str());
+            titleText = lynx::utf8text::toJuce (clipsample::infoText (file.getFileName().toStdString(), rate, bits, channels));
     }
 
     static constexpr int columnWidth = 236;
     AudioEngine& engine;
     int track, scene, channel;
-    juce::TextButton warp, halve, twice, reverse, edit, fade;
+    juce::TextButton warp, halve, twice, reverse, edit, fade, transients;
     juce::ComboBox mode, preserve, beatsLaw, warpLaw;
     bool lawShown = false;                         // round 190gx: a channel on an older Beats law was shown (the chooser stays)
     bool warpLawShown = false;                     // round 190ik: the same for Texture / Complex Pro

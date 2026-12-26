@@ -167,6 +167,7 @@
                 window.setUsingNativeTitleBar (true);
                 window.setContentNonOwned (&ui, true);
                 window.setVisible (true);
+                waitUntilShownAndFocused (window.getPeer(), settle); // (round 190yh: under a window manager)
                 ui.grabKeyboardFocus(); // (as the app's main window gives it at start)
                 for (int k = 0; k < 10; ++k)
                     settle();
@@ -191,7 +192,7 @@
                     return ui.actionSearchForCheck();
                 };
                 const auto click = [&] (juce::Component& c, juce::Point<float> at) {
-                    const auto p = peer->getComponent().getLocalPoint (&c, at);
+                    const auto p = peer->getComponent().getLocalPoint (&c, at) * peer->getComponent().getDesktopScaleFactor(); // (round 190yv: unscaled, as a peer takes them)
                     const auto now = juce::Time::currentTimeMillis();
                     peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, p, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0.0f, now);
                     peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, p, {}, 1.0f, 0.0f, now + 40);

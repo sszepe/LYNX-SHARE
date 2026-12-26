@@ -300,6 +300,27 @@ Shape make (Icon icon)
             line (st, 12.0f, 16.0f, 12.0f, 20.5f);
             break;
         }
+        case Icon::pluginOptions: // round 191y: FL's "Plugin options" tab (its plugin mark with a gear): LYNX's plug, smaller at the
+        {                         // upper left, and a gear at the lower right (a ring, six teeth, the hub)
+            juce::Path plug;
+            line (plug, 9.0f, 3.5f, 9.0f, 7.5f);
+            line (plug, 15.0f, 3.5f, 15.0f, 7.5f);
+            juce::Path body;
+            polyline (body, { { 5.5f, 7.5f }, { 18.5f, 7.5f }, { 18.5f, 11.0f }, { 14.5f, 16.0f }, { 9.5f, 16.0f }, { 5.5f, 11.0f } }, true);
+            plug.addPath (body.createPathWithRoundedCorners (1.75f));
+            line (plug, 12.0f, 16.0f, 12.0f, 20.5f);
+            plug.applyTransform (juce::AffineTransform::scale (0.64f).translated (-0.5f, -0.75f));
+            st.addPath (plug);
+            constexpr float cx = 16.25f, cy = 16.25f;
+            st.addEllipse (cx - 3.0f, cy - 3.0f, 6.0f, 6.0f);
+            for (int k = 0; k < 6; ++k)
+            {
+                const auto a = (float) k * pi / 3.0f + pi / 6.0f;
+                line (st, cx + 3.0f * std::cos (a), cy + 3.0f * std::sin (a), cx + 4.75f * std::cos (a), cy + 4.75f * std::sin (a));
+            }
+            fi.addEllipse (cx - 1.0f, cy - 1.0f, 2.0f, 2.0f);
+            break;
+        }
 
         // --- content ---
         case Icon::envelope: // an ADSR line on a base line (attack up, decay, sustain, release)
@@ -613,6 +634,21 @@ Shape make (Icon icon)
         case Icon::reEnableAutomation:
             fi.addTriangle (4.0f, 12.0f, 11.0f, 7.0f, 11.0f, 17.0f);
             fi.addRectangle (10.0f, 10.8f, 9.0f, 2.4f);
+            break;
+        case Icon::razor: // round 190y0 (issue #426): an area over two tracks, the clips on them cut at its edges
+            st.addRectangle (9.0f, 3.5f, 6.0f, 17.0f);
+            fi.addRoundedRectangle (2.5f, 6.0f, 5.0f, 4.0f, 1.0f);
+            fi.addRoundedRectangle (16.5f, 6.0f, 5.0f, 4.0f, 1.0f);
+            fi.addRoundedRectangle (2.5f, 14.0f, 5.0f, 4.0f, 1.0f);
+            fi.addRoundedRectangle (16.5f, 14.0f, 5.0f, 4.0f, 1.0f);
+            fi.addRectangle (10.5f, 6.0f, 3.0f, 4.0f);
+            fi.addRectangle (10.5f, 14.0f, 3.0f, 4.0f);
+            break;
+        case Icon::porta: // round 190zs-B (issue #523): a low note and a high one, a glide curving from the first into the second
+            fi.addRoundedRectangle (3.0f, 15.0f, 7.0f, 4.5f, 1.25f);
+            fi.addRoundedRectangle (14.0f, 4.5f, 7.0f, 4.5f, 1.25f);
+            st.startNewSubPath (10.0f, 17.25f);
+            st.cubicTo (13.5f, 17.25f, 10.5f, 6.75f, 14.0f, 6.75f);
             break;
         case Icon::overflow: // round 190qg: "»", two chevrons pointing right
             polyline (st, { { 6.0f, 7.0f }, { 11.0f, 12.0f }, { 6.0f, 17.0f } });
@@ -1093,7 +1129,8 @@ void draw (juce::Graphics& g, Icon icon, juce::Rectangle<float> area, juce::Colo
 } // namespace icons
 
 IconButton::IconButton (const juce::String& name, Icon i, const juce::String& t)
-    : juce::Button (name), icon (i), text (t), onColour (theme::colour::accent), iconOnColour (theme::colour::onAccent)
+    : juce::Button (name), icon (i), text (t), onLive (theme::LiveColour::of (theme::colour::accent)),
+      iconOnLive (theme::LiveColour::of (theme::colour::onAccent, true))
 {
     setMouseCursor (juce::MouseCursor::PointingHandCursor);
 }
@@ -1127,8 +1164,8 @@ void IconButton::setText (const juce::String& newText)
 }
 
 void IconButton::setPrimary (bool b) { primary = b; repaint(); }
-void IconButton::setOnColour (juce::Colour c) { onColour = c; onColoursSet = true; repaint(); }
-void IconButton::setIconColourWhenOn (juce::Colour c) { iconOnColour = c; onColoursSet = true; repaint(); }
+void IconButton::setOnColour (juce::Colour c) { onLive = theme::LiveColour::of (c); onColoursSet = true; repaint(); }
+void IconButton::setIconColourWhenOn (juce::Colour c) { iconOnLive = theme::LiveColour::of (c, true); onColoursSet = true; repaint(); }
 void IconButton::setToggleLook (bool isSwitch) { toggleLook = isSwitch ? 1 : 0; repaint(); }
 
 bool IconButton::actsAsSwitch() const
@@ -1136,7 +1173,7 @@ bool IconButton::actsAsSwitch() const
     return toggleLook >= 0 ? toggleLook == 1 : (isToggleable() || getRadioGroupId() != 0 || onColoursSet);
 }
 void IconButton::setFlat (bool b) { flat = b; repaint(); }
-void IconButton::setIconColour (juce::Colour c) { iconColour = c; repaint(); }
+void IconButton::setIconColour (juce::Colour c) { iconLive = theme::LiveColour::of (c); repaint(); }
 
 void IconButton::setCorners (bool left, bool right)
 {
@@ -1181,9 +1218,11 @@ void IconButton::mouseDoubleClick (const juce::MouseEvent& e)
 
 int IconButton::getIdealWidth (int height) const
 {
-    const auto iconSize = icon == Icon::none ? 0 : juce::roundToInt (height * 0.55f);
+    // (round 190wt, audit W3: ru "Патте..." on the Pattern switch: the icon is drawn at iconFraction of the height, up to
+    // iconMax, so the width counts it at that size, and the text's whole width; paint keeps 12 px of padding)
+    const auto iconSize = icon == Icon::none ? 0 : (int) std::ceil (juce::jmin ((float) height * iconFraction, iconMax));
     const auto textWidth = text.isEmpty() ? 0
-                                          : juce::roundToInt (juce::GlyphArrangement::getStringWidth (juce::Font (theme::font (theme::type::body)), text));
+                                          : (int) std::ceil (juce::GlyphArrangement::getStringWidth (juce::Font (theme::font (theme::type::body)), text));
     const auto gap = iconSize > 0 && textWidth > 0 ? 6 : 0;
     return juce::jmax (height, iconSize + gap + textWidth + (textWidth > 0 ? 20 : 0));
 }
@@ -1259,7 +1298,9 @@ void IconButton::paintLook (juce::Graphics& g, bool highlighted, bool down)
         // records, Record is a red rounded square in a dark-red disc, steady (no blink: BandLab and Live; FL's blink is the
         // FL look's only). BandLab's disc is as wide as its idle dot (18 px) and the square 8 px of it (measured at 100 %).
         fg = icon == Icon::record ? colour::record : colour::textPrimary;
-        if (icon == Icon::cycle && on) // round 190ld: the Cycle switch lit (the capsule's "on = the accent glyph", round 190iv)
+        // round 190ld: the Cycle switch lit (the capsule's "on = the accent glyph", round 190iv); issue #452 (round 190xm): the
+        // Metronome switch too, like Cycle beside it
+        if ((icon == Icon::cycle || icon == Icon::metronome) && on)
             fg = colour::accent;
         if (icon == Icon::record && on && enabled && text.isEmpty())
         {
@@ -1435,6 +1476,7 @@ static const std::pair<juce::Path, juce::Path>& flTileBodyPaths (juce::Rectangle
 void IconButton::paintFlTile (juce::Graphics& g, bool highlighted, bool down)
 {
     using namespace theme;
+    const auto onColour = onLive.get(), iconOnColour = iconOnLive.get(), iconColour = iconLive.get(); // (issue #454)
     const auto on = getToggleState() || primary;
     const auto enabled = isEnabled();
     const auto h = ! enabled ? 0.0f : isTimerRunning() ? hover : (highlighted ? 1.0f : 0.0f);
@@ -1451,7 +1493,7 @@ void IconButton::paintFlTile (juce::Graphics& g, bool highlighted, bool down)
     else if (on)
     {
         fill = fill.overlaidWith (onColour).interpolatedWith (fill.overlaidWith (onColour.brighter (0.12f)), h);
-        edge = colour::accent.withAlpha (0.5f);
+        edge = colour::accent.withAlpha (theme::alpha::line);
     }
     else if (h > 0.0f)
     {
@@ -1646,6 +1688,7 @@ void IconButton::paintBadge (juce::Graphics& g)
 void IconButton::paintButtonBody (juce::Graphics& g, bool highlighted, bool down)
 {
     using namespace theme;
+    const auto onColour = onLive.get(), iconOnColour = iconOnLive.get(), iconColour = iconLive.get(); // (issue #454)
     if (look == Look::flTile)
     {
         paintFlTile (g, highlighted, down);
@@ -1668,7 +1711,9 @@ void IconButton::paintButtonBody (juce::Graphics& g, bool highlighted, bool down
     const auto flatNow = flat || (theme::soft() && text.isEmpty() && ! primary);
     const auto kind = ! flatNow ? themes::ButtonKind::secondary : isSwitch ? themes::ButtonKind::flatToggle : themes::ButtonKind::flatMomentary;
     auto state = buttonColours (kind, on, h, down, enabled);
-    const auto ownOn = onColour != colour::accent; // a button with "on" colours of its own (bg6 + a red icon, a wash)
+    // a button with "on" colours of its own (bg6 + a red icon, a wash); issue #454 (round 190wm): by role, so the default
+    // button stays default after a live accent change
+    const auto ownOn = ! onLive.isPlain (LiveColour::Role::accent);
     if (on && enabled && (ownOn || flat))
     {
         state.fill = down ? colour::accentPressed : onColour.interpolatedWith (onColour.brighter (0.12f), h);

@@ -37,7 +37,12 @@ namespace lynx
 {
 namespace
 {
-std::int64_t ticksOf (double beats) noexcept { return (std::int64_t) std::llround (beats * ppq); }
+std::int64_t ticksOf (double beats) noexcept
+{
+    // (a damaged file's beats can be huge or not a number: ±1e12 ticks keeps every difference of two in int64)
+    const auto t = beats * ppq;
+    return std::isfinite (t) ? (std::int64_t) std::llround (std::clamp (t, -1.0e12, 1.0e12)) : 0;
+}
 
 std::string joinPath (const std::string& folder, const std::string& rel)
 {
@@ -260,6 +265,11 @@ struct Pass
     double at, from, length;
 };
 
+// Round 190wx (W5 RAM / hang): passes one import may make in all (4096 per clip, but K clips sharing one looped
+// content made 4096·K playlist clips and 4096·K·N notes) and notes one channel may bake; set by importFlmProject
+thread_local std::size_t passBudget = 200000;
+constexpr std::size_t passesPerImport = 200000, notesPerChannel = 4000000;
+
 std::vector<Pass> passesOf (const flm::Clip& clip)
 {
     std::vector<Pass> out;
@@ -273,7 +283,7 @@ std::vector<Pass> passesOf (const flm::Clip& clip)
         return out;
     }
     double at = 0.0, from = std::fmod (std::max (0.0, clip.offset), loop);
-    for (int guard = 0; at < total - 1e-9 && guard < 4096; ++guard)
+    for (int guard = 0; at < total - 1e-9 && guard < 4096 && passBudget > 0; ++guard)
     {
         const auto take = std::min (loop - from, total - at);
         if (take <= 1e-9)
@@ -282,6 +292,7 @@ std::vector<Pass> passesOf (const flm::Clip& clip)
             continue;
         }
         out.push_back ({ at, from, take });
+        --passBudget;
         at += take;
         from = 0.0;
     }
@@ -491,16 +502,17 @@ bool miniSynthState (Ctx& ctx, const flm::Module& m, ChannelDef& c)
     body.insert (body.end(), { 'D', 'A', 'T', 'A' });
     u32 (4 + 43 * 4);
     body.insert (body.end(), { '0', 'r', 'e', 'v' });
+    // MW Dest has three steps in FLM (filter, LFO amount, OSC Mod) and two on the desktop (below 1 = filter, 1 = LFO
+    // amount). Round 190yo (ledger A-MiniSynth:6.0:255249): a module whose MW Dest is OSC Mod keeps FLM's own value and
+    // amount and plays FLM's law (modelParams { 2 }: core/MiniSynth.h miniSynthFlmMwLaw); before, OSC Mod had no
+    // destination and its wheel amount went to 0 (spec-minisynth-diff §3.2), as every other module still folds it
+    const auto oscModWheel = std::clamp (m.params[4], 0.0f, 1.0f) >= 1.0f;
     for (std::size_t i = 1; i <= 43; ++i)
     {
         std::uint32_t bits;
         auto v = std::clamp (m.params[i], 0.0f, 1.0f);
-        // MW Dest has three steps in FLM (filter, LFO amount, OSC Mod) and two on the desktop (below 1 = filter,
-        // 1 = LFO amount); OSC Mod has no desktop twin, so its wheel amount goes to 0 (spec-minisynth-diff §3.2)
-        if (i == 4)
+        if (i == 4 && ! oscModWheel)
             v = v >= 0.5f && v < 1.0f ? 1.0f : 0.0f;
-        if (i == 5 && m.params[4] >= 1.0f)
-            v = 0.0f;
         std::memcpy (&bits, &v, 4);
         u32 (bits);
     }
@@ -512,7 +524,7 @@ bool miniSynthState (Ctx& ctx, const flm::Module& m, ChannelDef& c)
     if (! miniSynthStateUsable (state))
         return false;
     c.instrument = InstrumentKind::minisynth;
-    c.modelParams = { 1.0f }; // FLM's build of the engine: velocity as it is, balance pan, 5 voices (core/MiniSynth.h)
+    c.modelParams = { oscModWheel ? 2.0f : 1.0f }; // FLM's build of the engine: velocity as it is, balance pan, 5 voices (core/MiniSynth.h)
     c.pluginState = std::move (state);
     c.samplePath = oscdata;
     ctx.note (&FlpImportReport::converted, "FL Studio Mobile: MiniSynth");
@@ -627,14 +639,14 @@ float bendRangeOf (const flm::Module& m)
         }
         case flm::module::miniSynth: return 2.0f;
         case flm::module::superSaw:
-            return (float) std::clamp ((int) ((m.params.size() > 37 && std::isfinite (m.params[37]) ? m.params[37] : 0.1f) * 11.0f + 1.0f), 1, 12);
+            return (float) std::clamp ((int) std::clamp ((m.params.size() > 37 && std::isfinite (m.params[37]) ? m.params[37] : 0.1f) * 11.0f + 1.0f, 1.0f, 12.0f), 1, 12);
         case flm::module::gmSynth:
         {
             float r = 1.0f / 3.0f;
             if (m.custom.size() >= 12)
                 std::memcpy (&r, m.custom.data() + 8, 4);
             static constexpr float ranges[] = { 1.0f, 2.0f, 7.0f, 12.0f };
-            return std::isfinite (r) ? ranges[std::clamp ((int) std::lround (r * 3.0f), 0, 3)] : 2.0f;
+            return std::isfinite (r) ? ranges[std::clamp ((int) std::lround (std::clamp (r * 3.0f, 0.0f, 3.0f)), 0, 3)] : 2.0f;
         }
         // --- round 190dw item 4 (FLM_FORMAT §7.4): SoundFont Player's slot 75 (0x1807f0800) keeps half the rack's
         // 4v − 2 and its voices add it × 2 (a byte the constructor sets to 2, 0x1807ef331) semitones: ±2. Transistor
@@ -744,7 +756,7 @@ std::optional<GeneratorLaneTarget> generatorLaneTarget (const Song& song, int in
             out = engine (param - 1, same);
             break;
         case InstrumentKind::minisynth:
-            if (param == 4)
+            if (param == 4 && ! miniSynthFlmMwLaw (c)) // (round 190yo: FLM's own law keeps FLM's values)
                 out = engine (3, [] (float v) { return v >= 0.5f && v < 1.0f ? 1.0f : 0.0f; });
             else if (param >= 1 && param <= 43)
                 out = engine (param - 1, same);
@@ -969,6 +981,15 @@ bool threeOscState (Ctx& ctx, const flm::Module& m, ChannelDef& c)
     put (0x60 + 0x168, std::clamp (rnd (7.0 * v (110)), 0, 7));
     if (! threeOscStateUsable (state))
         return false;
+    // Round 191k-A: inside FL, Free Run (146…148) as LYNX's version-15 state (core/ThreeOsc.cpp Params::freeRun; FL's
+    // .flp import keeps it at ChannelDef::engineRev 32 on). A .flm import keeps version 14 (FLM's own counter not measured)
+    const bool freeRun[3] = { v (146) > 0.5, v (147) > 0.5, v (148) > 0.5 };
+    if (ctx.options.insideFl && (freeRun[0] || freeRun[1] || freeRun[2]))
+    {
+        put (0, 15);
+        state.resize (state.size() + 4, 0);
+        put (460, (freeRun[0] ? 1 : 0) | (freeRun[1] ? 2 : 0) | (freeRun[2] ? 4 : 0));
+    }
 
     c.instrument = InstrumentKind::threeosc;
     c.pluginState = std::move (state);
@@ -1008,6 +1029,11 @@ bool threeOscState (Ctx& ctx, const flm::Module& m, ChannelDef& c)
     misc.velocity.pan = (float) std::clamp (8.0 * (v (126) - 0.5), -1.0, 1.0);
     misc.velocity.modX = (float) (2.0 * (v (127) - 0.5));
     misc.velocity.modY = (float) (2.0 * (v (128) - 0.5));
+    if (ctx.options.insideFl && v (126) != 0.5) // (round 191k-A: FLM's own velocity -> pan law, core/Song.h NoteTracking)
+    {
+        misc.velocity.flmPan = (float) (4.0 * (v (126) - 0.5));
+        misc.velocity.flmMid = (float) (0.1 * (std::exp (2.2480268 * v (125)) - 1.0));
+    }
     misc.echo.echoes = std::clamp (rnd (9.0 * v (130) + 1.0), 1, 10);
     misc.echo.feedback = (float) (2.0 * v (131));
     misc.echo.timeBeats = (float) std::clamp (2.0 * v (132), 1.0 / 192.0, 16.0);
@@ -1038,7 +1064,7 @@ bool threeOscState (Ctx& ctx, const flm::Module& m, ChannelDef& c)
         partial = chord > 0 || v (140) >= 1.0 || rnd (6.0 * v (142)) == 0 || rnd (6.0 * v (142)) > 4; // a named chord, Hold, ranges LYNX lacks
     }
     for (std::size_t k = 0; k < 3; ++k) // a custom shape without a file (round 190dw item 4: else it is read), Free Run
-        partial = partial || (rnd (6.0 * v (1 + k)) == 6 && c.samplePath.empty()) || v (146 + k) > 0.5;
+        partial = partial || (rnd (6.0 * v (1 + k)) == 6 && c.samplePath.empty()) || (v (146 + k) > 0.5 && ! ctx.options.insideFl);
     partial = partial || 2.0 * v (114) * threeOscFlmLevel > 4.0;
     ctx.note (&FlpImportReport::converted, "FL Studio Mobile: 3x Osc");
     if (partial)
@@ -1409,6 +1435,7 @@ int bakeTimeline (Ctx& ctx, const flm::Channel& ch, const std::vector<const flm:
 {
     std::vector<flmnotefx::TimedNote> notes;
     int skipped = 0;
+    std::size_t work = 0;
     for (const auto& lane : ch.lanes)
     {
         if (lane.kind() != flm::LaneKind::notes)
@@ -1421,6 +1448,8 @@ int bakeTimeline (Ctx& ctx, const flm::Channel& ch, const std::vector<const flm:
             for (const auto& pass : passesOf (clip))
                 for (const auto& e : source->events)
                 {
+                    if (++work > notesPerChannel * 16 || notes.size() >= notesPerChannel) // (round 190wx: a bounded bake)
+                        break;
                     if (e.key < 0)
                         continue;
                     if (e.slide != 0 || e.repeat > 0)
@@ -1859,6 +1888,7 @@ std::string skippedLaneLabel (const flm::Lane& lane)
 void addAutomationClips (Ctx& ctx, const flm::Lane& lane, AutomationTarget target, const std::function<float (std::uint16_t)>& valueOf, int rowIndex,
                          const std::string& name)
 {
+    std::size_t work = 0; // (round 190wx: a bounded bake)
     for (const auto& clip : lane.clips)
     {
         Automation a;
@@ -1867,6 +1897,8 @@ void addAutomationClips (Ctx& ctx, const flm::Lane& lane, AutomationTarget targe
         for (const auto& pass : passesOf (clip))
             for (const auto& e : clip.events)
             {
+                if (++work > notesPerChannel * 16)
+                    break;
                 const auto beat = (double) e.tick / flm::ticksPerBeat;
                 if (beat < pass.from - 1e-9 || beat > pass.from + pass.length + 1e-9)
                     continue;
@@ -2191,18 +2223,97 @@ std::optional<EffectSlot> flmRackFxSlot (const std::vector<std::uint8_t>& state,
     return container;
 }
 
+namespace
+{
+std::optional<FlmRackChannel> importRackOf (flm::Rack rack, const FlmImportOptions& options, double bpm, const std::string& channelName,
+                                            std::string* why);
+} // namespace
+
 std::optional<FlmRackChannel> importFlmRackState (const std::vector<std::uint8_t>& state, const FlmImportOptions& options, double bpm,
                                                   const std::string& channelName, std::string* why)
+{
+    auto decoded = rackOfPluginState (state);
+    if (! decoded)
+    {
+        if (why != nullptr)
+            *why = "FL Studio Mobile Rack (state not readable)";
+        return std::nullopt;
+    }
+    return importRackOf (std::move (*decoded), options, bpm, channelName, why);
+}
+
+// Round 190zv (A-GMSynthFLM, A-FLFLStudioMobile; FL captures of round 190zv: three projects FL saved with the "FL Studio
+// Mobile" generator holding one SuperSaw / GMSynth / 3x Osc channel, and FL's renders of them): the generator's state is
+// "SSLF" + u32 size + a whole FLM project ("10LF" HEAD KEYB … the racks, then the channels), not a single rack. FL's notes
+// play the project's instrument channel; with one such channel its rack is imported exactly as an "FL Studio Mobile Rack"
+// generator's. A project with several instrument channels, or none, keeps the stand-in (the caller names it).
+bool flmThreeOscArpConverts (const std::vector<std::uint8_t>& state, bool app)
+{
+    if (state.size() < 16 || std::memcmp (state.data(), "SSLF", 4) != 0)
+        return true;
+    std::uint32_t size = 0;
+    std::memcpy (&size, state.data() + 4, 4);
+    const auto body = std::min<std::size_t> (size, state.size() - 8);
+    const auto project = flm::parse ({ state.data() + 8, body }, nullptr, ! app);
+    if (! project)
+        return true;
+    for (const auto& rack : project->racks)
+        for (const auto& m : rack.modules)
+        {
+            if (m.type != flm::module::threeOsc || m.params.size() < 146)
+                continue;
+            // (threeOscState's reading of 139 direction, 142 range, 145 chord)
+            const auto v = [&m] (std::size_t k) { return std::isfinite (m.params[k]) ? std::clamp ((double) m.params[k], 0.0, 1.0) : 0.0; };
+            if (std::lround (5.0 * v (139)) <= 0)
+                continue;
+            if (std::lround (6.0 * v (142)) == 0 || std::lround (90.0 * v (145) - 2.0) > 0)
+                return false;
+        }
+    return true;
+}
+
+std::optional<FlmRackChannel> importFlmAppState (const std::vector<std::uint8_t>& state, const FlmImportOptions& options, double bpm,
+                                                 const std::string& channelName, std::string* why)
 {
     const auto fail = [why] (const std::string& text) -> std::optional<FlmRackChannel> {
         if (why != nullptr)
             *why = text;
         return std::nullopt;
     };
-    auto decoded = rackOfPluginState (state);
-    if (! decoded)
-        return fail ("FL Studio Mobile Rack (state not readable)");
-    auto rack = std::move (*decoded);
+    if (state.size() < 16 || std::memcmp (state.data(), "SSLF", 4) != 0)
+        return fail ("FL Studio Mobile (state not readable)");
+    std::uint32_t size = 0;
+    std::memcpy (&size, state.data() + 4, 4);
+    const auto body = std::min<std::size_t> (size, state.size() - 8);
+    auto project = flm::parse ({ state.data() + 8, body });
+    if (! project || project->racks.size() != project->channels.size())
+        return fail ("FL Studio Mobile (state not readable)");
+    std::vector<std::size_t> instruments;
+    for (std::size_t i = 0; i < project->racks.size(); ++i)
+    {
+        const auto& rack = project->racks[i];
+        if (project->channels[i].kind != flm::kindNormal || ! rack.kit.empty())
+            continue;
+        if (std::any_of (rack.modules.begin(), rack.modules.end(), [] (const flm::Module& m) { return flm::isGenerator (m.type); }))
+            instruments.push_back (i);
+    }
+    if (instruments.empty())
+        return fail ("FL Studio Mobile (no instrument channel)");
+    if (instruments.size() > 1)
+        return fail ("FL Studio Mobile (several instrument channels: not reproduced yet)");
+    return importRackOf (project->racks[instruments.front()], options, bpm, channelName, why);
+}
+
+namespace
+{
+std::optional<FlmRackChannel> importRackOf (flm::Rack rack, const FlmImportOptions& options, double bpm, const std::string& channelName,
+                                            std::string* why)
+{
+    const auto fail = [why] (const std::string& text) -> std::optional<FlmRackChannel> {
+        if (why != nullptr)
+            *why = text;
+        return std::nullopt;
+    };
     rack.kind = flm::kindNormal;
     // what one channel of FL's cannot hold the way FLM plays it: drum slots (their own channels in a .flm; FLM's own FLP
     // export never puts a kit in this generator, FLM_FORMAT §8.1), note effects (baked into a .flm's notes; an .flp's
@@ -2345,9 +2456,11 @@ std::optional<FlmRackChannel> importFlmRackState (const std::vector<std::uint8_t
     }
     return out;
 }
+} // namespace
 
 std::optional<Song> importFlmProject (const flm::Project& project, const FlmImportOptions& options)
 {
+    passBudget = passesPerImport; // (round 190wx)
     Ctx ctx (options);
     auto& song = ctx.song;
     song.channels.clear();

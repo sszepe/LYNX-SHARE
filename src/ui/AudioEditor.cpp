@@ -1,4 +1,6 @@
 #include "ui/AudioEditor.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
 #include "ui/KeyText.h" // round 190uv (issue #393)
 #include "core/EditorGestures.h" // (issue #290, round 190sv: gesture::pinchZoomFactor)
 #include "engine/SafeWrite.h"
@@ -42,6 +44,7 @@
 #include "core/ClipLauncher.h"
 #include "core/ClipBrace.h"
 #include "core/EdisonView.h"
+#include "core/UndoKeys.h" // round 190zb_c: Edison's Undo / Undo backwards follow the app's undo mode
 #include "engine/SampleLibrary.h"
 #include "engine/Text.h"
 #include "platform/Paths.h"
@@ -50,6 +53,7 @@
 #include "ui/HintBar.h"
 #include "ui/SampleProperties.h"
 #include "ui/ScriptPanel.h"
+#include "ui/ShortcutManager.h" // (round 190zg-b: chordFromKeyPress)
 #include "ui/ValueControl.h"
 #include "ui/I18n.h"
 #include "ui/Icons.h"
@@ -58,6 +62,7 @@
 #include "core/KeyMap.h"
 #include "ui/NativeChild.h"
 #include "ui/WindowOwner.h"
+#include "ui/SmartJob.h"
 
 namespace lynx
 {
@@ -70,6 +75,16 @@ namespace ae = audioedit;
 bool& clickFreeEditing()
 {
     static bool on = true;
+    return on;
+}
+
+// FL Edison's Edit › "Enable undo for large samples" (AudioUndoMenu; round 190zb_c, J-undo 3715bf). FL's check box is
+// off by default (no "Checked" in Edison's form): an edit of a sample over 16 MiB keeps no undo there. LYNX starts with
+// it on (the undo history is memory-capped, so it only helps); unticking it gives FL's behaviour. One switch for every
+// audio editor window of the session.
+bool& largeSampleUndo()
+{
+    static bool on = audioEditorLargeUndoDefault();
     return on;
 }
 
@@ -275,6 +290,7 @@ struct Source
 };
 
 class AudioEditor final : public juce::Component,
+                          public CloseGuard, // (round 190wt: unsent edits are not lost on close)
                           public juce::FileDragAndDropTarget,
                           public audiotools::Host,
                           public juce::DragAndDropTarget,
@@ -294,9 +310,9 @@ public:
         setupIcon (undoButton, tr ("Undo") + " (" + ui::keytext::chordText ("Ctrl+Z") + ")"); // (issue #393: ⌘Z on a Mac)
         setupIcon (redoButton, tr ("Redo") + " (" + ui::keytext::chordText ("Ctrl+Y") + ")");
         setupIcon (historyButton, tr ("Undo history"));
-        setupIcon (recordButton, tr ("Record") + " (R)");
+        setupIcon (recordButton, tr ("Record") + keyHint ("audioEditor.record"));
         setupIcon (recordMenuButton, tr ("What and when to record"));
-        setupIcon (playButton, tr ("Play / stop the selection") + " (Space)");
+        setupIcon (playButton, tr ("Play / stop the selection") + keyHint ("audioEditor.playStop"));
         setupIcon (scrubButton, tr ("Scrub: hold and drag right to play forward, left to play backward; the further, the faster"));
         scrubButton.addMouseListener (this, false); // (round natives190kj: FL's ScrubBtn, a shuttle)
         setupIcon (stopButton, tr ("Stop"));
@@ -361,7 +377,7 @@ public:
         for (auto* c : std::initializer_list<juce::Component*> { &warpBpmBox, &warpHalveButton, &warpDoubleButton })
             addChildComponent (*c);
         warpButton.setVisible (source.kind == Source::Kind::channel);
-        undoButton.onClick = [this] { undo(); };
+        undoButton.onClick = [this] { undoStep (undokeys::undoKey (undokeys::audioEditorAlternateMode(), history.canUndo(), history.canRedo())); };
         redoButton.onClick = [this] { redo(); };
         historyButton.onClick = [this] { historyMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&historyButton)); };
         recordButton.onClick = [this] { toggleRecording(); };
@@ -383,7 +399,7 @@ public:
         };
         // round 190jo (design190ia FW-22): Loop, Spectrum and the envelope mode are icon buttons in Edison's places (the loop
         // in the transport capsule; the view switches in the small icon row); their tooltips keep the texts
-        setupIcon (loopButton, tr ("Loop") + ": " + tr ("Loop the playback") + " (L)");
+        setupIcon (loopButton, tr ("Loop") + ": " + tr ("Loop the playback") + keyHint ("audioEditor.loop"));
         loopButton.setClickingTogglesState (true);
         loopButton.onClick = [this] {
             loopPlay = loopButton.getToggleState();
@@ -407,13 +423,13 @@ public:
         };
         addAndMakeVisible (volumeKnob);
         refreshVolumeKnob();
-        setupIcon (viewButton, tr ("Spectrum") + ": " + tr ("Show the waveform or the spectrogram") + " (S)");
+        setupIcon (viewButton, tr ("Spectrum") + ": " + tr ("Show the waveform or the spectrogram") + keyHint ("audioEditor.spectrum"));
         viewButton.setClickingTogglesState (true);
         viewButton.onClick = [this] {
             spectrumView = viewButton.getToggleState();
             repaint();
         };
-        setupIcon (envButton, tr ("Edit: Wave") + ": " + tr ("What the mouse edits: the waveform, or the volume / panning / stereo separation envelope drawn over it (E)"));
+        setupIcon (envButton, tr ("Edit: Wave") + ": " + tr ("What the mouse edits: the waveform, or the volume / panning / stereo separation envelope drawn over it") + keyHint ("audioEditor.nextEnvelope"));
         envButton.onClick = [this] { envModeMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&envButton)); };
         setupText (sendButton, tr ("Send"), tr ("Send to the Playlist as an audio clip, to a new Sampler channel or back to the channel"));
         sendButton.setColour (juce::TextButton::buttonColourId, theme::colour::accentMuted);
@@ -428,10 +444,10 @@ public:
             Icon icon; // (round 190jo: Edison's icon tools; 0-3 sit in the small icon row, the rest in the 2 x 9 grid)
         };
         const Quick quick[] = {
-            { TR_NOOP ("Cut"), TR_NOOP ("Cut the selection (Ctrl+X)"), [this] { cutSelection(); }, Icon::scissors },
-            { TR_NOOP ("Copy"), TR_NOOP ("Copy the selection (Ctrl+C)"), [this] { copySelection(); }, Icon::copy },
-            { TR_NOOP ("Paste"), TR_NOOP ("Paste at the cursor, or over the selection (Ctrl+V)"), [this] { paste (false); }, Icon::paste },
-            { TR_NOOP ("Delete"), TR_NOOP ("Delete the selection (Del)"), [this] { deleteSelection(); }, Icon::trash },
+            { TR_NOOP ("Cut"), TR_NOOP ("Cut the selection"), [this] { cutSelection(); }, Icon::scissors },
+            { TR_NOOP ("Copy"), TR_NOOP ("Copy the selection"), [this] { copySelection(); }, Icon::copy },
+            { TR_NOOP ("Paste"), TR_NOOP ("Paste at the cursor, or over the selection"), [this] { paste (false); }, Icon::paste },
+            { TR_NOOP ("Delete"), TR_NOOP ("Delete the selection"), [this] { deleteSelection(); }, Icon::trash },
             { TR_NOOP ("Trim"), TR_NOOP ("Keep only the selection"), [this] { trimSelection(); }, Icon::trim },
             { TR_NOOP ("Silence"), TR_NOOP ("Silence the selection (Clear)"), [this] { edit (tr ("Silence"), [] (ae::Document& d, ae::Range r) { clickFreeEditing() ? ae::clickfree::clearClickFree (d, r) : ae::clear (d, r); }, true); }, Icon::silence }, // (gaps190kf: click-free)
             { TR_NOOP ("Fade in"), TR_NOOP ("Fade in over the selection (curve: the arrow next to Fade out)"), [this] { fade (true); }, Icon::fadeIn },
@@ -444,7 +460,7 @@ public:
             { TR_NOOP ("Center"), TR_NOOP ("Remove the DC offset"), [this] { edit (tr ("Remove DC offset"), [] (ae::Document& d, ae::Range r) { ae::removeDc (d, r); }); }, Icon::dcCenter },
             { TR_NOOP ("Stretch..."), TR_NOOP ("Time stretch / pitch shift"), [this] { openEdisonTool (audiotools::Tool::stretch); }, Icon::stretch },
             { TR_NOOP ("Resample..."), TR_NOOP ("Change the sample rate"), [this] { showResample(); }, Icon::resample },
-            { TR_NOOP ("Marker"), TR_NOOP ("Add a marker at the cursor (M)"), [this] { addMarkerAtCursor(); }, Icon::marker },
+            { TR_NOOP ("Marker"), TR_NOOP ("Add a marker at the cursor"), [this] { addMarkerAtCursor(); }, Icon::marker },
             { TR_NOOP ("Region"), TR_NOOP ("Make the selection a region"), [this] { addRegionFromSelection(); }, Icon::region },
             { TR_NOOP ("Set loop"), TR_NOOP ("Make the selection the loop"), [this] { setLoopFromSelection(); }, Icon::setLoop },
             // round 190jo: three of Edison's tool forms in the grid too (they stay in the Tools menu)
@@ -463,7 +479,7 @@ public:
             static const audiotools::Tool forms[] = { audiotools::Tool::equalize, audiotools::Tool::denoise, audiotools::Tool::reverb };
             b->setTooltip (q.tip == nullptr ? tr (audiotools::toolTitle (forms[juce::jlimit (0, 2, toolIndex)]))
                            : q.text[0] == '~' ? tr (q.tip)
-                                              : tr (q.text) + ": " + tr (q.tip));
+                                              : tr (q.text) + ": " + tr (q.tip) + quickKeyHint (q.text));
             b->onClick = q.action;
             addAndMakeVisible (b);
         }
@@ -498,6 +514,65 @@ public:
             engine.getMeters().capture.setSource (AudioCapture::off);
         releaseInput();
     }
+
+    // --- closing with edits (round 190wt, audit W3 UX-audioEditor-C01) ------------------------------------------------
+    // The window's close button and Esc used to throw away edits that were not sent or saved (only the title's " *" told).
+    // An Edison slot keeps its audio in the slot (FL), so it closes as before; any other editor with edits asks first:
+    // opened on a channel's sample: send the edits back to it (FL's Send to channel), else save them as a WAV file;
+    // discard them; or keep the window open.
+    bool askBeforeClose (std::function<void()> close) override
+    {
+        if (slotMode() || ! modified || doc.audio.empty() || recState != RecState::idle)
+            return false;
+        const auto toChannel = sourceChannelValid();
+        auto options = closeQuestion();
+        juce::Component::SafePointer<AudioEditor> self (this);
+        auto answer = [self, close, toChannel] (int result) {
+            if (self == nullptr)
+                return;
+            if (result == 1) // Send back / Save as...
+            {
+                if (toChannel)
+                {
+                    self->sendBackToChannel();
+                    if (! self->modified && close)
+                        close();
+                }
+                else
+                    self->saveAs (self->bits, close); // (closes once the file is written)
+            }
+            else if (result == 2 && close) // Discard
+            {
+                self->modified = false;
+                close();
+            }
+        };
+        if (closeQuestionHook != nullptr)
+            closeQuestionHook (options, std::move (answer));
+        else
+            juce::AlertWindow::showAsync (options, std::move (answer));
+        return true;
+    }
+
+    juce::MessageBoxOptions closeQuestion() const
+    {
+        const auto toChannel = sourceChannelValid();
+        const auto& channels = engine.getSong().channels;
+        const auto channelName = toChannel ? lynx::utf8text::toJuce (channels[(std::size_t) source.index].name) : juce::String();
+        return juce::MessageBoxOptions()
+            .withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle (tr ("Audio editor"))
+            .withMessage (toChannel ? tr ("Send your edits back to \"{0}\" before closing? If you don't, they are lost.", { channelName })
+                                    : tr ("Save your edits as a WAV file before closing? If you don't, they are lost."))
+            .withButton (toChannel ? tr ("Send to channel") : tr ("Save as..."))
+            .withButton (tr ("Discard"))
+            .withButton (tr ("Cancel"));
+    }
+
+    // (tests) answers the close question instead of a window: the options shown and the callback with the button (1, 2, 0)
+    static inline std::function<void (const juce::MessageBoxOptions&, std::function<void (int)>)> closeQuestionHook;
+    bool hasUnsentEditsForCheck() const noexcept { return modified; }
+    void reverseAllForCheck() { edit (tr ("Reverse"), [] (ae::Document& d, ae::Range r) { ae::reverse (d, r); }); }
 
     // --- an Edison slot (round 190cd) -------------------------------------------------------------------------
     bool slotMode() const noexcept { return source.kind == Source::Kind::slot; }
@@ -568,7 +643,7 @@ public:
             if (const auto* fx = slotDef())
                 session = edisonfx::sessionFor (*fx);
         recordMenuButton.setVisible (false);
-        recordButton.setTooltip (tr ("Record this slot's input") + " (R)");
+        recordButton.setTooltip (tr ("Record this slot's input") + keyHint ("audioEditor.record"));
 
         // FL's four record modes, by FL's names (the plugin's mode list)
         static const char* const modeNames[] = { TR_NOOP ("Now"), TR_NOOP ("On input"), TR_NOOP ("Input"), TR_NOOP ("On play") };
@@ -601,8 +676,8 @@ public:
             addAndMakeVisible (b);
         };
         setupSwitch (appendButton, tr ("Append"), tr ("A new recording goes after the audio already here (off: it replaces it)"), edisonfx::append);
-        setupSwitch (slaveButton, tr ("Slave"), tr ("Slave playback to host: while the song plays, this audio plays at the song time") + " (H)", edisonfx::slave);
-        setupSwitch (muteInputButton, tr ("Mute input"), tr ("Mute input: the slot's input is not passed on") + " (I)", edisonfx::muteInput);
+        setupSwitch (slaveButton, tr ("Slave"), tr ("Slave playback to host: while the song plays, this audio plays at the song time") + keyHint ("audioEditor.slave"), edisonfx::slave);
+        setupSwitch (muteInputButton, tr ("Mute input"), tr ("Mute input: the slot's input is not passed on") + keyHint ("audioEditor.muteInput"), edisonfx::muteInput);
         syncSlotControls();
 
         if (session != nullptr)
@@ -764,10 +839,13 @@ public:
     void setDocument (ae::Document d, const juce::String& label)
     {
         doc = std::move (d);
-        history.reset (doc, label.toStdString());
+        if (dropAsStep) // (a file dropped over audio: Undo gives the audio back)
+            history.commit (doc, tr ("Replace").toStdString());
+        else
+            history.reset (doc, label.toStdString());
         selection = {};
         cursor = 0;
-        modified = false;
+        modified = dropAsStep;
         documentChanged();
         zoomToFit();
         updateTitle();
@@ -800,7 +878,7 @@ public:
     double warpFileSeconds() const
     {
         if (const auto* c = warpChannel())
-            if (const auto data = engine.getSampleLibrary().findLoaded (juce::String::fromUTF8 (c->samplePath.c_str())); data != nullptr && data->sampleRate > 0.0)
+            if (const auto data = engine.getSampleLibrary().findLoaded (lynx::utf8text::toJuce (c->samplePath)); data != nullptr && data->sampleRate > 0.0)
                 return (double) data->frames() / data->sampleRate;
         return doc.audio.sampleRate > 0.0 ? (double) doc.audio.frames() / doc.audio.sampleRate : 0.0;
     }
@@ -1364,14 +1442,23 @@ public:
             o.knownBpm = bpm;
         if (variant == 2)
             o.trackBars = 1.0e12; // never bar by bar: one tempo
-        const auto result = autowarp::analyse (sample, o);
-        if (result.markers.size() < 2)
-        {
-            setStatus (tr ("Auto-warp found no beat to lock to"), true);
-            return;
-        }
-        editWarp ([seconds, tail = result.markers] (SamplerSettings& sampler, double file) { warptools::warpTailFromHere (sampler, seconds, file, tail); });
-        setStatus (tr ("Auto-warp: {0} markers at {1} BPM", { juce::String ((int) result.markers.size()), juce::String (result.bpm, 2) }), false);
+        // round 190wr (audit W2 X3): the analysis on a worker behind a progress window (about 5 s per song)
+        auto found = std::make_shared<autowarp::Result>();
+        juce::Component::SafePointer<AudioEditor> safe (this);
+        ui::runSmartJob (tr ("Auto-warp"), tr ("Finding the beats..."),
+                     [data = std::make_shared<SampleData> (std::move (sample)), o, found] (const ui::SmartJobContext&) { *found = autowarp::analyse (*data, o); },
+                     [safe, seconds, found] {
+                         if (safe == nullptr)
+                             return;
+                         const auto& result = *found;
+                         if (result.markers.size() < 2)
+                         {
+                             safe->setStatus (tr ("Auto-warp found no beat to lock to"), true);
+                             return;
+                         }
+                         safe->editWarp ([seconds, tail = result.markers] (SamplerSettings& sampler, double file) { warptools::warpTailFromHere (sampler, seconds, file, tail); });
+                         safe->setStatus (tr ("Auto-warp: {0} markers at {1} BPM", { juce::String ((int) result.markers.size()), juce::String (result.bpm, 2) }), false);
+                     });
     }
     // the audio at `seconds` becomes 1.1.1; the clip the editor was opened from starts there
     void setWarpOneOneOne (double seconds)
@@ -1472,19 +1559,28 @@ public:
         o.songBpm = engine.getSong().bpm;
         o.beatsPerBar = (double) engine.getSong().barTicks() / ppq; // (round 190fg: a bar in quarter notes)
         o.knownBpm = autowarp::bpmInName (juce::File (source.path).getFileNameWithoutExtension().toStdString());
-        const auto result = autowarp::analyse (sample, o);
-        if (result.markers.size() < 2)
-        {
-            setStatus (tr ("Auto-warp found no beat to lock to"), true);
-            return;
-        }
-        editWarp ([markers = result.markers] (SamplerSettings& s, double) {
-            s.warp = markers;
-            s.keepPitch = true;
-        });
-        if (! warpMode)
-            setWarpMode (true);
-        setStatus (tr ("Auto-warp: {0} markers at {1} BPM", { juce::String ((int) result.markers.size()), juce::String (result.bpm, 2) }), false);
+        // round 190wr (audit W2 X3): the analysis on a worker behind a progress window (about 5 s per song)
+        auto found = std::make_shared<autowarp::Result>();
+        juce::Component::SafePointer<AudioEditor> safe (this);
+        ui::runSmartJob (tr ("Auto-warp"), tr ("Finding the beats..."),
+                     [data = std::make_shared<SampleData> (std::move (sample)), o, found] (const ui::SmartJobContext&) { *found = autowarp::analyse (*data, o); },
+                     [safe, found] {
+                         if (safe == nullptr)
+                             return;
+                         const auto& result = *found;
+                         if (result.markers.size() < 2)
+                         {
+                             safe->setStatus (tr ("Auto-warp found no beat to lock to"), true);
+                             return;
+                         }
+                         safe->editWarp ([markers = result.markers] (SamplerSettings& s, double) {
+                             s.warp = markers;
+                             s.keepPitch = true;
+                         });
+                         if (! safe->warpMode)
+                             safe->setWarpMode (true);
+                         safe->setStatus (tr ("Auto-warp: {0} markers at {1} BPM", { juce::String ((int) result.markers.size()), juce::String (result.bpm, 2) }), false);
+                     });
     }
     void setEnvModeForSnapshot (int mode) { setEnvMode ((EnvMode) juce::jlimit (0, 3, mode)); }
     // round 190ee: a marker's menu (with its Trigger note submenu) and FL's snap mode, for the off-screen checks
@@ -2222,82 +2318,291 @@ public:
             quantizeWarp();
             return true;
         }
-        if (! ctrl && ! shift && ! k.getModifiers().isAltDown() && c == 'c') // FL's Edit › Click-free (smooth) editing (round gaps190kf)
-        {
-            clickFreeEditing() = ! clickFreeEditing();
-            setStatus (clickFreeEditing() ? tr ("Click-free (smooth) editing: on") : tr ("Click-free (smooth) editing: off"), false);
-            return true;
-        }
-        if (code == juce::KeyPress::F2Key && ! ctrl && ! shift) // FL's Format › Edit properties... (round gaps190kf)
-        {
-            showSampleProperties();
-            return true;
-        }
+        // Undo / Redo: the editor's own fixed keys (Edison's Edit menu and its undo mode are round 190zb's)
         if (ctrl && (code == 'Z' || c == 'z'))
-            shift ? redo() : undo();
-        else if (ctrl && (code == 'Y' || c == 'y'))
-            redo();
-        else if (ctrl && (code == 'X' || c == 'x'))
-            cutSelection();
-        else if (ctrl && (code == 'C' || c == 'c'))
-            copySelection();
-        else if (ctrl && (code == 'V' || c == 'v'))
-            paste (false);
-        else if (ctrl && (code == 'A' || c == 'a'))
         {
-            selection = { 0, doc.audio.frames() };
-            repaint();
+            // round 190zb_c: Edison's Undo (Ctrl+Z) and Undo backwards (Ctrl+Alt+Z), as the app's two undo keys;
+            // Ctrl+Shift+Z stays LYNX's redo
+            if (shift)
+                redo();
+            else
+                undoStep (k.getModifiers().isAltDown() ? undokeys::backwardsKey (undokeys::audioEditorAlternateMode(), history.canUndo(), history.canRedo())
+                                                       : undokeys::undoKey (undokeys::audioEditorAlternateMode(), history.canUndo(), history.canRedo()));
+            return true;
         }
-        else if (ctrl && (code == 'S' || c == 's'))
-            saveAs (bits);
-        else if (code == juce::KeyPress::spaceKey)
-            playing ? stopPlayback() : startPlayback();
-        else if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
-            deleteSelection();
-        else if (code == juce::KeyPress::escapeKey)
+        if (ctrl && (code == 'Y' || c == 'y'))
+        {
+            redo();
+            return true;
+        }
+        // round 190zg-b (ledger C-audioEditor 39ca92): every other key is a key-map action of the Audio editor (Settings ›
+        // Manage shortcuts › "Audio editor"; FL Edison's keys by default, core/KeyMap.cpp). The key map's rule for the typing
+        // keyboard holds here too: while it is on, a plain letter or digit plays its note (the window gives the key back to the
+        // main window) instead of recording (R), looping (L)... at once.
+        const auto& map = ui::keytext::map();
+        const auto id = map.find (chordFromKeyPress (k), keys::Context::audioEditor, EditorGlobals::get().typingPiano);
+        if (const auto* action = keys::findAction (id); action != nullptr && action->context == keys::Context::audioEditor)
+            return runKeyAction (id);
+        return false;
+    }
+
+    // The Audio editor's key-map actions (round 190zg-b): the same code as its menu items and buttons. False when there is
+    // nothing to act on (no audio, no selection, no region...), so the key goes on as unused.
+    bool runKeyAction (const std::string& id)
+    {
+        auto is = [&id] (const char* name) { return id == name; };
+        const auto has = ! doc.audio.empty();
+        const auto sel = has && ! selection.empty();
+        using T = audiotools::Tool;
+        if (is ("audioEditor.playStop")) playing ? stopPlayback() : startPlayback();
+        else if (is ("audioEditor.record")) toggleRecording();
+        else if (is ("audioEditor.loop")) loopButton.triggerClick();
+        else if (is ("audioEditor.spectrum")) viewButton.triggerClick();
+        else if (is ("audioEditor.follow")) followButton.triggerClick();
+        else if (is ("audioEditor.slave") || is ("audioEditor.muteInput"))
+        {
+            if (! slotMode())
+                return false;
+            (is ("audioEditor.slave") ? slaveButton : muteInputButton).triggerClick();
+        }
+        else if (is ("audioEditor.open")) openFileDialog();
+        else if (is ("audioEditor.clickFree"))
+        {
+            clickFreeEditing() = ! clickFreeEditing(); // FL's Edit › Click-free (smooth) editing (round gaps190kf)
+            setStatus (clickFreeEditing() ? tr ("Click-free (smooth) editing: on") : tr ("Click-free (smooth) editing: off"), false);
+        }
+        else if (is ("audioEditor.nextEnvelope")) setEnvMode ((EnvMode) (((int) envMode + 1) % 4));
+        else if (is ("audioEditor.snapGrid")) setSnapMode (0); // FL's Snap menu keys (round 190ee; 5 = pitch period, natives190kj)
+        else if (is ("audioEditor.snapRegions")) setSnapMode (1);
+        else if (is ("audioEditor.snapSamples")) setSnapMode (2);
+        else if (is ("audioEditor.snapZeroCrossing")) setSnapMode (3);
+        else if (is ("audioEditor.snapPitchPeriod")) setSnapMode (4);
+        else if (! has)
+            return false; // (the rest needs audio)
+        else if (is ("audioEditor.saveAs")) saveAs (bits);
+        else if (is ("audioEditor.properties")) showSampleProperties(); // FL's Format › Edit properties... (round gaps190kf)
+        else if (is ("audioEditor.cut")) cutSelection();
+        else if (is ("audioEditor.copy")) copySelection();
+        else if (is ("audioEditor.pasteInsert") || is ("audioEditor.pasteReplace")) paste (false);
+        else if (is ("audioEditor.pasteMix")) paste (true);
+        else if (is ("audioEditor.pasteMixEnvelope")) pasteMixWithEnvelope();
+        else if (is ("audioEditor.pasteMixSpectral")) pasteSpectral();
+        else if (is ("audioEditor.pasteStretch") || is ("audioEditor.pasteDrum"))
+        {
+            if (! sel)
+                return false;
+            pasteFitted (is ("audioEditor.pasteDrum"));
+        }
+        else if (is ("audioEditor.delete")) deleteSelection();
+        else if (is ("audioEditor.clear")) clearToSilence();
+        else if (is ("audioEditor.trim")) trimSelection(); // (round 190yq: Edison's Ctrl+Del)
+        else if (is ("audioEditor.deleteAfterLoop"))
+        {
+            if (! doc.hasLoop())
+                return false;
+            deleteAfterLoop();
+        }
+        else if (is ("audioEditor.insertSilence")) showInsertSilence(); // (round 190yq: Edison's Ins)
+        else if (is ("audioEditor.selectAll")) selectAll();
+        else if (is ("audioEditor.selectZoomed")) selectZoomedPart();
+        else if (is ("audioEditor.deselect"))
         {
             if (recState != RecState::idle)
                 stopRecording();
             selection = {};
             repaint();
         }
-        else if (code == juce::KeyPress::homeKey)
-            setCursor (0);
-        else if (code == juce::KeyPress::endKey)
-            setCursor (doc.audio.frames());
-        else if (! ctrl && c == 'r')
-            toggleRecording();
-        else if (! ctrl && c == 'l')
-            loopButton.triggerClick();
-        else if (! ctrl && c == 's')
-            viewButton.triggerClick();
-        else if (! ctrl && c == 'm')
-            addMarkerAtCursor();
-        else if (! ctrl && c == 'e')
-            setEnvMode ((EnvMode) (((int) envMode + 1) % 4));
-        else if (! ctrl && c == 'f')
-            zoomToFit();
-        else if (slotMode() && ! ctrl && c == 'h')
-            slaveButton.triggerClick();
-        else if (slotMode() && ! ctrl && c == 'i')
-            muteInputButton.triggerClick();
-        else if (slotMode() && ! ctrl && c == 'a')
-            followButton.triggerClick();
-        else if (! ctrl && c >= '1' && c <= '5') // FL's Snap menu keys (round 190ee; 5 = pitch period, round natives190kj)
-            setSnapMode ((int) (c - '1'));
-        else if (c == '+' || c == '=')
-            zoomAround ((float) waveArea.getCentreX(), 0.5);
-        else if (c == '-')
-            zoomAround ((float) waveArea.getCentreX(), 2.0);
+        else if (is ("audioEditor.selectPreviousRegion") || is ("audioEditor.selectNextRegion"))
+        {
+            if (std::none_of (doc.markers.begin(), doc.markers.end(), [] (const ae::Marker& m) { return m.isRegion(); }))
+                return false;
+            selectRegionStep (is ("audioEditor.selectNextRegion") ? 1 : -1);
+        }
+        else if (is ("audioEditor.cancelEnvelopes")) cancelAllEnvelopes();
+        else if (is ("audioEditor.addPoints"))
+        {
+            if (! sel)
+                return false;
+            addPointsAtSelection();
+        }
+        else if (is ("audioEditor.mixdownEnvelopes")) mixdownAmpEnvelopes();
+        else if (is ("audioEditor.amp")) showAmp();
+        else if (is ("audioEditor.normalize")) normalizeAudio();
+        else if (is ("audioEditor.fadeIn") || is ("audioEditor.fadeOut")) fade (is ("audioEditor.fadeIn"));
+        else if (is ("audioEditor.reverse")) reverseAudio();
+        else if (is ("audioEditor.stretch")) openEdisonTool (T::stretch);
+        else if (is ("audioEditor.drumStretch")) openEdisonTool (T::drumStretch);
+        else if (is ("audioEditor.claw")) openEdisonTool (T::claw);
+        else if (is ("audioEditor.acquireThreshold"))
+        {
+            if (! sel)
+                return false;
+            acquireThreshold();
+        }
+        else if (is ("audioEditor.reverb")) openEdisonTool (T::reverb);
+        else if (is ("audioEditor.blur")) openEdisonTool (T::blur);
+        else if (is ("audioEditor.equalize")) openEdisonTool (T::equalize);
+        else if (is ("audioEditor.acquireNoiseProfile"))
+        {
+            if (! sel)
+                return false;
+            acquireNoiseProfile();
+        }
+        else if (is ("audioEditor.denoise")) openEdisonTool (T::denoise);
+        else if (is ("audioEditor.matchSpectrum")) openEdisonTool (T::matchSpectrum);
+        else if (is ("audioEditor.tuneLoop")) openEdisonTool (T::loopTuner);
+        else if (is ("audioEditor.addMarker")) addMarkerAtCursor();
+        else if (is ("audioEditor.addRegion") || is ("audioEditor.setLoop"))
+        {
+            if (! sel)
+                return false;
+            is ("audioEditor.addRegion") ? addRegionFromSelection() : setLoopFromSelection();
+        }
+        else if (is ("audioEditor.deleteMarkers")) deleteMarkersInSelection();
+        else if (is ("audioEditor.renameAll"))
+        {
+            if (doc.markers.empty())
+                return false;
+            renameAllMarkers (0);
+        }
+        else if (is ("audioEditor.autoSlice")) autoSlice (0.5f);
+        else if (is ("audioEditor.zoomIn")) zoomAround ((float) waveArea.getCentreX(), 0.5);
+        else if (is ("audioEditor.zoomOut")) zoomAround ((float) waveArea.getCentreX(), 2.0);
+        else if (is ("audioEditor.zoomOutFull")) zoomToFit();
+        else if (is ("audioEditor.zoomSelection") || is ("audioEditor.zoomLeft") || is ("audioEditor.zoomRight"))
+        {
+            if (! sel)
+                return false;
+            if (is ("audioEditor.zoomSelection"))
+                zoomTo (selection);
+            else
+                zoomOnSelectionEdge (is ("audioEditor.zoomLeft"));
+        }
+        else if (is ("audioEditor.cursorStart")) setCursor (0);
+        else if (is ("audioEditor.cursorEnd")) setCursor (doc.audio.frames());
         else
             return false;
         return true;
+    }
+
+    // --- the menu items' actions that keys run too (round 190zg-b) ----------------------------------------------
+    void selectAll()
+    {
+        selection = { 0, doc.audio.frames() };
+        repaint();
+    }
+    void clearToSilence()
+    {
+        edit (tr ("Silence"), [] (ae::Document& d, ae::Range r) { clickFreeEditing() ? ae::clickfree::clearClickFree (d, r) : ae::clear (d, r); }, true);
+    }
+    void deleteAfterLoop()
+    {
+        edit (tr ("Delete after loop"), [] (ae::Document& d, ae::Range) { ae::deleteAfterLoop (d); });
+    }
+    void pasteSpectral()
+    {
+        if (selection.empty())
+            selection = { cursor, juce::jmin (doc.audio.frames(), cursor + ae::conform (clipboard(), doc.audio.numChannels(), doc.audio.sampleRate).frames()) };
+        openEdisonTool (audiotools::Tool::pasteSpectral);
+    }
+    void cancelAllEnvelopes()
+    {
+        doc.volumeEnvelope = doc.panEnvelope = doc.separationEnvelope = doc.mixEnvelope = doc.scratchEnvelope = {};
+        if (envMode == EnvMode::mix || envMode == EnvMode::scratch)
+            setEnvMode (EnvMode::wave);
+        commit (tr ("Cancel all envelopes"));
+    }
+    void addPointsAtSelection()
+    {
+        const auto n = (double) juce::jmax<std::int64_t> (1, doc.audio.frames() - 1);
+        const std::vector<double> xs { (double) selection.start / n, (double) selection.end / n };
+        envelopeEdit (tr ("Add points at selection"), [xs] (ae::Envelope& e) { ae::addPointsAt (e, xs); });
+    }
+    void mixdownAmpEnvelopes()
+    {
+        stopPlayback();
+        ae::mixdownEnvelopes (doc);
+        setEnvMode (EnvMode::wave);
+        commit (tr ("Mixdown amp envelopes"));
+    }
+    void normalizeAudio() { edit (tr ("Normalize"), [] (ae::Document& d, ae::Range r) { ae::normalize (d, r); }); }
+    void reverseAudio() { edit (tr ("Reverse"), [] (ae::Document& d, ae::Range r) { ae::reverse (d, r); }); }
+    void acquireNoiseProfile()
+    {
+        noiseProfile = ae::acquireNoiseProfile (doc.audio, selection);
+        setStatus (tr ("Noise profile acquired from the selection: Clean up (denoise) uses it"), false);
+    }
+    void deleteMarkersInSelection()
+    {
+        if (ae::removeMarkers (doc, ae::orAll (doc, selection)) > 0)
+            commit (tr ("Delete markers"));
+    }
+
+    // A tooltip's key: " (R)" with the action's first key as the platform writes it ("" when it has none; round 190zg-b)
+    // round 190zg-b (K-consistency ea7f32): a quick tool's key, from the key map (its tooltip said Edison's default)
+    static juce::String quickKeyHint (const char* text)
+    {
+        const std::pair<const char*, const char*> keysOf[] = { { "Cut", "audioEditor.cut" }, { "Copy", "audioEditor.copy" }, { "Paste", "audioEditor.pasteInsert" },
+                                                               { "Delete", "audioEditor.delete" }, { "Trim", "audioEditor.trim" }, { "Marker", "audioEditor.addMarker" } };
+        for (const auto& [name, id] : keysOf)
+            if (juce::String (text) == name)
+                return keyHint (id);
+        return {};
+    }
+    static juce::String keyHint (const char* actionId)
+    {
+        const auto text = ui::keytext::action (actionId);
+        return text.isEmpty() ? juce::String() : " (" + text + ")";
+    }
+    // A menu item's key column: the action's first key as the platform writes it ("" when it has none)
+    // (round 190zg integration: Edison's menus write Delete / Insert as FL does, "Del" / "Ins": Edison_x64.dll WTrimMenu
+    // "Ctrl+Del", WSilenceMenu "Ins"; round 190yq's check; other keys as the platform writes them)
+    static juce::String keyColumn (const char* actionId)
+    {
+        auto parts = juce::StringArray::fromTokens (ui::keytext::action (actionId), "+", {});
+        for (auto& part : parts)
+            part = part == "Delete" ? juce::String ("Del") : part == "Insert" ? juce::String ("Ins") : part;
+        const auto text = parts.joinIntoString ("+");
+        return text.isEmpty() ? juce::String() : "\t" + text;
     }
 
     // --- drag and drop of files -----------------------------------------------------------------------------
     bool isInterestedInFileDrag (const juce::StringArray& files) override
     {
         return files.size() == 1 && SampleLibrary::isSampleFile (juce::File (files[0]));
+    }
+
+    // round 190yl (C-audioEditor d26e02): the waveform is outlined while a file is held over it, saying what the drop does
+    void fileDragEnter (const juce::StringArray&, int, int) override { setDropHover (true); }
+    void fileDragExit (const juce::StringArray&) override { setDropHover (false); }
+    void itemDragEnter (const SourceDetails&) override { setDropHover (true); }
+    void itemDragExit (const SourceDetails&) override { setDropHover (false); }
+    void setDropHover (bool on)
+    {
+        if (dropHover != on)
+        {
+            dropHover = on;
+            repaint();
+        }
+    }
+    bool dropHover = false, dropAsStep = false;
+
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (! dropHover || waveArea.isEmpty())
+            return;
+        const auto area = waveArea.toFloat().reduced (1.5f);
+        g.setColour (theme::colour::accent.withAlpha (theme::alpha::faint));
+        g.fillRect (area);
+        g.setColour (theme::colour::accent);
+        g.drawRect (area, 2.0f);
+        const auto text = doc.audio.empty() ? tr ("Drop to open") : tr ("Replace (Ctrl: insert at cursor)");
+        g.setFont (theme::font (theme::px (13.0f), true));
+        const auto box = area.withSizeKeepingCentre (juce::jmin (area.getWidth() - 8.0f, 40.0f + (float) text.length() * 7.5f), 26.0f);
+        g.setColour (theme::colour::bg1.withAlpha (0.92f));
+        g.fillRoundedRectangle (box, 4.0f);
+        g.setColour (theme::colour::textPrimary);
+        g.drawText (text, box, juce::Justification::centred, true);
     }
 
     // a sample dragged from LYNX's Browser too (issue #12); not the editor's own Drag button
@@ -2367,6 +2672,7 @@ public:
 
     void itemDropped (const SourceDetails& details) override
     {
+        setDropHover (false);
         const auto file = BrowserComponent::draggedFile (details);
         if (file.existsAsFile())
             filesDropped ({ file.getFullPathName() }, 0, 0);
@@ -2376,6 +2682,7 @@ public:
     // cursor instead (LYNX's earlier behaviour)
     void filesDropped (const juce::StringArray& files, int, int) override
     {
+        setDropHover (false);
         if (files.isEmpty() || recState != RecState::idle)
             return;
         if (doc.audio.empty() || ! juce::ModifierKeys::getCurrentModifiersRealtime().isCommandDown())
@@ -2384,7 +2691,11 @@ public:
             const auto previous = source;
             if (! slotMode()) // (an Edison slot stays that slot: the file becomes its audio)
                 source = { Source::Kind::file, -1, files[0] };
-            if (! loadFile (juce::File (files[0])))
+            // round 190yl (C-audioEditor d26e02): over audio, the replace is one more undo step (it wiped the history)
+            dropAsStep = ! doc.audio.empty();
+            const auto loaded = loadFile (juce::File (files[0]));
+            dropAsStep = false;
+            if (! loaded)
                 source = previous;
             return;
         }
@@ -3126,7 +3437,7 @@ private:
             {
                 g.setFont (font (type::caption));
                 g.setColour (colour::textPrimary);
-                g.drawText (juce::String::fromUTF8 (m.name.c_str()), juce::Rectangle<float> (x + 8.0f, (float) rulerArea.getY() + 10.0f, 120.0f, 12.0f),
+                g.drawText (lynx::utf8text::toJuce (m.name), juce::Rectangle<float> (x + 8.0f, (float) rulerArea.getY() + 10.0f, 120.0f, 12.0f),
                             juce::Justification::centredLeft);
             }
         }
@@ -3152,17 +3463,17 @@ private:
         {
             if (! viewRegions)
                 break;
-            g.setColour (colour::accent.withAlpha (0.6f)); // (round 190jo: Edison's marker lines take the flags' colour)
+            g.setColour (colour::accent.withAlpha (theme::alpha::line)); // (round 190jo: Edison's marker lines take the flags' colour)
             g.drawVerticalLine ((int) frameToX ((double) m.start), (float) waveArea.getY(), (float) waveArea.getBottom());
             if (m.isRegion())
             {
-                g.setColour (colour::accent.withAlpha (0.3f));
+                g.setColour (colour::accent.withAlpha (theme::alpha::tint));
                 g.drawVerticalLine ((int) frameToX ((double) m.end), (float) waveArea.getY(), (float) waveArea.getBottom());
             }
         }
         if (doc.hasLoop() && viewLoop)
         {
-            g.setColour (colour::accent.withAlpha (0.6f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::line));
             const float dash[] = { 4.0f, 3.0f };
             for (auto f : { doc.loopStart, doc.loopEnd })
             {
@@ -3247,7 +3558,7 @@ private:
         g.fillRect (stripArea);
         g.setColour (colour::border);
         g.drawHorizontalLine (stripArea.getBottom() - 1, 0.0f, (float) getWidth());
-        const auto captionFont = font (9.0f, true), valueFont = font (type::body);
+        const auto captionFont = font (px (9.0f), true), valueFont = font (type::body);
         auto area = stripArea.reduced (10, 2);
         auto field = [&] (juce::Rectangle<int> r, const juce::String& caption, const juce::String& value, juce::Justification j,
                           const juce::String& badge = {}) {
@@ -3284,7 +3595,7 @@ private:
         field (right.removeFromRight (110), "BAR:BEAT:TICK", has ? barBeatTick (at) : juce::String ("-"), juce::Justification::centredRight);
         right.removeFromRight (12);
         field (right, "LENGTH", has ? formatTime (doc.audio.frames()) : juce::String ("-"), juce::Justification::centredRight);
-        field (area, "TITLE", doc.title.empty() ? juce::String ("-") : juce::String::fromUTF8 (doc.title.c_str()), juce::Justification::centredLeft);
+        field (area, "TITLE", doc.title.empty() ? juce::String ("-") : lynx::utf8text::toJuce (doc.title), juce::Justification::centredLeft);
     }
 
     // FL's bar:beat:tick ("003:01:000"): bars and beats of the song's tempo and meter, ticks at FL's 96 per quarter note
@@ -3362,7 +3673,12 @@ private:
     // --- edits ----------------------------------------------------------------------------------------------
     void commit (const juce::String& label)
     {
-        history.commit (doc, label.toStdString());
+        // FL Edison (0x87b640 / 0x87c010): with "Enable undo for large samples" off, an edit of a large sample keeps
+        // no undo: the history becomes one step, "Last reset"
+        if (! largeSampleUndo() && ae::tooLargeForUndo (doc))
+            history.reset (doc, tr ("Last reset").toStdString());
+        else
+            history.commit (doc, label.toStdString());
         modified = true;
         documentChanged();
     }
@@ -3377,6 +3693,7 @@ private:
             setStatus (tr ("Select a part first (drag over the waveform)"), false);
             return;
         }
+        const auto resume = resumePoint();
         stopPlayback();
         const auto frames = doc.audio.frames();
         const auto edited = ae::orAll (doc, selection);
@@ -3387,6 +3704,7 @@ private:
         if (! selection.empty())
             selection.end = juce::jmax (selection.start, selection.end + (doc.audio.frames() - frames));
         commit (label);
+        resumePlayback (resume);
     }
 
     void documentChanged()
@@ -3422,20 +3740,34 @@ private:
     {
         if (! history.canUndo() || recState != RecState::idle)
             return;
+        const auto resume = resumePoint();
         stopPlayback();
         doc = history.undo();
         modified = true;
         documentChanged();
+        resumePlayback (resume);
+    }
+
+    // round 190zb_c: one of FL's undo steps (Edison's Undo toggles undo / redo, Undo backwards steps back: 0x87b800,
+    // 0x87ce60; core/UndoKeys.h maps them through the app's "Alternate undo mode")
+    void undoStep (undokeys::Step step)
+    {
+        if (step == undokeys::Step::undo)
+            undo();
+        else if (step == undokeys::Step::redo)
+            redo();
     }
 
     void redo()
     {
         if (! history.canRedo() || recState != RecState::idle)
             return;
+        const auto resume = resumePoint();
         stopPlayback();
         doc = history.redo();
         modified = true;
         documentChanged();
+        resumePlayback (resume);
     }
 
     void copySelection()
@@ -3485,6 +3817,7 @@ private:
         const auto& clip = clipboard();
         if (clip.empty() || recState != RecState::idle)
             return;
+        const auto resume = resumePoint();
         stopPlayback();
         const auto wasEmpty = doc.audio.empty();
         const auto at = selection.empty() ? cursor : selection.start;
@@ -3499,6 +3832,7 @@ private:
         commit (mix ? tr ("Paste mix") : tr ("Paste"));
         if (wasEmpty)
             zoomToFit();
+        resumePlayback (resume);
     }
 
     // FL's Paste mix (envelope): the first time it shows the mix envelope to shape (top = the clipboard, bottom = the
@@ -3727,8 +4061,8 @@ private:
         for (const auto& b : ae::script::builtins())
         {
             ScriptRef r;
-            r.name = juce::String::fromUTF8 (b.name);
-            r.folder = juce::String::fromUTF8 (b.folder);
+            r.name = lynx::utf8text::toJuce (b.name);
+            r.folder = lynx::utf8text::toJuce (b.folder);
             r.key = "lynx:" + r.folder + "/" + r.name;
             r.source = b.source;
             own[r.folder].addItem (r.name, true, false, [this, r] { runScript (r); });
@@ -3774,7 +4108,7 @@ private:
             if (platform::testMode())
                 platform::testModeLog ("open folder " + dir.getFullPathName());
             else
-                dir.startAsProcess();
+                lynx::openWithSystem (dir);
         });
         return menu;
     }
@@ -3819,7 +4153,7 @@ private:
                 return ! a.empty();
             };
             host.setClipboard = [r] (const ae::Audio& a) { r->clip = a; };
-            host.loadFile = [] (const std::string& path, ae::Audio& a) { return readAudioFile (juce::File (juce::String::fromUTF8 (path.c_str())), a); };
+            host.loadFile = [] (const std::string& path, ae::Audio& a) { return readAudioFile (juce::File (lynx::utf8text::toJuce (path)), a); };
             r->outcome = ae::script::run (job->source, r->doc, job->selection, answers, host);
             juce::MessageManager::callAsync ([done, r] { done (r); });
         }).detach();
@@ -3843,8 +4177,8 @@ private:
         auto& out = r.outcome;
         if (out.status == S::failed)
         {
-            setStatus (tr ("The script stopped with an error"), true);
-            showScriptText (tr ("Script error"), juce::String::fromUTF8 (out.error.c_str()));
+            setStatus (tr ("The script stopped with an error: its message is in the window that opened. Fix the script and run it again."), true);
+            showScriptText (tr ("Script error"), lynx::utf8text::toJuce (out.error));
             return;
         }
         juce::Component::SafePointer<AudioEditor> self (this);
@@ -3889,7 +4223,7 @@ private:
 
         // done: one undo step (nothing when the script changed nothing)
         for (const auto& m : out.messages)
-            showScriptText (tr ("Script message"), juce::String::fromUTF8 (m.c_str()));
+            showScriptText (tr ("Script message"), lynx::utf8text::toJuce (m));
         if (r.clip)
             clipboard() = std::move (*r.clip);
         if (docVersion != job->version)
@@ -3940,14 +4274,14 @@ private:
             if (! file.existsAsFile())
             {
                 file.getParentDirectory().createDirectory();
-                safewrite::replaceWithText (file, juce::String::fromUTF8 (lastScript.source.c_str()), false, false, "\n");
+                safewrite::replaceWithText (file, lynx::utf8text::toJuce (lastScript.source), false, false, "\n");
             }
             lastScript.file = file;
             lastScript.key = file.getFullPathName();
         }
         if (platform::testMode())
             platform::testModeLog ("edit script " + file.getFullPathName());
-        else if (! file.startAsProcess())
+        else if (! lynx::openWithSystem (file, [file] { file.revealToUser(); })) // (round 191t: no program for it: shown in its folder)
             file.revealToUser();
     }
 
@@ -4120,17 +4454,26 @@ private:
         if (doc.audio.empty())
             return;
         const auto r = ae::orAll (doc, selection);
-        auto part = ae::copy (doc.audio, r);
-        int added = 0;
-        for (auto f : ae::detectOnsets (part, sensitivity))
-            if (f > 0 || r.start > 0)
-            {
-                ae::addMarker (doc, r.start + f, {});
-                ++added;
-            }
-        if (added > 0)
-            commit (tr ("Auto-slice"));
-        setStatus (tr ("{0} markers added", { juce::String (added) }), false);
+        // round 190wr (audit W2 X3): the onsets on a worker behind a progress window (the window is modal: the document
+        // stays as the job found it)
+        auto part = std::make_shared<decltype (ae::copy (doc.audio, r))> (ae::copy (doc.audio, r));
+        auto onsets = std::make_shared<decltype (ae::detectOnsets (*part, sensitivity))>();
+        juce::Component::SafePointer<AudioEditor> safe (this);
+        ui::runSmartJob (tr ("Auto-slice"), tr ("Finding the slices..."), [part, onsets, sensitivity] (const ui::SmartJobContext&) { *onsets = ae::detectOnsets (*part, sensitivity); },
+                         [safe, onsets, r] {
+                             if (safe == nullptr)
+                                 return;
+                             int added = 0;
+                             for (auto f : *onsets)
+                                 if (f > 0 || r.start > 0)
+                                 {
+                                     ae::addMarker (safe->doc, r.start + f, {});
+                                     ++added;
+                                 }
+                             if (added > 0)
+                                 safe->commit (tr ("Auto-slice"));
+                             safe->setStatus (tr ("{0} markers added", { juce::String (added) }), false);
+                         });
     }
 
     void gridSlice (double beats)
@@ -4242,7 +4585,7 @@ private:
         const auto x = e.getScreenX();
         scrubSpeedNow = edisonview::scrubSpeed (scrubSpeedNow, (double) (x - std::exchange (scrubLastX, x)), 1.0);
         engine.setPreviewScrubSpeed (scrubSpeedNow);
-        setStatus (scrubSpeedNow == 0.0 ? tr ("Paused") : juce::String::fromUTF8 (edisonview::scrubText (scrubSpeedNow).c_str()), false);
+        setStatus (scrubSpeedNow == 0.0 ? tr ("Paused") : lynx::utf8text::toJuce (edisonview::scrubText (scrubSpeedNow)), false);
     }
 
     void endScrub()
@@ -4296,6 +4639,28 @@ private:
             r = { cursor, doc.audio.frames() };
         if (r.length() < 2)
             r = { 0, doc.audio.frames() };
+        playRange (r);
+    }
+
+    // round 190yl (C-audioEditor 0d32c0): an edit, undo or redo no longer ends the preview: it goes on from the same
+    // place in the new audio (a loop from its start). -1 = it was not playing.
+    std::int64_t resumePoint() const noexcept { return playing && playFrom >= 0 && playhead >= 0 ? playhead : -1; }
+    void resumePlayback (std::int64_t at)
+    {
+        if (at < 0 || doc.audio.empty() || recState != RecState::idle || playing)
+            return;
+        if (loopPlay || ! selection.empty())
+        {
+            startPlayback(); // (the loop or the selection again, as the play button plays it)
+            return;
+        }
+        if (at >= doc.audio.frames() - 1)
+            return;
+        playRange ({ at, doc.audio.frames() });
+    }
+
+    void playRange (ae::Range r)
+    {
         if (ae::hasEnvelopes (doc))
         {
             // the envelopes are heard before they are mixed down (like Edison)
@@ -4532,7 +4897,7 @@ private:
             return tr ("the Master");
         const auto& mixer = engine.getSong().mixer;
         if (juce::isPositiveAndBelow (s, (int) mixer.size()) && ! mixer[(std::size_t) s].name.empty())
-            return tr ("insert {0}", { juce::String (s) }) + " (" + juce::String::fromUTF8 (mixer[(std::size_t) s].name.c_str()) + ")";
+            return tr ("insert {0}", { juce::String (s) }) + " (" + lynx::utf8text::toJuce (mixer[(std::size_t) s].name) + ")";
         return tr ("insert {0}", { juce::String (s) });
     }
 
@@ -4561,7 +4926,7 @@ private:
     // --- output ---------------------------------------------------------------------------------------------
     juce::String safeTitle() const
     {
-        auto t = juce::File::createLegalFileName (juce::String::fromUTF8 (doc.title.c_str())).trim();
+        auto t = juce::File::createLegalFileName (lynx::utf8text::toJuce (doc.title)).trim();
         return t.isEmpty() ? juce::String ("Audio") : t;
     }
 
@@ -4589,7 +4954,7 @@ private:
         return true;
     }
 
-    void saveAs (ae::WavFormat format)
+    void saveAs (ae::WavFormat format, std::function<void()> afterSaved = {})
     {
         if (doc.audio.empty())
             return;
@@ -4598,7 +4963,7 @@ private:
         chooser = lynx::ui::makeFileChooser (tr ("Save as WAV"), start, "*.wav");
         juce::Component::SafePointer<AudioEditor> self (this);
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
-                              [self, format] (const juce::FileChooser& fc) {
+                              [self, format, afterSaved] (const juce::FileChooser& fc) {
                                   if (self == nullptr || fc.getResult() == juce::File {})
                                       return;
                                   const auto file = fc.getResult().withFileExtension ("wav");
@@ -4609,6 +4974,8 @@ private:
                                       self->modified = false;
                                       self->setStatus (tr ("Saved {0}", { file.getFileName() }), false);
                                       self->updateTitle();
+                                      if (afterSaved)
+                                          afterSaved();
                                   }
                               });
     }
@@ -4671,7 +5038,7 @@ private:
                                       ae::Document part;
                                       part.audio = ae::copy (self->doc.audio, parts[i]);
                                       const auto name = names[i].empty() ? self->safeTitle() + " " + juce::String (i + 1).paddedLeft ('0', 2)
-                                                                         : juce::File::createLegalFileName (juce::String::fromUTF8 (names[i].c_str()));
+                                                                         : juce::File::createLegalFileName (lynx::utf8text::toJuce (names[i]));
                                       const auto bytes = ae::encodeWav (part, self->bits);
                                       written += safewrite::replaceWithData (fc.getResult().getNonexistentChildFile (name, ".wav"), bytes.data(), bytes.size()) ? 1 : 0;
                                   }
@@ -4757,7 +5124,7 @@ private:
             index = (int) s.channels.size() - 1;
         });
         engine.setSelectedChannel (index);
-        setStatus (tr ("The selection went to a new Sampler channel ({0})", { juce::String::fromUTF8 (name.c_str()) }), false);
+        setStatus (tr ("The selection went to a new Sampler channel ({0})", { lynx::utf8text::toJuce (name) }), false);
     }
 
     void sendToNewSampler()
@@ -4789,7 +5156,7 @@ private:
     {
         const auto& channels = engine.getSong().channels;
         return source.kind == Source::Kind::channel && juce::isPositiveAndBelow (source.index, (int) channels.size())
-               && juce::String::fromUTF8 (channels[(std::size_t) source.index].samplePath.c_str()) == source.path;
+               && lynx::utf8text::toJuce (channels[(std::size_t) source.index].samplePath) == source.path;
     }
 
     void sendBackToChannel()
@@ -4836,12 +5203,80 @@ private:
     }
 
     // --- menus ----------------------------------------------------------------------------------------------
+    // FL Edison's undo-state lists (0x87d540): the newest first, the current one ticked; the Undo history submenu jumps
+    // to a state, the Undo mix submenus mix the picked state into the audio
+    juce::PopupMenu undoStateMenu (std::function<void (int)> pick)
+    {
+        juce::PopupMenu menu;
+        for (int i = history.size() - 1; i >= 0; --i)
+            menu.addItem (lynx::utf8text::toJuce (history.label (i)), true, i == history.getPosition(), [pick, i] { pick (i); });
+        return menu;
+    }
+
+    // FL Edison's Edit › Undo mix (envelope) (0x87cf50 -> 0x874e10): every frame = the picked state * e + the audio *
+    // (1 - e), e = the mix envelope over the audio's length (the result as long as the longer of the two); one undo
+    // step. As LYNX's Paste mix (envelope), the first pick shows the mix envelope to shape; picking again applies it.
+    void undoMixEnvelope (int index)
+    {
+        if (doc.audio.empty() || recState != RecState::idle || index < 0 || index >= history.size())
+            return;
+        if (envMode != EnvMode::mix)
+        {
+            if (doc.mixEnvelope.empty())
+                doc.mixEnvelope = ae::Envelope::flat (0.5);
+            setEnvMode (EnvMode::mix);
+            setStatus (tr ("Shape the mix envelope (top: the undo state, bottom: the audio now), then pick the state again in Edit > Undo mix (envelope)."), false);
+            repaint();
+            return;
+        }
+        stopPlayback();
+        const auto old = history.state (index).audio; // (a copy: the commit below may drop that state)
+        const auto mix = doc.mixEnvelope;
+        doc.mixEnvelope = {};
+        ae::pasteMixEnvelope (doc, 0, old, mix);
+        setEnvMode (EnvMode::wave);
+        commit (tr ("Undo mix (envelope)"));
+    }
+
+    // FL Edison's Edit › Undo mix (spectral) (0x87d0a0 -> 0x875300): the picked state's part under the selection (the
+    // whole audio without one) mixed in per frequency with Edison's EQ tool (TMEEQToolForm): source = the state,
+    // target = the audio now. LYNX opens its Paste mix (spectral) window with the state as the source.
+public:
+    // (shots, round 190zb_c) `edits` Reverse edits, then the Undo mix (spectral) panel on history state `index` (the
+    // panel the menu item opens, without its window); nullptr when there is no such state
+    std::unique_ptr<juce::Component> undoMixSpectralPanelForSnapshot (int edits, int index)
+    {
+        for (int i = 0; i < edits; ++i)
+            reverseAllForCheck();
+        if (doc.audio.empty() || index < 0 || index >= history.size())
+            return nullptr;
+        undoMixSource = ae::copy (history.state (index).audio, ae::clamp (doc, ae::orAll (doc, selection)));
+        return undoMixSource.empty() ? nullptr : audiotools::makeToolPanel (*this, audiotools::Tool::undoMixSpectral);
+    }
+
+private:
+
+    void undoMixSpectral (int index)
+    {
+        if (doc.audio.empty() || recState != RecState::idle || index < 0 || index >= history.size())
+            return;
+        const auto& old = history.state (index).audio;
+        const auto r = ae::clamp (doc, ae::orAll (doc, selection));
+        const auto start = juce::jlimit<std::int64_t> (0, juce::jmax<std::int64_t> (0, old.frames() - 1), r.start);
+        const auto end = juce::jlimit<std::int64_t> (start, old.frames(), juce::jmax (r.end, start));
+        undoMixSource = ae::copy (old, { start, end });
+        if (undoMixSource.empty())
+            return;
+        selection = { start, juce::jmin (doc.audio.frames(), start + undoMixSource.frames()) };
+        openEdisonTool (audiotools::Tool::undoMixSpectral);
+    }
+
     juce::PopupMenu historyMenu()
     {
         juce::PopupMenu menu;
         menu.addSectionHeader (tr ("Undo history"));
         for (int i = history.size() - 1; i >= 0; --i)
-            menu.addItem (juce::String::fromUTF8 (history.label (i).c_str()), true, i == history.getPosition(), [this, i] {
+            menu.addItem (lynx::utf8text::toJuce (history.label (i)), true, i == history.getPosition(), [this, i] {
                 if (recState != RecState::idle)
                     return;
                 stopPlayback();
@@ -4885,9 +5320,9 @@ private:
                               [this, i] { setSlotParam (edisonfx::maxTime, (float) i / (float) (edisonfx::maxTimeCount - 1)); });
             menu.addSubMenu (tr ("Maximum recording time"), time);
             menu.addSectionHeader (tr ("Playback"));
-            menu.addItem (tr ("Mute input") + "\tI", true, slotParam (edisonfx::muteInput) >= 0.5f,
+            menu.addItem (tr ("Mute input") + keyColumn ("audioEditor.muteInput"), true, slotParam (edisonfx::muteInput) >= 0.5f,
                           [this] { setSlotParam (edisonfx::muteInput, slotParam (edisonfx::muteInput) >= 0.5f ? 0.0f : 1.0f); });
-            menu.addItem (tr ("Slave playback to host") + "\tH", true, slotParam (edisonfx::slave) >= 0.5f,
+            menu.addItem (tr ("Slave playback to host") + keyColumn ("audioEditor.slave"), true, slotParam (edisonfx::slave) >= 0.5f,
                           [this] { setSlotParam (edisonfx::slave, slotParam (edisonfx::slave) >= 0.5f ? 0.0f : 1.0f); });
             menu.addItem (tr ("Ignore own selection"), true, slotParam (edisonfx::ignoreOwnSelection) >= 0.5f, [this] {
                 setSlotParam (edisonfx::ignoreOwnSelection, slotParam (edisonfx::ignoreOwnSelection) >= 0.5f ? 0.0f : 1.0f);
@@ -4922,7 +5357,7 @@ private:
         {
             const auto& channels = engine.getSong().channels;
             const auto name = juce::isPositiveAndBelow (source.index, (int) channels.size())
-                                  ? juce::String::fromUTF8 (channels[(std::size_t) source.index].name.c_str())
+                                  ? lynx::utf8text::toJuce (channels[(std::size_t) source.index].name)
                                   : juce::String();
             menu.addItem (tr ("Replace the sample of \"{0}\"", { name }), has && sourceChannelValid(), false, [this] { sendBackToChannel(); });
         }
@@ -4952,7 +5387,7 @@ private:
         if (assignWalk >= 0)
             assignChanged = true; // (the walk is one undo step)
         else
-            commit (tr ("Set trigger note for {0}", { m.name.empty() ? tr ("Region") : juce::String::fromUTF8 (m.name.c_str()) }));
+            commit (tr ("Set trigger note for {0}", { m.name.empty() ? tr ("Region") : lynx::utf8text::toJuce (m.name) }));
         repaint();
     }
 
@@ -5032,7 +5467,7 @@ private:
     {
         juce::PopupMenu menu;
         const auto m = doc.markers[(std::size_t) index];
-        menu.addSectionHeader (m.name.empty() ? (m.isRegion() ? tr ("Region") : tr ("Marker")) : juce::String::fromUTF8 (m.name.c_str()));
+        menu.addSectionHeader (m.name.empty() ? (m.isRegion() ? tr ("Region") : tr ("Marker")) : lynx::utf8text::toJuce (m.name));
         menu.addItem (tr ("Rename..."), [this, index] { renameMarker (index); });
         menu.addItem (tr ("Set info..."), [this, index] { setMarkerInfo (index); });
         menu.addSubMenu (tr ("Trigger note"), triggerNoteMenu (index));
@@ -5064,7 +5499,7 @@ private:
     void renameMarker (int index)
     {
         auto* box = new juce::AlertWindow (tr ("Rename"), {}, juce::MessageBoxIconType::NoIcon, this);
-        box->addTextEditor ("name", juce::String::fromUTF8 (doc.markers[(std::size_t) index].name.c_str()));
+        box->addTextEditor ("name", lynx::utf8text::toJuce (doc.markers[(std::size_t) index].name));
         box->addButton (tr ("Accept"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         box->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<AudioEditor> self (this);
@@ -5109,11 +5544,11 @@ private:
                 name = utf8 (edisonfx::info().name);
                 if (t >= 0)
                 {
-                    const auto track = t == 0 ? tr ("Master") : juce::String::fromUTF8 (engine.getSong().mixer[(std::size_t) t].name.c_str());
+                    const auto track = t == 0 ? tr ("Master") : lynx::utf8text::toJuce (engine.getSong().mixer[(std::size_t) t].name);
                     name += " - " + (track.isNotEmpty() ? track : tr ("Insert {0}", { juce::String (t) })) + " (" + tr ("slot {0}", { juce::String (i + 1) }) + ")";
                 }
             }
-            window->setName (name + (doc.title.empty() ? juce::String() : " - " + juce::String::fromUTF8 (doc.title.c_str())) + (modified && ! slotMode() ? " *" : ""));
+            window->setName (name + (doc.title.empty() ? juce::String() : " - " + lynx::utf8text::toJuce (doc.title)) + (modified && ! slotMode() ? " *" : ""));
         }
     }
 
@@ -5527,6 +5962,7 @@ public:
     double toolBpm() const override { return juce::jmax (1.0, engine.getSong().bpm); }
     ae::NoiseProfile& toolNoiseProfile() override { return noiseProfile; }
     const ae::Audio& toolClipboard() const override { return clipboard(); }
+    const ae::Audio& toolUndoMixSource() const override { return undoMixSource; }
     ae::Envelope* toolEnvelope() override
     {
         if (envMode == EnvMode::wave)
@@ -5582,7 +6018,7 @@ private:
     {
         envMode = m;
         envButton.setButtonText (tr (envModeName (m)));
-        envButton.setTooltip (tr (envModeName (m)) + ": " + tr ("What the mouse edits: the waveform, or the volume / panning / stereo separation envelope drawn over it (E)"));
+        envButton.setTooltip (tr (envModeName (m)) + ": " + tr ("What the mouse edits: the waveform, or the volume / panning / stereo separation envelope drawn over it") + keyHint ("audioEditor.nextEnvelope"));
         envButton.setToggleState (m != EnvMode::wave, juce::dontSendNotification);
         if (m != EnvMode::wave)
             setStatus (tr ("Right-click (or click) adds a point, drag moves it, right-click or Alt+click on a point deletes it, the hollow handles bend. Tools > Mixdown amp envelopes applies it."), false);
@@ -5892,7 +6328,7 @@ private:
     void setMarkerInfo (int index)
     {
         auto* box = new juce::AlertWindow (tr ("Set info"), {}, juce::MessageBoxIconType::NoIcon, this);
-        box->addTextEditor ("info", juce::String::fromUTF8 (doc.markers[(std::size_t) index].info.c_str()));
+        box->addTextEditor ("info", lynx::utf8text::toJuce (doc.markers[(std::size_t) index].info));
         box->addButton (tr ("Accept"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         box->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<AudioEditor> self (this);
@@ -5920,7 +6356,7 @@ private:
         repaint();
         auto* box = new juce::AlertWindow (tr ("Rename") + " (" + juce::String (index + 1) + "/" + juce::String ((int) doc.markers.size()) + ")", {},
                                            juce::MessageBoxIconType::NoIcon, this);
-        box->addTextEditor ("name", juce::String::fromUTF8 (m.name.c_str()));
+        box->addTextEditor ("name", lynx::utf8text::toJuce (m.name));
         box->addButton (tr ("Accept"), 1, juce::KeyPress (juce::KeyPress::returnKey));
         box->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<AudioEditor> self (this);
@@ -5968,6 +6404,7 @@ private:
     Source source;
     ae::Document doc;
     ae::History history;
+    ae::Audio undoMixSource; // round 190zb_c: the undo state Undo mix (spectral) mixes in
     std::shared_ptr<wave::Summary> summary;
     int docVersion = 0;
     bool modified = false;
@@ -6129,55 +6566,60 @@ juce::PopupMenu AudioEditor::editMenu (bool contextual)
     const auto clip = ! clipboard().empty();
     if (! contextual)
     {
-        menu.addItem (tr ("Undo") + "\tCtrl+Z", history.canUndo(), false, [this] { undo(); });
-        menu.addItem (tr ("Redo") + "\tCtrl+Y", history.canRedo(), false, [this] { redo(); });
+        // FL Edison's Edit menu (Edison_x64.dll form: UndoBackMenu ShortCut 0xC05A = Ctrl+Alt+Z, UndoMenu 0x405A = Ctrl+Z,
+        // UndoHistMenu, "-Undo history", UndoHistEMixMenu, UndoHistSMixMenu, AudioUndoMenu; round 190zb_c). Each key
+        // does what the app's undo mode gives it (core/UndoKeys.h; with the extra "audioEditor.alternateUndo" off, Edison's
+        // own toggle, round 190zg); Redo stays LYNX's.
+        const auto alt = undokeys::audioEditorAlternateMode();
+        const auto canU = history.canUndo(), canR = history.canRedo();
+        menu.addItem (tr ("Undo backwards") + "\tCtrl+Alt+Z", undokeys::backwardsKey (alt, canU, canR) != undokeys::Step::none, false,
+                      [this] { undoStep (undokeys::backwardsKey (undokeys::audioEditorAlternateMode(), history.canUndo(), history.canRedo())); });
+        menu.addItem (tr ("Undo") + "\tCtrl+Z", undokeys::undoKey (alt, canU, canR) != undokeys::Step::none, false,
+                      [this] { undoStep (undokeys::undoKey (undokeys::audioEditorAlternateMode(), history.canUndo(), history.canRedo())); });
+        menu.addItem (tr ("Redo") + "\tCtrl+Y", canR, false, [this] { redo(); });
         menu.addSubMenu (tr ("Undo history"), historyMenu());
+        menu.addSectionHeader (tr ("Undo history"));
+        menu.addSubMenu (tr ("Undo mix (envelope)"), undoStateMenu ([this] (int i) { undoMixEnvelope (i); }), has && history.size() > 0);
+        menu.addSubMenu (tr ("Undo mix (spectral)"), undoStateMenu ([this] (int i) { undoMixSpectral (i); }), has && history.size() > 0);
+        menu.addItem (tr ("Enable undo for large samples"), true, largeSampleUndo(), [] { largeSampleUndo() = ! largeSampleUndo(); });
         menu.addSeparator();
     }
-    menu.addItem (tr ("Cut") + "\tCtrl+X", sel, false, [this] { cutSelection(); });
-    menu.addItem (tr ("Copy") + "\tCtrl+C", sel, false, [this] { copySelection(); });
-    menu.addItem (tr ("Paste insert") + "\tCtrl+V", clip && selection.empty(), false, [this] { paste (false); });
-    menu.addItem (tr ("Paste replace"), clip && sel, false, [this] { paste (false); });
-    menu.addItem (tr ("Paste mix"), clip && has, false, [this] { paste (true); });
-    menu.addItem (envMode == EnvMode::mix ? tr ("Paste mix (envelope): apply") : tr ("Paste mix (envelope)"), clip && has, false, [this] { pasteMixWithEnvelope(); });
-    menu.addItem (tr ("Paste mix (spectral)..."), clip && has, false, [this] {
-        if (selection.empty())
-            selection = { cursor, juce::jmin (doc.audio.frames(), cursor + ae::conform (clipboard(), doc.audio.numChannels(), doc.audio.sampleRate).frames()) };
-        openEdisonTool (audiotools::Tool::pasteSpectral);
-    });
+    menu.addItem (tr ("Cut") + keyColumn ("audioEditor.cut"), sel, false, [this] { cutSelection(); });
+    menu.addItem (tr ("Copy") + keyColumn ("audioEditor.copy"), sel, false, [this] { copySelection(); });
+    menu.addItem (tr ("Paste insert") + keyColumn ("audioEditor.pasteInsert"), clip && selection.empty(), false, [this] { paste (false); });
+    menu.addItem (tr ("Paste replace") + keyColumn ("audioEditor.pasteReplace"), clip && sel, false, [this] { paste (false); });
+    menu.addItem (tr ("Paste mix") + keyColumn ("audioEditor.pasteMix"), clip && has, false, [this] { paste (true); });
+    menu.addItem ((envMode == EnvMode::mix ? tr ("Paste mix (envelope): apply") : tr ("Paste mix (envelope)")) + keyColumn ("audioEditor.pasteMixEnvelope"), clip && has, false, [this] { pasteMixWithEnvelope(); });
+    menu.addItem (tr ("Paste mix (spectral)...") + keyColumn ("audioEditor.pasteMixSpectral"), clip && has, false, [this] { pasteSpectral(); });
     // Edison's "Paste stretch" / "Paste replace (drum)" (round 165l): the clipboard brought to the selection's length
-    menu.addItem (tr ("Paste stretch"), clip && sel, false, [this] { pasteFitted (false); });
-    menu.addItem (tr ("Paste replace (drum)"), clip && sel, false, [this] { pasteFitted (true); });
+    menu.addItem (tr ("Paste stretch") + keyColumn ("audioEditor.pasteStretch"), clip && sel, false, [this] { pasteFitted (false); });
+    menu.addItem (tr ("Paste replace (drum)") + keyColumn ("audioEditor.pasteDrum"), clip && sel, false, [this] { pasteFitted (true); });
     menu.addSeparator();
-    menu.addItem (tr ("Delete") + "\tDel", sel, false, [this] { deleteSelection(); });
-    menu.addItem (tr ("Clear (silence)"), sel, false, [this] { edit (tr ("Silence"), [] (ae::Document& d, ae::Range r) { clickFreeEditing() ? ae::clickfree::clearClickFree (d, r) : ae::clear (d, r); }, true); });
-    menu.addItem (tr ("Trim (keep the selection)"), sel, false, [this] { trimSelection(); });
+    menu.addItem (tr ("Delete") + keyColumn ("audioEditor.delete"), sel, false, [this] { deleteSelection(); });
+    menu.addItem (tr ("Clear (silence)") + keyColumn ("audioEditor.clear"), sel, false, [this] { clearToSilence(); });
+    menu.addItem (tr ("Trim (keep the selection)") + keyColumn ("audioEditor.trim"), sel, false, [this] { trimSelection(); }); // (round 190yq: Edison's key)
     // (right-click on the selection: issue #12)
     menu.addItem (tr ("Send the selection to a new Sampler channel"), sel, false, [this] { sendRangeToNewSampler (selection); });
-    menu.addItem (tr ("Insert silence..."), has, false, [this] { showInsertSilence(); });
-    menu.addItem (tr ("Delete the part after the loop"), has && doc.hasLoop(), false,
-                  [this] { edit (tr ("Delete after loop"), [] (ae::Document& d, ae::Range) { ae::deleteAfterLoop (d); }); });
+    menu.addItem (tr ("Insert silence...") + keyColumn ("audioEditor.insertSilence"), has, false, [this] { showInsertSilence(); }); // (round 190yq: Edison's key)
+    menu.addItem (tr ("Delete the part after the loop") + keyColumn ("audioEditor.deleteAfterLoop"), has && doc.hasLoop(), false, [this] { deleteAfterLoop(); });
     if (! contextual) // (FL: the last item of Edison's Edit menu, round gaps190kf)
     {
         menu.addSeparator();
-        menu.addItem (tr ("Click-free (smooth) editing") + "\tC", true, clickFreeEditing(), [] { clickFreeEditing() = ! clickFreeEditing(); });
+        menu.addItem (tr ("Click-free (smooth) editing") + keyColumn ("audioEditor.clickFree"), true, clickFreeEditing(), [] { clickFreeEditing() = ! clickFreeEditing(); });
     }
     menu.addSeparator();
-    menu.addItem (tr ("Select all") + "\tCtrl+A", has, false, [this] {
-        selection = { 0, doc.audio.frames() };
-        repaint();
-    });
-    menu.addItem (tr ("Deselect") + "\tEsc", sel, false, [this] {
+    menu.addItem (tr ("Select all") + keyColumn ("audioEditor.selectAll"), has, false, [this] { selectAll(); });
+    menu.addItem (tr ("Deselect") + keyColumn ("audioEditor.deselect"), sel, false, [this] {
         selection = {};
         repaint();
     });
     if (contextual)
     {
         menu.addSeparator();
-        menu.addItem (tr ("Add marker") + "\tM", has, false, [this] { addMarkerAtCursor(); });
-        menu.addItem (tr ("Add region"), sel, false, [this] { addRegionFromSelection(); });
-        menu.addItem (tr ("Set loop"), sel, false, [this] { setLoopFromSelection(); });
-        menu.addItem (tr ("Zoom on the selection"), sel, false, [this] { zoomTo (selection); });
+        menu.addItem (tr ("Add marker") + keyColumn ("audioEditor.addMarker"), has, false, [this] { addMarkerAtCursor(); });
+        menu.addItem (tr ("Add region") + keyColumn ("audioEditor.addRegion"), sel, false, [this] { addRegionFromSelection(); });
+        menu.addItem (tr ("Set loop") + keyColumn ("audioEditor.setLoop"), sel, false, [this] { setLoopFromSelection(); });
+        menu.addItem (tr ("Zoom on the selection") + keyColumn ("audioEditor.zoomSelection"), sel, false, [this] { zoomTo (selection); });
     }
     return menu;
 }
@@ -6192,7 +6634,7 @@ juce::PopupMenu AudioEditor::mainMenu()
             source = {};
         setDocument ({}, tr ("Empty"));
     });
-    file.addItem (tr ("Open audio file..."), [this] { openFileDialog(); });
+    file.addItem (tr ("Open audio file...") + keyColumn ("audioEditor.open"), [this] { openFileDialog(); });
     juce::PopupMenu save;
     save.addItem (tr ("16-bit"), has, bits == ae::WavFormat::int16, [this] { saveAs (ae::WavFormat::int16); });
     save.addItem (tr ("24-bit"), has, bits == ae::WavFormat::int24, [this] { saveAs (ae::WavFormat::int24); });
@@ -6205,7 +6647,7 @@ juce::PopupMenu AudioEditor::mainMenu()
 
     // FL's Format menu (round gaps190kf: Edison's WAVOptionsMenu › Format: Edit properties... F2, Precision, Channels)
     juce::PopupMenu format;
-    format.addItem (tr ("Edit properties...") + "\tF2", has, false, [this] { showSampleProperties(); });
+    format.addItem (tr ("Edit properties...") + keyColumn ("audioEditor.properties"), has, false, [this] { showSampleProperties(); });
     format.addSectionHeader (tr ("Precision"));
     format.addItem (tr ("16Bit int"), has, doc.props.int16, [this] {
         if (! doc.props.int16)
@@ -6234,17 +6676,8 @@ juce::PopupMenu AudioEditor::mainMenu()
     const auto envAny = has && ae::hasEnvelopes (doc);
     tools.addSectionHeader (tr ("Envelope"));
     tools.addSubMenu (tr ("Edit"), envModeMenu(), has);
-    tools.addItem (tr ("Cancel all envelopes"), envAny, false, [this] {
-        doc.volumeEnvelope = doc.panEnvelope = doc.separationEnvelope = doc.mixEnvelope = doc.scratchEnvelope = {};
-        if (envMode == EnvMode::mix || envMode == EnvMode::scratch)
-            setEnvMode (EnvMode::wave);
-        commit (tr ("Cancel all envelopes"));
-    });
-    tools.addItem (tr ("Add points at selection"), has && ! selection.empty(), false, [this] {
-        const auto n = (double) juce::jmax<std::int64_t> (1, doc.audio.frames() - 1);
-        const std::vector<double> xs { (double) selection.start / n, (double) selection.end / n };
-        envelopeEdit (tr ("Add points at selection"), [xs] (ae::Envelope& e) { ae::addPointsAt (e, xs); });
-    });
+    tools.addItem (tr ("Cancel all envelopes") + keyColumn ("audioEditor.cancelEnvelopes"), envAny, false, [this] { cancelAllEnvelopes(); });
+    tools.addItem (tr ("Add points at selection") + keyColumn ("audioEditor.addPoints"), has && ! selection.empty(), false, [this] { addPointsAtSelection(); });
     tools.addItem (tr ("Add points at regions"), has && ! doc.markers.empty(), false, [this] {
         const auto n = (double) juce::jmax<std::int64_t> (1, doc.audio.frames() - 1);
         std::vector<double> xs;
@@ -6266,29 +6699,24 @@ juce::PopupMenu AudioEditor::mainMenu()
     tools.addItem (tr ("Create sequence..."), has, false, [this] { openEdisonTool (T::createSequence); });
 
     tools.addSectionHeader (tr ("Amp"));
-    tools.addItem (tr ("Mixdown amp envelopes"), envAny, false, [this] {
-        stopPlayback();
-        ae::mixdownEnvelopes (doc);
-        setEnvMode (EnvMode::wave);
-        commit (tr ("Mixdown amp envelopes"));
-    });
-    tools.addItem (tr ("Amp..."), has, false, [this] { showAmp(); });
+    tools.addItem (tr ("Mixdown amp envelopes") + keyColumn ("audioEditor.mixdownEnvelopes"), envAny, false, [this] { mixdownAmpEnvelopes(); });
+    tools.addItem (tr ("Amp...") + keyColumn ("audioEditor.amp"), has, false, [this] { showAmp(); });
     tools.addItem (tr ("Reverse polarity"), has, false, [this] { edit (tr ("Reverse polarity"), [] (ae::Document& d, ae::Range r) { ae::invert (d, r); }); });
-    tools.addItem (tr ("Normalize"), has, false, [this] { edit (tr ("Normalize"), [] (ae::Document& d, ae::Range r) { ae::normalize (d, r); }); });
+    tools.addItem (tr ("Normalize") + keyColumn ("audioEditor.normalize"), has, false, [this] { normalizeAudio(); });
     tools.addItem (tr ("Normalize to..."), has, false, [this] { showNormalizeTo(); });
     tools.addItem (tr ("Lossy normalize"), has, false, [this] { edit (tr ("Lossy normalize"), [] (ae::Document& d, ae::Range r) { ae::lossyNormalize (d, r); }); });
-    tools.addItem (tr ("Fade in"), has, false, [this] { fade (true); });
-    tools.addItem (tr ("Fade out"), has, false, [this] { fade (false); });
+    tools.addItem (tr ("Fade in") + keyColumn ("audioEditor.fadeIn"), has, false, [this] { fade (true); });
+    tools.addItem (tr ("Fade out") + keyColumn ("audioEditor.fadeOut"), has, false, [this] { fade (false); });
     tools.addSubMenu (tr ("Fade curve"), curveMenu());
     tools.addItem (tr ("Declick in"), has, false, [this] { edit (tr ("Declick in"), [] (ae::Document& d, ae::Range r) { ae::declickIn (d, r); }); });
     tools.addItem (tr ("Declick out"), has, false, [this] { edit (tr ("Declick out"), [] (ae::Document& d, ae::Range r) { ae::declickOut (d, r); }); });
     tools.addSectionHeader (tr ("Waveform"));
     tools.addItem (tr ("Remove DC offset (center)"), has, false, [this] { edit (tr ("Remove DC offset"), [] (ae::Document& d, ae::Range r) { ae::removeDc (d, r); }); });
     tools.addSectionHeader (tr ("Time"));
-    tools.addItem (tr ("Reverse"), has, false, [this] { edit (tr ("Reverse"), [] (ae::Document& d, ae::Range r) { ae::reverse (d, r); }); });
-    tools.addItem (tr ("Time stretch / pitch shift..."), has, false, [this] { openEdisonTool (T::stretch); });
-    tools.addItem (tr ("Drum(loop) stretch..."), has, false, [this] { openEdisonTool (T::drumStretch); });
-    tools.addItem (tr ("Claw machine..."), has, false, [this] { openEdisonTool (T::claw); });
+    tools.addItem (tr ("Reverse") + keyColumn ("audioEditor.reverse"), has, false, [this] { reverseAudio(); });
+    tools.addItem (tr ("Time stretch / pitch shift...") + keyColumn ("audioEditor.stretch"), has, false, [this] { openEdisonTool (T::stretch); });
+    tools.addItem (tr ("Drum(loop) stretch...") + keyColumn ("audioEditor.drumStretch"), has, false, [this] { openEdisonTool (T::drumStretch); });
+    tools.addItem (tr ("Claw machine...") + keyColumn ("audioEditor.claw"), has, false, [this] { openEdisonTool (T::claw); });
     tools.addItem (envMode == EnvMode::scratch ? tr ("Scratch (envelope): apply") : tr ("Scratch (envelope)"), has, false, [this] { scratchWithEnvelope(); });
     tools.addItem (tr ("Resample..."), has, false, [this] { showResample(); });
     tools.addSectionHeader (tr ("Channels"));
@@ -6326,7 +6754,7 @@ juce::PopupMenu AudioEditor::mainMenu()
     tools.addItem (lastScript.key.isEmpty() ? tr ("Edit last script") : tr ("Edit last script: {0}", { lastScript.name }), ! lastScript.key.isEmpty(), false,
                    [this] { editLastScript(); });
     tools.addSectionHeader (tr ("Noise gating"));
-    tools.addItem (tr ("Acquire noise threshold"), has && ! selection.empty(), false, [this] { acquireThreshold(); });
+    tools.addItem (tr ("Acquire noise threshold") + keyColumn ("audioEditor.acquireThreshold"), has && ! selection.empty(), false, [this] { acquireThreshold(); });
     tools.addItem (tr ("Gate noise"), has, false, [this] {
         const auto t = gateThreshold();
         edit (tr ("Gate noise"), [t] (ae::Document& d, ae::Range r) { ae::gateNoise (d, r, t); });
@@ -6335,22 +6763,19 @@ juce::PopupMenu AudioEditor::mainMenu()
         const auto t = gateThreshold();
         edit (tr ("Trim side noise"), [t] (ae::Document& d, ae::Range r) { ae::trimSideNoise (d, r, t); });
     });
-    tools.addItem (tr ("Trim all noise && slice up"), has, false, [this] {
+    tools.addItem (tr ("Trim all noise & slice up") /* (FL's && is Delphi's escape; JUCE menus show it as written) */, has, false, [this] {
         const auto t = gateThreshold();
         int n = 0;
         edit (tr ("Trim all noise & slice up"), [t, &n] (ae::Document& d, ae::Range r) { n = ae::trimNoiseAndSlice (d, r, t); });
         setStatus (tr ("{0} regions", { juce::String (n) }), false);
     });
     tools.addSectionHeader (tr ("Spectral"));
-    tools.addItem (tr ("Convolution reverb..."), has, false, [this] { openEdisonTool (T::reverb); });
-    tools.addItem (tr ("Blur..."), has, false, [this] { openEdisonTool (T::blur); });
-    tools.addItem (tr ("Equalize..."), has, false, [this] { openEdisonTool (T::equalize); });
-    tools.addItem (tr ("Acquire noise profile"), has && ! selection.empty(), false, [this] {
-        noiseProfile = ae::acquireNoiseProfile (doc.audio, selection);
-        setStatus (tr ("Noise profile acquired from the selection: Clean up (denoise) uses it"), false);
-    });
-    tools.addItem (tr ("Clean up (denoise)..."), has, false, [this] { openEdisonTool (T::denoise); });
-    tools.addItem (tr ("Match spectrum..."), has, false, [this] { openEdisonTool (T::matchSpectrum); });
+    tools.addItem (tr ("Convolution reverb...") + keyColumn ("audioEditor.reverb"), has, false, [this] { openEdisonTool (T::reverb); });
+    tools.addItem (tr ("Blur...") + keyColumn ("audioEditor.blur"), has, false, [this] { openEdisonTool (T::blur); });
+    tools.addItem (tr ("Equalize...") + keyColumn ("audioEditor.equalize"), has, false, [this] { openEdisonTool (T::equalize); });
+    tools.addItem (tr ("Acquire noise profile") + keyColumn ("audioEditor.acquireNoiseProfile"), has && ! selection.empty(), false, [this] { acquireNoiseProfile(); });
+    tools.addItem (tr ("Clean up (denoise)...") + keyColumn ("audioEditor.denoise"), has, false, [this] { openEdisonTool (T::denoise); });
+    tools.addItem (tr ("Match spectrum...") + keyColumn ("audioEditor.matchSpectrum"), has, false, [this] { openEdisonTool (T::matchSpectrum); });
     tools.addItem (tr ("Vocal denoise/isolator..."), has, false, [this] { openEdisonTool (T::vocalDenoise); });
     tools.addItem (tr ("Deverb..."), has, false, [this] { openEdisonTool (T::deverb); });
     tools.addSectionHeader (tr ("Regions"));
@@ -6358,7 +6783,7 @@ juce::PopupMenu AudioEditor::mainMenu()
     tools.addItem (tr ("Declick in all regions"), has, false, [this] { regionsTool (tr ("Declick in all regions"), [] (ae::Document& d) { return ae::declickRegions (d, true, false); }); });
     tools.addItem (tr ("Declick out all regions"), has, false, [this] { regionsTool (tr ("Declick out all regions"), [] (ae::Document& d) { return ae::declickRegions (d, false, true); }); });
     tools.addItem (tr ("Perfect all regions"), has, false, [this] { regionsTool (tr ("Perfect all regions"), [] (ae::Document& d) { return ae::perfectRegions (d); }); });
-    tools.addItem (tr ("Tune loop..."), has, false, [this] { openEdisonTool (T::loopTuner); });
+    tools.addItem (tr ("Tune loop...") + keyColumn ("audioEditor.tuneLoop"), has, false, [this] { openEdisonTool (T::loopTuner); });
     tools.addSectionHeader (tr ("Analysis"));
     tools.addItem (tr ("Convert to score and dump to piano roll"), has && ! scoreBusy, false, [this] { convertToScore(); });
     {
@@ -6383,14 +6808,14 @@ juce::PopupMenu AudioEditor::mainMenu()
     }
 
     juce::PopupMenu regions;
-    regions.addItem (tr ("Add marker") + "\tM", has, false, [this] { addMarkerAtCursor(); });
-    regions.addItem (tr ("Add region"), has && ! selection.empty(), false, [this] { addRegionFromSelection(); });
-    regions.addItem (tr ("Set loop"), has && ! selection.empty(), false, [this] { setLoopFromSelection(); });
+    regions.addItem (tr ("Add marker") + keyColumn ("audioEditor.addMarker"), has, false, [this] { addMarkerAtCursor(); });
+    regions.addItem (tr ("Add region") + keyColumn ("audioEditor.addRegion"), has && ! selection.empty(), false, [this] { addRegionFromSelection(); });
+    regions.addItem (tr ("Set loop") + keyColumn ("audioEditor.setLoop"), has && ! selection.empty(), false, [this] { setLoopFromSelection(); });
     regions.addItem (tr ("Remove loop"), doc.hasLoop(), false, [this] {
         ae::setLoop (doc, {});
         commit (tr ("Remove loop"));
     });
-    regions.addItem (tr ("Rename all..."), has && ! doc.markers.empty(), false, [this] { renameAllMarkers (0); });
+    regions.addItem (tr ("Rename all...") + keyColumn ("audioEditor.renameAll"), has && ! doc.markers.empty(), false, [this] { renameAllMarkers (0); });
     regions.addItem (tr ("Assign trigger notes to all..."), has && std::any_of (doc.markers.begin(), doc.markers.end(), [] (const ae::Marker& m) { return m.isRegion(); }),
                      false, [this] { assignTriggerNotes(); });
     {
@@ -6408,14 +6833,11 @@ juce::PopupMenu AudioEditor::mainMenu()
             });
         regions.addSubMenu (tr ("Assign all to"), to, has && ! doc.markers.empty());
     }
-    regions.addItem (tr ("Delete markers in the selection"), has && ! doc.markers.empty(), false, [this] {
-        if (ae::removeMarkers (doc, ae::orAll (doc, selection)) > 0)
-            commit (tr ("Delete markers"));
-    });
+    regions.addItem (tr ("Delete markers in the selection") + keyColumn ("audioEditor.deleteMarkers"), has && ! doc.markers.empty(), false, [this] { deleteMarkersInSelection(); });
     regions.addSeparator();
     juce::PopupMenu slice;
     slice.addItem (tr ("Dull auto-slicing"), has, false, [this] { autoSlice (0.2f); });
-    slice.addItem (tr ("Medium auto-slicing"), has, false, [this] { autoSlice (0.5f); });
+    slice.addItem (tr ("Medium auto-slicing") + keyColumn ("audioEditor.autoSlice"), has, false, [this] { autoSlice (0.5f); });
     slice.addItem (tr ("Sharp auto-slicing"), has, false, [this] { autoSlice (0.85f); });
     slice.addSeparator();
     // FL's grid-slicing (round natives190kj, 0x8636d0): markers at the editor's small / medium / large grid lines
@@ -6431,7 +6853,7 @@ juce::PopupMenu AudioEditor::mainMenu()
 
     juce::PopupMenu view;
     view.addItem (tr ("Waveform"), true, ! spectrumView, [this] { viewButton.setToggleState (false, juce::sendNotification); });
-    view.addItem (tr ("Spectrogram") + "\tS", true, spectrumView, [this] { viewButton.setToggleState (true, juce::sendNotification); });
+    view.addItem (tr ("Spectrogram") + keyColumn ("audioEditor.spectrum"), true, spectrumView, [this] { viewButton.setToggleState (true, juce::sendNotification); });
     view.addItem (tr ("Dual view"), true, dualView, [this] { // FL's ViewDualMenu (round natives190kj)
         dualView = ! dualView;
         repaint();
@@ -6462,12 +6884,12 @@ juce::PopupMenu AudioEditor::mainMenu()
         });
     view.addSubMenu (tr ("Time format"), time);
     view.addSeparator();
-    view.addItem (tr ("Zoom in") + "\t+", has, false, [this] { zoomAround ((float) waveArea.getCentreX(), 0.5); });
-    view.addItem (tr ("Zoom out") + "\t-", has, false, [this] { zoomAround ((float) waveArea.getCentreX(), 2.0); });
-    view.addItem (tr ("Zoom out full") + "\tF", has, false, [this] { zoomToFit(); });
-    view.addItem (tr ("Zoom on the selection"), has && ! selection.empty(), false, [this] { zoomTo (selection); });
-    view.addItem (tr ("Zoom on left of selection"), has && ! selection.empty(), false, [this] { zoomOnSelectionEdge (true); });
-    view.addItem (tr ("Zoom on right of selection"), has && ! selection.empty(), false, [this] { zoomOnSelectionEdge (false); });
+    view.addItem (tr ("Zoom in") + keyColumn ("audioEditor.zoomIn"), has, false, [this] { zoomAround ((float) waveArea.getCentreX(), 0.5); });
+    view.addItem (tr ("Zoom out") + keyColumn ("audioEditor.zoomOut"), has, false, [this] { zoomAround ((float) waveArea.getCentreX(), 2.0); });
+    view.addItem (tr ("Zoom out full") + keyColumn ("audioEditor.zoomOutFull"), has, false, [this] { zoomToFit(); });
+    view.addItem (tr ("Zoom on the selection") + keyColumn ("audioEditor.zoomSelection"), has && ! selection.empty(), false, [this] { zoomTo (selection); });
+    view.addItem (tr ("Zoom on left of selection") + keyColumn ("audioEditor.zoomLeft"), has && ! selection.empty(), false, [this] { zoomOnSelectionEdge (true); });
+    view.addItem (tr ("Zoom on right of selection") + keyColumn ("audioEditor.zoomRight"), has && ! selection.empty(), false, [this] { zoomOnSelectionEdge (false); });
     view.addSeparator();
     view.addItem (tr ("Regions"), true, viewRegions, [this] {
         viewRegions = ! viewRegions;
@@ -6486,18 +6908,20 @@ juce::PopupMenu AudioEditor::mainMenu()
 
     // FL's Snap menu (round 190ee): the mode, keys 1…4 (picking one turns snapping on)
     juce::PopupMenu snap;
+    static const char* const snapActions[] { "audioEditor.snapGrid", "audioEditor.snapRegions", "audioEditor.snapSamples", "audioEditor.snapZeroCrossing",
+                                             "audioEditor.snapPitchPeriod" };
     for (int mode = 0; mode < 5; ++mode)
-        snap.addItem (snapCaption (mode) + "\t" + juce::String (mode + 1), true, snapMode == mode, [this, mode] { setSnapMode (mode); });
+        snap.addItem (snapCaption (mode) + keyColumn (snapActions[mode]), true, snapMode == mode, [this, mode] { setSnapMode (mode); });
 
     // FL's Select menu (the commands Slicex's wave editor has too)
     juce::PopupMenu select;
     const auto anyRegion = std::any_of (doc.markers.begin(), doc.markers.end(), [] (const ae::Marker& m) { return m.isRegion(); });
     select.addItem (tr ("Select before current selection"), has && ! selection.empty(), false, [this] { selectBeside (true); });
     select.addItem (tr ("Select after current selection"), has && ! selection.empty(), false, [this] { selectBeside (false); });
-    select.addItem (tr ("Select zoomed part"), has, false, [this] { selectZoomedPart(); });
+    select.addItem (tr ("Select zoomed part") + keyColumn ("audioEditor.selectZoomed"), has, false, [this] { selectZoomedPart(); });
     select.addSeparator();
-    select.addItem (tr ("Select previous region"), has && anyRegion, false, [this] { selectRegionStep (-1); });
-    select.addItem (tr ("Select next region"), has && anyRegion, false, [this] { selectRegionStep (1); });
+    select.addItem (tr ("Select previous region") + keyColumn ("audioEditor.selectPreviousRegion"), has && anyRegion, false, [this] { selectRegionStep (-1); });
+    select.addItem (tr ("Select next region") + keyColumn ("audioEditor.selectNextRegion"), has && anyRegion, false, [this] { selectRegionStep (1); });
 
     juce::PopupMenu menu;
     menu.addSubMenu (tr ("File"), file);
@@ -6542,11 +6966,25 @@ juce::String windowKey (const Source& s)
     return "audioeditor";
 }
 
-AudioEditor* openWindow (AudioEngine& engine, Source source)
+// round 190wt: an editor of the same source that holds unsent edits stays (it comes to the front, `reused` set) instead of
+// being replaced by a fresh one, which dropped the edits
+AudioEditor* openWindow (AudioEngine& engine, Source source, bool* reused = nullptr)
 {
+    if (reused != nullptr)
+        *reused = false;
+    if (source.kind != Source::Kind::none && source.kind != Source::Kind::slot)
+        if (auto* open = findToolWindow (windowKey (source)))
+            if (auto* existing = dynamic_cast<AudioEditor*> (open->getContentComponent()); existing != nullptr && existing->hasUnsentEditsForCheck())
+            {
+                open->toFront (true);
+                if (reused != nullptr)
+                    *reused = true;
+                return existing;
+            }
     auto editor = std::make_unique<AudioEditor> (engine, source);
     auto* raw = editor.get();
-    if (auto* window = openToolWindow (std::move (editor), tr ("Audio editor"), windowKey (source)))
+    // (PR #509: a slot's Edison is shown once, by dockOrKeepAbove below, docked or not)
+    if (auto* window = openToolWindow (std::move (editor), tr ("Audio editor"), windowKey (source), true, source.kind != Source::Kind::slot))
     {
         window->setResizable (true, false);
         window->setResizeLimits (720, 380, 4000, 3000);
@@ -6554,7 +6992,7 @@ AudioEditor* openWindow (AudioEngine& engine, Source source)
         // 0.1.27 RC M2; the other LYNX editors since round 190ev), so a click on the Playlist or any panel brings that panel
         // in front of it. FL's "Detach all new plugins" or LYNX_DOCKED_PLUGINS=0 keep it a floating window.
         if (source.kind == Source::Kind::slot)
-            dockOrKeepAbove (*window);
+            dockOrKeepAbove (*window, true);
     }
     return raw;
 }
@@ -6568,7 +7006,9 @@ void openAudioEditor (AudioEngine& engine)
 void openAudioEditor (AudioEngine& engine, const juce::File& file)
 {
     Source s { Source::Kind::file, -1, file.getFullPathName() };
-    openWindow (engine, s)->loadFile (file);
+    bool reused = false;
+    if (auto* editor = openWindow (engine, s, &reused); ! reused)
+        editor->loadFile (file);
 }
 
 void openAudioEditorForChannel (AudioEngine& engine, int channel, int clip)
@@ -6577,9 +7017,10 @@ void openAudioEditorForChannel (AudioEngine& engine, int channel, int clip)
     if (! juce::isPositiveAndBelow (channel, (int) song.channels.size()))
         return;
     const auto& c = song.channels[(std::size_t) channel];
-    const auto path = juce::String::fromUTF8 (c.samplePath.c_str());
-    auto* editor = openWindow (engine, { Source::Kind::channel, channel, path, clip });
-    if (path.isNotEmpty())
+    const auto path = lynx::utf8text::toJuce (c.samplePath);
+    bool reused = false;
+    auto* editor = openWindow (engine, { Source::Kind::channel, channel, path, clip }, &reused);
+    if (path.isNotEmpty() && ! reused)
         editor->loadFile (juce::File (path));
 }
 
@@ -6588,11 +7029,13 @@ void openAudioEditorDeverb (AudioEngine& engine, int channel, int clip)
     const auto& song = engine.getSong();
     if (! juce::isPositiveAndBelow (channel, (int) song.channels.size()))
         return;
-    const auto path = juce::String::fromUTF8 (song.channels[(std::size_t) channel].samplePath.c_str());
+    const auto path = lynx::utf8text::toJuce (song.channels[(std::size_t) channel].samplePath);
     if (path.isEmpty())
         return;
-    auto* editor = openWindow (engine, { Source::Kind::channel, channel, path, clip });
-    editor->loadFile (juce::File (path));
+    bool reused = false;
+    auto* editor = openWindow (engine, { Source::Kind::channel, channel, path, clip }, &reused);
+    if (! reused)
+        editor->loadFile (juce::File (path));
     editor->openDeverbTool();
 }
 
@@ -6601,7 +7044,7 @@ std::unique_ptr<juce::Component> makeAudioEditorPanel (AudioEngine& engine, int 
     const auto& song = engine.getSong();
     if (! juce::isPositiveAndBelow (channel, (int) song.channels.size()))
         return {};
-    const auto path = juce::String::fromUTF8 (song.channels[(std::size_t) channel].samplePath.c_str());
+    const auto path = lynx::utf8text::toJuce (song.channels[(std::size_t) channel].samplePath);
     auto editor = std::make_unique<AudioEditor> (engine, Source { Source::Kind::channel, channel, path, clip });
     if (path.isNotEmpty())
         editor->loadFile (juce::File (path));
@@ -6751,6 +7194,29 @@ std::unique_ptr<juce::Component> makeAudioEditorForSnapshot (AudioEngine& engine
     return editor;
 }
 
+// round 190wt (tests): an edit made, then the close asked with a scripted answer (1 send / save, 2 discard, 0 cancel)
+bool audioEditorCloseForCheck (juce::Component& panel, bool makeEdit, int answer, juce::String& question, std::function<void()> close)
+{
+    auto* editor = dynamic_cast<AudioEditor*> (&panel);
+    if (editor == nullptr)
+        return false;
+    if (makeEdit)
+        editor->reverseAllForCheck();
+    AudioEditor::closeQuestionHook = [&question, answer] (const juce::MessageBoxOptions& o, std::function<void (int)> reply) {
+        question = o.getMessage() + " [" + o.getButtonText (0) + " | " + o.getButtonText (1) + " | " + o.getButtonText (2) + "]";
+        reply (answer);
+    };
+    const auto asked = editor->askBeforeClose (std::move (close));
+    AudioEditor::closeQuestionHook = nullptr;
+    return asked;
+}
+
+bool audioEditorHasUnsentEditsForCheck (juce::Component& panel)
+{
+    auto* editor = dynamic_cast<AudioEditor*> (&panel);
+    return editor != nullptr && editor->hasUnsentEditsForCheck();
+}
+
 std::unique_ptr<juce::Component> makeAudioEditorForFileSnapshot (AudioEngine& engine, const juce::File& file)
 {
     auto editor = std::make_unique<AudioEditor> (engine, Source { Source::Kind::file, -1, file.getFullPathName() });
@@ -6843,6 +7309,12 @@ juce::String audioEditorHoverHintForSnapshot (juce::Component& component, float 
     return h.text + (h.value.isNotEmpty() ? "  " + h.value : juce::String());
 }
 
+std::unique_ptr<juce::Component> audioEditorUndoMixSpectralForSnapshot (juce::Component& component, int edits, int index)
+{
+    auto* editor = dynamic_cast<AudioEditor*> (&component);
+    return editor != nullptr ? editor->undoMixSpectralPanelForSnapshot (edits, index) : nullptr;
+}
+
 juce::PopupMenu audioEditorMainMenuForSnapshot (juce::Component& component)
 {
     auto* editor = dynamic_cast<AudioEditor*> (&component);
@@ -6859,6 +7331,24 @@ bool audioEditorTransient (int direction, bool extend)
     if (target == nullptr && AudioEditor::lastActive != nullptr && AudioEditor::lastActive->isShowing())
         target = AudioEditor::lastActive;
     return target != nullptr && target->moveToTransient (direction, extend);
+}
+
+// round 190zg-b: an "audioEditor.*" key-map action from the command palette (or a key the editor left to the main window):
+// the editor that has the focus, else the one used last while it is on screen
+bool audioEditorKeyAction (const std::string& actionId)
+{
+    AudioEditor* target = nullptr;
+    if (auto* focused = juce::Component::getCurrentlyFocusedComponent())
+        target = dynamic_cast<AudioEditor*> (focused) != nullptr ? dynamic_cast<AudioEditor*> (focused) : focused->findParentComponentOfClass<AudioEditor>();
+    if (target == nullptr && AudioEditor::lastActive != nullptr && AudioEditor::lastActive->isShowing())
+        target = AudioEditor::lastActive;
+    return target != nullptr && target->runKeyAction (actionId);
+}
+
+bool audioEditorKeyActionForCheck (juce::Component& editor, const std::string& actionId)
+{
+    auto* e = dynamic_cast<AudioEditor*> (&editor);
+    return e != nullptr && e->runKeyAction (actionId);
 }
 
 bool audioEditorTransientForSnapshot (juce::Component& component, int direction, bool extend, std::int64_t& cursor, std::int64_t& selStart, std::int64_t& selEnd)
@@ -6898,5 +7388,15 @@ bool& audioEditorWheelScrollsLynx()
 {
     static bool on = false;
     return on;
+}
+bool& audioEditorLargeUndoDefault()
+{
+    static bool on = true; // (LYNX's default, owner decision D6 of round 190zb; FL Edison starts with the box unticked)
+    return on;
+}
+void setAudioEditorLargeUndoDefault (bool on)
+{
+    audioEditorLargeUndoDefault() = on;
+    largeSampleUndo() = on; // (the Edit menu's box of this session follows the new start value)
 }
 } // namespace lynx

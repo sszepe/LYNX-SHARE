@@ -18,15 +18,22 @@
 // real-time export one block late: "best lag 441").
 
 #include "engine/AudioEngine.h"
+#include "engine/SafeText.h"
 
 #include "engine/ChannelRackProcessor.h"
 #include "engine/Exporter.h"
 #include "engine/PluginHost.h"
+#include "engine/PluginSandbox.h"
 #include "engine/ProjectFile.h"
 #include "engine/SessionPack.h"
 #include "ui/ExportDialog.h" // (round 190jx: Render to audio and Freeze, as the menus run them)
 
 #include <cstdlib>
+#include <thread>
+
+#if JUCE_LINUX || JUCE_WINDOWS
+namespace juce::detail { bool dispatchNextMessageOnSystemQueue (bool returnIfNoPendingMessages); }
+#endif
 
 namespace lynx
 {
@@ -693,6 +700,31 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
             return "ERROR can't write the test samples in " + folder.getFullPathName();
 
     juce::StringArray errors, notes, checked;
+    // round 190zn (issue #517, step 7b): the test synth writes on which thread it is set up (its "S" lines)
+    const auto synthLog = folder.getChildFile ("synth");
+    struct SynthLog
+    {
+        bool set = false;
+        ~SynthLog()
+        {
+            if (! set)
+                return;
+           #if JUCE_WINDOWS
+            _putenv_s ("LYNX_TEST_SYNTH_LOG", "");
+           #else
+            unsetenv ("LYNX_TEST_SYNTH_LOG");
+           #endif
+        }
+    } synthLogSet;
+    if (std::getenv ("LYNX_TEST_SYNTH_LOG") == nullptr)
+    {
+       #if JUCE_WINDOWS
+        _putenv_s ("LYNX_TEST_SYNTH_LOG", synthLog.getFullPathName().toRawUTF8());
+       #else
+        setenv ("LYNX_TEST_SYNTH_LOG", synthLog.getFullPathName().toRawUTF8(), 1);
+       #endif
+        synthLogSet.set = true;
+    }
     // the hosted instruments: each file's first instrument
     std::vector<std::pair<juce::String, ChannelDef>> hosted;
     {
@@ -930,6 +962,69 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
         }
         const auto rateAfter = hostedNow() != nullptr ? hostedNow()->getSampleRate() : 0.0;
 
+        // 7b. round 190zn (issue #517): the held export from a thread of its own, as the Export window runs it, this (the
+        // message) thread answering messages meanwhile. The plugin is set up for the render and back (VST3 setupProcessing
+        // / setActive) on the message thread only: on the render's thread that set-up waited for the message thread, and a
+        // plugin whose own messages run there (its window open) waited for it in turn — LYNX froze. Read from the test
+        // synth's "S" lines; another plugin writes none (nothing to check then).
+        juce::String setUpLine;
+       #if JUCE_LINUX || JUCE_WINDOWS
+        if (synthLogSet.set && name.startsWith ("LYNX Test Synth"))
+        {
+            const auto messageThread = (unsigned long long) (std::uintptr_t) juce::Thread::getCurrentThreadId();
+            std::map<juce::String, juce::int64> sizes;
+            for (const auto& f : folder.findChildFiles (juce::File::findFiles, false, synthLog.getFileName() + ".*"))
+                sizes[f.getFullPathName()] = f.getSize();
+            auto ok = false;
+            juce::String error;
+            {
+                auto hold = LiveExportHold::open (live);
+                ExportJob job (song, options, folder.getChildFile ("threaded.wav"));
+                std::atomic<bool> done { false };
+                std::thread render ([&] {
+                    ok = job.run ({}, error);
+                    done = true;
+                });
+                const auto since = juce::Time::getMillisecondCounter();
+                while (! done.load() && juce::Time::getMillisecondCounter() - since < 120000)
+                {
+                    for (int i = 0; i < 64 && juce::detail::dispatchNextMessageOnSystemQueue (true); ++i) {}
+                    juce::Thread::sleep (2);
+                }
+                render.join();
+            }
+            for (int i = 0; i < 20; ++i) // (the hold's restore and the engine's timer)
+            {
+                for (int k = 0; k < 64 && juce::detail::dispatchNextMessageOnSystemQueue (true); ++k) {}
+                live.timerCallback();
+                juce::Thread::sleep (5);
+            }
+            int onMessage = 0, elsewhere = 0;
+            for (const auto& f : folder.findChildFiles (juce::File::findFiles, false, synthLog.getFileName() + ".*"))
+            {
+                auto in = f.createInputStream();
+                if (in == nullptr)
+                    continue;
+                in->setPosition (sizes.count (f.getFullPathName()) > 0 ? sizes[f.getFullPathName()] : 0);
+                while (! in->isExhausted())
+                {
+                    const auto parts = juce::StringArray::fromTokens (in->readNextLine(), " ", {});
+                    if (parts.size() < 4 || ! parts[0].startsWith ("S"))
+                        continue;
+                    const auto thread = (unsigned long long) parts[3].getLargeIntValue();
+                    (thread == messageThread ? onMessage : elsewhere) += 1;
+                }
+            }
+            setUpLine = "; from a thread of its own: " + juce::String (onMessage) + " set-up call(s) on the message thread, "
+                        + juce::String (elsewhere) + " elsewhere";
+            if (! ok)
+                errors.add (name + ": the export from a thread of its own failed (" + error + ")");
+            if (onMessage == 0 || elsewhere > 0)
+                errors.add (name + ": the export from a thread of its own set the plugin up on its own thread (" + juce::String (elsewhere)
+                            + " call(s); on the message thread " + juce::String (onMessage) + ")");
+        }
+       #endif
+
         // 8. Render to audio of insert 5 (round 190jx): first with new instances (the old way), then as the menu does it
         const auto renders = folder.getChildFile ("Renders");
         auto settle = [&live] {
@@ -979,7 +1074,7 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
             if (! sessionpack::renderFreeze (live.getSong(), hostedChannel, ParityDevice::rate, freshFolder, freshStems, {}, error) || freshStems.empty())
                 errors.add (name + ", Freeze with a new instance: " + error);
             else
-                freshStem = readWav (juce::File (juce::String::fromUTF8 (freshStems.front().path.c_str())));
+                freshStem = readWav (juce::File (lynx::utf8text::toJuce (freshStems.front().path)));
             if (const auto e = freezeChannelNow (live, hostedChannel, {}, true); e.isNotEmpty())
                 errors.add (name + ", Freeze: " + e);
             else
@@ -988,7 +1083,7 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
                 if (! f.on() || f.stems.empty())
                     errors.add (name + ": Freeze left the channel unfrozen");
                 else
-                    heldStem = readWav (juce::File (juce::String::fromUTF8 (f.stems.front().path.c_str())));
+                    heldStem = readWav (juce::File (lynx::utf8text::toJuce (f.stems.front().path)));
             }
             if (live.heldForExport())
                 errors.add (name + ": the engine is still held after Freeze");
@@ -1038,7 +1133,7 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
              + db (stemSame) + " (" + juce::String (stemLent) + " lent); at 44.1 kHz: " + juce::String (otherLent) + " lent, the plugin at "
              + juce::String (rateDuring) + " Hz during the export's hold, " + juce::String (rateAfter) + " Hz after, peak " + db (peakOf (other))
              + "; render-ahead engagements after each playback: " + aheadCounts.joinIntoString (", ")
-             + "; export time with new instances " + juce::String (freshMs, 0) + " ms, with the live ones " + juce::String (heldMs, 0) + " ms");
+             + "; export time with new instances " + juce::String (freshMs, 0) + " ms, with the live ones " + juce::String (heldMs, 0) + " ms" + setUpLine);
         if (heldVsPlay >= allowed)
             errors.add (name + ": the export with the live instance differs from playback by " + db (heldVsPlay));
         // (a plugin that repeats itself: the export left nothing behind that playback hears afterwards)
@@ -1066,5 +1161,68 @@ juce::String AudioEngine::exportLiveSelfTest (const std::function<void (const ju
         return "ERROR " + errors.joinIntoString ("; ");
     return "OK (export, Render to audio and Freeze with the live instances = playback: " + checked.joinIntoString (", ") + "; restored after"
            + (notes.isEmpty() ? juce::String() : "; " + notes.joinIntoString (", ")) + ")";
+}
+juce::String AudioEngine::rateChangeSelfTest (const juce::String& pluginFile, const std::function<void (const juce::String&)>& log)
+{
+    PluginHost host (false);
+    host.addPluginFile (juce::File (pluginFile));
+    std::optional<juce::PluginDescription> type;
+    for (const auto& t : host.getKnownPlugins().getTypes())
+        if (t.isInstrument && ! type)
+            type = t;
+    if (! type)
+        return "ERROR no instrument in " + pluginFile;
+    setPluginSandboxAlerts (false);
+    // the frequency of the left channel's zero crossings (one sine note) over its second half
+    const auto hz = [] (const std::vector<float>& x, double rate) {
+        int crossings = 0;
+        std::size_t first = 0, last = 0;
+        for (std::size_t i = x.size() / 2 + 1; i < x.size(); ++i)
+            if (x[i - 1] < 0.0f && x[i] >= 0.0f)
+            {
+                if (crossings++ == 0)
+                    first = i;
+                last = i;
+            }
+        return crossings > 1 ? (crossings - 1) * rate / (double) (last - first) : 0.0;
+    };
+    juce::StringArray errors, lines;
+    for (const auto separate : { false, true })
+        for (const auto& [from, to] : { std::pair { 48000.0, 44100.0 }, std::pair { 44100.0, 48000.0 } })
+        {
+            const auto what = juce::String (separate ? "separate process" : "in process") + ", " + juce::String (from / 1000.0, 1) + " -> "
+                              + juce::String (to / 1000.0, 1) + " kHz";
+            juce::String error;
+            auto instance = separate ? createSandboxedPlugin (*type, from, 512, {}, error) : host.getFormats().createPluginInstance (*type, from, 512, error);
+            if (instance == nullptr)
+            {
+                errors.add (what + ": the plugin did not open (" + error + ")");
+                continue;
+            }
+            preparePlugin (*instance, from, 512);
+            PluginInstrument instrument (std::move (instance), 512);
+            const auto play = [&instrument] (double rate) {
+                std::vector<float> l ((std::size_t) rate), r ((std::size_t) rate);
+                instrument.noteOn (69, 0.9f);
+                for (std::size_t at = 0; at < l.size(); at += 512)
+                    instrument.render (l.data() + at, r.data() + at, (int) std::min<std::size_t> (512, l.size() - at), 1.0f, 1.0f);
+                instrument.allNotesOff();
+                std::vector<float> tail (4096), tailR (4096);
+                instrument.render (tail.data(), tailR.data(), 512, 1.0f, 1.0f);
+                return l;
+            };
+            const auto before = hz (play (from), from);
+            const auto changed = instrument.changeRate (to);
+            const auto after = hz (play (to), to);
+            lines.add (what + ": " + juce::String (before, 2) + " Hz, then " + juce::String (after, 2) + " Hz");
+            if (log)
+                log (lines[lines.size() - 1]);
+            if (! changed || before < 100.0 || std::abs (after / before - 1.0) > 0.003)
+                errors.add (what + ": " + juce::String (before, 2) + " Hz before, " + juce::String (after, 2) + " Hz at the new rate"
+                            + (changed ? juce::String() : juce::String (" (the rate was refused)")));
+        }
+    if (! errors.isEmpty())
+        return "ERROR " + errors.joinIntoString ("; ");
+    return "OK (" + lines.joinIntoString ("; ") + ")";
 }
 } // namespace lynx

@@ -1202,7 +1202,7 @@ bool synthFromHarmor (const std::vector<std::uint8_t>& state, SynthSettings& syn
         const auto mix = k == 0 ? 1.0 - abMix : abMix;
         // part volume (REA_rodada18 §1.3): g(x) = (3^x − 1)/2, x = |p11|/1000 (1000 → 1.0; 2000 → 4.0)
         // × p12 "Frequency domain envelope volume" on the same curve (multiplies the volume articulator level)
-        osc.level = (float) std::clamp (harmorGain (std::abs (p[11]) / 1000.0) * harmorGain (std::clamp (p[12], 0, 2000) / 1000.0) * mix, 0.0, 4.0); // A&B mix = crossfade (up to +12 dB)
+        osc.level = (float) std::clamp (harmorGain (std::abs ((double) p[11]) / 1000.0) * harmorGain (std::clamp (p[12], 0, 2000) / 1000.0) * mix, 0.0, 4.0); // A&B mix = crossfade (up to +12 dB)
     }
 
     if (out.osc[0].level + out.osc[1].level < 0.01f)
@@ -1940,7 +1940,17 @@ std::optional<KeyboardControllerData> parseKeyboardController (const std::vector
     std::memcpy (&out.noteOffValue, d.data() + 548, 4);
     out.noteOffValue = std::isfinite (out.noteOffValue) ? std::clamp (out.noteOffValue, 0.0f, 1.0f) : 0.0f;
     out.autoRelease = d[552] != 0;
+    std::int32_t att = 0, rel = 0;
+    std::memcpy (&att, d.data() + 4, 4);
+    std::memcpy (&rel, d.data() + 8, 4);
+    out.attack = std::clamp (att, 0, 256);
+    out.release = std::clamp (rel, 0, 256);
     return out;
+}
+double keyboardSmoothingSeconds (int s) noexcept
+{
+    const auto x = std::clamp (s, 0, 256) / 256.0;
+    return 0.214 * x * x;
 }
 std::vector<std::uint8_t> defaultKeyboardController()
 {

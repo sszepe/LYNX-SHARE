@@ -10,8 +10,10 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include "core/BrowserCollections.h"
+#include "core/BrowserLabels.h" // round 190zp-B (1ef910)
 #include "core/BrowserPlaces.h"
 #include "core/BrowserSend.h"
+#include "ui/MenuKey.h" // (round 190yv, K-a11yKeyboard 4d044a)
 #include "core/BrowserTags.h"
 #include "core/LoopKeywords.h"
 #include "core/ProjectKey.h"
@@ -64,13 +66,25 @@ class Service;
 //  - the Plugin database's plugins can be dragged onto the Channel Rack (generators) and the Mixer (effects)
 class BrowserComponent final : public juce::Component,
                                public juce::FileDragAndDropTarget, // (issue #200: a dropped folder joins the list)
+                               public ui::ContextMenuTarget, // (round 190yv, a11yKeyboard 4d044a)
                                private juce::TextEditor::Listener,
                                private juce::ChangeListener,
                                private juce::Timer
 {
 public:
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key: the selected row's menu (as a right-click on it), at
+    // the row; false when no row of the tree is selected (a focused search box keeps its own text menu: menukey::openFor)
+    bool openContextMenuFromKeyboard() override;
+    // round 190zg-b (K-a11yKeyboard 8571de): the selected file's menu for the command palette
+    juce::PopupMenu contextMenuForPalette (juce::String& title) override
+    {
+        const auto file = getSelectedFile();
+        title = file.existsAsFile() ? file.getFileName() : juce::String();
+        return file.existsAsFile() ? buildFileMenu (file) : juce::PopupMenu();
+    }
     static bool listsFile (const juce::File& file); // whether the Browser lists a file of this type (round 190vh)
-    static juce::String nothingFoundText (const juce::String& query); // (round 190td: Live's "No Results" in Clip-launch)
+    static juce::String nothingFoundText (const juce::String& query, const juce::String& onlyIn = {}); // (round 190td: Live's "No Results" in Clip-launch)
+    juce::String narrowedTo (const juce::Array<juce::File>& scope) const; // (round 190ye)
     // Live's pad menu › Next Similar (round 190el, ui/RackEditor.cpp): the samples most like `file` in the main
     // Browser's folders, nearest first, from its "Find similar samples" index (the first use starts the analysis, as the
     // Browser's own does). `done` runs on the message thread, with an empty list when there is no Browser or no match yet.
@@ -145,6 +159,9 @@ public:
     void recentDownloadsSwitched();
     static void recentDownloadsSwitchedEverywhere();
     void openRecentDownloadsForCheck(); // (--round190vjshot: the ALL tab with Recent downloads open)
+    // round 190zx (audit eee64a / f3bb83): what a drag of the selected row (file == File()) or of `file`'s row carries:
+    // the drag description (empty: no such row, or it does not drag) and the ghost picture, as a mouse drag makes them
+    juce::String dragForCheck (const juce::File& file, juce::Image& ghost) const;
     std::function<void()> onPreviewVolumeChanged;             // the preview volume knob moved (the main window saves it)
 
     // The sample preview volume slider on the preview strip (0..125%, engine.setPreviewVolume): follows the engine.
@@ -236,6 +253,9 @@ public:
     juce::StringArray resultLabelsForCheck() const;
     void showPluginDatabaseForSnapshot();
     void showJsfxForSnapshot(); // round 190pj: the Plugin database's JSFX categories (Generators and Effects) open
+    // round 191k-B (191h D3): the Plugin database with these folders open ("Plugin database", "Plugin database/Generators",
+    // "Generators/Installed", "Installed/New"...: a folder's key is its parent's label, "/", its label), the ALL tab
+    void showPluginFoldersForSnapshot (const juce::StringArray& open);
     std::vector<juce::PopupMenu> pluginDatabaseMenusForSnapshot(); // round 190bf: a folder's and an entry's right-click menus
     // FL's "Locate sample in browser" (the sampler's File row, round 190df): the ALL tab with the folders opened down to
     // the file, its row selected; false (and a note) when no folder the Browser shows holds it
@@ -259,6 +279,7 @@ public:
     bool walkHistory (int delta);
     // round 190ta: FL's "Collapse structure" (the Browser's collapse button, hint "Ctrl+Up Collapse structure"): every folder closes
     void collapseStructure();
+    void rereadStructure(); // issue #440 (round 190xm): FL's "Reread structure" (Ctrl+R in the Browser): open folders listed again
     // issue #366 (round 190tp): Ctrl+V's files copied in the file manager, copied into the selected folder (folders join
     // the Browser's list), as a drop there; false when the system clipboard holds no files
     bool pasteSystemFiles();
@@ -302,7 +323,37 @@ public:
 
     // --snapshot: the tree is listed synchronously; kept for the snapshot code
     void waitForListing (int timeoutMs);
+    // round 191d (notes C3): --paintbench LYNX_PAINTBENCH_FREEZE=1 waits until the search index has finished its pass, so the
+    // Browser's counters are the same in every run; false when it did not finish in time
+    bool waitForSearchIndexForSnapshot (int timeoutMs);
     void paint (juce::Graphics& g) override;
+    void mouseDown (const juce::MouseEvent& e) override; // round 190zp-B: the Live look's Name header and Tags row
+
+    // Round 190zp-B (audit C-browser 1ef910, ui/BrowserLive190zp.inc): Live's Results bar and user labels (saved searches),
+    // its columns menu, the Tags row; the user's state in browser-live.txt (core/BrowserLabels.h). Live's look only.
+    static browserlabels::State& liveState();
+    static void saveLiveState();
+    static void liveStateChanged();
+    static juce::File liveStateFile();
+    static Icon liveLabelIcon (int icon);
+    static std::vector<std::pair<int, int>> liveColumnSlots();
+    struct LiveColumnCell { int id = 0, x = 0, width = 0; };
+    static std::vector<LiveColumnCell> liveColumnCells (int width);
+    static int liveNameMinimum (int width);
+    static juce::String liveColumnText (int column, const juce::File& file, const juce::File& base);
+    static inline bool labelRenameSkipped = false; // (checks: no rename box after Add Label)
+    void addLiveLabelFromSearch();
+    void showLiveLabel (int label);
+    void renameLiveLabel (int label);
+    void removeLiveLabel (int label);
+    juce::PopupMenu liveLabelMenu (int label);
+    juce::PopupMenu liveColumnsMenu();
+    int activeLiveLabel() const noexcept { return liveLabel; }
+    bool assignLiveTag (const juce::String& tag);
+    juce::Rectangle<int> liveResultsBarForCheck() const noexcept { return liveResultsBar; }
+    juce::Rectangle<int> liveTagsRowForCheck() const noexcept { return liveTagsRow; }
+    juce::StringArray liveTagChipsForCheck();
+    void setLiveLayoutForCheck (bool on) { setLiveLayout (on); }
 
     static constexpr const char* dragDescription = "lynx-arquivo";
     static constexpr const char* patternDragDescription = "lynx-pattern";
@@ -589,6 +640,16 @@ private:
     class TagsButton;
     std::unique_ptr<TagsButton> tagsButton;
     bool tagsPanelShown = false, liveLayout = false;
+    // round 190zp-B (1ef910)
+    juce::Rectangle<int> liveResultsBar, liveTagsRow, liveColumnsDots, liveTagAdd;
+    juce::TextButton liveClear, liveAddLabel;
+    std::unique_ptr<juce::TextEditor> liveTagField;
+    juce::StringArray liveTagChips;
+    int liveLabel = -1;
+    bool liveSearchShown() const;
+    void syncLiveResultsBar();
+    void paintLiveParts (juce::Graphics& g);
+    void startLiveTagField();
     std::vector<std::string> picked;
     browsertags::Match matchMode = browsertags::Match::any;
     browserplaces::Entry liveSelection; // (Library › All at first)
@@ -635,6 +696,7 @@ private:
     // round 190vj: Recent downloads (made when its entry first opens; the watcher runs while it is held)
     std::shared_ptr<recentdownloads::Service> downloads;
     bool downloadsOpen = false;
+    bool recentOpen = false; // round 190wt: "Recent files" open (this session)
     bool showsRecentDownloads() const;
     std::vector<sampleanalysis::FileInfo> recentDownloadFiles();
     void setDownloadsOpen (bool open);
@@ -677,6 +739,8 @@ private:
     juce::Array<juce::File> allRoots; // every folder root (hidden ones too)
     juce::StringArray allRootNames;
     std::vector<browserview::RootKind> allRootKinds;
+    int flRootRank (int rootIndex) const; // round 191d (A15c): a root's place in FL 2026's Browser order
+    static constexpr int flRootRankLynx = 100; // (LYNX's own roots: Documents, Music, Desktop, Downloads, the user's folders)
     std::map<juce::String, juce::Array<juce::File>> rootAlso; // a merged root's other folders, by its path (round 178a)
     juce::Array<juce::File> mergedInto (const juce::File& root) const;              // a root's merged folders (none: empty)
     juce::Array<juce::File> withMerged (const juce::Array<juce::File>& folders) const; // the folders and theirs

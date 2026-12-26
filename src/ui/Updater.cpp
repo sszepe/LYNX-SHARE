@@ -1,12 +1,23 @@
 #include "ui/Updater.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
+#include "ui/MacUpdateInstall.h" // (issue #441)
 #include "engine/SafeWrite.h"
 
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <string>
+#include <utility>
 
+#include "core/FlatpakPlugins.h"
 #include "core/Offline.h"
+// the portal is the app's alone: platform/FlatpakPortal.cpp is not in the plugins' runtime (cmake/LynxPlugins.cmake)
+#if JUCE_LINUX && JUCE_STANDALONE_APPLICATION
+ #include "platform/FlatpakPortal.h"
+#endif
 #include "platform/Package.h"
 #include "platform/Paths.h"
 #include "ui/DialogFrame.h"
@@ -32,7 +43,7 @@ namespace
 const juce::String cancelledMarker ("\x01" "cancelled");
 
 juce::String env (const char* name) { return juce::SystemStats::getEnvironmentVariable (name, {}).trim(); }
-juce::String fromUtf8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String fromUtf8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 std::string utf8 (const juce::String& s) { return s.toStdString(); }
 
 // --- where things go (a test profile keeps them all inside it) --------------------------------------------------
@@ -71,6 +82,14 @@ juce::File downloadsFolder()
 
 juce::File settingsPath() { return platform::settingsFile ("updates.txt"); }
 juce::File cachePath() { return platform::settingsFile ("update-cache.json"); }
+#ifndef LYNX_RELEASE_STAGE // (CMakeLists.txt and scripts/build-windows-zig.sh define it: "beta" since 0.1.34)
+ #define LYNX_RELEASE_STAGE ""
+#endif
+// round 190zb_b: the release list of the channel in force (the update check and the crash dialog's offer)
+std::vector<update::Release> onOwnChannel (std::vector<update::Release> releases, const update::Settings& settings)
+{
+    return update::releasesOnChannel (std::move (releases), update::effectiveChannel (settings, LYNX_RELEASE_STAGE));
+}
 
 update::Settings loadSettings() { return update::parseSettings (utf8 (settingsPath().loadFileAsString())); }
 void saveSettings (const update::Settings& s) { safewrite::replaceWithText (settingsPath(), fromUtf8 (update::formatSettings (s))); }
@@ -217,7 +236,7 @@ public:
         auto child = std::make_unique<juce::ChildProcess>();
         if (! child->start (args, juce::ChildProcess::wantStdOut))
         {
-            failure = tr ("the curl program is missing");
+            failure = tr ("the curl program is missing (install curl, then try again)");
             return false;
         }
         {
@@ -435,9 +454,19 @@ void check (bool manual)
         {
             safewrite::replaceWithText (cachePath(), text);
             settings.lastCheckMs = now;
+            settings.lastFailMs = 0; // (round 190xr: a good check clears the last failure)
+            settings.lastFailure.clear();
+            saveSettings (settings);
+        }
+        else if (failure.isNotEmpty() && ! manual && ! fixture)
+        {
+            // round 190xr: an automatic check that failed is remembered, so Settings › General › Updates can say so
+            settings.lastFailMs = now;
+            settings.lastFailure = utf8 (failure);
             saveSettings (settings);
         }
         const auto running = runningVersion();
+        releases = onOwnChannel (std::move (releases), settings); // (round 190zb_b: Stable never offers a pre-release)
         const auto best = update::newestIndex (releases, running);
         update::Release found;
         if (best >= 0)
@@ -485,44 +514,120 @@ void fail (const juce::String& why)
     c.setPhase (Phase::failed);
 }
 
-// downloads the flavour's asset to `dest` and checks it against SHA256SUMS.txt; on the worker thread
-bool fetchVerified (Controller& c, const update::Asset& asset, const update::Asset* sums, const juce::File& dest, juce::String& failure)
+// round 190zt: a small file exactly as the server sent it (SHA256SUMS.txt: its bytes are what the signature covers)
+bool fetchBytes (Controller& c, const juce::String& url, std::string& bytes, juce::String& failure)
 {
-    if (sums == nullptr)
+    const auto file = updateFolder().getChildFile ("fetch-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt()) + ".tmp");
+    const bool ok = c.download (url, file, 0, true, failure);
+    if (ok)
+    {
+        juce::MemoryBlock data;
+        file.loadFileAsData (data);
+        bytes.assign (static_cast<const char*> (data.getData()), data.getSize());
+    }
+    file.deleteFile();
+    return ok;
+}
+
+// round 190zt (audit J-updater 7bb084 / I-updateCheck a271b0): the SHA-256 `asset` must have, from the release's
+// SHA256SUMS.txt once SHA256SUMS.txt.minisig checks out with LYNX SHARE's public key and names `tag`
+// (core/UpdateCheck.h signedChecksumFor); on the worker thread. Empty, with `failure`, when it can't be trusted: then
+// nothing is installed or offered.
+std::string signedChecksum (Controller& c, const std::string& tag, const std::vector<update::Asset>& assets, const update::Asset& asset,
+                            juce::String& failure)
+{
+    const auto sumsIndex = update::checksumsAsset (assets);
+    if (sumsIndex < 0)
     {
         failure = tr ("the release has no checksums (SHA256SUMS.txt)");
-        return false;
+        return {};
     }
-    juce::String sumsText;
-    if (! c.fetchText (fromUtf8 (sums->url), sumsText, failure))
-        return false;
-    const auto expected = update::checksumFor (utf8 (sumsText), asset.name);
-    if (expected.empty())
+    std::string sums;
+    if (! fetchBytes (c, fromUtf8 (assets[(std::size_t) sumsIndex].url), sums, failure))
+        return {};
+    std::optional<std::string> signature;
+    if (const auto sigIndex = update::signatureAsset (assets); sigIndex >= 0)
     {
-        failure = tr ("SHA256SUMS.txt has no line for {0}", { fromUtf8 (asset.name) });
-        return false;
+        std::string text;
+        if (! fetchBytes (c, fromUtf8 (assets[(std::size_t) sigIndex].url), text, failure))
+            return {};
+        signature = std::move (text);
     }
+    auto checked = update::signedChecksumFor (sums, signature ? &*signature : nullptr, asset.name, tag);
+#if LYNX_UPDATER_TEST_KEY
+    // Round 191h-C (audit J-updater 237afb): CI test builds only (CMake -DLYNX_UPDATER_TEST_KEY=ON, or
+    // LYNX_UPDATER_TEST_KEY=1 for scripts/build-windows-zig.sh; release workflows check the marker below is absent): a
+    // second trusted key, the public key in LYNX_UPDATER_TEST_PUBKEY, read in test mode only, so the install-path job
+    // (.github/workflows/updater-windows.yml) can sign its fixture release with a key made for that one run. The release
+    // key is tried first and the outcome is logged with the marker.
+    if (checked.status == update::SumsCheck::wrongKey && platform::testMode())
+        if (const auto testKey = env ("LYNX_UPDATER_TEST_PUBKEY"); testKey.isNotEmpty())
+        {
+            checked = update::signedChecksumFor (sums, signature ? &*signature : nullptr, asset.name, tag, utf8 (testKey));
+            log (juce::String ("LYNX-UPDATER-TEST-KEY build: the CI test key checked SHA256SUMS.txt: ") + update::sumsCheckId (checked.status));
+        }
+#endif
+    log ("SHA256SUMS.txt of " + fromUtf8 (tag) + ": signature " + update::sumsCheckId (checked.status)
+         + (checked.trustedComment.empty() ? juce::String() : " (" + fromUtf8 (checked.trustedComment).replaceCharacter ('\t', ' ') + ")"));
+    switch (checked.status)
+    {
+        case update::SumsCheck::ok: return checked.expected;
+        case update::SumsCheck::noSignature:
+            failure = tr ("the release is not signed (it has no SHA256SUMS.txt.minisig), and LYNX SHARE installs only signed releases: download it from lynx-share.com");
+            break;
+        case update::SumsCheck::badSignatureFile:
+            failure = tr ("the release's signature (SHA256SUMS.txt.minisig) can't be read, so LYNX SHARE does not install it");
+            break;
+        case update::SumsCheck::wrongKey:
+            failure = tr ("the release is not signed with LYNX SHARE's key, so LYNX SHARE does not install it");
+            break;
+        case update::SumsCheck::badSignature:
+            failure = tr ("the release's checksums (SHA256SUMS.txt) do not match their signature, so LYNX SHARE does not install it");
+            break;
+        case update::SumsCheck::otherRelease:
+            failure = tr ("the release's signature belongs to another release, so LYNX SHARE does not install it");
+            break;
+        case update::SumsCheck::noLine: failure = tr ("SHA256SUMS.txt has no line for {0}", { fromUtf8 (asset.name) }); break;
+    }
+    return {};
+}
+
+// SHA-256 of a file read in chunks
+std::string fileSha256 (const juce::File& file, bool& readable)
+{
+    update::Sha256Stream hash;
+    juce::FileInputStream in (file);
+    readable = in.openedOk();
+    if (! readable)
+        return {};
+    juce::HeapBlock<char> buffer (1 << 16);
+    for (int n; (n = in.read (buffer, 1 << 16)) > 0;)
+        hash.add (buffer, (std::size_t) n);
+    return hash.finish();
+}
+
+// downloads the flavour's asset to `dest` and checks it against the release's signed SHA256SUMS.txt; on the worker thread
+bool fetchVerified (Controller& c, const std::string& tag, const std::vector<update::Asset>& assets, const update::Asset& asset,
+                    const juce::File& dest, juce::String& failure)
+{
+    const auto expected = signedChecksum (c, tag, assets, asset, failure); // (round 190zt: before the download)
+    if (expected.empty())
+        return false;
     const auto part = dest.getSiblingFile (dest.getFileName() + ".part");
     c.progress = 0.0f;
     if (! c.download (fromUtf8 (asset.url), part, asset.size, false, failure))
         return false;
-    update::Sha256Stream hash;
+    bool readable = false;
+    const auto actual = fileSha256 (part, readable);
+    if (! readable)
     {
-        juce::FileInputStream in (part);
-        if (! in.openedOk())
-        {
-            failure = tr ("can't read {0}", { part.getFullPathName() });
-            return false;
-        }
-        juce::HeapBlock<char> buffer (1 << 16);
-        for (int n; (n = in.read (buffer, 1 << 16)) > 0;)
-            hash.add (buffer, (std::size_t) n);
+        failure = tr ("can't read {0}", { part.getFullPathName() });
+        return false;
     }
-    const auto actual = hash.finish();
     if (! update::checksumMatches (expected, actual))
     {
         part.deleteFile();
-        failure = tr ("the download is damaged (its checksum does not match)");
+        failure = tr ("the download is damaged (its checksum does not match): try the update again");
         log ("checksum mismatch for " + fromUtf8 (asset.name) + ": expected " + fromUtf8 (expected) + ", got " + fromUtf8 (actual));
         return false;
     }
@@ -532,7 +637,7 @@ bool fetchVerified (Controller& c, const update::Asset& asset, const update::Ass
         failure = tr ("can't write {0}", { dest.getFullPathName() });
         return false;
     }
-    log ("downloaded and checked " + dest.getFullPathName() + " (sha256 " + fromUtf8 (actual) + ")");
+    log ("downloaded and checked " + dest.getFullPathName() + " (sha256 " + fromUtf8 (actual) + ", signed)");
     return true;
 }
 
@@ -544,18 +649,16 @@ void downloadThen (const juce::File& dest, std::function<void (const juce::File&
     const auto index = update::assetFor (flavour(), assets);
     if (index < 0)
     {
-        juce::URL (releasePage (c.release)).launchInDefaultBrowser(); // (no file for this build in the release)
+        lynx::openLinkWithSystem (releasePage (c.release)); // (no file for this build in the release)
         return;
     }
     const auto asset = assets[(std::size_t) index];
-    const auto sumsIndex = update::checksumsAsset (assets);
-    const std::optional<update::Asset> sums = sumsIndex >= 0 ? std::optional<update::Asset> (assets[(std::size_t) sumsIndex]) : std::nullopt;
     const auto target = dest.isDirectory() ? dest.getChildFile (fromUtf8 (asset.name)) : dest;
     c.progress = 0.0f;
     log ("downloading " + fromUtf8 (asset.url) + " to " + target.getFullPathName());
-    const bool started = c.run ([&c, asset, sums, target, onDone] {
+    const bool started = c.run ([&c, tag = c.release.tag, assets, asset, target, onDone] {
         juce::String failure;
-        const bool ok = fetchVerified (c, asset, sums ? &*sums : nullptr, target, failure);
+        const bool ok = fetchVerified (c, tag, assets, asset, target, failure);
         c.post ([ok, failure, target, onDone] {
             if (ok)
                 onDone (target);
@@ -649,6 +752,7 @@ void restartInto (const juce::File& program)
         juce::StringArray args { program.getFullPathName() };
         if (const auto project = c.host.currentProject ? c.host.currentProject() : juce::File(); project.existsAsFile())
             args.add (project.getFullPathName());
+        args.add ("--new-window"); // (round 190xd: its own window, never handed to this one, which is quitting)
         juce::ChildProcess child;
         if (! child.start (args, 0))
         {
@@ -756,6 +860,8 @@ void askToDeleteOldCopy()
                                         }));
 }
 
+void appImageDownload (const juce::File& current);
+
 void appImageUpdate()
 {
     auto& c = controller();
@@ -764,12 +870,28 @@ void appImageUpdate()
     // AppImageUpdate's command-line tool: the zsync update information embedded by scripts/package-linux.sh
     // (zsync|https://lynx-share.com/update/...) fetches only the changed blocks, then -O replaces the file
     // (going back downloads the older AppImage: the tool only knows the newest one)
-    if (const auto tool = findInPath ("appimageupdatetool"); current != juce::File() && tool != juce::File() && overrideUrl().isEmpty() && ! c.rollingBack)
+    // Round 190zt: the release's signed SHA256SUMS.txt is checked first (no good signature: nothing runs), and the file
+    // the tool made must have the AppImage's signed SHA-256; when it hasn't (the zsync file named another version, or
+    // was changed), the old AppImage goes back in place and the release's own AppImage is downloaded and checked instead.
+    const auto index = update::assetFor (flavour(), c.release.assets);
+    if (const auto tool = findInPath ("appimageupdatetool"); current != juce::File() && tool != juce::File() && overrideUrl().isEmpty() && ! c.rollingBack && index >= 0)
     {
         c.progress = -1.0f;
         c.setPhase (Phase::working);
         log ("running " + tool.getFullPathName() + " -O " + current.getFullPathName());
-        c.run ([&c, tool, current] {
+        c.run ([&c, tool, current, tag = c.release.tag, assets = c.release.assets, asset = c.release.assets[(std::size_t) index]] {
+            juce::String failure;
+            const auto expected = signedChecksum (c, tag, assets, asset, failure);
+            if (expected.empty())
+            {
+                c.post ([failure] {
+                    if (failure != cancelledMarker)
+                        fail (failure);
+                    else
+                        controller().setPhase (Phase::available);
+                });
+                return;
+            }
             auto child = std::make_unique<juce::ChildProcess>();
             bool ok = false;
             juce::String output;
@@ -785,9 +907,35 @@ void appImageUpdate()
                 const std::lock_guard<std::mutex> lock (c.active);
                 c.process = nullptr;
             }
+            bool notSigned = false;
+            if (ok)
+            {
+                bool readable = false;
+                const auto actual = fileSha256 (current, readable);
+                if (! update::checksumMatches (expected, actual))
+                {
+                    // (the tool keeps the replaced file as "<file>.zs-old": it goes back in place)
+                    // (it can't be put back: the unchecked file is renamed, never left where it would start)
+                    const auto old = current.getSiblingFile (current.getFileName() + ".zs-old");
+                    const bool back = old.existsAsFile() && old.moveFileTo (current);
+                    if (! back)
+                        current.moveFileTo (current.getSiblingFile (current.getFileName() + ".unverified"));
+                    log ("appimageupdatetool's AppImage is not the signed one (sha256 " + fromUtf8 (actual) + ", signed " + fromUtf8 (expected)
+                         + "): " + (back ? "the old AppImage is back" : "renamed to .unverified"));
+                    if (back)
+                        current.setExecutePermission (true);
+                    ok = false;
+                    notSigned = true;
+                }
+            }
             const auto cancelled = c.isCancelled();
-            c.post ([ok, cancelled, output, current] {
+            c.post ([ok, cancelled, output, current, notSigned] {
                 log ("appimageupdatetool: " + output.trim().getLastCharacters (2000));
+                if (notSigned)
+                {
+                    appImageDownload (current); // (the release's own AppImage, checked)
+                    return;
+                }
                 if (ok)
                 {
                     controller().result = current;
@@ -798,13 +946,18 @@ void appImageUpdate()
                 else if (cancelled)
                     controller().setPhase (Phase::available);
                 else
-                    fail (tr ("appimageupdatetool could not update the AppImage"));
+                    fail (tr ("appimageupdatetool could not update the AppImage: download the new AppImage from lynx-share.com"));
             });
         });
         return;
     }
    #endif
-    // no AppImageUpdate: the new AppImage beside the old one (Downloads when that folder can't be written)
+    appImageDownload (current);
+}
+
+// no AppImageUpdate: the new AppImage beside the old one (Downloads when that folder can't be written)
+void appImageDownload (const juce::File& current)
+{
     auto folder = current != juce::File() ? current.getParentDirectory() : downloadsFolder();
     if (! folder.hasWriteAccess())
         folder = downloadsFolder();
@@ -816,6 +969,114 @@ void appImageUpdate()
         writeAppImageNote (current, file, false); // (round 190sr: the bar after the restart, the old AppImage)
         controller().setPhase (Phase::ready);
     });
+}
+
+// --- issue #441 (round 190xm): the macOS app updates in place (ui/MacUpdateInstall.h, core/MacUpdateSwap.h) ------------
+// The dmg (checked against SHA256SUMS.txt by downloadThen) is staged beside the installed app; "Restart now" asks to save,
+// then a detached script swaps the bundles once LYNX has ended and opens the new one with the project. When the app's
+// folder can't be written (an /Applications this user doesn't own) or staging fails, the dmg goes to Downloads as before.
+bool stageMacUpdate (const juce::File& dmg)
+{
+    if (flavour() != update::Flavour::macos || platform::testMode() || ! macupdate::canReplace (macupdate::installedApp()))
+        return false;
+    auto& c = controller();
+    c.progress = -1.0f;
+    c.setPhase (Phase::working);
+    log ("staging " + dmg.getFullPathName() + " beside " + macupdate::installedApp().getFullPathName());
+    const auto started = c.run ([&c, dmg] {
+        const auto staged = macupdate::stage (dmg, macupdate::installedApp(), [&c] { return c.isCancelled(); });
+        const auto cancelled = c.isCancelled();
+        c.post ([staged, dmg, cancelled] {
+            auto& ctl = controller();
+            if (staged.app != juce::File())
+            {
+                dmg.deleteFile(); // (staged: the dmg is not needed)
+                ctl.result = staged.app;
+                recordSwitch();
+                writeAppImageNote ({}, {}, false); // ("was updated to" after the restart; no old copy to offer)
+                ctl.setPhase (Phase::ready);
+                return;
+            }
+            if (cancelled)
+            {
+                ctl.setPhase (Phase::available);
+                return;
+            }
+            log ("staging failed (" + staged.error + "): the dmg stays in " + dmg.getParentDirectory().getFullPathName());
+            ctl.result = dmg;
+            recordSwitch();
+            ctl.setPhase (Phase::saved);
+            dmg.revealToUser();
+        });
+    });
+    if (! started)
+        c.setPhase (Phase::available);
+    return started;
+}
+
+void swapMacUpdate()
+{
+    auto& c = controller();
+    if (! c.host.confirmDiscard)
+        return;
+    c.host.confirmDiscard ([] {
+        auto& c = controller();
+        const auto project = c.host.currentProject ? c.host.currentProject() : juce::File();
+        juce::String error;
+        const auto logFile = platform::settingsFile ("update-swap.log");
+        if (! macupdate::startSwap (c.result, macupdate::installedApp(), project, logFile, error))
+        {
+            fail (error);
+            return;
+        }
+        log ("swap script started (" + logFile.getFullPathName() + ")");
+        juce::JUCEApplication::quit();
+    });
+}
+
+// the tar.gz build: the release page opens (the user installs by hand) only once the release's signed SHA256SUMS.txt has
+// a line for the tar.gz (round 190zt: no Linux download is offered from a release whose signature does not check out)
+void openPageSigned()
+{
+    auto& c = controller();
+    auto open = [] {
+        auto& ctl = controller();
+        if (! platform::testMode())
+            lynx::openLinkWithSystem (releasePage (ctl.release));
+        else // (round 190hl: test runs never open the browser)
+            platform::testModeLog ("update: open " + releasePage (ctl.release));
+        // round 190hl: the tar.gz build records it like the zip and the dmg (the user installs the other version
+        // by hand): going back skips the version left, so the older version doesn't offer it again at once
+        recordSwitch();
+    };
+    const auto index = update::assetFor (flavour(), c.release.assets);
+    if (index < 0) // (no tar.gz in the release: its page, as before)
+    {
+        open();
+        return;
+    }
+    const auto asset = c.release.assets[(std::size_t) index];
+    c.progress = -1.0f;
+    const bool started = c.run ([&c, tag = c.release.tag, assets = c.release.assets, asset, open] {
+        juce::String failure;
+        const auto expected = signedChecksum (c, tag, assets, asset, failure);
+        c.post ([expected, failure, asset, open] {
+            auto& ctl = controller();
+            if (expected.empty())
+            {
+                if (failure != cancelledMarker)
+                    fail (failure);
+                else
+                    ctl.setPhase (ctl.rollingBack ? Phase::idle : Phase::available);
+                return;
+            }
+            log ("signed: " + fromUtf8 (asset.name) + " sha256 " + fromUtf8 (expected));
+            ctl.setPhase (ctl.rollingBack ? Phase::idle : Phase::available);
+            open();
+        });
+    });
+    if (started)
+        c.setPhase (Phase::downloading);
 }
 
 void startUpdate()
@@ -839,6 +1100,8 @@ void startUpdate()
         case update::Method::downloadAndReveal:
             downloadsFolder().createDirectory();
             downloadThen (downloadsFolder(), [] (const juce::File& file) {
+                if (stageMacUpdate (file)) // issue #441 (round 190xm): the macOS app updates in place
+                    return;
                 controller().result = file;
                 recordSwitch();
                 controller().setPhase (Phase::saved);
@@ -849,15 +1112,7 @@ void startUpdate()
             });
             break;
         case update::Method::appImageUpdate: appImageUpdate(); break;
-        case update::Method::openPage:
-            if (! platform::testMode())
-                juce::URL (releasePage (c.release)).launchInDefaultBrowser();
-            else // (round 190hl: test runs never open the browser)
-                platform::testModeLog ("update: open " + releasePage (c.release));
-            // round 190hl: the tar.gz build records it like the zip and the dmg (the user installs the other version
-            // by hand): going back skips the version left, so the older version doesn't offer it again at once
-            recordSwitch();
-            break;
+        case update::Method::openPage: openPageSigned(); break;
         case update::Method::none: break;
     }
 }
@@ -865,10 +1120,203 @@ void startUpdate()
 void readyAction()
 {
     auto& c = controller();
+    if (macupdate::isStaged (c.result)) // issue #441 (round 190xm)
+    {
+        swapMacUpdate();
+        return;
+    }
     if (update::methodFor (flavour()) == update::Method::runInstaller)
         installAndRestart (c.result);
     else
         restartInto (c.result);
+}
+
+// Round 190xd: the bar's "Skip this version": the automatic check stays quiet about it (and older ones) for good; Help ›
+// Check for updates... still offers it
+void skipOfferedVersion()
+{
+    auto& c = controller();
+    if (c.phase != Phase::available)
+        return;
+    auto s = loadSettings();
+    s.skipped = c.release.version.text();
+    saveSettings (s);
+    log ("skipped " + versionText (c.release));
+    c.hidden = true;
+    c.sendChangeMessage();
+}
+
+// ================================================================================================================
+// the Flatpak: Flatpak updates LYNX SHARE (offered() is false there); the portal's update monitor
+// (platform/FlatpakPortal.h) tells the bar what Flatpak has, and only the bar's "Install update" asks it to install.
+// A silent monitor means "unknown", never "up to date".
+// ================================================================================================================
+struct FlatpakNotice
+{
+    enum class State
+    {
+        hidden,
+        available,  // Flatpak has a newer commit: "Install update"
+        installing, // after "Install update", until the result
+        installed,  // a newer commit is installed: restart when ready
+        nothingInstalled, // "Install update" ended with nothing to install and no newer commit known: claims no change
+        fallback    // the install failed or the portal went away during it: the software center or `flatpak update`
+    };
+    State state = State::hidden;
+    int percent = -1;                   // installing: the whole transaction's percent, -1 when unknown
+    std::string commit;                 // the commit the notice is about (with the state, what ✕ dismisses)
+    std::string running, local, remote; // the last commits the monitor reported
+    bool pending = false;               // "Install update" was pressed and its result has not come yet
+    bool stopped = false;               // after updater::shutdown(), no monitor starts again
+    std::set<std::pair<State, std::string>> dismissed; // ✕ for this session only: a later commit or state shows again
+   #if JUCE_LINUX && JUCE_STANDALONE_APPLICATION
+    std::unique_ptr<flatpak::UpdateMonitor> monitor; // one per process, whatever the number of windows
+   #endif
+
+    bool shown() const { return state != State::hidden && ! dismissed.contains ({ state, commit }); }
+};
+
+FlatpakNotice& flatpakNotice()
+{
+    static FlatpakNotice notice;
+    return notice;
+}
+
+#if JUCE_LINUX && JUCE_STANDALONE_APPLICATION
+// what the commits alone say: a newer one installed (restart) goes before a newer one to install; equal or unknown
+// commits say nothing
+void showCommits (FlatpakNotice& n)
+{
+    using State = FlatpakNotice::State;
+    if (! n.local.empty() && ! n.running.empty() && n.local != n.running)
+    {
+        n.state = State::installed;
+        n.commit = n.local;
+    }
+    else if (! n.remote.empty() && ! n.local.empty() && n.remote != n.local)
+    {
+        n.state = State::available;
+        n.commit = n.remote;
+    }
+    else
+    {
+        n.state = State::hidden;
+        n.commit.clear();
+    }
+}
+
+// the monitor's events, on the message thread; the bars already listen to the controller
+void onFlatpakEvent (const flatpak::UpdateMonitor::Event& e)
+{
+    using Kind = flatpak::UpdateMonitor::Event::Kind;
+    using State = FlatpakNotice::State;
+    auto& n = flatpakNotice();
+    // the results of an install only count after "Install update" (the portal sends them to no one else)
+    if (! n.pending && (e.kind == Kind::progress || e.kind == Kind::done || e.kind == Kind::empty || e.kind == Kind::failed))
+        return;
+    switch (e.kind)
+    {
+        case Kind::commits:
+            n.running = e.runningCommit;
+            n.local = e.localCommit;
+            n.remote = e.remoteCommit;
+            if (! n.pending) // (an install in flight shows its progress until its result)
+                showCommits (n);
+            break;
+        case Kind::progress:
+            n.state = State::installing;
+            n.percent = e.percent < 0 ? -1 : juce::jmin (e.percent, 100);
+            break;
+        case Kind::done:
+            n.pending = false;
+            n.local = e.localCommit.empty() ? n.remote : e.localCommit;
+            n.state = State::installed;
+            n.commit = n.local;
+            log ("flatpak: installed " + fromUtf8 (n.local));
+            break;
+        case Kind::empty:
+            n.pending = false;
+            if (! e.localCommit.empty())
+                n.local = e.localCommit;
+            // nothing was installed now; a restart is still due when an earlier install left a newer commit, otherwise
+            // the bar says only that nothing was installed (✕ dismisses it with the update that was asked for)
+            n.state = ! n.local.empty() && ! n.running.empty() && n.local != n.running ? State::installed : State::nothingInstalled;
+            n.commit = n.state == State::installed ? n.local : n.remote;
+            log ("flatpak: nothing to install");
+            break;
+        case Kind::failed:
+            n.pending = false;
+            n.state = State::fallback;
+            n.commit = n.remote;
+            log ("flatpak: the install failed");
+            break;
+        case Kind::unavailable:
+            if (n.pending)
+            {
+                // the result is unknown: never claim the update
+                n.pending = false;
+                n.state = State::fallback;
+                n.commit = n.remote;
+                log ("flatpak: the portal went away during the install");
+            }
+            else
+            {
+                // no portal (or it went away while idle): what it said before may be stale
+                n.state = State::hidden;
+                n.commit.clear();
+            }
+            break;
+    }
+    if (n.state != State::installing)
+        n.percent = -1;
+    controller().sendChangeMessage();
+}
+
+void startFlatpakMonitor()
+{
+    auto& n = flatpakNotice();
+    if (n.stopped || n.monitor != nullptr)
+        return;
+    n.monitor = std::make_unique<flatpak::UpdateMonitor> ([] (flatpak::UpdateMonitor::Event e) { onFlatpakEvent (e); });
+}
+
+// the portal's parent_window: "x11:<XID in hex>" of the window `c` is in (JUCE draws through X11 on Linux, XWayland
+// included), else "" (the portal's documented "no parent")
+std::string portalParentWindow (const juce::Component& c)
+{
+    if (auto* peer = c.getPeer(); peer != nullptr)
+        if (const auto handle = (juce::pointer_sized_uint) peer->getNativeHandle(); handle != 0)
+            return "x11:" + juce::String::toHexString ((juce::int64) handle).toStdString();
+    return {};
+}
+#endif
+
+// "Install update" in the bar `from` is in: once, and only from the "available" notice
+void installFlatpakUpdate (const juce::Component& from)
+{
+   #if JUCE_LINUX && JUCE_STANDALONE_APPLICATION
+    auto& n = flatpakNotice();
+    if (n.monitor == nullptr || n.pending || n.state != FlatpakNotice::State::available)
+        return;
+    n.pending = true;
+    n.state = FlatpakNotice::State::installing;
+    n.percent = -1;
+    log ("flatpak: installing " + fromUtf8 (n.commit));
+    controller().sendChangeMessage();
+    n.monitor->install (portalParentWindow (from));
+   #else
+    juce::ignoreUnused (from);
+   #endif
+}
+
+// (closing the monitor drops its queued events; an install in flight is cancelled by the portal)
+void stopFlatpakMonitor()
+{
+    auto& n = flatpakNotice();
+    n.stopped = true;
+   #if JUCE_LINUX && JUCE_STANDALONE_APPLICATION
+    n.monitor.reset();
+   #endif
 }
 } // namespace
 
@@ -896,9 +1344,97 @@ update::Flavour flavour()
     return f;
 }
 
-bool offered() { return update::checksForUpdates (flavour()); }
+bool offered()
+{
+   #if JUCE_LINUX
+    // the Flatpak ships its own updates (`flatpak update`): nowhere in the app is a check, a rollback or an offer
+    if (flatpak::running())
+        return false;
+   #endif
+    return update::checksForUpdates (flavour());
+}
 
 bool automatic() { return loadSettings().automatic; }
+
+juce::String skippedVersion() { return fromUtf8 (loadSettings().skipped); }
+
+update::Channel channel() { return update::effectiveChannel (loadSettings(), LYNX_RELEASE_STAGE); }
+
+void setChannel (update::Channel chosen)
+{
+    const auto before = loadSettings();
+    const auto after = update::withChannel (before, chosen, LYNX_RELEASE_STAGE);
+    if (after.channel == before.channel)
+        return;
+    saveSettings (after);
+    log (juce::String ("update channel: ") + update::channelId (chosen));
+}
+
+void setSkippedVersionForChecks (const juce::String& version)
+{
+    auto s = loadSettings();
+    s.skipped = version.toStdString();
+    saveSettings (s);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// round 190xd: after a crash
+// ---------------------------------------------------------------------------------------------------------------------
+CrashOffer offerForCrash (const juce::String& crashText)
+{
+    CrashOffer offer;
+    if (! offered())
+        return offer;
+    const auto list = onOwnChannel (update::parseReleases (utf8 (cachePath().loadFileAsString())), loadSettings());
+    bool named = false;
+    const auto best = update::releaseForCrash (list, runningVersion(), utf8 (crashText), named);
+    if (best < 0)
+        return offer;
+    offer.available = true;
+    offer.named = named;
+    offer.version = versionText (list[(std::size_t) best]);
+    return offer;
+}
+
+void updateAfterCrash()
+{
+    auto& c = controller();
+    if (! offered() || c.busy() || c.phase == Phase::downloading || c.phase == Phase::working)
+        return;
+    if (c.phase == Phase::ready)
+    {
+        readyAction();
+        return;
+    }
+    const auto list = onOwnChannel (update::parseReleases (utf8 (cachePath().loadFileAsString())), loadSettings());
+    bool named = false;
+    const auto best = update::releaseForCrash (list, runningVersion(), {}, named);
+    if (best < 0)
+    {
+        checkNow(); // (no list yet: the manual check fetches it and shows the bar)
+        return;
+    }
+    c.release = list[(std::size_t) best];
+    c.rollingBack = false;
+    c.error.clear();
+    c.hidden = false; // (a skipped version too: the user asked for it now)
+    c.setPhase (Phase::available);
+    log ("update after a crash: " + versionText (c.release));
+    startUpdate();
+}
+
+void refreshReleaseList()
+{
+    if (offered() && ! offline::enabled() && automatic() && ! (platform::testMode() && overrideUrl().isEmpty()))
+        check (false);
+}
+
+void addListener (juce::ChangeListener* l) { controller().addChangeListener (l); }
+void removeListener (juce::ChangeListener* l)
+{
+    if (auto& p = instancePtr(); p != nullptr)
+        p->removeChangeListener (l);
+}
 
 void setAutomatic (bool on)
 {
@@ -916,6 +1452,18 @@ void startAutomaticCheck()
 {
     if (offline::enabled()) // no network at all, not even the quiet check
         return;
+   #if JUCE_LINUX
+    // in the Flatpak the notices come from Flatpak's own portal (offered() is false there, so nothing below runs): the
+    // monitor says nothing when there is nothing to say, and the Settings toggle does not decide it
+    if (flatpak::running())
+    {
+       #if JUCE_STANDALONE_APPLICATION
+        if (! platform::testMode()) // (LYNX_TEST_MODE: no bus, no monitor)
+            startFlatpakMonitor();
+       #endif
+        return;
+    }
+   #endif
     // round 190gh (B2), tests: LYNX_TEST_MODE + LYNX_UPDATE_URL + LYNX_UPDATE_GO_BACK=1 go back at start, without asking
     if (offered() && platform::testMode() && overrideUrl().isNotEmpty() && env ("LYNX_UPDATE_GO_BACK") == "1")
     {
@@ -954,6 +1502,17 @@ void checkNow()
 // ---------------------------------------------------------------------------------------------------------------------
 // round 190gh (B2): going back to the previous version
 // ---------------------------------------------------------------------------------------------------------------------
+juce::String lastAutomaticFailure()
+{
+    if (! offered())
+        return {};
+    const auto settings = loadSettings();
+    if (settings.lastFailMs <= 0)
+        return {};
+    return tr ("The last automatic check failed on {0} ({1}). Check now tries again.",
+               { juce::Time (settings.lastFailMs).formatted ("%Y-%m-%d %H:%M"), fromUtf8 (settings.lastFailure) });
+}
+
 juce::String previousVersion()
 {
     if (! offered())
@@ -1052,6 +1611,7 @@ void goBack()
 
 void shutdown()
 {
+    stopFlatpakMonitor(); // (the Flatpak portal's monitor closes here, before the bars and the controller go)
     if (auto& p = instancePtr(); p != nullptr)
     {
         p->stop();
@@ -1162,7 +1722,7 @@ bool runApplyHelper (const juce::StringArray& args)
         // LYNX SHARE starts again (the old one when the installation failed: it shows why)
         const auto exe = folder.getChildFile ("LYNX.exe");
         if (exe.existsAsFile())
-            exe.startAsProcess (juce::File::isAbsolutePath (project) ? project.quoted() : juce::String());
+            exe.startAsProcess (juce::File::isAbsolutePath (project) ? project.quoted() + " --new-window" : juce::String()); // (round 190xd: never handed over)
     };
     log ("helper: waiting for process " + juce::String ((int) pid) + ", then " + setup.getFullPathName() + " into " + folder.getFullPathName());
     if (! setup.existsAsFile() || ! folder.isDirectory())
@@ -1193,6 +1753,69 @@ bool runApplyHelper (const juce::StringArray& args)
         }
         Sleep (200);
     }
+    // Round 191h-C (audit J-updater bbb0dc): the installed version's own entries (installed-files.txt) are copied aside
+    // first, so a failed installer (an exit code other than 0, or no end in 10 minutes) leaves the version that was
+    // installed, not half of each: what it wrote goes and the copies go back (core/UpdateCheck.h ownedInstallNames).
+    // Without room for them (twice their size free) it installs as before, without a way back.
+    const auto keep = setup.getSiblingFile ("previous");
+    juce::StringArray kept;
+    {
+        keep.deleteRecursively();
+        juce::int64 bytes = 0;
+        const auto names = update::ownedInstallNames (utf8 (folder.getChildFile ("installed-files.txt").loadFileAsString()));
+        for (const auto& n : names)
+        {
+            const auto entry = folder.getChildFile (fromUtf8 (n));
+            if (entry.isDirectory())
+                for (const auto& f : entry.findChildFiles (juce::File::findFiles, true))
+                    bytes += f.getSize();
+            else if (entry.existsAsFile())
+                bytes += entry.getSize();
+        }
+        if (keep.getParentDirectory().getBytesFreeOnVolume() < 2 * bytes + (64 << 20))
+            log ("helper: " + juce::String (bytes >> 20) + " MB to keep aside and not enough free space: installing without a way back");
+        else if (keep.createDirectory())
+        {
+            for (const auto& n : names)
+            {
+                const auto entry = folder.getChildFile (fromUtf8 (n));
+                if (! entry.exists())
+                    continue;
+                const auto to = keep.getChildFile (fromUtf8 (n));
+                if (! (entry.isDirectory() ? entry.copyDirectoryTo (to) : entry.copyFileTo (to)))
+                {
+                    log ("helper: could not keep " + entry.getFullPathName() + " aside: installing without a way back");
+                    keep.deleteRecursively();
+                    kept.clear();
+                    break;
+                }
+                kept.add (fromUtf8 (n));
+            }
+            if (kept.size() > 0)
+                log ("helper: kept aside in " + keep.getFullPathName() + ": " + kept.joinIntoString (", "));
+        }
+    }
+    // the failed installer's entries (its own list's and ours) go, the kept copies come back; true when all of them did
+    auto restore = [&] {
+        if (kept.isEmpty())
+            return false;
+        juce::StringArray names (kept);
+        for (const auto& n : update::ownedInstallNames (utf8 (folder.getChildFile ("installed-files.txt").loadFileAsString())))
+            names.addIfNotAlreadyThere (fromUtf8 (n));
+        bool ok = true;
+        for (const auto& n : names)
+            if (const auto entry = folder.getChildFile (n); entry.exists())
+                ok = (entry.isDirectory() ? entry.deleteRecursively() : entry.deleteFile()) && ok;
+        for (const auto& n : kept)
+        {
+            const auto from = keep.getChildFile (n), to = folder.getChildFile (n);
+            ok = (from.isDirectory() ? from.copyDirectoryTo (to) : from.copyFileTo (to)) && ok;
+        }
+        log ("helper: " + juce::String (ok ? "put back the previous version: " : "could not put back all of the previous version: ") + kept.joinIntoString (", "));
+        if (ok)
+            keep.deleteRecursively();
+        return ok;
+    };
     // NSIS: /S silent, /D=<folder> last and unquoted (it may contain spaces)
     auto command = "\"" + setup.getFullPathName() + "\" /S /D=" + folder.getFullPathName();
     STARTUPINFOW si {};
@@ -1201,22 +1824,35 @@ bool runApplyHelper (const juce::StringArray& args)
     std::wstring line (command.toWideCharPointer());
     if (! CreateProcessW (nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
     {
-        finish (false, "can't start the installer (error " + juce::String ((int) GetLastError()) + ")");
+        const auto error = (int) GetLastError();
+        keep.deleteRecursively(); // (nothing was changed)
+        finish (false, "can't start the installer (error " + juce::String (error) + ")");
         return true;
     }
     const auto waited = WaitForSingleObject (pi.hProcess, 600000);
+    if (waited == WAIT_TIMEOUT) // (round 191h-C: ended before the folder is put back)
+    {
+        TerminateProcess (pi.hProcess, 1);
+        WaitForSingleObject (pi.hProcess, 10000);
+    }
     DWORD code = 1;
     GetExitCodeProcess (pi.hProcess, &code);
     CloseHandle (pi.hThread);
     CloseHandle (pi.hProcess);
+    const auto back = [&] { return restore() ? juce::String ("; the previous version was put back") : juce::String(); };
     if (waited == WAIT_TIMEOUT)
-        finish (false, "the installer did not finish");
+        finish (false, "the installer did not finish" + back());
     else
     {
         // round 190nr: an older version's installer leaves what newer versions added (0.1.29 kept 0.1.30's licenses\)
         if (code == 0)
+        {
             removeNewerLeftovers (folder, setup.getSiblingFile ("installing.txt"));
-        finish (code == 0, code == 0 ? juce::String() : "installer exit code " + juce::String ((int) code));
+            keep.deleteRecursively();
+            finish (true, {});
+        }
+        else
+            finish (false, "installer exit code " + juce::String ((int) code) + back());
     }
    #else
     juce::ignoreUnused (at);
@@ -1244,20 +1880,33 @@ UpdateBar::UpdateBar()
     cross.startNewSubPath (10, 0);
     cross.lineTo (0, 10);
     juce::DrawablePath normal, over;
+    // ✕: two strokes in the bar's text colours (normal and hover share them). JUCE's default FillType() is opaque
+    // black, which fills this open path as a dark blob; the Flatpak notice keeps the strokes only, while the native
+    // bar keeps the fill it has always drawn
+   #if JUCE_LINUX
+    const auto crossFill = flatpak::running() ? juce::FillType (juce::Colours::transparentBlack) : juce::FillType();
+   #else
+    const auto crossFill = juce::FillType();
+   #endif
     normal.setPath (cross);
     normal.setStrokeType (juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    normal.setFill (juce::FillType());
+    normal.setFill (crossFill);
     normal.setStrokeFill (theme::colour::textSecondary);
     over.setPath (cross);
     over.setStrokeType (juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    over.setFill (juce::FillType());
+    over.setFill (crossFill);
     over.setStrokeFill (theme::colour::textPrimary);
     closeButton.setImages (&normal, &over, &over);
     closeButton.setEdgeIndent (8);
     addAndMakeVisible (closeButton);
 
     notesButton.onClick = [] { showReleaseNotes(); };
-    updateButton.onClick = [] {
+    updateButton.onClick = [this] {
+        if (flatpakNotice().shown()) // "Install update": the portal installs it and LYNX SHARE keeps running
+        {
+            installFlatpakUpdate (*this);
+            return;
+        }
         auto& c = controller();
         if (c.phase == Phase::available || c.phase == Phase::failed)
             startUpdate();
@@ -1271,19 +1920,26 @@ UpdateBar::UpdateBar()
         else if (c.phase == Phase::saved)
             c.result.revealToUser();
         else if (c.phase == Phase::failed)
-            juce::URL (releasePage (c.release)).launchInDefaultBrowser();
+            lynx::openLinkWithSystem (releasePage (c.release));
         else if (c.phase == Phase::updated)
             askToDeleteOldCopy(); // (round 190sr)
+        else if (c.phase == Phase::available) // round 190xd: "Skip this version", its own button
+            skipOfferedVersion();
     };
+    // Round 190xd (audit W6 J-updater: 27 machines stayed on a crashing 0.1.33 two days after 0.1.34; the ✕, whose tooltip
+    // said "Hide", skipped the version for good): ✕ hides the bar until LYNX starts again; skipping a version is the bar's
+    // own "Skip this version" button.
     closeButton.onClick = [] {
-        auto& c = controller();
-        if (c.phase == Phase::available) // ✕ = skip this version
+        if (auto& n = flatpakNotice(); n.shown())
         {
-            auto s = loadSettings();
-            s.skipped = c.release.version.text();
-            saveSettings (s);
-            log ("skipped " + versionText (c.release));
+            // Flatpak's notice: ✕ hides this state and commit for this session only (a later one shows again)
+            n.dismissed.insert ({ n.state, n.commit });
+            controller().sendChangeMessage();
+            return;
         }
+        auto& c = controller();
+        if (c.phase == Phase::available)
+            log ("bar hidden until the next start (" + versionText (c.release) + ")");
         c.hidden = true;
         c.sendChangeMessage();
     };
@@ -1311,6 +1967,7 @@ void UpdateBar::refresh()
     closeButton.setVisible (true);
     closeButton.setTooltip (tr ("Hide"));
     progress = -1.0f;
+    message.setTooltip ({}); // (the native bar has none)
     const bool installer = update::methodFor (flavour()) == update::Method::runInstaller;
     switch (c.phase)
     {
@@ -1320,7 +1977,9 @@ void UpdateBar::refresh()
             notesButton.setVisible (true);
             updateButton.setButtonText (update::methodFor (flavour()) == update::Method::openPage ? tr ("Download...") : tr ("Update"));
             updateButton.setVisible (true);
-            closeButton.setTooltip (tr ("Skip this version"));
+            otherButton.setButtonText (tr ("Skip this version"));
+            otherButton.setVisible (true);
+            closeButton.setTooltip (tr ("Hide until LYNX SHARE starts again"));
             break;
         case Phase::downloading:
             progress = c.progress.load();
@@ -1335,7 +1994,8 @@ void UpdateBar::refresh()
             closeButton.setVisible (false);
             break;
         case Phase::working:
-            text = tr ("Updating the AppImage to LYNX SHARE {0}...", { v });
+            text = flavour() == update::Flavour::macos ? tr ("Preparing LYNX SHARE {0} to install...", { v }) // (issue #441)
+                                                       : tr ("Updating the AppImage to LYNX SHARE {0}...", { v });
             otherButton.setButtonText (tr ("Cancel"));
             otherButton.setVisible (true);
             closeButton.setVisible (false);
@@ -1374,6 +2034,43 @@ void UpdateBar::refresh()
         case Phase::idle:
         case Phase::checking: show = false; break;
     }
+    // the Flatpak's own notice stands instead of the native one (in the Flatpak the native phases never run: no
+    // check, no download, nothing that restarts or quits LYNX SHARE; ✕ only hides, and only for this session)
+    if (const auto& f = flatpakNotice(); f.shown())
+    {
+        using State = FlatpakNotice::State;
+        notesButton.setVisible (false);
+        updateButton.setVisible (false);
+        otherButton.setVisible (false);
+        closeButton.setVisible (true);
+        show = true;
+        progress = -1.0f;
+        switch (f.state)
+        {
+            case State::available:
+                text = tr ("Flatpak has an update for LYNX SHARE.");
+                updateButton.setButtonText (tr ("Install update"));
+                updateButton.setVisible (true);
+                break;
+            case State::installing:
+                text = f.percent >= 0 ? tr ("Installing the update: {0}%. You can keep working.", { juce::String (f.percent) })
+                                      : tr ("Installing the update. You can keep working.");
+                progress = f.percent >= 0 ? (float) f.percent / 100.0f : -1.0f; // (unknown: no bar)
+                closeButton.setVisible (false); // (no Cancel, and no way to lose the notice mid-install)
+                break;
+            case State::installed:
+                text = tr ("The update is installed. Restart LYNX SHARE when you're ready.");
+                break;
+            case State::nothingInstalled:
+                text = tr ("No update was installed. If you updated LYNX SHARE separately, restart when you're ready.");
+                break;
+            case State::fallback:
+                text = tr ("Use your software center or run flatpak update com.lynx_share.LYNX.");
+                break;
+            case State::hidden: break;
+        }
+        message.setTooltip (text); // (the bar is narrow: the whole sentence stays readable)
+    }
     message.setText (text, juce::dontSendNotification);
     resized();
     repaint();
@@ -1392,7 +2089,7 @@ void UpdateBar::showForSnapshot (int state)
     c.release.version = update::parseVersion ("0.1.22-alpha");
     c.release.body = "## New\n- The Update button";
     c.result = downloadsFolder().getChildFile ("LYNX-0.1.22-alpha-windows-x64.zip");
-    c.error = tr ("the download is damaged (its checksum does not match)");
+    c.error = tr ("the download is damaged (its checksum does not match): try the update again");
     c.progress = 0.42f;
     c.rollingBack = state == 4 || state == 5; // (round 190gh: going back, downloading; went back)
     if (c.rollingBack)
@@ -1453,10 +2150,10 @@ public:
         text.setLineSpacing (2.0f);
         auto add = [this] (const juce::String& s, const juce::Font& font, juce::Colour colour) { text.append (s, font, colour); };
         if (lines.empty())
-            add (tr ("This release has no notes."), theme::font (theme::type::body), theme::colour::textSecondary);
+            add (tr ("This release has no release notes."), theme::font (theme::type::body), theme::colour::textSecondary);
         for (const auto& l : lines)
         {
-            const auto t = juce::String::fromUTF8 (l.text.c_str());
+            const auto t = lynx::utf8text::toJuce (l.text);
             switch (l.kind)
             {
                 case K::heading:
@@ -1508,7 +2205,7 @@ public:
 
         page = releasePage (r);
         githubButton.setButtonText (tr ("Open on GitHub"));
-        githubButton.onClick = [this] { juce::URL (page).launchInDefaultBrowser(); };
+        githubButton.onClick = [this] { lynx::openLinkWithSystem (page); };
         closeButton.setButtonText (tr ("Close"));
         closeButton.onClick = [this] {
             if (auto* w = findParentComponentOfClass<juce::DialogWindow>())

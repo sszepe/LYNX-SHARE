@@ -597,7 +597,7 @@ public:
             const auto r = cellBounds (k).toFloat().reduced (2.0f);
             const auto isCurrent = e.icon == current;
             if (isCurrent || k == hovered)
-                theme::fillRoundRect (g, r, radius::sm, isCurrent ? colour::accent.withAlpha (0.35f) : colour::bg4);
+                theme::fillRoundRect (g, r, radius::sm, isCurrent ? colour::accent.withAlpha (theme::alpha::fill) : colour::bg4);
             if (e.icon == Icon::none)
             {
                 g.setColour (colour::textSecondary);
@@ -660,7 +660,7 @@ private:
     int hovered = -1;       // index into `shown`
 };
 
-void drawTrackIcon (juce::Graphics& g, trackicons::Icon icon, juce::Rectangle<float> area, juce::Colour colour)
+void drawTrackIcon (juce::Graphics& g, trackicons::Icon icon, juce::Rectangle<float> area, juce::Colour colour, float strokePx)
 {
     if (icon == Icon::none || area.isEmpty())
         return;
@@ -672,7 +672,7 @@ void drawTrackIcon (juce::Graphics& g, trackicons::Icon icon, juce::Rectangle<fl
     if (! shape.fill.isEmpty())
         g.fillPath (shape.fill, transform);
     if (! shape.stroke.isEmpty())
-        g.strokePath (shape.stroke, juce::PathStrokeType (icons::strokeWidth (size), juce::PathStrokeType::curved, juce::PathStrokeType::rounded), transform);
+        g.strokePath (shape.stroke, juce::PathStrokeType (strokePx > 0.0f ? strokePx : icons::strokeWidth (size), juce::PathStrokeType::curved, juce::PathStrokeType::rounded), transform);
     if (shape.text.isNotEmpty())
     {
         g.setFont (theme::font (size * 0.55f, true));

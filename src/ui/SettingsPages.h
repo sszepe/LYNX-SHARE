@@ -33,6 +33,7 @@ struct GeneralOptions
     bool rackStepsChannelColour = true; // lit Channel Rack steps in their channel's colour (LYNX, round 170a2)
     bool splash = true, startupSound = true, scanAtStart = true;
     bool supportNote = true; // round 190fq: "Show the support note" (ui/SupportLynx.h; the note's own file)
+    bool openInRunning = true; // round 190xd: a double-clicked project opens in the running window (ui/LynxWindows.h handOff)
     int startupProject = 1;       // issue #123: FL's "Startup project" (StartupProject: 0 empty, 1 default template, 2 last)
     int newTrackSlots = 10;       // FL 2026.2's "Number of effect slots on new mixer tracks" (round 190qf; 1 .. 25, 10 as FL)
     juce::String defaultTemplate; // issue #123: TemplateChoice::toText of FL's "Default template" ("" = LYNX's default)
@@ -53,7 +54,7 @@ struct GeneralOptions
     // round 177d (pain point 10, LYNX's own; off = FL, which shows the value in the hint bar only): the value of the
     // control under the mouse also shows next to the cursor (round 190qk: stays off by default — it cost idle CPU in --uiperf)
     bool hoverValues = false;
-    int editPatternsIn = 0;     // 0 = Piano Roll when it has notes, 1 = Channel Rack, 2 = Piano Roll
+    int editPatternsIn = 0;     // 0 = Piano Roll when it has notes, 1 = Channel Rack, 2 = Piano Roll, 3 = ... or Event editor
     int knobWheel = 0;          // issue #302 (round 190sr): core/KnobWheel.h — 0 always (FL), 1 only with Ctrl, 2 never
     int macMenuBar = 0;         // issue #322 (round 190sw): core/MacMenuBar.h — 0 macOS's menu bar, 1 both (FL), 2 in the window
     int undoLevels = prefs::defaultUndoLevels;
@@ -61,6 +62,7 @@ struct GeneralOptions
     // redoes). On by default, as in FL 2026 (round 190mz, issue #214; core/UndoKeys.h)
     bool alternateUndo = true;
     int autosaveMinutes = prefs::defaultAutosaveMinutes; // 0 = never
+    bool autosaveBeforeRisky = false; // round 190yw: FL's "& before risky operations" levels (prefs::editBackup)
     int autosaveKeep = prefs::defaultAutosaveKeep;
     bool askUnusedRecordings = true; // offer to delete takes a project no longer uses when it closes
     // FL's "Ask for data folder ... when saving unsaved projects" (round 190ue, PR #373): the first save of a new project
@@ -75,14 +77,18 @@ struct GeneralOptions
     bool sampleAccurateAutomation = true; // round 190jg: automation at its own sample for CLAP / VST3 plugins (core/Instruments.h)
     bool limitEditors = true; // FL's "Limit the number of open plugin editors" (round 189o, core/EditorLimit.h; on as FL)
     int crashReports = 0;          // crashreport::Consent: 0 ask, 1 always send, 2 never (round 159)
+    bool sessionCounter = false;   // round 190xv: the opt-in anonymous session counter (ui/SessionCounter.h), off by default
     bool checkUpdates = true;      // "Check for updates automatically" (ui/Updater.h, round 166b)
+    int updateChannel = 1;         // round 190zb_b: update::Channel, 0 Stable, 1 Beta (the channel in force; saved only when changed)
     bool remoteControl = false;   // opt-in local control API
     bool reducedEffects = false;
-    bool uiAnimations = true;      // round 179a: panel fades, hover fades, wheel glide (ui/Motion.h)
+    bool uiAnimations = true;      // round 179a: panel fades, hover fades, wheel glide (ui/Motion.h): the result in force
+    int reduceMotion = 0;          // issue #520 (round 190zp): ui::motion::Reduce, 0 Follow system, 1 On, 2 Off
     bool artMotion = true;         // round 170j: the Themed plugins' art moves (falling petals, glows...)
     int animationRate = 0;         // round 174e2: playhead / meters / scopes at the display's refresh (0), or at most 60 / 30 Hz; -1 Balanced (190ip)
     // round 190jy (queue item 44; Windows): docked LYNX editors drawn by the main window (ui/WindowOwner.h), off by default
     bool editorsInMainWindow = false;
+    bool backgroundAnimationCap = true; // round 190zh (M-idle 8f60a4): at most 30 Hz while another app has the focus (ui/FrameTicker.h)
     bool gpuRendering = true;      // Windows: Direct2D (JUCE 8's default) or GDI for every LYNX window (round 157a)
     int pluginStyle = -1;          // −1 automatic (each plugin its own style), else a skin::Style forced everywhere   // plugin editors without glows, blooms or the open animation (ui/PluginSkin.h)
 
@@ -112,6 +118,9 @@ struct SettingsHooks
     // round 190qx: Settings › General › Hints and warnings "Show tips" (the main window keeps it with its onboarding state)
     std::function<bool()> tipsShown;
     std::function<void (bool)> showTips;
+    std::function<void()> offlineChanged; // round 190xr: Settings › General › Offline mode switched (the title says it)
+    // round 190zc (C-settings fa0196): the page the window showed when it closed (Ctrl+, opens it again, kept across starts)
+    std::function<void (int)> pageLeft;
 };
 
 // Settings pages (Settings window, ui/SettingsDialog.cpp)
@@ -130,6 +139,9 @@ std::unique_ptr<juce::Component> makeLinkPage (AudioEngine& engine, const Settin
 // as each feature's own menu item or check box.
 bool lynxExtraOn (AudioEngine& engine, const SettingsHooks& hooks, std::string_view id);
 void setLynxExtra (AudioEngine& engine, const SettingsHooks& hooks, std::string_view id, bool on, bool persistent);
+
+// Issue #527 (round 190zy, pair shots only): true = Settings rows laid out as before (a long caption on its own line).
+bool& rowsBefore527() noexcept;
 
 // The autosave folder (%APPDATA%\LYNX\autosave).
 juce::File autosaveFolder();

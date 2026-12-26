@@ -1,6 +1,7 @@
 // The Tetra editor (ui/TetraEditor.h): LYNX's own look, drawn by LYNX code.
 
 #include "ui/TetraEditor.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <array>
@@ -21,7 +22,7 @@ namespace
 {
 namespace f = fm;
 
-juce::String u8 (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String u8 (const std::string& s) { return lynx::utf8text::toJuce (s); }
 
 // the operators' own colours (LYNX's palette: the accent red, amber, teal, violet)
 juce::Colour opColour (int k)
@@ -212,7 +213,7 @@ private:
     int index;
     Curve curve;
     juce::String label;
-    juce::Colour accent;
+    theme::LiveColour accent; // (issue #454, round 190wm)
     ui::ValueDrag drag;
 };
 
@@ -235,8 +236,7 @@ public:
         skin::switchPill (g, r.removeFromLeft (24.0f).withSizeKeepingCentre (22.0f, 12.0f), on, accent, true);
         r.removeFromLeft (4.0f);
         g.setColour (on ? theme::colour::textPrimary : theme::colour::textSecondary);
-        g.setFont (theme::font (10.5f));
-        g.drawFittedText (label, r.toNearestInt(), juce::Justification::centredLeft, 1, 1.0f);
+        ui::drawFittingText (g, label, r, juce::Justification::centredLeft, theme::font (10.5f), 7.0f); // (round 190zp-a: 7 px before any "…")
     }
     void mouseDown (const juce::MouseEvent&) override
     {
@@ -248,7 +248,7 @@ private:
     Page& page;
     int index;
     juce::String label;
-    juce::Colour accent;
+    theme::LiveColour accent; // (issue #454, round 190wm)
 };
 
 // a menu of one stepped parameter
@@ -392,7 +392,7 @@ public:
     explicit EnvelopeView (Page& p) : page (p) {}
     int base = f::opBase (0) + f::op::envBase;
     bool pitch = false;
-    juce::Colour colour = theme::colour::accent;
+    theme::LiveColour colour = theme::colour::accent; // (issue #454, round 190wm: follows a live accent change)
 
     void paint (juce::Graphics& g) override
     {

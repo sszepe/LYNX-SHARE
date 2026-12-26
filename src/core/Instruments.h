@@ -54,6 +54,14 @@ public:
     // Starts the note already `startSeconds` in (only meaningful for samples; others ignore it).
     virtual void noteOnAt (int key, float velocity, double /*startSeconds*/) noexcept { noteOn (key, velocity); }
     virtual void noteOff (int key) noexcept = 0;
+    // Issue #446 (round 190wc): whether a Playlist audio clip's voice (its key, audioClipKey) still sounds here, not fading
+    // out. The rack asks it when Playlist mutes change while playing: a clip un-muted under the song position starts again
+    // mid-way only where it does not sound. Instruments that never play clips answer true (nothing to start).
+    virtual bool clipSounding (int /*key*/) const noexcept { return true; }
+    // Round 190yt (FL's Mono, channelpoly::Mode::voiceLife): 1 when a voice started by this key still sounds (held or in
+    // its release, not being stolen), 0 when none does (key −1: none), −1 when the instrument cannot tell (the channel's
+    // Mono then follows the held keys, as before revision 17)
+    virtual int keySounding (int /*key*/) const noexcept { return -1; }
     virtual void allNotesOff() noexcept = 0;
     // A cut group's "cut" (another note of the group starts): the sound stops; a Patcher's VFX nodes keep the notes
     // they hold, as FL's do (round 165d: FL's Arpeggiator script on a "cut itself" Patcher keeps arpeggiating a chord
@@ -197,9 +205,66 @@ public:
     virtual int selectedProgram() const noexcept { return -1; }
     // Song position (ticks) at the start of the block, for the global LFOs. Audio thread.
     virtual void setSongPosition (double /*ticks*/) noexcept {}
+    // Round 190y8: whether the song plays in the block about to render, and the project's PPQ: FL calls a native
+    // generator once per tick of it then (Sawer revision 13). Audio thread, every block, before setSongPosition.
+    virtual void setSongPlaying (bool /*playing*/, int /*ppq*/) noexcept {}
     // The tempo (BPM) of the block about to render while the tempo can move (tempo automation, tempo markers; round
     // 190hq), 0 when it is the project's own. Audio thread, before setSongPosition.
     virtual void setSongTempo (double /*bpm*/) noexcept {}
+    // Round 190zj (round 190zf's owner decision D7 b): which of the three transport calls above the engine reads. The rack
+    // makes only those, every block (core/RackRenderer.cpp renderChannel; a Patcher's graph for its nodes), so an engine
+    // that ignores the transport pays nothing for it, stopped or playing; one that reads all three can take them as one
+    // call (transportAsOne: setTransport, same order and values). Each engine answers transportNeeds() with the calls its
+    // own overrides read (default: all three one by one, as before); the answer is asked once, at the first block, and
+    // kept (transportCalls()), so skipping the others changes nothing the engine does (tests/Transport190zjTests.inc
+    // checks every instrument kind against its overrides).
+    enum TransportCalls : std::uint8_t
+    {
+        transportNone = 0,
+        transportTempo = 1,    // setSongTempo
+        transportPlaying = 2,  // setSongPlaying
+        transportPosition = 4, // setSongPosition
+        transportAll = 7,
+        transportAsOne = 8     // with transportAll: one setTransport call in place of the three
+    };
+    virtual std::uint8_t transportNeeds() const noexcept { return transportAll; }
+    // transportNeeds() as first asked (audio thread; one relaxed byte load per block after the first)
+    std::uint8_t transportCalls() noexcept
+    {
+        auto use = transportUse.load (std::memory_order_relaxed);
+        if (use == 0xff)
+            transportUse.store (use = transportNeeds(), std::memory_order_relaxed);
+        return use;
+    }
+    // Round 190zj (D7): the rack's memo of the transport it last sent (core/RackRenderer.cpp renderChannel). `serial`
+    // names the chunk's transport (RackRenderer::transportSerial: a new one whenever tempo, playing, PPQ or position
+    // change, so every playing chunk). True: the same serial as sent before, the engine has seen it again after its
+    // last render (or twice in a row) and did not render since (its channel rested in the last chunk) — the calls would
+    // change nothing (every engine's transport state is a function of its last two calls and the renders between them)
+    // and the rack skips them; every other case sends, and remembers. Audio thread (the thread rendering the channel).
+    bool transportRepeats (std::uint64_t serial) noexcept
+    {
+        if (serial != sentSerial)
+        {
+            sentSerial = serial;
+            transportSettled = false;
+            return false;
+        }
+        if (! transportSettled || ! restedLastChunk)
+        {
+            transportSettled = true;
+            return false;
+        }
+        return true;
+    }
+    bool restedLastChunk = false; // (set by the rack each chunk: the channel was skipped as idle, nothing rendered)
+    // the three calls in one (transportAsOne): setSongTempo (bpm), setSongPlaying (playing, ppq), setSongPosition (ticks)
+    virtual void setTransport (double bpm, bool songPlays, int ppqOfSong, double ticks) noexcept
+    {
+        setSongTempo (bpm);
+        setSongPlaying (songPlays, ppqOfSong);
+        setSongPosition (ticks);
+    }
     // Issue #187 (round 190ik): the block's tempo over the song's own (tempo automation, pattern Tempo events, a dragged
     // tempo) and whether the tempo can move while the song plays. A warped sample (stretched to its beats at the song's
     // tempo) follows it: its voices read it that much faster or slower, keeping their pitch through their shifters when
@@ -207,8 +272,29 @@ public:
     virtual void setTempoRatio (double /*ratio*/, bool /*moves*/) noexcept {}
     // No voice sounding: render would only produce silence (the mixer skips the channel until a note arrives).
     virtual bool idle() const noexcept { return false; }
+    // Issue #496 (round 190xm): how many voices it mixes now — notes held and voices still releasing, each until its
+    // release has ended —, as FL's POLY readout counts its voice pool (REA 190oa R1); −1: it doesn't count them (the
+    // rack counts the keys held and released until the channel's tail dies away). Audio thread, after render().
+    virtual int voicesSounding() const noexcept { return -1; }
+    // Issue #493 (round 190xm, core/ClipFollow.h): the Playlist's audio clips changed while playing: each voice of a
+    // Playlist clip (key audioClipKeyBase + previous index o, o < count) takes the key of its clip now (to[o] >= 0) or
+    // clipfollow::goneKey (o), and a gone clip's voice ends there (its declick). Instruments that never play Playlist
+    // clips have nothing to do. Audio thread, no allocation.
+    virtual void moveClipKeys (const std::int32_t* /*to*/, int /*count*/) noexcept {}
+    // whether a voice plays Playlist clip key `key` now (not ending): 1 / 0, −1 = it doesn't say (core/ClipFollow.h)
+    virtual int clipKeySounding (int /*key*/) const noexcept { return -1; }
+    // Round 190yj (190xx's item 4 with 190xm's clip follow): a voice that plays Playlist clip key `fromKey` now plays
+    // `toKey` (a Slice behind the play head: the right piece reads on from where the left one stopped, so the voice goes
+    // on, as in FL, instead of ending and the right piece starting again). Audio thread, no allocation.
+    virtual void handOverClipKey (int /*fromKey*/, int /*toKey*/) noexcept {}
     // Round 190ts: as Effect::setStoppedSleep (a generator Patcher's graph may sleep; asleep, idle() says so)
     virtual void setStoppedSleep (bool /*on*/) noexcept {}
+    // Issue #502 (round 190yt, ChannelDef::engineRev 17 on): the Misc tab's Levels adjustment Mod X / Mod Y offsets as an
+    // automation clip has them in this block (−1…1, FL's −256…256 / 256). FL adds them to the channel's Mod X / Y knob in
+    // one place (FUN_00fea140: (knob + offset) / 256 on sampler-type channels), the same value the knob's own automation
+    // moves, so an engine takes them through its Mod X / Y knob path. Called every block while a clip drives either
+    // (only then); configure() keeps applying the saved offsets as before. Audio thread, no allocation.
+    virtual void setLevelModOffsets (float /*modX*/, float /*modY*/) noexcept {}
     // The notes it sent out in its renders since the last call (a hosted plugin's MIDI output, FL's wrapper "Output
     // port", round 149): fills `out` with up to `max` and returns how many.
     struct MidiOutNote
@@ -311,6 +397,9 @@ protected:
 
 private:
     float wheel = 0.0f; // (pitchBend's default)
+    std::atomic<std::uint8_t> transportUse { 0xff }; // (round 190zj: transportNeeds() once asked; 0xff: not yet)
+    std::uint64_t sentSerial = 0; // (round 190zj: transportRepeats)
+    bool transportSettled = false;
     std::uint32_t onNoteId = 0, offNoteId = 0;
 };
 

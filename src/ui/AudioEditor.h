@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 // Audio editor window (round 86; the feature set follows FL Studio's Edison, docs/analise/REA_rodada86.md — the
 // window and the drawing are LYNX's own). Waveform or spectrogram of one piece of audio with zoom/scroll, a
 // selection, markers/regions and a loop; edits from core/AudioEdit (cut/copy/paste, delete, trim, silence, fades
@@ -10,6 +12,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -23,6 +26,11 @@ void openAudioEditor (AudioEngine& engine);
 // View › "Wheel scrolls (LYNX)" (round 190ld; off = FL Edison's wheel): every audio editor of the session; kept in
 // ui-options.txt "audioEditorWheelScrolls" and on Settings › LYNX extras (rollup 0.1.32 step 2)
 bool& audioEditorWheelScrollsLynx();
+// Edit › "Enable undo for large samples" starts ticked (LYNX, round 190zg: owner decision D6 of round 190zb) or unticked
+// (FL Edison); kept in ui-options.txt "audioEditorLargeUndo" and on Settings › LYNX extras ("audioEditor.largeUndo").
+// The setter also sets the box of the session's audio editors.
+bool& audioEditorLargeUndoDefault();
+void setAudioEditorLargeUndoDefault (bool on);
 // A file (the Browser).
 void openAudioEditor (AudioEngine& engine, const juce::File& file);
 // The sample of a channel (a Sampler channel or the channel of a Playlist audio clip); the edit can go back to it.
@@ -50,6 +58,11 @@ void setAudioEditorBeatTimeForSnapshot (juce::Component& panel, int choice);
 // (else the one used last, a window or the Clip View, while it is on screen) to the next (direction 1) or previous (-1)
 // transient; `extend`: the selection's edge instead. False when no editor with audio is there.
 bool audioEditorTransient (int direction, bool extend);
+// Round 190zg-b (C-audioEditor 39ca92): an Audio editor key-map action ("audioEditor.cut"...: core/KeyMap.cpp, context
+// audioEditor) on the editor that has the focus, else the one used last while it shows (the command palette runs them so).
+// False when no editor is there or the action has nothing to act on.
+bool audioEditorKeyAction (const std::string& actionId);
+bool audioEditorKeyActionForCheck (juce::Component& editor, const std::string& actionId);
 bool audioEditorTransientForSnapshot (juce::Component& editor, int direction, bool extend, std::int64_t& cursor, std::int64_t& selStart, std::int64_t& selEnd);
 // The record button's "Audio, into the audio editor" choice: an empty editor recording the audio input while the
 // song plays (it starts with the playback and stops with it, like FL's Edison record target).
@@ -80,12 +93,20 @@ std::unique_ptr<juce::Component> makeAudioEditorForSnapshot (AudioEngine& engine
 // round 190jo (design190ia FW-S4): the editor with `file` opened as the Browser opens it (its WAV markers, regions and
 // loop kept), nothing selected, zoomed to fit; set its size before painting (Edison's layout from 900 x 420).
 std::unique_ptr<juce::Component> makeAudioEditorForFileSnapshot (AudioEngine& engine, const juce::File& file);
+// Round 190wt (tests): closing an editor with edits asks first (Send to channel / Save as..., Discard, Cancel). Makes an
+// edit when `makeEdit`, then asks with the scripted `answer` (1, 2, 0); `question` gets the text and buttons; `close` runs
+// when the window would close. Returns whether it asked (false: it would close at once).
+bool audioEditorCloseForCheck (juce::Component& editor, bool makeEdit, int answer, juce::String& question, std::function<void()> close);
+bool audioEditorHasUnsentEditsForCheck (juce::Component& editor);
 // --snapshot: the items of the editor's main menu, one per line ("Section > Item"), for the menu check.
 juce::StringArray audioEditorMenuForSnapshot (juce::Component& editor);
 // round 190ld (--details190ldshot): the hint bar's text over the waveform at (fx, fy) of its area: "s:ms  level dB linear"
 juce::String audioEditorHoverHintForSnapshot (juce::Component& editor, float fx, float fy);
 // The editor's main menu itself (round 190lj: its Tools submenu pictured by --polyshot190lj).
 juce::PopupMenu audioEditorMainMenuForSnapshot (juce::Component& editor);
+// (shots, round 190zb_c, J-undo) `edits` Reverse edits (history states), then Edison's Undo mix (spectral) panel on
+// history state `index` (0 = newest); nullptr when there is none
+std::unique_ptr<juce::Component> audioEditorUndoMixSpectralForSnapshot (juce::Component& editor, int edits, int index);
 // round 190ee: a marker's menu as lines ("Trigger note > C5  [x]"), and FL's snap mode set (snapping on) with where
 // `probeFrame` snaps to (the tooltip first)
 juce::StringArray audioEditorMarkerMenuForSnapshot (juce::Component& editor, int marker);

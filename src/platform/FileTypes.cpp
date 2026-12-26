@@ -1,10 +1,15 @@
 #include "platform/FileTypes.h"
+#include "platform/FileTypesTable.h"
 #include "engine/SafeWrite.h"
 #include "core/DesktopEntries.h"
 #include "platform/Package.h"
 #include "platform/Paths.h"
 
 #include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
+
+#include <atomic>
+#include <thread>
 
 #if JUCE_WINDOWS
  #include <windows.h>
@@ -91,7 +96,7 @@ bool writeEntry (const juce::File& appImage)
     auto text = appDir().getChildFile (entryName).loadFileAsString();
     if (text.isEmpty())
         text = "[Desktop Entry]\nType=Application\nName=LYNX SHARE\nIcon=lynx\nTerminal=false\nCategories=AudioVideo;Audio;Midi;Music;Sequencer;\n"
-               "MimeType=application/x-lynx-project;\n";
+               "MimeType=" + juce::String (filetypes::desktopMimeTypes) + "\n"; // (round 190yw: resources/file-types.tsv)
     juce::StringArray lines;
     lines.addLines (text);
     lines.removeEmptyStrings();
@@ -189,26 +194,110 @@ void registerFileTypes()
     using juce::WindowsRegistry;
     const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
     const juce::String classes = "HKEY_CURRENT_USER\\Software\\Classes\\";
-    const juce::String progId = "LYNX.Project";
+    const juce::String progId (filetypes::ownerProgId);
     const auto command = "\"" + exe + "\" \"%1\"";
     const auto icon = "\"" + exe + "\",-2"; // resource id 2 in resources/LYNX.rc: the project-file icon
 
-    if (WindowsRegistry::getValue (classes + ".lynx\\") == progId && WindowsRegistry::getValue (classes + ".lynxpack\\") == progId
-        && WindowsRegistry::getValue (classes + progId + "\\shell\\open\\command\\") == command
-        && WindowsRegistry::getValue (classes + progId + "\\DefaultIcon\\") == icon)
+    // the owner types of resources/file-types.tsv (round 190yw): .lynx projects and .lynxpack packages (Online
+    // Sessions, round 168a: a project a friend sent, or a part sent back). Other programs' types (.flp, .als, .mid...)
+    // are only offered in "Open with", by the installer's choice: LYNX.exe never adds them by itself.
+    bool current = WindowsRegistry::getValue (classes + progId + "\\shell\\open\\command\\") == command
+                   && WindowsRegistry::getValue (classes + progId + "\\DefaultIcon\\") == icon;
+    for (const auto& type : filetypes::table)
+        if (type.owner)
+            current = current && WindowsRegistry::getValue (classes + "." + type.extension + "\\") == progId;
+    if (current)
         return;
 
-    WindowsRegistry::setValue (classes + ".lynx\\", progId);
-    WindowsRegistry::setValue (classes + ".lynx\\Content Type", juce::String ("application/x-lynx-project"));
-    // Online Sessions' packages (round 168a): a project a friend sent, or a part sent back
-    WindowsRegistry::setValue (classes + ".lynxpack\\", progId);
-    WindowsRegistry::setValue (classes + ".lynxpack\\Content Type", juce::String ("application/x-lynx-package"));
-    WindowsRegistry::setValue (classes + progId + "\\", juce::String ("LYNX SHARE Project"));
+    for (const auto& type : filetypes::table)
+    {
+        if (! type.owner)
+            continue;
+        WindowsRegistry::setValue (classes + "." + type.extension + "\\", progId);
+        WindowsRegistry::setValue (classes + "." + type.extension + "\\Content Type", juce::String (type.mime));
+    }
+    WindowsRegistry::setValue (classes + progId + "\\", juce::String (filetypes::ownerDescription));
     WindowsRegistry::setValue (classes + progId + "\\DefaultIcon\\", icon);
     WindowsRegistry::setValue (classes + progId + "\\shell\\open\\command\\", command);
     // Explorer caches icons per type: tell it the association changed
     SHChangeNotify (SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
    #endif
+}
+
+namespace
+{
+std::atomic<int> opensPending { 0 };
+
+std::function<bool (const juce::String&)>& systemOpenStandIn()
+{
+    static std::function<bool (const juce::String&)> standIn;
+    return standIn;
+}
+
+// the shell asked to open `target` on this thread (juce::Process::openDocument's call on Windows)
+bool openNow (const juce::String& target)
+{
+    if (auto& standIn = systemOpenStandIn())
+        return standIn (target);
+    return juce::Process::openDocument (target, {});
+}
+
+bool openOffThread (const juce::String& target, std::function<void()> failed)
+{
+   #if JUCE_WINDOWS
+    ++opensPending;
+    // (a thread per open: they are rare, a user's click each, and the shell may keep one waiting for seconds)
+    std::thread ([target, failed = std::move (failed)]() mutable {
+        const auto com = CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const auto ok = openNow (target);
+        if (SUCCEEDED (com))
+            CoUninitialize();
+        if (! ok && failed)
+            juce::MessageManager::callAsync (std::move (failed));
+        --opensPending;
+    }).detach();
+    return true;
+   #else
+    const auto ok = openNow (target);
+    if (! ok && failed)
+        failed();
+    return true;
+   #endif
+}
+} // namespace
+
+bool openWithSystem (const juce::File& fileOrFolder, std::function<void()> failed)
+{
+    if (! fileOrFolder.exists())
+        return false;
+    return openOffThread (fileOrFolder.getFullPathName(), std::move (failed));
+}
+
+bool openLinkWithSystem (const juce::String& url)
+{
+    if (url.trim().isEmpty())
+        return false;
+    auto u = juce::URL (url.trim()).toString (true);
+    if (u.containsChar ('@') && ! u.containsChar (':')) // (as juce::URL::launchInDefaultBrowser)
+        u = "mailto:" + u;
+    return openOffThread (u, {});
+}
+
+bool openAddressWithSystem (const juce::String& address)
+{
+    if (address.trim().isEmpty())
+        return false;
+    return openOffThread (address, {});
+}
+
+int systemOpensPending() noexcept
+{
+    return opensPending.load();
+}
+
+void setSystemOpenForTest (std::function<bool (const juce::String&)> standIn)
+{
+    systemOpenStandIn() = std::move (standIn);
 }
 
 bool showFileProperties (const juce::File& file)

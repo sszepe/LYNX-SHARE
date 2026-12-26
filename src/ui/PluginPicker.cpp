@@ -1,5 +1,11 @@
 #include "ui/PluginPicker.h"
+#include "engine/SafeText.h"
 
+#include <algorithm>
+#include <optional>
+
+#include "core/Discover.h"   // (round 191u: menus.lynxCategory)
+#include "core/FeatureMap.h" // (round 191u: LYNX's own instruments)
 #include "core/PluginCatalog.h"
 #include "core/PluginPicks.h"
 #include "core/Vfx.h"
@@ -15,6 +21,7 @@
 #include "ui/Theme.h"
 #include "ui/ToolWindow.h"
 #include "platform/Paths.h"
+#include "core/SafeNumbers.h"
 
 namespace lynx
 {
@@ -31,7 +38,7 @@ const juce::String star = juce::String::fromUTF8 ("\xe2\x98\x85");
 // One row of the left column: a filter.
 struct Group
 {
-    enum class Kind { all, favourites, recent, category, heading, vendor } kind = Kind::all;
+    enum class Kind { all, favourites, recent, category, heading, vendor, lynx } kind = Kind::all; // (lynx: round 191u)
     std::string value;
     int count = 0;
 };
@@ -87,6 +94,12 @@ public:
         countLabel.setFont (theme::font (theme::type::small));
         countLabel.setColour (juce::Label::textColourId, theme::colour::textSecondary);
         addAndMakeVisible (countLabel);
+        // round 190zc-W (C-pluginPicker 899b2a, C03): an empty list says why and what to do ("0 of N" said neither)
+        emptyLine.setFont (theme::font (theme::type::body));
+        emptyLine.setColour (juce::Label::textColourId, theme::colour::textSecondary);
+        emptyLine.setJustificationType (juce::Justification::centredTop);
+        emptyLine.setInterceptsMouseClicks (false, false);
+        addChildComponent (emptyLine);
 
         // round 190pl: by component ID for --demo (docs/DEMO_MODE.md); the list's rows are cells (column = the row shown,
         // "name": by the plugin's name)
@@ -111,7 +124,7 @@ public:
     juce::Rectangle<int> demoCellNamed (int, const juce::String& name) const override
     {
         for (int i = 0; i < (int) shown.size(); ++i)
-            if (juce::String::fromUTF8 (entries[(std::size_t) shown[(std::size_t) i]].name.c_str()) == name)
+            if (lynx::utf8text::toJuce (entries[(std::size_t) shown[(std::size_t) i]].name) == name)
                 return demoCellBounds (0, i);
         return {};
     }
@@ -170,6 +183,15 @@ public:
                 entries.push_back ({ builtInPrefix + std::to_string ((int) kind), vfx::flName (kind), "LYNX SHARE", "Built-in", "Note effect", true });
                 members.push_back ({ entries.back() });
             }
+        // round 191u (round 2, item b1; extra menus.lynxCategory): LYNX's own instruments (Helix, Tetra...), listed under
+        // the "LYNX SHARE" chip; a pick makes them as the Channel rack's menu does
+        if (onBuiltIn && discover::lynxCategoryShown())
+            for (const auto& e : quickpick::generatorEntries (engine))
+                if (e.available && e.key.rfind ("lynx:gen:", 0) == 0 && featuremap::isOwnPlugin (quickpick::builtinName (e.key)) && ! host.isHidden (e.key))
+                {
+                    entries.push_back ({ e.key, e.label.toStdString(), "LYNX SHARE", "Built-in", "Synth", true });
+                    members.push_back ({ entries.back() });
+                }
         // the Category column's text, once (round 190qi: it was worked out from the name on every paint of every row)
         categoryText.clear();
         for (const auto& e : entries)
@@ -229,6 +251,7 @@ public:
         groups.setBounds (area.removeFromLeft (190));
         area.removeFromLeft (8);
         list.setBounds (area);
+        emptyLine.setBounds (area.reduced (16, 40));
     }
 
     void parentHierarchyChanged() override
@@ -311,8 +334,8 @@ public:
             g.setColour (favourite ? theme::colour::accent : theme::colour::textDisabled.withAlpha (0.5f));
             g.setFont (theme::font (theme::type::body));
             textcache::drawText (g, star, juce::Rectangle<int> (0, 0, starWidth, height), juce::Justification::centred);
-            const juce::String cells[] = { juce::String::fromUTF8 (e.shownName().c_str()), juce::String::fromUTF8 (e.vendor.c_str()),
-                                           {}, juce::String::fromUTF8 (e.bits.c_str()),
+            const juce::String cells[] = { lynx::utf8text::toJuce (e.shownName()), lynx::utf8text::toJuce (e.vendor),
+                                           {}, lynx::utf8text::toJuce (e.bits),
                                            picker->categoryText[(std::size_t) entryIndex] };
             for (int i = 0; i < columnCount; ++i)
             {
@@ -365,14 +388,14 @@ public:
                 }, under);
                 x += w + 3;
             };
-            chip (juce::String::fromUTF8 (builds[(std::size_t) first].format.c_str()), true);
+            chip (lynx::utf8text::toJuce (builds[(std::size_t) first].format), true);
             const auto others = (int) builds.size() - 1;
             int drawn = 0;
             for (int i = 0; i < (int) builds.size(); ++i)
             {
                 if (i == first)
                     continue;
-                const auto text = juce::String::fromUTF8 (builds[(std::size_t) i].format.c_str());
+                const auto text = lynx::utf8text::toJuce (builds[(std::size_t) i].format);
                 const auto rest = others - drawn;
                 if (x + widthOf (text) + (rest > 1 ? 24 : 0) > area.getRight())
                 {
@@ -459,10 +482,11 @@ private:
             switch (r.kind)
             {
                 case Group::Kind::all: name = tr ("All"); break;
-                case Group::Kind::favourites: name = star + " " + tr ("Favourites"); break;
+                case Group::Kind::favourites: name = star + " " + tr ("Favorites"); break;
                 case Group::Kind::recent: name = tr ("Recent"); break;
                 case Group::Kind::category: name = tr (juce::String (r.value)); break;
-                case Group::Kind::vendor: name = juce::String::fromUTF8 (r.value.c_str()); break;
+                case Group::Kind::vendor: name = lynx::utf8text::toJuce (r.value); break;
+                case Group::Kind::lynx: name = "LYNX SHARE"; break; // (round 191u; the product's name)
                 case Group::Kind::heading: break;
             }
             const auto indent = r.kind == Group::Kind::vendor || r.kind == Group::Kind::category ? 16 : 8;
@@ -496,6 +520,9 @@ private:
         groupRows.push_back ({ Group::Kind::favourites, {}, favouriteCount });
         if (pluginpicks::recentShown()) // (rollup 0.1.32 step 3: the extra's switch)
             groupRows.push_back ({ Group::Kind::recent, {}, (int) recentRows ({}).size() }); // round 190qi
+        if (discover::lynxCategoryShown()) // round 191u (b1): LYNX's own (the built-in rows above), when this kind has any
+            if (const auto n = (int) std::count_if (entries.begin(), entries.end(), [this] (const plugincatalog::Entry& e) { return e.instrument == instruments && e.vendor == "LYNX SHARE"; }); n > 0)
+                groupRows.push_back ({ Group::Kind::lynx, "LYNX SHARE", n });
         groupRows.push_back ({ Group::Kind::heading, TR_NOOP ("Categories"), 0 });
         for (const auto& c : plugincatalog::categories (instruments))
             groupRows.push_back ({ Group::Kind::category, c, plugincatalog::countIn (entries, instruments, c) });
@@ -526,7 +553,7 @@ private:
             f.favouritesOnly = r.kind == Group::Kind::favourites;
             if (r.kind == Group::Kind::category)
                 f.category = r.value;
-            if (r.kind == Group::Kind::vendor)
+            if (r.kind == Group::Kind::vendor || r.kind == Group::Kind::lynx) // (round 191u: the LYNX SHARE rows' vendor)
                 f.vendor = r.value;
         }
         recentShown = group >= 0 && group < (int) groupRows.size() && groupRows[(std::size_t) group].kind == Group::Kind::recent;
@@ -552,7 +579,24 @@ private:
                                         : tr ("{0} of {1} effects", { juce::String ((int) shown.size()), juce::String (total) }),
                             juce::dontSendNotification);
         addButton.setEnabled (! shown.empty());
+        emptyLine.setText (! shown.empty() ? juce::String()
+                           : total == 0 ? (instruments ? tr ("No instruments found yet. Click Scan for new plugins, or add plugin folders in Manage plugins...")
+                                                       : tr ("No effects found yet. Click Scan for new plugins, or add plugin folders in Manage plugins..."))
+                           : search.getText().isNotEmpty() ? tr ("Nothing matches \"{0}\". Check the spelling, or clear the search to see every plugin.", { search.getText() })
+                                                          : tr ("Nothing in this group. Pick All on the left, or star a plugin to make it a favorite."),
+                           juce::dontSendNotification);
+        emptyLine.setVisible (shown.empty());
     }
+
+public:
+    juce::String emptyTextForCheck (const juce::String& query)
+    {
+        search.setText (query, false);
+        refresh();
+        return emptyLine.isVisible() ? emptyLine.getText() : juce::String();
+    }
+
+private:
 
     bool isFavourite (const std::string& id) const { return engine.getPluginHost().favourites().count (id) > 0; }
     // round 190qi: a row is a favourite when any of its builds is (a VST2 starred before 0.1.32 keeps its star)
@@ -640,16 +684,16 @@ private:
             return;
         const auto index = shown[(std::size_t) row];
         const auto& builds = members[(std::size_t) index];
-        const auto builtIn = entries[(std::size_t) index].id.rfind (builtInPrefix, 0) == 0;
+        const auto builtIn = entries[(std::size_t) index].id.rfind (builtInPrefix, 0) == 0 || entries[(std::size_t) index].id.rfind ("lynx:gen:", 0) == 0; // (round 191u: LYNX's own too)
         juce::PopupMenu menu;
         juce::Component::SafePointer<PluginPicker> safe (this);
         if (! builtIn)
         {
-            menu.addSectionHeader (juce::String::fromUTF8 (entries[(std::size_t) index].shownName().c_str()));
+            menu.addSectionHeader (lynx::utf8text::toJuce (entries[(std::size_t) index].shownName()));
             const auto picked = pickedBuild (row);
             for (int i = 0; i < (int) builds.size(); ++i)
             {
-                const auto format = juce::String::fromUTF8 (builds[(std::size_t) i].format.c_str());
+                const auto format = lynx::utf8text::toJuce (builds[(std::size_t) i].format);
                 menu.addItem (i == picked ? tr ("Add as {0} (default)", { format }) : tr ("Add as {0}", { format }), [safe, row, i] {
                     if (safe != nullptr)
                         safe->choose (row, i);
@@ -657,7 +701,8 @@ private:
             }
             menu.addSeparator();
         }
-        menu.addItem (isFavouriteEntry (index) ? tr ("Remove from favourites") : tr ("Add to favourites"), [safe, row] {
+        // (issue #429, round 190wm: one name, the tick shows the state; audit 190wd C5)
+        menu.addItem (tr ("Favorite"), true, isFavouriteEntry (index), [safe, row] {
             if (safe != nullptr)
                 safe->toggleFavourite (row);
         });
@@ -672,6 +717,23 @@ private:
         menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
     }
 
+public:
+    // round 191u (checks): the "LYNX SHARE" group shown, the names it lists (empty: no such group)
+    juce::StringArray showLynxGroupForCheck()
+    {
+        juce::StringArray rows;
+        for (int i = 0; i < (int) groupRows.size(); ++i)
+            if (groupRows[(std::size_t) i].kind == Group::Kind::lynx)
+            {
+                group = i;
+                refresh();
+                for (const auto e : shown)
+                    rows.add (lynx::utf8text::toJuce (entries[(std::size_t) e].name));
+            }
+        return rows;
+    }
+
+private:
     void choose (int row, int build = -1)
     {
         if (row < 0 || row >= (int) shown.size() || ! onChosen)
@@ -681,10 +743,23 @@ private:
             build = pickedBuild (row);
         const auto e = builds[(std::size_t) juce::jlimit (0, (int) builds.size() - 1, build)];
         engine.getPluginHost().notePluginPicked (e.id); // (round 190qi: Recent)
+        if (e.id.rfind ("lynx:gen:", 0) == 0) // round 191u: one of LYNX's own instruments
+        {
+            std::optional<ChannelDef> c;
+            for (const auto& g : quickpick::generatorEntries (engine))
+                if (g.key == e.id)
+                    c = g.make();
+            auto chosen = std::move (onBuiltIn);
+            onChosen = nullptr;
+            closeToolWindowOf (*this);
+            if (chosen && c)
+                chosen (std::move (*c));
+            return;
+        }
         if (e.id.rfind (builtInPrefix, 0) == 0)
         {
             ChannelDef c;
-            vfx::makeChannel (c, (vfx::Kind) std::stoi (e.id.substr (builtInPrefix.size())));
+            vfx::makeChannel (c, (vfx::Kind) safenum::toInt (e.id.substr (builtInPrefix.size())));
             auto chosen = std::move (onBuiltIn);
             onChosen = nullptr;
             closeToolWindowOf (*this);
@@ -748,9 +823,16 @@ private:
     GroupList groups;
     PluginList list;
     juce::TextButton manageButton { tr ("Manage plugins...") }, scanButton { tr ("Scan for new plugins") }, addButton { tr ("Add") };
-    juce::Label countLabel;
+    juce::Label countLabel, emptyLine;
 };
 } // namespace
+
+juce::String pluginPickerEmptyTextForCheck (AudioEngine& engine, bool instruments, const juce::String& query)
+{
+    PluginPicker picker (engine, instruments, [] (PluginRef) {}, nullptr);
+    picker.setSize (720, 480);
+    return picker.emptyTextForCheck (query);
+}
 
 juce::String pluginPickerTimings (AudioEngine& engine)
 {
@@ -784,6 +866,13 @@ juce::String pluginPickerTimings (AudioEngine& engine)
         known += knownPlugin32Bit (t).has_value() ? 1 : 0;
     out << "bits_known_after=" << known << "\n";
     return out;
+}
+
+std::unique_ptr<juce::Component> pluginPickerOnLynxForCheck (AudioEngine& engine, juce::StringArray& rows)
+{
+    auto picker = std::make_unique<PluginPicker> (engine, true, [] (PluginRef) {}, [] (ChannelDef) {});
+    rows = picker->showLynxGroupForCheck();
+    return picker;
 }
 
 void showPluginPicker (AudioEngine& engine, bool instruments, std::function<void (PluginRef)> onChosen, std::function<void (ChannelDef)> onBuiltIn)

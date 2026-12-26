@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![Het hoofdvenster met het demoproject: werkbalk bovenaan, Browser links, Playlist erachter en het Channel Rack dat erboven zweeft](/assets/img/wiki/desktop.webp)
 
@@ -48,7 +48,7 @@ Er bestaat ook een groep met de naam `Multilink naar controllers`, die standaard
 
 ## De hintbalk
 
-In rust staat in de hintbalk `Point at anything for help`, met `F1` voor het sneltoetsenoverzicht, `F5` tot `F9` voor de vensters en `Space` voor afspelen en stoppen. Boven een regelaar noemt hij de regelaar en toont wat slepen, `Ctrl`, `Alt` en rechtsklikken daar doen. Lange taken zoals de pluginscan op de achtergrond melden hun voortgang erin.
+In rust staat in de hintbalk `Wijs iets aan voor hulp`, met `F1` voor het sneltoetsenoverzicht, `F5` tot `F9` voor de vensters en `Space` voor afspelen en stoppen. Boven een regelaar noemt hij de regelaar en toont wat slepen, `Ctrl`, `Alt` en rechtsklikken daar doen. Lange taken zoals de pluginscan op de achtergrond melden hun voortgang erin.
 
 ## De vijf vensters
 
@@ -93,7 +93,7 @@ De Toolgids staat ook in het opdrachtpalet (`?`). Hij heeft geen toets, zodat de
 - Totdat je iets verplaatst, de grootte wijzigt of losmaakt, nemen de vensters hun standaardplaats weer in wanneer het hoofdvenster van grootte verandert. Daarna wordt je indeling onthouden en schaalt ze met het venster mee.
 - `F12` sluit de plugin-, kanaalinstellings- en toolvensters. Het sluit de vijf hoofdvensters niet.
 - Zolang het pianotoetsenbord van het typtoetsenbord aan staat (`Ctrl+T`), spelen lettertoetsen noten en liggen de meeste sneltoetsen met één letter stil.
-- `Beeld › Lay-outstijl` wisselt tussen de Pattern-lay-out (de standaard) en de Clipstart-lay-out, die naast de Playlist een clipraster toevoegt.
+- `Beeld › Lay-out` wisselt tussen de Pattern-lay-out (de standaard) en de Clipstart-lay-out, die naast de Playlist een clipraster toevoegt.
 
 ## Gerelateerd
 

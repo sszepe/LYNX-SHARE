@@ -2,6 +2,7 @@
 title: Mixer
 summary: Inserts with faders, effect slots, sends and sidechain routing.
 status: full
+glyph: win.mixer
 ---
 ![The Mixer](/assets/img/mixer.webp)
 
@@ -38,6 +39,29 @@ To pair Playlist tracks with inserts, `Link Playlist tracks to mixer tracks` in 
 Moving, inserting or deleting inserts keeps sends, sidechains and automation on their insert.
 
 The insert menu's `Mixer` section and `Options › Mixer` have two more commands. `Arrange inserts like the Playlist` moves the inserts linked to Playlist tracks to the front, in the Playlist's order. With `Keep links to deleted inserts, grayed (LYNX)` on, the sends that went into a deleted insert stay, grayed, so you can connect them again.
+
+## Pan law
+
+The pan knob of an insert follows FL Studio's panning law. The project keeps the choice in `Options › Project settings (tempo, time signature)...`, under `Panning law`. New projects start on `Circular`. A project imported from FL Studio keeps the law it was saved with.
+
+| Law | Centre | Panned to one side |
+|---|---|---|
+| `Circular` | Both sides at 0 dB | The side you pan towards rises, to +3 dB at the edge. The other side falls and is silent at the edge |
+| `Triangular` | Both sides at 0 dB | The louder side stays at 0 dB, the other falls in a straight line to silence |
+
+Some values, for a mono sound panned to the right:
+
+| Knob | `Circular` left / right | `Triangular` left / right |
+|---|---|---|
+| Centre | 0 dB / 0 dB | 0 dB / 0 dB |
+| 50 % right | -5.3 dB / +2.3 dB | -6.0 dB / 0 dB |
+| 100 % right | silent / +3.0 dB | silent / 0 dB |
+
+The law is used by the Mixer inserts and by the Sampler channels. It also sets the pan of the channels that host plugins in projects with FL's levels. For those, the pan moves in steps of 1/64, as in FL Studio.
+
+LYNX SHARE has FL Studio's two laws only. There is no list of other laws (-2.5 dB, -4.5 dB, -6 dB) and no per-track pan mode yet. If a mix sounds louder at the sides than you expected, try `Triangular`.
+
+See [Mixing basics](/learn/mixing-basics/) for a beginner's view of pan.
 
 ## Mute and solo
 
@@ -92,6 +116,10 @@ Effects with a side input, such as a compressor, have a `Sidechain from` picker 
 
 Mixer groups fold with their chevron (or `Alt`+click for all groups). A VCA fader moves the level of its member inserts while they keep their own faders. Create one from the insert menu: under Group, choose `VCA › New VCA from selected`.
 
+## Headroom and overs
+
+The Mixer computes in 32-bit floating point, so a track or the Master can go above 0 dB and come back down later without damage. The ceiling is at the way out: the sound card, and 16-bit or 24-bit WAV, FLAC, AIFF, MP3, OGG and M4A exports, cut every sample above full scale to exactly full scale. LYNX SHARE has no hidden soft clipper on the Master, so overs that reach the output sound harsh, and the Master meter turns red when they happen. A 32-bit float WAV keeps the overs. To stay clean, leave a few dB of headroom on the Master: pull the track faders down, or end the Master's chain with a limiter.
+
 ## Recording
 
 Each insert has a record-arm button: the dot in the row of icons under its strip, and the button beside the input box of the effects panel. With an insert armed, Rec and Play record its audio input into a Playlist clip. An armed insert with no input records the audio routed into it, at the position chosen in the input box's menu (`Post EQ` by default), so you can bounce an insert while you listen. `Shift+R` arms the selected insert and starts recording in one step. See [Recording](/wiki/recording/).
@@ -134,3 +162,5 @@ When you pick an external input for an insert that also records other audio, LYN
 - [Automation](/wiki/automation/)
 - [Third-party plugins](/wiki/plugins/)
 - [Instruments and effects](/instruments-and-effects/)
+- [Loudness meters](/wiki/loudness-meters/)
+- [Send to outboard gear](/wiki/hardware-outputs/)

@@ -1,8 +1,10 @@
 #include "core/DrumSynthLive.h"
+#include "core/FileMemo.h"
 #include "core/Utf8Path.h"
 #include "core/DrumParamRanges.h"
 #include "core/NativeData.h"
 #include "core/Sha256.h"
+#include "core/FlCalls.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +12,7 @@
 #include <bit>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -72,6 +75,7 @@ std::unique_ptr<Waves> ownWaves()
 }
 
 std::unique_ptr<Waves> loadFlWaves (const std::string& path);
+std::unique_ptr<Waves> loadFlWavesRead (const std::string& path);
 // what a channel plays: FL's waves; LYNX's own when its path says so or FL's are not on this computer (round 190rh); none
 // without a path (as before)
 std::unique_ptr<Waves> loadWaves (const std::string& saved)
@@ -84,7 +88,28 @@ std::unique_ptr<Waves> loadWaves (const std::string& saved)
     return ownWaves();
 }
 
+// round 190zy-B: what the file gave, kept for the process while it is unchanged (core/FileMemo.h): each usability
+// check and each new instance read and hashed the whole DLL before; a copy of the kept tables is the same data
 std::unique_ptr<Waves> loadFlWaves (const std::string& path)
+{
+    static std::mutex lock;
+    static std::map<std::string, filememo::Kept<const Waves>> cache;
+    filememo::Stamp stamp;
+    {
+        std::lock_guard<std::mutex> g (lock);
+        if (auto kept = filememo::find (cache, path, stamp))
+            return std::make_unique<Waves> (*kept);
+    }
+    auto made = loadFlWavesRead (path);
+    if (made != nullptr)
+    {
+        std::lock_guard<std::mutex> g (lock);
+        filememo::keep (cache, path, stamp, std::make_shared<const Waves> (*made));
+    }
+    return made;
+}
+
+std::unique_ptr<Waves> loadFlWavesRead (const std::string& path)
 {
     if (path.empty())
         return nullptr;
@@ -97,7 +122,7 @@ std::unique_ptr<Waves> loadFlWaves (const std::string& path)
     }
     if (! in)
         return nullptr;
-    const std::vector<std::uint8_t> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    const std::vector<std::uint8_t> b = filememo::readAll (in); // (round 190zy-B: at once)
     if (b.size() < 0x1000)
         return nullptr;
     if (const auto image = peImageSha256Hex (b); image != engineSha256 && image != engineImageSha256Fl25)
@@ -617,6 +642,7 @@ public:
     void prepare (double sr) noexcept override
     {
         take();
+        hostRate = sr;
         engine.setRate (sr);
         engine.seed = waves != nullptr ? waves->seed : fallbackSeed;
         for (auto& v : voices)
@@ -624,7 +650,7 @@ public:
         orderCount = 0;
     }
 
-    void configure (const ChannelDef& channel, double) noexcept override
+    void configure (const ChannelDef& channel, double bpm) noexcept override
     {
         delete retired.exchange (nullptr);
         if (channel.samplePath != loadedPath)
@@ -639,6 +665,13 @@ public:
                                ? (std::int32_t) std::lround (channel.modelParams[i]) : defaultParam ((int) (i % drumSynthPatchParams));
         s.pitchCents = channel.sampler.pitch * 100.0f;
         mailbox.write (s);
+        songBpm.store (bpm > 0.0 ? bpm : 120.0, std::memory_order_relaxed);
+        if (channel.engineRev >= 20 && callsOwned == nullptr) // (round 190zf, see render: made once, here, at revision 20)
+        {
+            callsOwned.reset (new FlCalls);
+            calls.store (callsOwned.get(), std::memory_order_release);
+        }
+        flCalls.store (channel.engineRev >= 20, std::memory_order_release);
     }
 
     void setNextNoteExpression (float pan, float, bool) noexcept override { nextPan = pan; }
@@ -666,7 +699,7 @@ public:
         if (mode != 1)
             for (int i = 0; i < orderCount; ++i)
                 if (auto& v = voices[(std::size_t) order[(std::size_t) i]]; ! v.cut && ((v.mode == 0 && v.slot == slot) || (v.mode > 1 && v.mode == mode)))
-                    v.cut = true, v.fade = 1.0f;
+                    v.cut = true, v.fade = 1.0f, v.cutCalls = 0;
         if (orderCount == maxVoices)
             kill (0); // all voices busy: the oldest makes room (LYNX's choice)
         int index = 0;
@@ -706,7 +739,19 @@ public:
                 v.cut = true, v.fade = 1.0f;
     }
 
-    bool idle() const noexcept override { return orderCount == 0; }
+    // (round 190zj: reads all three transport calls, all for FL's calls: one call for them, in their order, one load of the
+    // pointer)
+    std::uint8_t transportNeeds() const noexcept override { return transportAll | transportAsOne; }
+    void setTransport (double bpm, bool songPlays, int ppqOfSong, double ticks) noexcept override
+    {
+        if (auto* c = calls.load (std::memory_order_acquire))
+            c->setTransport (bpm, songPlays, ppqOfSong, ticks);
+    }
+    bool idle() const noexcept override
+    {
+        const auto* c = calls.load (std::memory_order_acquire);
+        return orderCount == 0 && (c == nullptr || c->drained());
+    }
 
     // Levels (§1.3, REA_rodada28 §4.1). In FL each voice leaves the engine already × 2·1.03858·Final.Vol, and the
     // front-end hands it to the host with vol = Final.Vol·g(LEVEL) and pan = Final.Pan + PAN through the per-voice law
@@ -718,13 +763,84 @@ public:
     // velocity" voice event; FL's default for that flag is not confirmed — at FL's default velocity 100 both readings
     // agree). Velocity acts through the patch's velocity knobs (§1.5). Mod X/Y (Final.FCut/FRes) are 0: LYNX notes
     // have none. Both Final.Vol factors follow channel volume changes per block (FL freezes the engine's at note-on).
+    // Round 190zf (ChannelDef::engineRev 20, fxinst/NOTES.md): while the song plays FL calls the generator once per tick of
+    // the project's PPQ (core/FlCalls.h), and a voice cut by a new note (Mono / Group) keeps rendering, drawing the
+    // instance's shared noise generator, for the four calls from the cutting note's call before it goes (FL's "Extra"
+    // kit: each new hit's noise stream sits 919 draws after the cut, the length of four calls at PPQ 96 / 120 bpm / 44.1 kHz)
     void render (float* left, float* right, int n, float gl, float gr) noexcept override
     {
+        if (flCalls.load (std::memory_order_acquire))
+            if (const auto* c = calls.load (std::memory_order_acquire); ! c->quiet() && renderFlCalls (left, right, n, gl, gr))
+                return; // (stopped with nothing rendered ahead: the plain path, without the call)
+        renderBlocks<false> (left, right, n, gl, gr);
+    }
+    void setSongPlaying (bool on, int ppqOfSong) noexcept override
+    {
+        if (auto* c = calls.load (std::memory_order_acquire))
+            c->setSongPlaying (on, ppqOfSong);
+    }
+    void setSongTempo (double bpm) noexcept override
+    {
+        if (auto* c = calls.load (std::memory_order_acquire))
+            c->setSongTempo (bpm);
+    }
+    void setSongPosition (double ticks) noexcept override
+    {
+        if (auto* c = calls.load (std::memory_order_acquire))
+            c->setSongPosition (ticks);
+    }
+
+private:
+    static constexpr int cutCallsFl = 4; // (round 190zf: the calls a cut voice still renders in FL)
+
+    // (round 190zf) revision 20: true when it rendered the block; stopped, it adds the rest of a call rendered ahead and
+    // renders the block's remainder itself. Kept out of line so the older revisions' render stays as it was
+    [[gnu::noinline]] bool renderFlCalls (float* left, float* right, int n, float gl, float gr) noexcept
+    {
+        auto& c = *calls.load (std::memory_order_acquire); // (set before flCalls)
+        if (c.playing())
+        {
+            take();
+            c.render (left, right, n, hostRate, songBpm.load (std::memory_order_relaxed),
+                     [this, gl, gr] (float* l, float* r, int len) { renderCall (l, r, len, gl, gr); });
+            return true;
+        }
+        const auto rest = c.stopped (left, right, n);
+        if (rest == 0)
+            return false;
+        renderBlocks<false> (left + rest, right + rest, n - rest, gl, gr);
+        return true;
+    }
+
+    // one of FL's calls: the voices, then the cut ones that have had their calls go
+    void renderCall (float* left, float* right, int n, float gl, float gr) noexcept
+    {
+        renderBlocks<true> (left, right, n, gl, gr);
+        for (int i = 0; i < orderCount;)
+            if (auto& v = voices[(std::size_t) order[(std::size_t) i]]; v.cut && ++v.cutCalls >= cutCallsFl)
+                kill (i);
+            else
+                ++i;
+    }
+
+    // the voices in engine blocks of up to 512; flCut (revision 20, FL's calls): a cut voice stays until its calls go
+    template <bool flCut>
+    // (round 190zf, CPU at every revision, bit-exact: a silent instance leaves the settings / waves hand-over to the next
+    // note-on or knob, which take them first; the channel's level / pan and each voice's gains are worked out only when
+    // their inputs change)
+    [[gnu::always_inline]] inline void renderBlocks (float* left, float* right, int n, float gl, float gr) noexcept
+    {
+        if (orderCount == 0)
+            return;
         take();
         if (orderCount == 0)
             return;
-        const auto vol = std::sqrt ((gl * gl + gr * gr) * 0.5f);
-        const auto channelPan = vol > 0.0f ? std::atan2 (gr, gl) * 1.2732395f - 1.0f : 0.0f;
+        if (! (gl == gainL && gr == gainR))
+        {
+            gainL = gl, gainR = gr;
+            vol = std::sqrt ((gl * gl + gr * gr) * 0.5f);
+            channelPan = vol > 0.0f ? std::atan2 (gr, gl) * 1.2732395f - 1.0f : 0.0f;
+        }
         for (int done = 0; done < n && orderCount > 0; done += block)
         {
             const auto m = std::min (block, n - done);
@@ -733,10 +849,15 @@ public:
                 auto& v = voices[(std::size_t) order[(std::size_t) i]];
                 const auto finished = v.engine.render (engine, buffer.data(), m);
                 const auto* patch = settings.patches.data() + drumSynthPatchParams * v.slot;
-                const auto pan = std::clamp (channelPan + v.notePan + (float) patch[1] / 64.0f, -1.0f, 1.0f);
-                const auto angle = (1.0f + pan) * 0.78539816f;
-                const auto level = vol * vol * patchGain (patch[0]);
-                const auto vl = level * std::cos (angle), vr = level * std::sin (angle);
+                if (! (v.gainVol == vol && v.gainPan == channelPan && v.gainP0 == patch[0] && v.gainP1 == patch[1]))
+                {
+                    v.gainVol = vol, v.gainPan = channelPan, v.gainP0 = patch[0], v.gainP1 = patch[1];
+                    const auto pan = std::clamp (channelPan + v.notePan + (float) patch[1] / 64.0f, -1.0f, 1.0f);
+                    const auto angle = (1.0f + pan) * 0.78539816f;
+                    const auto level = vol * vol * patchGain (patch[0]);
+                    v.vl = level * std::cos (angle), v.vr = level * std::sin (angle);
+                }
+                const auto vl = v.vl, vr = v.vr;
                 auto* l = left + done;
                 auto* r = right + done;
                 if (v.cut)
@@ -754,7 +875,7 @@ public:
                         l[k] += buffer[(std::size_t) k] * vl;
                         r[k] += buffer[(std::size_t) k] * vr;
                     }
-                if (finished || (v.cut && v.fade <= 0.0f))
+                if (finished || (! flCut && v.cut && v.fade <= 0.0f))
                     kill (i);
                 else
                     ++i;
@@ -762,13 +883,15 @@ public:
         }
     }
 
-private:
     struct Voice
     {
         bool active = false, released = false, cut = false;
         int key = 0, slot = 0, mode = 0;
+        int cutCalls = 0; // (round 190zf: FL's calls rendered since the voice was cut)
         std::uint32_t noteId = 0; // the LYNX note that started it (round 190ej)
         float notePan = 0.0f, fade = 1.0f;
+        float gainVol = -1.0f, gainPan = 0.0f, vl = 0.0f, vr = 0.0f; // (round 190zf: the gains and what they were made from)
+        std::int32_t gainP0 = 0, gainP1 = 0;
         EngineVoice engine;
     };
 
@@ -811,6 +934,13 @@ private:
     std::atomic<Waves*> incoming { nullptr }, retired { nullptr };
     Waves* waves = nullptr;  // audio thread
     float nextPan = 0.0f;
+    float gainL = std::numeric_limits<float>::quiet_NaN(), gainR = 0.0f, vol = 0.0f, channelPan = 0.0f; // (round 190zf, see renderBlocks)
+    // round 190zf: FL's calls and cut voices (revision 20); the clock is made by configure at revision 20 only
+    double hostRate = 44100.0;
+    std::atomic<bool> flCalls { false };
+    std::atomic<double> songBpm { 120.0 };
+    std::unique_ptr<FlCalls> callsOwned;
+    std::atomic<FlCalls*> calls { nullptr };
 };
 } // namespace
 
@@ -827,8 +957,33 @@ std::optional<std::vector<float>> drumSynthLiveParams (const std::vector<std::ui
     if (state.size() < 8)
         return std::nullopt;
     const auto version = u32 (0);
-    if (version < 2 || version > 4)
-        return std::nullopt; // version 1 (24-patch kits) is not handled
+    if (version > 4)
+        return std::nullopt;
+    if (version < 2)
+    {
+        // round 190xs: an old 24-patch kit (FL's own Default / Extra presets are version 1) [DECOMP FUN_00717770]: 24 names
+        // of 24 bytes (0x240), 24 × 38 ints read into slots 0…23; each patch's morph target (p34) += 48 and the patch
+        // copied to slot k·24 + i of all five 24-key groups; the editor key += 48; then the version < 4 rule for p36.
+        // Before, the state was refused and the import fell back to a sampler (a steady tone for every kit)
+        constexpr std::size_t names = 0x240, kit = 24;
+        if (state.size() < 8 + names + kit * (std::size_t) drumSynthPatchParams * 4)
+            return std::nullopt;
+        std::vector<float> out ((std::size_t) drumSynthParamCount, 0.0f);
+        for (std::size_t i = 0; i < kit; ++i)
+            for (int k = 0; k < drumSynthPatchParams; ++k)
+            {
+                auto v = (std::int32_t) u32 (8 + names + 4 * (i * (std::size_t) drumSynthPatchParams + (std::size_t) k));
+                if (k == 34)
+                    v += 48;
+                if (k == 36 && v == -1)
+                    v = 0;
+                for (std::size_t g = 0; g < 5 && g * kit + i < (std::size_t) drumSynthPatches; ++g)
+                    out[(g * kit + i) * (std::size_t) drumSynthPatchParams + (std::size_t) k] = (float) v;
+            }
+        out[(std::size_t) drumSynthEditorKeyIndex] = (float) std::clamp ((int) u32 (4) + 48, 0, 131);
+        out[(std::size_t) drumSynthEditorKeyIndex + 1] = (float) version;
+        return out;
+    }
     std::size_t pos = 8;
     for (int i = 0; i < drumSynthPatches; ++i)
     {

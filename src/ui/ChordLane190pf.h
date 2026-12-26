@@ -16,6 +16,7 @@
 // channels follow them. Header only: included by PlaylistComponent.cpp (its side in ChordLane190pf.inc) and the shot route.
 
 #include <algorithm>
+#include "engine/SafeText.h"
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -31,6 +32,7 @@
 #include "engine/AudioEngine.h"
 #include "ui/AudioToMidi.h"
 #include "ui/FlMods.h"
+#include "ui/HintBar.h" // round 190zk-C
 #include "ui/I18n.h"
 #include "ui/PlaylistComponent.h"
 #include "ui/SimpleLook.h"
@@ -43,7 +45,7 @@ namespace lynx
 // The lane's name of a chord in the spelling the app shows (flats when the note names use flats)
 inline juce::String chordLaneName (const SongChord& c)
 {
-    return juce::String::fromUTF8 (chordlane::name (c, notenames::currentFlats.load()).c_str());
+    return lynx::utf8text::toJuce (chordlane::name (c, notenames::currentFlats.load()));
 }
 
 // The chord picker (a block's menu and a new block's): the degree chords of the key in force there (triads, then a
@@ -57,10 +59,10 @@ inline void addChordPicker (juce::PopupMenu& menu, const Song& song, std::int64_
     const auto key = chordlane::keyAt (song, tick).value_or (projectkey::Key { 0, keyregions::majorScale() });
     menu.addSectionHeader (tr ("Chords of {0}", { juce::String (projectkey::rootName (key.root)) + " " + tr (notetools::flReferenceScales()[(std::size_t) std::max (0, key.flScale)].name) }));
     for (const auto& d : chordlane::degreeChords (key))
-        menu.addItem (juce::String::fromUTF8 (d.numeral.c_str()) + "\t" + chordLaneName (d.chord), true, same (d.chord), [pick, c = d.chord] { pick (c); });
+        menu.addItem (lynx::utf8text::toJuce (d.numeral) + "\t" + chordLaneName (d.chord), true, same (d.chord), [pick, c = d.chord] { pick (c); });
     juce::PopupMenu sevenths;
     for (const auto& d : chordlane::degreeChords (key, keyregions::DegreeSize::seventh))
-        sevenths.addItem (juce::String::fromUTF8 (d.numeral.c_str()) + "\t" + chordLaneName (d.chord), true, same (d.chord), [pick, c = d.chord] { pick (c); });
+        sevenths.addItem (lynx::utf8text::toJuce (d.numeral) + "\t" + chordLaneName (d.chord), true, same (d.chord), [pick, c = d.chord] { pick (c); });
     menu.addSubMenu (tr ("Sevenths"), sevenths);
     menu.addSeparator();
     juce::PopupMenu roots;
@@ -526,20 +528,30 @@ public:
         repaint();
     }
 
-    void detectFromAudio (int clipIndex)
+    // round 190zk-C (ledger D-chordTools:4.0:5692c0): a chord per bar, half bar (the default, as before) or beat, as for
+    // the notes; the hint then says how much of the clip got no clear chord (those steps stay empty)
+    void detectFromAudio (int clipIndex, chordlane::Resolution resolution = chordlane::Resolution::halfBar)
     {
         juce::Component::SafePointer<ChordLaneView> self (this);
-        detectClipNotes (engine, clipIndex, [self] (std::vector<chordlane::TimedNote> notes, std::int64_t from, std::int64_t to) {
+        detectClipNotes (engine, clipIndex, [self, resolution] (std::vector<chordlane::TimedNote> notes, std::int64_t from, std::int64_t to) {
             if (self == nullptr)
                 return;
-            const auto found = chordlane::detect (self->engine.getSong(), notes, from, to, chordlane::Resolution::halfBar);
+            const auto found = chordlane::detect (self->engine.getSong(), notes, from, to, resolution, 0.5);
             if (found.empty())
             {
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, tr ("Chord lane"), tr ("No chords were found in this audio."));
                 return;
             }
+            std::int64_t covered = 0;
+            for (const auto& c : found)
+                covered += std::max<std::int64_t> (0, c.end() - c.start);
+            const auto unsure = to > from ? juce::roundToInt (100.0 * (1.0 - (double) covered / (double) (to - from))) : 0;
             self->engine.editSong ([from, to, found] (Song& s) { chordlane::write (s, from, to, found); });
             self->repaint();
+            ui::postHint ({ tr ("{0} chords detected", { juce::String ((int) found.size()) }),
+                            unsure > 0 ? tr ("{0} % of the clip had no clear chord: left empty", { juce::String (juce::jlimit (0, 100, unsure)) }) : juce::String(),
+                            false, false },
+                          5000);
         });
     }
 
@@ -557,7 +569,15 @@ public:
         detect.addItem (tr ("A chord per beat"), [this] { detectFromNotes (chordlane::Resolution::beat); });
         menu.addSubMenu (tr ("Detect chords from the notes"), detect);
         const auto audio = selectedOf (ClipKind::audio);
-        menu.addItem (tr ("Detect chords from the selected audio clip"), audio.size() == 1, false, [this, clip = audio.empty() ? -1 : audio.front()] { detectFromAudio (clip); });
+        {
+            // round 190zk-C: the resolution, as for the notes (half a bar: the default the palette's action uses)
+            juce::PopupMenu fromAudio;
+            const auto clip = audio.empty() ? -1 : audio.front();
+            fromAudio.addItem (tr ("A chord per bar"), [this, clip] { detectFromAudio (clip, chordlane::Resolution::bar); });
+            fromAudio.addItem (tr ("A chord per half bar"), [this, clip] { detectFromAudio (clip, chordlane::Resolution::halfBar); });
+            fromAudio.addItem (tr ("A chord per beat"), [this, clip] { detectFromAudio (clip, chordlane::Resolution::beat); });
+            menu.addSubMenu (tr ("Detect chords from the selected audio clip"), fromAudio, audio.size() == 1);
+        }
         menu.addItem (tr ("Chords from the key regions"), [this] {
             const auto [from, to] = workRange();
             const auto found = chordlane::fromKeyRegions (engine.getSong(), from, std::max (to, from + engine.getSong().barAt (from).length));
@@ -597,7 +617,7 @@ public:
                     modes.addItem (tr (text), true, ch.followChords == mode, [this, c, m = mode] {
                         engine.editSong ([c, m] (Song& s) { s.channels[(std::size_t) c].followChords = (std::uint8_t) m; });
                     });
-                follow.addSubMenu (juce::String (c + 1) + "  " + juce::String::fromUTF8 (ch.name.c_str()), modes, true, nullptr, ch.followChords != 0);
+                follow.addSubMenu (juce::String (c + 1) + "  " + lynx::utf8text::toJuce (ch.name), modes, true, nullptr, ch.followChords != 0);
             }
             menu.addSubMenu (tr ("Channels that follow the chords"), follow, shown > 0);
         }

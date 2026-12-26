@@ -13,6 +13,7 @@
 // it exports a project (§1.2, §7.2; most demo patches then run 8× oversampled); during live playback it uses the live
 // pair (0x30C/0x304) and 4 096-point tables, as FL plays them.
 
+#include <complex>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -25,6 +26,14 @@ namespace lynx
 namespace sytrus
 {
 struct Patch; // parsed state + wavetables (immutable, shared)
+
+namespace testing
+{
+// the engine's radix-2 FFT (tests: its SSE2 butterflies give the scalar loop's bits)
+void fft (std::vector<std::complex<double>>& a, bool inverse);
+// irfft of n points of a spectrum 0 above bin `top` (bandLimited's path); top >= n: the full irfft
+void irfft (const std::vector<std::complex<double>>& X, std::size_t n, std::size_t top, std::vector<double>& y);
+}
 
 // Parses a Sytrus plugin state (record 0xD5 of an FL project, or an .fst's state) of any version FL's presets use (5…25;
 // round 190su, issue #288: the layouts of versions 5–16 in docs/analise/REA_rodada190su.md). nullptr if the state
@@ -56,9 +65,27 @@ std::optional<int> settingValue (const std::vector<std::uint8_t>& state, int set
 // writes it (clamped to the control's range) and re-stores the state; false if the state cannot be read
 bool setSetting (std::vector<std::uint8_t>& state, int setting, int value);
 
+// FL's own parameter numbers (round 190zf): FL's Sytrus parameter k (ProcessParam 0…596, core/FlGeneratorRanges.h) read
+// from / written into a state at the int it lives in, found by a walk of the state (the offsets move with the preset's
+// info text). setFlParam stores an old layout in today's, as setSetting; false / nothing for an unreadable state or a k
+// with no field (597…599)
+std::optional<int> flParamValue (const std::vector<std::uint8_t>& state, int k);
+bool setFlParam (std::vector<std::uint8_t>& state, int k, int value);
+
 // FL's automation of Sytrus' own parameters (round 190pi): the ones LYNX takes — 0 master level, 1 master LFO, 2 master
 // pitch, 18 Mod X, 19 Mod Y (FL's parameter numbers, the main page's controls)
 inline bool automatable (int param) noexcept { return (param >= 0 && param <= 2) || param == 18 || param == 19; }
+// round 190zf: the other parameters LYNX's engine plays live from FL's numbers (ChannelDef::engineRev 20 on): each
+// operator's volume (21 + 51·i) and each filter's cutoff, resonance, low, band and high (326 / 400 / 474 + 2…6)
+constexpr bool isLiveFlParam (int k) noexcept
+{
+    if (k >= 20 && k <= 325)
+        return (k - 20) % 51 == 1;
+    for (const int base : { 326, 400, 474 })
+        if (k >= base + 2 && k <= base + 6)
+            return true;
+    return false;
+}
 
 // Note of the engine (per FL note).
 struct NoteParams
@@ -93,6 +120,9 @@ public:
     const Patch* patch() const noexcept { return current.get(); }
     void setTempo (double bpm) noexcept;
     void setMaxPolyphony (int groups) noexcept { maxPoly = groups; }
+    // FLAT on a Chocolate filter whose cutoff moves rescales its damping as FL's DLL does (round 190wp; default on).
+    // Off: the ramped kernel ignores FLAT, as before (channels saved before ChannelDef::engineRev 15: round 190wp's 7, moved at rollup 190yj)
+    void setFlatRamp (bool on) noexcept;
 
     void noteOn (const NoteParams& note) noexcept;
     void release (std::int64_t id) noexcept;   // FL's Voice_Release for every voice of that note
@@ -106,6 +136,9 @@ public:
     // FL's automation of a main-page value (round 190pi): main int 0 (master level), 1 (master LFO), 2 (master pitch),
     // 190 / 191 (Mod X / Y) — the next notes take it, the sounding ones take the master level, LFO level and Mod X / Y
     void setMainValue (int mainIndex, int value) noexcept;
+    // round 190zf: a live value of FL's parameter k (isLiveFlParam, FL's raw value): operator volumes and the filters'
+    // cutoff / resonance / gains; the sounding voices follow, the next notes start from it
+    void setFlParam (int k, int value) noexcept;
     // FL's PITCH knob and main pitch, live (round 167a): the channel pitch the next note starts with (knob + fine tune +
     // main pitch, cents), and the channel's pitch now (every voice moves to it at once)
     void setNextLiveRef (float ref) noexcept;
@@ -117,6 +150,9 @@ public:
     void render (float* left, float* right, int n, float finalVol, float finalPan) noexcept;
 
     bool idle() const noexcept; // no voice, and the effects have been silent for 2 s
+    // round 190yp: while idle(), what render (n, …) does (only the running time advances), without buffers: the blocks
+    // the rack skipped, replayed before the next one
+    void advanceIdle (int n) noexcept;
     int activeVoices() const noexcept;
     // the patch follows the plugin's running time (GLOBAL LFOs, GLOBAL operator phase): render() must keep being
     // called while no voice sounds, as FL calls Gen_Render every block

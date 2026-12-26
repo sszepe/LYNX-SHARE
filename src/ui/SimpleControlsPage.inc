@@ -121,8 +121,10 @@ public:
         repaint();
     }
     void mouseDoubleClick (const juce::MouseEvent&) override { turnTo (resetValue); }
-    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
     {
+        if (! ui::wheelTurnsKnobs (e)) // (issue #457, round 190wc: Settings › "Mouse wheel on knobs and faders"; else the dock scrolls)
+            return juce::Component::mouseWheelMove (e, wheel);
         if (std::abs (wheel.deltaY) > 0.0f)
             turnTo (shown + (wheel.deltaY > 0.0f ? 0.02f : -0.02f));
     }
@@ -420,7 +422,7 @@ private:
             if (c.target.kind == AutomationTargetKind::mixerPan)
             {
                 const auto p = juce::roundToInt ((v - 0.5f) * 200.0f);
-                return p == 0 ? tr ("Centre") : juce::String (std::abs (p)) + (p < 0 ? " L" : " R");
+                return p == 0 ? tr ("Center") : juce::String (std::abs (p)) + (p < 0 ? " L" : " R");
             }
             if (c.target.kind == AutomationTargetKind::effectParam && owner.insert > 0 && owner.insert < (int) song.mixer.size()
                 && c.target.slot >= 0 && c.target.slot < (int) song.mixer[(std::size_t) owner.insert].effects.size())

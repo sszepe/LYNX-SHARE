@@ -1,7 +1,17 @@
 #include "engine/AudioEngine.h"
+#include "core/MidiInputTime.h" // round 190zn
+#include "core/VelocityMap.h" // round 190zb
+#include "core/CaptureCue.h" // round 190zb
+#include "engine/SafeText.h"
+#include "core/SampleFiles.h" // (round 190yw: samplePlayKey)
+#include "core/SafeLimits.h"
+#include "core/GaplessMp3.h" // round 190zb_c: the gapless MP3 extra (editSong)
+#include "core/FlResampler.h" // round 190zb_c: the export's Resampling (renderQualityNow)
 #include "platform/CrashGuard.h" // round 190rp: session steps around the device open
 #include "engine/DeviceGuard.h" // round 190rp: bounded device opens
 #include "engine/SafeWrite.h"
+#include "engine/DeviceSetupSave.h" // issue #512 (round 190yw): the PipeWire buffer saved
+#include "engine/RawMidiInput.h" // issue #474 (round 190xm)
 #include <cstring> // (round 190nw: the module import's sample files)
 #include "core/AutomationModes.h" // round 190pa (P21)
 #include "core/History.h" // (keepProjectClock: round 190re)
@@ -9,6 +19,7 @@
 #include "core/AutoLook.h"
 #include "core/NewClipColours.h"
 #include "core/SessionMixer.h"
+#include "core/Surround.h"
 
 #include "core/TransistorBass.h"
 #include "core/AraRegions.h"
@@ -60,6 +71,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <filesystem>
 #include <thread>
 #if defined(__GLIBC__)
  #include <malloc.h>
@@ -78,6 +90,7 @@
 #include "core/BlxImport.h"  // round 190jr: BandLab projects (.blx)
 #include "core/LmmsImport.h" // round 190tx: LMMS projects (.mmp, .mmpz)
 #include "engine/ProjectPackage.h"
+#include "engine/MidiFileIo.h" // (round 190yh: Import tracks from a MIDI file)
 #include "core/LoadTrace.h"
 #include "core/Instruments.h"
 #include "core/Denormals.h"
@@ -85,6 +98,7 @@
 #include "core/GrossBeat.h"
 #include "core/ProjectSafety.h"
 #include "core/SoftClip.h"
+#include "core/OutputGuard.h" // issue #468 (round 190wm)
 #include "core/Scheduler.h"
 #include "core/StretchDefer.h"
 #include "core/TrackStates.h"
@@ -93,6 +107,7 @@
 #include "engine/PipeWireDevice.h"
 #include "platform/LinuxRealtime.h"
 #include "engine/PowerHints.h"
+#include "core/Utf8Path.h"
 #include "platform/PowerThrottling.h"
 #include "engine/Metronome.h"
 #include "core/NoteTools.h"
@@ -103,6 +118,7 @@
 #include "engine/PluginSandbox.h"
 #include "core/PluginPresets.h"
 #include "flp/Flp.h"
+#include "engine/SafeParse.h"
 
 #if JUCE_WINDOWS
  #include <windows.h>
@@ -152,7 +168,7 @@ juce::File saveEmbeddedOnce (const juce::File& file, const std::vector<std::uint
 
 juce::String embeddedSampleFileName (const std::string& name, const juce::String& hash)
 {
-    auto stem = juce::String::fromUTF8 (name.c_str());
+    auto stem = lynx::utf8text::toJuce (name);
     juce::String ext (".wav");
     const auto dot = stem.lastIndexOfChar ('.');
     if (dot > 0)
@@ -191,6 +207,106 @@ std::unordered_set<std::uint64_t> remoteFreshTargets (const Song& before, const 
         for (const auto& effect : track.effects)
             if (! existing.contains (effect.instance.id)) fresh.insert (effect.instance.id);
     return fresh;
+}
+
+// Round 190zs (follow-up 5d of round 190zo): the hosted plugins a remote edit leaves as they were — a channel or a Mixer
+// slot at the same place, with the same instance, plugin and saved state, by instance id. Their live state is neither
+// captured for the edit nor part of its fence (remoteFenceOf): the edit does not restore them, and undo / redo of it
+// restore only what differs between its two songs. nullopt: the song before has a Patcher (the plugins inside it are not
+// followed here), so every live state is captured, as before.
+std::optional<std::unordered_set<std::uint64_t>> remoteUntouchedHosted (const Song& before, const Song& after)
+{
+    for (const auto& c : before.channels)
+        if (c.instrument == InstrumentKind::patcher)
+            return std::nullopt;
+    for (const auto& track : before.mixer)
+        for (const auto& fx : track.effects)
+            if (fx.kind == EffectKind::patcher)
+                return std::nullopt;
+    const auto samePlugin = [] (const PluginRef& a, const PluginRef& b) {
+        return a.id == b.id && a.playedBy == b.playedBy && (a.state.sharesWith (b.state) || a.state.str() == b.state.str());
+    };
+    std::unordered_set<std::uint64_t> same;
+    std::map<std::uint64_t, int> seen; // (an instance the edit doubled is not "as it was")
+    for (const auto& c : after.channels)
+        ++seen[c.instance.id];
+    for (const auto& track : after.mixer)
+        for (const auto& fx : track.effects)
+            ++seen[fx.instance.id];
+    for (std::size_t i = 0; i < std::min (before.channels.size(), after.channels.size()); ++i)
+    {
+        const auto& a = before.channels[i];
+        const auto& b = after.channels[i];
+        if (a.instrument == InstrumentKind::plugin && b.instrument == InstrumentKind::plugin && a.instance.id == b.instance.id && seen[b.instance.id] == 1
+            && samePlugin (a.plugin, b.plugin))
+            same.insert (a.instance.id);
+    }
+    for (std::size_t t = 0; t < std::min (before.mixer.size(), after.mixer.size()); ++t)
+        for (std::size_t k = 0; k < std::min (before.mixer[t].effects.size(), after.mixer[t].effects.size()); ++k)
+        {
+            const auto& a = before.mixer[t].effects[k];
+            const auto& b = after.mixer[t].effects[k];
+            if (a.kind == EffectKind::plugin && b.kind == EffectKind::plugin && a.instance.id == b.instance.id && seen[b.instance.id] == 1
+                && samePlugin (a.plugin, b.plugin))
+                same.insert (a.instance.id);
+        }
+    return same;
+}
+
+// (round 190zs, 5d) `next` was staged on the model before any capture: an instance whose state the edit did not set still
+// holds the model's bytes; it takes what was just captured for it (`base` = the model, `captured` = the model with the
+// captured states). Top-level channels and Mixer slots (a song with a Patcher captures before staging, as before).
+void carryCapturedStates (const Song& base, const Song& captured, Song& next)
+{
+    std::map<std::uint64_t, std::pair<const CowString*, const CowString*>> states; // id -> (model's, captured)
+    for (std::size_t i = 0; i < std::min (base.channels.size(), captured.channels.size()); ++i)
+        if (base.channels[i].instrument == InstrumentKind::plugin && ! captured.channels[i].plugin.state.sharesWith (base.channels[i].plugin.state))
+            states[base.channels[i].instance.id] = { &base.channels[i].plugin.state, &captured.channels[i].plugin.state };
+    for (std::size_t t = 0; t < std::min (base.mixer.size(), captured.mixer.size()); ++t)
+        for (std::size_t k = 0; k < std::min (base.mixer[t].effects.size(), captured.mixer[t].effects.size()); ++k)
+            if (base.mixer[t].effects[k].kind == EffectKind::plugin && ! captured.mixer[t].effects[k].plugin.state.sharesWith (base.mixer[t].effects[k].plugin.state))
+                states[base.mixer[t].effects[k].instance.id] = { &base.mixer[t].effects[k].plugin.state, &captured.mixer[t].effects[k].plugin.state };
+    if (states.empty())
+        return;
+    // (the same buffer as the model's; an empty state has none)
+    const auto unchanged = [] (const CowString& a, const CowString& b) { return a.sharesWith (b) || (a.empty() && b.empty()); };
+    const Song& seen = next;
+    for (std::size_t i = 0; i < seen.channels.size(); ++i)
+        if (const auto it = states.find (seen.channels[i].instance.id);
+            it != states.end() && seen.channels[i].instrument == InstrumentKind::plugin && unchanged (seen.channels[i].plugin.state, *it->second.first))
+            next.channels[i].plugin.state = *it->second.second;
+    for (std::size_t t = 0; t < seen.mixer.size(); ++t)
+        for (std::size_t k = 0; k < seen.mixer[t].effects.size(); ++k)
+            if (const auto it = states.find (seen.mixer[t].effects[k].instance.id);
+                it != states.end() && seen.mixer[t].effects[k].kind == EffectKind::plugin && unchanged (seen.mixer[t].effects[k].plugin.state, *it->second.first))
+                next.mixer[t].effects[k].plugin.state = *it->second.second;
+}
+
+// (round 190zs, 5d) undo / redo of a remote step that left `skip` as they were: those instances keep the state they have
+// now (`now`: the model with the states just captured) instead of taking the step's saved bytes, which were never captured
+// for it (the step did not change them, so moving across it must not either)
+void keepUntouchedStates (const Song& now, Song& target, const std::unordered_set<std::uint64_t>& skip)
+{
+    std::map<std::uint64_t, const CowString*> current;
+    for (const auto& c : now.channels)
+        if (c.instrument == InstrumentKind::plugin && skip.count (c.instance.id) > 0)
+            current[c.instance.id] = &c.plugin.state;
+    for (const auto& track : now.mixer)
+        for (const auto& fx : track.effects)
+            if (fx.kind == EffectKind::plugin && skip.count (fx.instance.id) > 0)
+                current[fx.instance.id] = &fx.plugin.state;
+    if (current.empty())
+        return;
+    const Song& seen = target;
+    for (std::size_t i = 0; i < seen.channels.size(); ++i)
+        if (const auto it = current.find (seen.channels[i].instance.id); it != current.end() && seen.channels[i].instrument == InstrumentKind::plugin
+                                                                          && ! seen.channels[i].plugin.state.sharesWith (*it->second))
+            target.channels[i].plugin.state = *it->second;
+    for (std::size_t t = 0; t < seen.mixer.size(); ++t)
+        for (std::size_t k = 0; k < seen.mixer[t].effects.size(); ++k)
+            if (const auto it = current.find (seen.mixer[t].effects[k].instance.id); it != current.end() && seen.mixer[t].effects[k].kind == EffectKind::plugin
+                                                                                      && ! seen.mixer[t].effects[k].plugin.state.sharesWith (*it->second))
+                target.mixer[t].effects[k].plugin.state = *it->second;
 }
 
 void adoptCapturedRemoteDevices (Song& model, RackState& published, Song&& captured)
@@ -619,7 +735,7 @@ struct AudioEngine::DeviceStateSaver final : public juce::ChangeListener
 // after every device change (issue #13). In order, so the newest setup is the one left on disk.
 void AudioEngine::saveAudioDeviceState()
 {
-    if (auto xml = deviceManager.createStateXml())
+    if (auto xml = deviceSetupToSave (deviceManager)) // (issue #512: with PipeWire's buffer, engine/DeviceSetupSave.h)
         fileJobs.post ([text = xml->toString(), file = audioDeviceFile()] { safewrite::replaceWithText (file, text); });
 }
 
@@ -809,7 +925,7 @@ void AudioEngine::openAudioDevice()
 
     // 0 inputs, 2 outputs; the device of the last session (Settings › Audio) if it is still there, else the default.
     // (round 190rp: not after a session that hung or ended inside this open: skipSavedDevice)
-    const auto saved = skipSavedDevice ? std::unique_ptr<juce::XmlElement>() : juce::XmlDocument::parse (audioDeviceFile());
+    const auto saved = skipSavedDevice ? std::unique_ptr<juce::XmlElement>() : safeparse::parseXml (audioDeviceFile()); // (round 190xd: depth limit)
     // (round 190go) the MIDI ports the saved setup names open with the MIDI devices (openMidiDevices: LYNX's MIDI
     // settings decide which inputs are open anyway), not on the audio device's way: JUCE opened them here (~0.1-0.2 s)
     if (saved != nullptr)
@@ -884,6 +1000,12 @@ void AudioEngine::openMidiDevices()
                 deviceManager.setDefaultMidiOutputDevice (out.identifier);
                 break;
             }
+    // issue #474 (round 190xm): LYNX's raw MIDI inputs (Linux), opened with the others by enableAllMidiInputs
+    if (rawMidi == nullptr)
+        rawMidi = std::make_unique<RawMidiInputs> ([this] (const std::string& name, const juce::MidiMessage& m) {
+            const juce::SpinLock::ScopedLockType lock (midiInputLock);
+            handleMidiInput (nullptr, name, m, true);
+        });
     enableAllMidiInputs();
     configureMidiOutputs();
     midiSync.sendAllNotesOff(); // FL's "Send all notes off": on init and after a render
@@ -917,6 +1039,7 @@ AudioEngine::~AudioEngine()
     }
     previewAlive->store (false); // (round 190aq: a preview still being prepared ends without touching the engine)
     previewJobs.stop();
+    stopLazySamples(); // (round 190xe: its reader is joined before the engine goes)
     stretchWorker = nullptr; // (round 190un: its render reads the sample library; it is cancelled and joined first)
     stopTimer();
     rackExchange.dispose = nullptr; // (from here the racks are freed at once)
@@ -949,6 +1072,7 @@ AudioEngine::~AudioEngine()
     mark ("quit:   engine: previews, racks, takes, record thread");
     prefetcher = nullptr;
     midiDevicesChanged = {};
+    rawMidi = nullptr; // (issue #474: its readers stop before the queues they feed go)
     deviceStateSaver = nullptr;
     deviceManager.removeMidiInputDeviceCallback ({}, this);
     deviceManager.removeAudioCallback (this);
@@ -1008,6 +1132,48 @@ void AudioEngine::buildInitialGraph()
     jassert (graph.getConnections().size() == 4);
 }
 
+namespace
+{
+// Round 190zn (issue #517, freeze when exporting with a plugin's window open): a plugin is set up again (VST3's
+// setupProcessing / setActive, a plugin's prepare, release and reset) on the message thread, the VST3 rule: JUCE's VST3
+// host takes the message manager's lock for it. From an export's own thread that lock waited for the message thread, and
+// a JUCE plugin with its editor open runs its own messages on LYNX's message thread (VST3's IRunLoop, LV2's idle
+// callback): a plugin that waits for its own messages while it is set up (ZL Equalizer 2 on Linux) then waited for a
+// thread that waited for it. LYNX and the "Exporting audio..." window stopped drawing for good. Here the set-up runs
+// on the message thread while the render's thread waits for it. A message thread that does not take it within
+// `timeoutMs` (one that is blocked: a render the message thread waits for) leaves it to this thread, as before; once
+// the message thread has started it, this thread waits for it to finish (never both at once).
+void setUpOnMessageThread (const std::function<void()>& f, int timeoutMs = 10000)
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || mm->isThisTheMessageThread() || AudioEngine::setUpOnRenderThreadForTest().load())
+    {
+        f();
+        return;
+    }
+    struct Handshake
+    {
+        juce::WaitableEvent done;
+        std::atomic<int> state { 0 }; // 0 waiting, 1 taken by the message thread, 2 left to the render's thread
+    };
+    auto handshake = std::make_shared<Handshake>();
+    juce::MessageManager::callAsync ([f, handshake] {
+        auto waiting = 0;
+        if (! handshake->state.compare_exchange_strong (waiting, 1))
+            return;
+        f();
+        handshake->done.signal();
+    });
+    if (handshake->done.wait (timeoutMs))
+        return;
+    auto waiting = 0;
+    if (handshake->state.compare_exchange_strong (waiting, 2))
+        f();
+    else
+        handshake->done.wait (-1); // (the message thread is in it now)
+}
+} // namespace
+
 std::atomic<int>& AudioEngine::offlineRendersRunning() noexcept
 {
     static std::atomic<int> count { 0 };
@@ -1027,6 +1193,7 @@ RenderStream::Setup AudioEngine::streamSetup (const RenderOptions& options, int 
     setup.keepOvers = options.keepOvers;
     setup.ditherBits = options.ditherBits;
     setup.ditherShaping = options.ditherShaping;
+    setup.ditherKind = options.ditherKind;
     setup.output = options.output;
     setup.capture = options.capture;
     return setup;
@@ -1057,9 +1224,9 @@ float AudioEngine::renderOffline (const RenderOptions& options)
     // "HQ for all plugins" (REA round 134): engines with FL render-quality settings use them (Sytrus) and HQ switches
     // are forced on; without it the export keeps the playback quality
     setOfflineRendering (options.hqAllPlugins);
+    flrs::renderQualityNow().store (juce::jlimit (1, 9, options.interpolation), std::memory_order_relaxed); // (round 190zb_c)
     setRenderInProgress (true); // (whatever the quality: LYNX Soundfont waits for a font that is still loading, issue #138)
     setHqForAllPlugins (options.hqAllPlugins);
-    setPluginsRenderMode (true); // and hosted plugins are told an export is running (FL: "notify about rendering mode")
     transport.sampleRate.store (sampleRate);
     // Round 190ou: a render plays from the song's start at the song's tempo, as on a new engine. A second render on the
     // same engine started where the first had stopped (the transport kept its end position, past a pattern's end: a
@@ -1069,39 +1236,18 @@ float AudioEngine::renderOffline (const RenderOptions& options)
     // round 164c: JUCE's graph builds its render sequence on the message thread. Prepared from the Export window's
     // thread it rebuilt later (asynchronously) and rendered silence until then: the first ~0.05–2 s of the song were
     // lost (the transport kept moving). It is prepared on the message thread, and the render waits for that.
-    {
-        auto prepareGraph = [this, sampleRate] {
-            graph.setPlayConfigDetails (0, 2, sampleRate, blockSize);
-            graph.prepareToPlay (sampleRate, blockSize);
-        };
-        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-        if (mm == nullptr || mm->isThisTheMessageThread())
-            prepareGraph();
-        else
-        {
-            struct Handshake
-            {
-                juce::WaitableEvent done;
-                std::atomic<bool> abandoned { false };
-            };
-            auto handshake = std::make_shared<Handshake>();
-            juce::MessageManager::callAsync ([prepareGraph, handshake] {
-                if (handshake->abandoned.load())
-                    return;
-                prepareGraph();
-                handshake->done.signal();
-            });
-            if (! handshake->done.wait (10000)) // (a message thread that is blocked: as before)
-            {
-                handshake->abandoned = true;
-                prepareGraph();
-            }
-        }
-    }
+    // Round 190zn (issue #517): the hosted plugins are told an export runs (FL: "notify about rendering mode"; their set-up
+    // again) and reset there too, before it (setUpOnMessageThread)
+    setUpOnMessageThread ([this, sampleRate] {
+        setPluginsRenderMode (true);
+        graph.setPlayConfigDetails (0, 2, sampleRate, blockSize);
+        graph.prepareToPlay (sampleRate, blockSize);
+    });
 
     if (rackProcessor != nullptr)
     {
         rackProcessor->setMetering (false); // nobody looks at the meters during the render
+        rackProcessor->armRenderModeSwitch (options.hqAllPlugins); // (round 190wv, W4 P7: the instruments in their render mode)
         rackProcessor->setMetronomeAllowed (options.includeMetronome);
     }
 
@@ -1146,16 +1292,21 @@ float AudioEngine::renderOffline (const RenderOptions& options)
     const auto hardware = shared == nullptr && options.hardware != nullptr;
     const auto hardwareTrim = stream.getSetup().trim;
     const auto wasActive = hwOutput.active.load();
+    const auto foldBefore = hwOutput.masterFold.load();
     if (hardware)
     {
         hwOutput.clear();
+        hardwareRenderRunning.store (true);
+        hwOutput.masterFold.store (false); // (round 190ya: the N-channel Master's channels 3… go to their buses, unfolded)
         hwOutput.active.store (true);
     }
-    const juce::ScopeGuard hardwareBack { [this, hardware, wasActive] {
+    const juce::ScopeGuard hardwareBack { [this, hardware, wasActive, foldBefore] {
         if (hardware)
         {
             hwOutput.clear();
             hwOutput.active.store (wasActive);
+            hardwareRenderRunning.store (false);
+            hwOutput.masterFold.store (foldBefore);
         }
     } };
 
@@ -1222,10 +1373,13 @@ float AudioEngine::renderOffline (const RenderOptions& options)
     {
         rackProcessor->setMetering (true);
         rackProcessor->setMetronomeAllowed (true);
+        rackProcessor->armRenderModeSwitch (false);
     }
 
-    graph.releaseResources();
-    setPluginsRenderMode (false);
+    setUpOnMessageThread ([this] { // (round 190zn, issue #517: the plugins set up again on the message thread)
+        graph.releaseResources();
+        setPluginsRenderMode (false);
+    });
     setOfflineRendering (false);
     setRenderInProgress (false);
     setHqForAllPlugins (false);
@@ -1531,6 +1685,52 @@ int AudioEngine::lowLatencyBypassedLatency (int track, int slot) const noexcept
                : 0;
 }
 
+std::vector<const Effect*> AudioEngine::deltaUnitsNow()
+{
+    std::vector<const Effect*> units;
+    deltaListened.erase (std::remove_if (deltaListened.begin(), deltaListened.end(), [] (const std::weak_ptr<Effect>& w) { return w.expired(); }),
+                         deltaListened.end());
+    for (const auto& weak : deltaListened)
+        if (const auto unit = weak.lock())
+            units.push_back (unit.get());
+    return units;
+}
+
+bool AudioEngine::slotDelta (int track, int slot) const
+{
+    if (deltaListened.empty()) // (painted for every slot: nothing to look up while none is on)
+        return false;
+    const auto unit = getEffect (track, slot);
+    if (unit == nullptr)
+        return false;
+    for (const auto& weak : deltaListened)
+        if (weak.lock() == unit)
+            return true;
+    return false;
+}
+
+void AudioEngine::setSlotDelta (int track, int slot, bool on)
+{
+    const auto unit = getEffect (track, slot);
+    if (unit == nullptr || slotDelta (track, slot) == on)
+        return;
+    if (on)
+        deltaListened.push_back (unit);
+    else
+        deltaListened.erase (std::remove_if (deltaListened.begin(), deltaListened.end(), [&unit] (const std::weak_ptr<Effect>& w) { return w.lock() == unit; }),
+                             deltaListened.end());
+    publishSong();
+}
+
+int AudioEngine::slotDeltaCount() const
+{
+    int n = 0;
+    for (int t = 0; t < (int) lastPublishedShape.deltaSlots.size(); ++t)
+        for (auto m = (unsigned) lastPublishedShape.deltaSlots[(std::size_t) t]; m != 0; m &= m - 1)
+            ++n;
+    return n;
+}
+
 int AudioEngine::lowLatencyBypassedCount() const noexcept
 {
     int count = 0;
@@ -1558,6 +1758,13 @@ void AudioEngine::setRecordOptions (const RecordOptions& options)
 
 void AudioEngine::startPlayback()
 {
+    // round 190zo-D: a project is opening (its samples being read): Play waits for it instead of playing the old one
+    if (openingProject.load())
+    {
+        playAfterOpen = true;
+        sendChangeMessage();
+        return;
+    }
     if (! transport.recording.load())
     {
         // FL's Wait for input with "Only when recording" off (round 190ld): Play alone waits for the first note too
@@ -1792,10 +1999,76 @@ void AudioEngine::previewFile (const juce::File& file, double startFraction, boo
     previewStartFraction = startFraction; // (round 190iz: kept for the in-time preview prepared on the worker)
     previewFull = full || fullSamplePreview;
     ++previewSerial; // (a preview still being prepared is dropped)
+    previewSerialNow.store (previewSerial, std::memory_order_release);
     previewTiming = {};
     if (preview == nullptr)
         return;
-    auto sample = file.existsAsFile() ? samples.load (file.getFullPathName()) : nullptr;
+    if (! file.existsAsFile())
+    {
+        previewHeld = nullptr;
+        setPreviewRange (nullptr);
+        preview->playBrowser (nullptr);
+        return;
+    }
+    const auto path = file.getFullPathName();
+    if (auto sample = samples.findLoaded (path))
+    {
+        previewLoaded (path, std::move (sample)); // (decoded already: at once, as it always played)
+        return;
+    }
+
+    // Round 191c: the decode (seconds for a long file on a busy disk: the monkey's 2-8 s UI stalls under load) runs on the
+    // preview's worker; what was playing stops now, and the file plays as soon as it is decoded unless another file was
+    // clicked meanwhile
+    preview->playBrowser (nullptr);
+    previewTiming.path = path;
+    previewTiming.loading = true;
+    previewJobs.post ([this, alive = previewAlive, serial = previewSerial, path]() {
+        if (! alive->load() || previewSerialNow.load (std::memory_order_acquire) != serial)
+            return; // (a newer click: its own decode comes next)
+        auto sample = samples.load (path);
+        {
+            const std::lock_guard<std::mutex> lock (previewResultLock);
+            PreviewResult r;
+            r.serial = serial;
+            r.path = path;
+            r.sample = sample;
+            r.out = std::move (sample);
+            r.decodedOnly = true;
+            previewResults.push_back (std::move (r));
+        }
+        juce::MessageManager::callAsync ([this, alive] {
+            if (alive->load())
+                takePreviewResults();
+        });
+    });
+}
+
+void AudioEngine::loadSampleLater (const juce::String& path, std::shared_ptr<const std::atomic<std::uint64_t>> wanted, std::uint64_t serial,
+                                   std::function<void (std::shared_ptr<const SampleData>)> done)
+{
+    if (auto held = samples.findLoaded (path))
+    {
+        done (std::move (held));
+        return;
+    }
+    previewJobs.post ([this, alive = previewAlive, path, wanted = std::move (wanted), serial, done = std::move (done)]() mutable {
+        if (! alive->load() || (wanted != nullptr && wanted->load (std::memory_order_acquire) != serial))
+            return;
+        auto sample = samples.load (path);
+        juce::MessageManager::callAsync ([alive, sample = std::move (sample), done = std::move (done)]() mutable {
+            if (alive->load())
+                done (std::move (sample));
+        });
+    });
+}
+
+void AudioEngine::previewLoaded (const juce::String& path, std::shared_ptr<const SampleData> sample)
+{
+    previewTiming = {};
+    previewHeld = sample;
+    if (preview == nullptr)
+        return;
     if (! previewInTime || sample == nullptr)
     {
         setPreviewRange (sample.get());
@@ -1805,8 +2078,7 @@ void AudioEngine::previewFile (const juce::File& file, double startFraction, boo
 
     // "Preview in time" (round 190aq, core/PreviewTempo.h): the file's tempo from its ACID beats or its name (cheap,
     // here), else from LYNX's tempo detection (on the worker); a file that can have none plays as it always did
-    const auto path = file.getFullPathName();
-    const auto name = file.getFileName().toStdString();
+    const auto name = juce::File (path).getFileName().toStdString();
     const auto external = transport.overrideBpm(); // (an external clock's or the Link session's tempo)
     const auto projectBpm = external > 0.0 ? external : transport.bpm.load (std::memory_order_relaxed);
     auto found = previewtempo::quick (*sample, name);
@@ -1908,6 +2180,11 @@ void AudioEngine::takePreviewResults()
         }
         if (r.serial != previewSerial || preview == nullptr)
             continue; // another file was clicked meanwhile (or the preview was stopped)
+        if (r.decodedOnly) // (round 191c: the file is decoded; its tempo and stretch, when wanted, come next)
+        {
+            previewLoaded (r.path, std::move (r.sample));
+            continue;
+        }
         lastPreviewPrepareMs = r.timing.prepareMs;
         if (! r.timing.inTime)
         {
@@ -1922,8 +2199,17 @@ void AudioEngine::takePreviewResults()
 
 void AudioEngine::finishPreviewJobs()
 {
-    previewJobs.waitIdle();
-    takePreviewResults();
+    // (round 191c: a decoded file may post its tempo / stretch job in takePreviewResults: that one is waited for too)
+    for (;;)
+    {
+        previewJobs.waitIdle();
+        {
+            const std::lock_guard<std::mutex> lock (previewResultLock);
+            if (previewResults.empty())
+                break;
+        }
+        takePreviewResults();
+    }
 }
 
 void AudioEngine::startPreviewInTime (const juce::String& path, std::shared_ptr<const SampleData> sample, const PreviewTiming& timing)
@@ -2041,6 +2327,8 @@ void AudioEngine::logPlayedNote (int channel, int key, float velocity, bool on, 
         scoreLog.noteOn (ms, channel, key, velocity, tick, recorded);
     else
         scoreLog.noteOff (ms, channel, key);
+    if (on && ! recorded) // (round 190zb: Capture MIDI's dot)
+        lastUncapturedMs.store (ms, std::memory_order_relaxed);
     if (stepEditOn.load (std::memory_order_relaxed) && stepEditQueue.size() < 512)
         stepEditQueue.push_back ({ channel, key, velocity, on });
 }
@@ -2151,7 +2439,7 @@ void AudioEngine::sendLiveNote (int channel, int key, float velocity, bool on, b
     e.channel = channel;
     e.key = key;
     e.velocity = velocity;
-    liveEvents.push (e);
+    liveBacklog.push (liveEvents, e);
     // (round 170d: recorded during the count-in too, at the audio clock's position)
     const auto now = juce::Time::getMillisecondCounterHiRes();
     const auto taking = record && transport.recording.load() && (transport.playing.load() || isCountingIn());
@@ -2175,7 +2463,7 @@ void AudioEngine::sendGuiNote (int channel, int key, float velocity, bool on)
     e.channel = channel;
     e.key = key;
     e.velocity = velocity;
-    liveEvents.push (e);
+    liveBacklog.push (liveEvents, e);
     const auto now = juce::Time::getMillisecondCounterHiRes();
     const auto taking = transport.recording.load() && (transport.playing.load() || isCountingIn());
     logPlayedNote (channel, key, velocity, on, transport.playing.load() ? recordTickFor (now) : -1.0, taking);
@@ -2200,6 +2488,30 @@ void AudioEngine::panic()
             w.store (0);
 }
 
+// Issue #468 (round 191m): the input loop guard's analysis (core/LoopGuard.h), message thread, about ten times a second
+bool AudioEngine::loopGuardTick (bool now)
+{
+    if (! loopguard::enabled().load (std::memory_order_relaxed))
+    {
+        if (loopGuard.isHeld())
+            resumeInputMonitoring();
+        return false;
+    }
+    const auto ms = juce::Time::getMillisecondCounterHiRes();
+    if (! now && ms - loopGuardAtMs < 90.0)
+        return false;
+    loopGuardAtMs = ms;
+    const auto tripped = loopGuard.update();
+    liveInput.monitorHeld.store (loopGuard.isHeld(), std::memory_order_relaxed);
+    return tripped;
+}
+
+void AudioEngine::resumeInputMonitoring()
+{
+    loopGuard.resume();
+    liveInput.monitorHeld.store (false, std::memory_order_relaxed);
+}
+
 void AudioEngine::stopSound()
 {
     panic();
@@ -2221,6 +2533,11 @@ double AudioEngine::songPlayheadTicks() const noexcept
     const auto tick = juce::jmax (0.0, transport.positionTicks.load (std::memory_order_relaxed));
     if (song.loopPlays() || liveInput.linearSong.load (std::memory_order_relaxed))
         return tick;
+    // issue #431 (round 190xm): stopped, a position past the end of an arranged song is shown where it is. FL 2026's ruler
+    // click sets the song position there unclamped (the ruler's handler FUN_00e57670 -> FUN_011e7a10) and Play goes back to
+    // the start at once (FUN_00d0d4c0; LYNX's audio thread does the same, transportReached -> songWrap)
+    if (! transport.playing.load (std::memory_order_relaxed) && song.mode == PlayMode::song && songwrap::arranged (song))
+        return tick;
     // round 190uq: with nothing arranged the transport runs on (core/SongWrap.h). The Clip-launch layout shows it running
     // on, as Live's empty Arrangement does; the Pattern and Simple layouts show FL's empty song looping its bar
     if (! songwrap::arranged (song) && layoutstyle::current() == layoutstyle::Style::clipLaunch)
@@ -2239,7 +2556,7 @@ double AudioEngine::playheadAdvanceTicks() const noexcept
 LiveClock AudioEngine::liveClock() const noexcept
 {
     LiveClock c;
-    c.timeMs = blockTimeMs.load (std::memory_order_acquire);
+    c.timeMs = blockTimeMs.load (std::memory_order_acquire) > 0.0 ? clockTimeMs.load (std::memory_order_relaxed) : 0.0; // (round 190xd)
     c.tick = clockTick.load (std::memory_order_relaxed);
     c.ticksPerMs = clockTicksPerMs.load (std::memory_order_relaxed);
     c.running = clockRunning.load (std::memory_order_relaxed);
@@ -2285,6 +2602,11 @@ CaptureResult AudioEngine::captureMidi()
     if (result.newestMs > lastCaptureMs)
         lastCaptureMs = result.newestMs;
     return result;
+}
+
+bool AudioEngine::captureReady() const
+{
+    return capturecue::ready (lastUncapturedMs.load (std::memory_order_relaxed), lastCaptureMs, juce::Time::getMillisecondCounterHiRes());
 }
 
 CaptureResult AudioEngine::captureMidiToSlot (int track, int scene, int& placed, bool& into)
@@ -2379,18 +2701,22 @@ AudioEngine::LiveRecording AudioEngine::liveRecording() const
     {
         const auto now = transport.playing.load() ? estimatedPositionNow() : lastPlayingTick;
         auto preview = recorder.preview (song, now);
+        // (issue #538: a track's new clip, once its first notes made it; before, no pattern has the take yet)
+        const auto takePattern = noteTakeTrack >= 0 ? noteTakePattern : song.currentPattern;
         live.notes = true;
-        live.pattern = song.currentPattern;
+        live.pattern = takePattern;
         live.held = std::move (preview.notes);
         if (song.mode == PlayMode::song && preview.origin >= 0)
         {
             // the take's clip (placed with its first finished note) or, before it, where it will be placed
             const Clip* clip = nullptr;
             for (const auto& c : song.playlist)
-                if (c.kind == ClipKind::pattern && c.pattern == song.currentPattern && c.start - c.offset == preview.origin
+                if (c.kind == ClipKind::pattern && takePattern >= 0 && c.pattern == takePattern && c.start - c.offset == preview.origin
                     && (clip == nullptr || c.end() > clip->end()))
                     clip = &c;
-            live.track = clip != nullptr ? clip->track : patternClipTrack (song, song.barAt (preview.origin).tick);
+            live.track = clip != nullptr ? clip->track
+                         : noteTakeTrack >= 0 ? noteTakeTrack
+                                              : patternClipTrack (song, song.barAt (preview.origin).tick);
             live.from = clip != nullptr ? clip->start : preview.origin;
             live.origin = preview.origin;
             auto to = preview.reach;
@@ -2478,8 +2804,8 @@ void AudioEngine::updateAudioRecording()
         if (take->failed.load() && recordingError.isEmpty())
         {
             recordingError = take->writer.error().empty() ? juce::String ("could not write ") + take->file.getFullPathName()
-                                                          : juce::String::fromUTF8 (take->writer.error().c_str()) + ": " + take->file.getFullPathName();
-            notify (InputIssue::failed, take->track, recordingError);
+                                                          : lynx::utf8text::toJuce (take->writer.error()) + ": " + take->file.getFullPathName();
+            notifyFileFailed (take->track, recordingError, take->file, take->writer.osError());
         }
 
     // playback stopped (or recording turned off) with something recorded: close the takes
@@ -2537,6 +2863,8 @@ AudioEngine::RecordingSettings loadRecordingSettings()
             s.pingOutput = juce::jlimit (0, 63, value.getIntValue());
         else if (key == "pingInput")
             s.pingInput = juce::jlimit (0, 63, value.getIntValue());
+        else if (key == "measureOnOpen") // (round 190zn)
+            s.measureOnOpen = value.getIntValue() != 0;
         else if (key == "measured") // measured=<samples>\t<setup key>
             s.measured[value.fromFirstOccurrenceOf ("\t", false, false).toStdString()] = value.upToFirstOccurrenceOf ("\t", false, false).getIntValue();
     }
@@ -2562,8 +2890,10 @@ void AudioEngine::setRecordingSettings (const RecordingSettings& settings)
          << "useMeasured=" << (settings.useMeasured ? 1 : 0) << "\n"
          << "pingOutput=" << settings.pingOutput << "\n"
          << "pingInput=" << settings.pingInput << "\n";
+    if (settings.measureOnOpen) // (round 190zn; written only when on)
+        text << "measureOnOpen=1\n";
     for (const auto& [key, samples] : settings.measured)
-        text << "measured=" << samples << "\t" << juce::String::fromUTF8 (key.c_str()) << "\n";
+        text << "measured=" << samples << "\t" << lynx::utf8text::toJuce (key) << "\n";
     if (deviceStateSaver != nullptr) // (a headless engine — tests, export — keeps the user's file as it is)
         safewrite::replaceWithText (recordingSettingsFile(), text);
     sendChangeMessage();
@@ -2595,7 +2925,7 @@ takes::Latency AudioEngine::currentLatency() const
     return l;
 }
 
-juce::String AudioEngine::startLatencyPing()
+juce::String AudioEngine::startLatencyPing (float clickLevel)
 {
     auto* device = deviceManager.getCurrentAudioDevice();
     if (device == nullptr)
@@ -2625,8 +2955,34 @@ juce::String AudioEngine::startLatencyPing()
     pingInput = slotOf (device->getActiveInputChannels(), in);
     pingOutputs = { slotOf (device->getActiveOutputChannels(), out), slotOf (device->getActiveOutputChannels(), out + 1) };
     const auto rate = device->getCurrentSampleRate() > 0.0 ? device->getCurrentSampleRate() : 48000.0;
-    ping.start (8, juce::jmax (4096, (int) (rate / 4.0)), 0.5f);
+    // round 190zn (190zm finding 2): when the clicks do not come back, 3 s of noise at -12 dBFS, found again by
+    // correlation (a loopback as quiet as -88 dB; core/TakeRecording.h)
+    autoPing = false;
+    ping.start (8, juce::jmax (4096, (int) (rate / 4.0)), clickLevel, 3.0, rate, juce::Decibels::decibelsToGain (-12.0f), 0.5);
     return {};
+}
+
+// Round 190zn (RecordingSettings::measureOnOpen; 190zm finding 5): a second after the device opened, with an input open and
+// the transport stopped, the ping runs by itself; its result replaces this setup's stored round trip when it is good,
+// and otherwise leaves it as it was. Message thread (the engine's timer).
+void AudioEngine::pingAfterDeviceOpen()
+{
+    if (autoPing && ! ping.isRunning())
+    {
+        autoPing = false;
+        autoPingResult = finishLatencyPing();
+        autoPingEndedMs = juce::jmax<juce::uint32> (1, juce::Time::getMillisecondCounter());
+        return;
+    }
+    const auto opened = deviceOpenedMs.load();
+    if (opened == 0 || juce::Time::getMillisecondCounter() - opened < 1000)
+        return;
+    deviceOpenedMs.store (0);
+    if (! recordingSettings.measureOnOpen || ping.isRunning() || transport.playing.load() || transport.recording.load() || isCountingIn()
+        || heldForExport() || offlineRendersRunning().load() > 0 || ! hasAudioInput())
+        return;
+    if (startLatencyPing().isEmpty())
+        autoPing = true;
 }
 
 takes::LatencyPing::Result AudioEngine::finishLatencyPing()
@@ -2789,19 +3145,21 @@ void AudioEngine::startAudioTake()
 
     const auto now = juce::Time::getCurrentTime();
     std::vector<std::shared_ptr<Take>> made;
+    juce::File failedFile; // (round 191s: the first take that could not be created, for the explaining dialog)
+    writeblock::OsError failedError;
 
     int tapsUsed = 0;
     for (const auto& w : wanted)
     {
         juce::String insert;
         if (w.track >= 0) // (round 190to: the Master's take is "<project>_<date>_Master", FL's name, raw a09)
-            insert = ! song.mixer[(std::size_t) w.track].name.empty() ? juce::String::fromUTF8 (song.mixer[(std::size_t) w.track].name.c_str())
+            insert = ! song.mixer[(std::size_t) w.track].name.empty() ? lynx::utf8text::toJuce (song.mixer[(std::size_t) w.track].name)
                      : w.track == 0                                    ? juce::String ("Master")
                                                                        : "Insert " + juce::String (w.track);
         if (w.dry)
             insert += " DI"; // the dry take of "also record the dry input (LYNX)"
         juce::File file;
-        auto recordTo = w.track >= 0 ? juce::String::fromUTF8 (song.mixer[(std::size_t) w.track].recordTo.c_str()) : juce::String();
+        auto recordTo = w.track >= 0 ? lynx::utf8text::toJuce (song.mixer[(std::size_t) w.track].recordTo) : juce::String();
         if (! juce::File::isAbsolutePath (recordTo)) // (an imported "C:\\..." on Linux / macOS: not a place here; round 190ri)
             recordTo.clear();
         if (w.dry && recordTo.isNotEmpty())
@@ -2813,17 +3171,17 @@ void AudioEngine::startAudioTake()
             const auto target = juce::File (recordTo).withFileExtension (".wav");
             target.getParentDirectory().createDirectory();
             const auto unique = safety::uniqueName (target.getFileNameWithoutExtension().toStdString(), [&target, &made] (const std::string& n) {
-                const auto f = target.getSiblingFile (juce::String::fromUTF8 (n.c_str()) + ".wav");
+                const auto f = target.getSiblingFile (lynx::utf8text::toJuce (n) + ".wav");
                 return f.exists() || std::any_of (made.begin(), made.end(), [&f] (const std::shared_ptr<Take>& t) { return t->file == f; });
             });
-            file = target.getSiblingFile (juce::String::fromUTF8 (unique.c_str()) + ".wav");
+            file = target.getSiblingFile (lynx::utf8text::toJuce (unique) + ".wav");
         }
         else if (recordingSettings.trackTakeNames)
         {
             // "<Insert>_Take<N>.wav", N raised until the name is free (round 163)
             for (int n = 1; n < 100000; ++n)
             {
-                file = folder.getChildFile (juce::File::createLegalFileName (juce::String::fromUTF8 (takes::takeName (insert.toStdString(), n).c_str())) + ".wav");
+                file = folder.getChildFile (juce::File::createLegalFileName (lynx::utf8text::toJuce (takes::takeName (insert.toStdString(), n))) + ".wav");
                 if (! file.exists() && std::none_of (made.begin(), made.end(), [&file] (const std::shared_ptr<Take>& t) { return t->file == file; }))
                     break;
             }
@@ -2831,13 +3189,12 @@ void AudioEngine::startAudioTake()
         else
         {
             // FL's name (REA round 134): "<project>_<yyyy-mm-dd hh-mm-ss>_<insert name>", "_2", "_3"... when taken
-            const auto name = juce::File::createLegalFileName (juce::String::fromUTF8 (
-                safety::recordingName (recordingStem.toStdString(), now.getYear(), now.getMonth() + 1, now.getDayOfMonth(), now.getHours(),
-                                       now.getMinutes(), now.getSeconds(), insert.toStdString()).c_str()));
+            const auto name = juce::File::createLegalFileName (lynx::utf8text::toJuce (safety::recordingName (recordingStem.toStdString(), now.getYear(), now.getMonth() + 1, now.getDayOfMonth(), now.getHours(),
+                                       now.getMinutes(), now.getSeconds(), insert.toStdString())));
             const auto unique = safety::uniqueName (name.toStdString(), [&folder] (const std::string& n) {
-                return folder.getChildFile (juce::String::fromUTF8 (n.c_str()) + ".wav").exists();
+                return folder.getChildFile (lynx::utf8text::toJuce (n) + ".wav").exists();
             });
-            file = folder.getChildFile (juce::String::fromUTF8 (unique.c_str()) + ".wav");
+            file = folder.getChildFile (lynx::utf8text::toJuce (unique) + ".wav");
         }
 
         auto take = std::make_shared<Take>();
@@ -2873,13 +3230,18 @@ void AudioEngine::startAudioTake()
         if (! take->writer.open (file.getFullPathName().toStdString(), takeSampleRate, w.channels, format, 1.0, 5.0, phase))
         {
             recordingError = utf8 ("could not create ") + file.getFullPathName();
+            if (failedFile == juce::File())
+            {
+                failedFile = file;
+                failedError = take->writer.osError();
+            }
             continue;
         }
         made.push_back (std::move (take));
     }
 
     if (recordingError.isNotEmpty())
-        notify (InputIssue::failed, 0, recordingError);
+        notifyFileFailed (0, recordingError, failedFile, failedError);
 
     takeStartTick.store (-1.0);
     takeFrames.store (0);
@@ -2926,7 +3288,7 @@ void AudioEngine::writeJournals()
         j.playlistTrack = -1;
         j.project = recordingStem.toStdString();
         const auto journal = journalFor (take->file);
-        safewrite::replaceWithText (journal, juce::String::fromUTF8 (takes::journalText (j).c_str()));
+        safewrite::replaceWithText (journal, lynx::utf8text::toJuce (takes::journalText (j)));
         list.addIfNotAlreadyThere (journal.getFullPathName());
         ++k;
     }
@@ -3092,7 +3454,10 @@ void AudioEngine::finishAudioTake()
 
     // FL: Loop record over a loop region, without a punch
     const auto loopRecorded = recordOptions.loopRecord && ! keepPunch.has_value() && song.mode == PlayMode::song && song.loopPlays();
-    const takes::TakeOptions takeOptions { loopRecorded, recordOptions.mode == RecordMode::overdub, recordOptions.lastLoopPassPlays };
+    // (FL sets its group / name flags only with "Auto-create audio clip" on, FUN_0126e690: round 190xr)
+    const takes::TakeOptions takeOptions { loopRecorded, recordOptions.mode == RecordMode::overdub, recordOptions.lastLoopPassPlays,
+                                           recordOptions.autoCreateClip && recordOptions.groupLoopTakes,
+                                           recordOptions.autoCreateClip && recordOptions.autoNameTracks };
     // (one undo step for every take of the recording; placeTakeClips places each file on its own, in this order)
     editSong ([made, takeOptions] (Song& s) {
         for (const auto& [file, parts] : made)
@@ -3146,7 +3511,7 @@ int AudioEngine::placeRecoveredTakes (const std::vector<takes::Journal>& recover
         const auto placement = takes::place (j.firstTick, (double) frames * j.ticksPerSample, j.ticksPerSample, j.latency);
         if (! placement.valid())
             continue;
-        const juce::File wav (juce::String::fromUTF8 (j.wav.c_str()));
+        const juce::File wav (lynx::utf8text::toJuce (j.wav));
         placed.push_back ({ { j.wav, wav.getFileNameWithoutExtension().toStdString(), j.insert }, takes::punch (placement, {}) });
     }
     if (! placed.empty())
@@ -3163,7 +3528,7 @@ void AudioEngine::forgetInterruptedTakes (const std::vector<takes::Journal>& rec
     juce::StringArray list (juce::StringArray::fromLines (inProgressFile().loadFileAsString()));
     for (const auto& j : recovered)
     {
-        const auto journal = journalFor (juce::File (juce::String::fromUTF8 (j.wav.c_str())));
+        const auto journal = journalFor (juce::File (lynx::utf8text::toJuce (j.wav)));
         journal.deleteFile();
         list.removeString (journal.getFullPathName());
     }
@@ -3215,7 +3580,13 @@ bool AudioEngine::hasAudioInput() const
 
 void AudioEngine::notify (InputIssue issue, int track, const juce::String& detail)
 {
-    recordingNotice = { issue, track, detail };
+    recordingNotice = { issue, track, detail, {}, {} };
+    sendChangeMessage();
+}
+
+void AudioEngine::notifyFileFailed (int track, const juce::String& detail, const juce::File& file, writeblock::OsError error)
+{
+    recordingNotice = { InputIssue::failed, track, detail, file, error };
     sendChangeMessage();
 }
 
@@ -3351,14 +3722,29 @@ void AudioEngine::setInsertRecordDryToo (int track, bool on)
 
 void AudioEngine::handleIncomingMidiMessage (juce::MidiInput* source, const juce::MidiMessage& m)
 {
+    const juce::SpinLock::ScopedLockType lock (midiInputLock); // (issue #474: the raw ports' readers are MIDI threads too)
     handleMidiInput (source, source != nullptr ? source->getName().toStdString() : std::string(), m);
 }
 
-void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& deviceName, const juce::MidiMessage& m)
+// The time a MIDI input message counts from (round 190zn: core/MidiInputTime.h). Round 190zq-B: on Windows' whole-millisecond
+// stamps each input learns its own distance from them (CoarseStampPorts), so a port whose stamps run 1.8 ms early does not
+// keep them for notes that came on time. MIDI threads.
+double AudioEngine::midiEventTimeMs (const std::string& deviceName, const juce::MidiMessage& m) noexcept
+{
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    const auto stamped = m.getTimeStamp() * 1000.0;
+    if (! midiin::coarseStamps())
+        return midiin::eventTimeMs (stamped, now, false);
+    const juce::SpinLock::ScopedLockType lock (coarseStampLock);
+    return coarseStampPorts.timeMs (std::hash<std::string> {}(deviceName), stamped, now);
+}
+
+void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& deviceName, const juce::MidiMessage& m, bool rawPort)
 {
     // MIDI thread: queues and atomics only (and a short copy of the device settings)
     prefs::MidiInputPrefs device;
     auto velocityCurve = prefs::VelocityCurve::linear;
+    auto mappedVelocity = -1.0f; // (round 190zb: the note on velocity mapping's output, -1 = none)
     auto locked = -1; // a channel that "receives notes from" this device (FL's channel lock)
     auto jumpChannel = 0;
     std::uint8_t inputSource = 0; // round 190jl: NoteEvent::source (0 = unknown)
@@ -3367,6 +3753,8 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
         const auto& name = deviceName;
         device = midiPrefsShared.input (name);
         velocityCurve = midiPrefsShared.velocity;
+        if (velocityTableOn && m.isNoteOn()) // round 190zb: FL's note on velocity mapping curve, before everything else
+            mappedVelocity = velocityTable[(std::size_t) juce::jlimit (0, 127, (int) m.getVelocity())];
         const auto midiChannel = m.getChannel();
         for (const auto& l : noteLocks)
             if (l.device == name && (l.midiChannel == 0 || l.midiChannel == midiChannel))
@@ -3389,8 +3777,10 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
     if (! device.enabled)
         return;
 
-    // the external clock LYNX follows (round 165f): clock, start / stop / continue, song position
-    if (m.getRawDataSize() > 0 && (m.getRawData()[0] >= 0xf2) && source != nullptr && midiSync.handleInput (source->getName(), m))
+    // the external clock LYNX follows (round 165f): clock, start / stop / continue, song position; round 190zz: MIDI Time
+    // Code too (quarter frames F1, the full-frame SysEx; other SysEx goes on as before)
+    if (m.getRawDataSize() > 0 && (m.getRawData()[0] >= 0xf0) && (source != nullptr || rawPort)
+        && midiSync.handleInput (source != nullptr ? source->getName() : lynx::utf8text::toJuce (deviceName), m))
         return;
 
     midiActivity.fetch_add (1, std::memory_order_relaxed); // the toolbar's MIDI input light
@@ -3462,9 +3852,7 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
             auto tick = 0.0;
             if (taking)
             {
-                const auto now = juce::Time::getMillisecondCounterHiRes();
-                const auto stamped = m.getTimeStamp() * 1000.0;
-                tick = recordTickFor (std::abs (stamped - now) < 1000.0 ? stamped : now);
+                tick = recordTickFor (midiEventTimeMs (deviceName, m));
             }
             for (int k = 0; k < count; ++k)
             {
@@ -3536,13 +3924,24 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
     {
         const auto cc = m.getControllerNumber();
         controllerQueue.push ({ cc, m.getChannel() - 1, m.getControllerValue(), device.port });
+        // round 190xr: FL's step edit, "If you have a sustain pedal, press it to skip steps" (manual "Step edit"): the
+        // pedal going down is a skip (MainComponent::applyStepEdit); a half-pedal's stream of values counts once
+        if (cc == 64 && stepEditOn.load (std::memory_order_relaxed))
+        {
+            if (m.getControllerValue() < 64)
+                stepPedalDown.store (false, std::memory_order_relaxed);
+            else if (! stepPedalDown.exchange (true, std::memory_order_relaxed))
+            {
+                const juce::SpinLock::ScopedLockType lock (scoreLogLock);
+                if (stepEditQueue.size() < 512)
+                    stepEditQueue.push_back ({ -1, 0, 0.0f, true, true });
+            }
+        }
         // FL's "Foot pedal controls note off" (round 187a [DECOMP FUN_00fdb260]): with it on, CC 64 / CC 66 hold the
         // played channels' notes and don't reach the plugins
         if (const auto mode = PedalHold::modeFor (cc, m.getControllerValue()); mode >= 0 && footPedalNoteOff.load (std::memory_order_relaxed))
         {
-            const auto now = juce::Time::getMillisecondCounterHiRes();
-            const auto stamped = m.getTimeStamp() * 1000.0;
-            const auto tick = recordTickFor (std::abs (stamped - now) < 1000.0 ? stamped : now);
+            const auto tick = recordTickFor (midiEventTimeMs (deviceName, m));
             const auto taking = transport.recording.load() && (transport.playing.load() || isCountingIn());
             auto pedal = [&] (int channel) {
                 pedalHold.setMode (channel, mode, [&] (int key) {
@@ -3626,10 +4025,10 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
         count = midiHeld.noteOff (m.getNoteNumber(), targets);
 
     // the time the device stamped the message with (JUCE: getMillisecondCounterHiRes / 1000), not when this thread got
-    // to it; a stamp from elsewhere (0, another clock) falls back to now (round 170d)
-    const auto now = juce::Time::getMillisecondCounterHiRes();
-    const auto stamped = m.getTimeStamp() * 1000.0;
-    const auto eventMs = std::abs (stamped - now) < 1000.0 ? stamped : now;
+    // to it; a stamp from elsewhere (0, another clock) falls back to now (round 170d). Round 190zn (190zm finding 4):
+    // Windows' whole-millisecond stamps give way to the callback's own time when it runs within 2 ms of them
+    // (core/MidiInputTime.h); round 190zq-B: within 2 ms of the port's own usual distance from them (midiEventTimeMs)
+    const auto eventMs = midiEventTimeMs (deviceName, m);
     const auto taking = transport.recording.load() && (transport.playing.load() || isCountingIn());
     const auto tick = recordTickFor (eventMs);
 
@@ -3680,7 +4079,8 @@ void AudioEngine::handleMidiInput (juce::MidiInput* source, const std::string& d
             push (targets[i], false, 0.0f);
         if (! on && pedalHold.noteOff (targets[i].channel, targets[i].key))
             continue;
-        push (targets[i], on, on ? prefs::mapPluginVelocity (m.getFloatVelocity(), ownVelocity[i] & 0xff, ownVelocity[i] >> 8, velocityCurve) : 0.0f);
+        push (targets[i], on, on ? prefs::mapPluginVelocity (mappedVelocity >= 0.0f ? mappedVelocity : m.getFloatVelocity(), ownVelocity[i] & 0xff,
+                                                             ownVelocity[i] >> 8, velocityCurve) : 0.0f);
     }
 }
 
@@ -3705,21 +4105,42 @@ void AudioEngine::enableAllMidiInputs()
         if (deviceManager.isMidiInputDeviceEnabled (device.identifier))
             open.push_back (device.identifier.toStdString());
     }
+    // issue #474 (round 190xm): LYNX's raw MIDI ports (ids "raw:hw:X,Y") go through the same plan
+    const auto rawPorts = getRawMidiPorts();
+    for (const auto& port : rawPorts)
+    {
+        const auto id = RawMidiInputs::idOf (port);
+        available.push_back ({ id, port.name });
+        if (rawMidi != nullptr && rawMidi->isOpen (id))
+            open.push_back (id);
+    }
+    const auto isOpenNow = [this] (const std::string& id) {
+        return RawMidiInputs::isRawId (id) ? rawMidi != nullptr && rawMidi->isOpen (id) : deviceManager.isMidiInputDeviceEnabled (juce::String (id));
+    };
+    const auto setOpen = [this, &rawPorts] (const std::string& id, bool on) {
+        if (! RawMidiInputs::isRawId (id))
+            deviceManager.setMidiInputDeviceEnabled (juce::String (id), on);
+        else if (rawMidi != nullptr && ! on)
+            rawMidi->close (id);
+        else if (rawMidi != nullptr)
+            for (const auto& port : rawPorts)
+                if (RawMidiInputs::idOf (port) == id)
+                    rawMidi->open (port);
+    };
     // round 190gh (B8): an input that was open and is no longer listed (unplugged) is closed at once
     for (const auto& id : lastMidiInputIds)
-        if (std::none_of (available.begin(), available.end(), [&id] (const prefs::MidiPort& p) { return p.id == id; })
-            && deviceManager.isMidiInputDeviceEnabled (juce::String (id)))
+        if (std::none_of (available.begin(), available.end(), [&id] (const prefs::MidiPort& p) { return p.id == id; }) && isOpenNow (id))
             open.push_back (id);
 
     const auto plan = prefs::planMidiInputs (midiPrefs, available, lastMidiInputIds, open);
     for (const auto* list : { &plan.close, &plan.gone })
         for (const auto& id : *list)
-            deviceManager.setMidiInputDeviceEnabled (juce::String (id), false);
+            setOpen (id, false);
     for (const auto& id : plan.reopen) // it went away and came back: the old handle may be dead
-        deviceManager.setMidiInputDeviceEnabled (juce::String (id), false);
+        setOpen (id, false);
     for (const auto* list : { &plan.reopen, &plan.open })
         for (const auto& id : *list)
-            deviceManager.setMidiInputDeviceEnabled (juce::String (id), true);
+            setOpen (id, true);
 
     lastMidiInputIds.clear();
     for (const auto& port : available)
@@ -3756,9 +4177,9 @@ void AudioEngine::enableAllMidiInputs()
         configureMidiOutputs(); // (sync / notes-off / port outputs: closed when gone, opened again by name)
         juce::StringArray added, removed;
         for (const auto& n : change.added)
-            added.add (juce::String::fromUTF8 (n.c_str()));
+            added.add (lynx::utf8text::toJuce (n));
         for (const auto& n : change.removed)
-            removed.add (juce::String::fromUTF8 (n.c_str()));
+            removed.add (lynx::utf8text::toJuce (n));
         if (onMidiDevicesChanged && (! added.isEmpty() || ! removed.isEmpty()))
             onMidiDevicesChanged (added, removed);
         sendChangeMessage();
@@ -3784,7 +4205,35 @@ void AudioEngine::reconnectMidiInputs()
     for (const auto& device : juce::MidiInput::getAvailableDevices())
         if (deviceManager.isMidiInputDeviceEnabled (device.identifier))
             deviceManager.setMidiInputDeviceEnabled (device.identifier, false);
+    if (rawMidi != nullptr) // (issue #474: the raw ports too)
+        rawMidi->closeAll();
     enableAllMidiInputs();
+}
+
+std::vector<rawmidi::Port> AudioEngine::getRawMidiPorts() const
+{
+    return RawMidiInputs::list (midiPrefs.rawInputs, midiPrefs.rawAlways);
+}
+
+rawmidi::Error AudioEngine::getRawMidiError (const std::string& name) const
+{
+    return rawMidi != nullptr ? rawMidi->error (name) : rawmidi::Error::none;
+}
+
+void AudioEngine::standInRawMidi (std::function<std::vector<std::pair<rawmidi::Address, std::string>>()> ports, std::function<bool()> sequencer)
+{
+    RawMidiInputs::stand().ports = std::move (ports);
+    RawMidiInputs::stand().sequencer = std::move (sequencer);
+}
+
+juce::StringArray AudioEngine::getMidiInputNames() const
+{
+    juce::StringArray names;
+    for (const auto& d : juce::MidiInput::getAvailableDevices())
+        names.add (d.name);
+    for (const auto& port : getRawMidiPorts())
+        names.addIfNotAlreadyThere (lynx::utf8text::toJuce (port.name));
+    return names;
 }
 
 void AudioEngine::configureMidiOutputs()
@@ -3806,8 +4255,12 @@ void AudioEngine::setMidiPrefs (const prefs::MidiPrefs& p, bool save)
 {
     midiPrefs = p;
     {
+        const auto curve = velmap::fromPrefs (p.velocityMap); // (round 190zb: FL's note on velocity mapping)
+        const auto table = velmap::table (curve);
         const juce::SpinLock::ScopedLockType lock (midiPrefsLock);
         midiPrefsShared = p;
+        velocityTable = table;
+        velocityTableOn = ! velmap::isStraight (curve);
     }
     publishRenderAheadTargets(); // (round 190gq: a MIDI input's own target channel is played live)
     performanceMidiChannel.store (p.performanceChannel);
@@ -3861,6 +4314,184 @@ void AudioEngine::setLinkStartStopSync (bool on)
     setMidiPrefs (p);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Round 190xe: samples read after the open. Live's Sample Reference.als holds 2,677 Session audio clips, each its own file:
+// reading and decoding them all before the rack was built took most of its 133 s open and 2.9 GB. Files only the clip grid
+// plays are read after the open instead, from the disk cache (memory-mapped, SampleLibrary::loadMapped), and their
+// channels get them in batches (one rack build per batch, the channels' records in the last rack made unlike them, as
+// reloadSampleEverywhere does). Until then such a channel is silent.
+std::vector<std::string> AudioEngine::lazySamplesOf (const Song& song)
+{
+    std::set<int> played; // the channels a Playlist clip plays
+    for (const auto& c : song.playlist)
+        if (c.channel >= 0)
+            played.insert (c.channel);
+    std::map<std::string, bool> paths; // path → only grid-played audio-clip channels use it
+    const auto mark = [&paths] (const std::string& p, bool gridOnly) {
+        if (p.empty())
+            return;
+        const auto [it, fresh] = paths.emplace (p, gridOnly);
+        if (! fresh)
+            it->second = it->second && gridOnly;
+    };
+    for (std::size_t i = 0; i < song.channels.size(); ++i)
+    {
+        const auto& c = song.channels[i];
+        mark (c.samplePath, c.instrument == InstrumentKind::audioClip && c.zones.empty() && played.count ((int) i) == 0);
+        for (const auto& z : c.zones)
+            mark (z.path, false);
+    }
+    for (const auto& track : song.mixer)
+        for (const auto& fx : track.effects)
+            mark (fx.samplePath, false);
+    std::vector<std::string> out;
+    for (const auto& [p, lazyOk] : paths)
+        if (lazyOk)
+            out.push_back (p);
+    if (out.size() < lazySampleMinimum)
+        out.clear();
+    return out;
+}
+
+int AudioEngine::lazySamplesLeft() const
+{
+    const std::scoped_lock l (lazyLock);
+    return (int) lazyPending.size();
+}
+
+bool AudioEngine::isLazySample (const std::string& path) const
+{
+    const std::scoped_lock l (lazyLock);
+    return ! lazyPending.empty() && lazyPending.count (path) > 0;
+}
+
+void AudioEngine::stopLazySamples()
+{
+    lazyStop = true;
+    if (lazyReader.joinable())
+        lazyReader.join();
+    lazyStop = false;
+    ++lazyGeneration;
+    const std::scoped_lock l (lazyLock);
+    lazyPending.clear();
+}
+
+void AudioEngine::startLazySamples (std::vector<std::string> paths, const Song& song)
+{
+    stopLazySamples();
+    if (paths.empty())
+        return;
+    {
+        const std::scoped_lock l (lazyLock);
+        lazyPending.insert (paths.begin(), paths.end());
+    }
+    // the clips that follow the tempo: their stretched copy is made here too (the stretch the rack asks for, as the
+    // loader's: RackState::build), so the rack build that adopts them finds it ready instead of stretching on the
+    // message thread. (Clips with FL's precomputed effects are stretched by the rack, as before.)
+    struct Stretch
+    {
+        SamplerSettings sampler;
+        bool clip = false;
+        int engineRev = 0; // (round 190zk-C: FL's slice modes from revision 22, as RackRenderer)
+    };
+    std::map<std::string, std::vector<Stretch>> stretches;
+    {
+        const std::set<std::string> lazySet (paths.begin(), paths.end());
+        for (const auto& c : song.channels)
+            if ((c.instrument == InstrumentKind::sampler || c.instrument == InstrumentKind::audioClip) && c.zones.empty() && c.sampler.keepPitch
+                && c.sampler.stretchBeats > 0.0f && lazySet.count (c.samplePath) > 0)
+            {
+                const auto clip = c.instrument == InstrumentKind::audioClip;
+                if ((clip ? c.sampler.precompute.any() : precompute::needed (c.sampler)) && c.sampler.warp.empty())
+                    continue;
+                stretches[c.samplePath].push_back ({ c.sampler, clip, c.engineRev });
+            }
+    }
+    const auto bpm = std::max (1.0, song.bpm);
+    const auto generation = lazyGeneration.load();
+    lazyReader = std::thread ([this, generation, bpm, paths = std::move (paths), stretches = std::move (stretches)] {
+        powerhints::lowerWorkerThread();
+        const stretchdetail::CancelScope cancel (&lazyStop); // (a stretch under way gives up when the project goes)
+        SampleLibrary library; // (the process's one cache: the rack finds what this reads)
+        std::vector<std::string> batch;
+        std::vector<std::shared_ptr<const SampleData>> held; // kept until the rack that plays them is built
+        auto lastPost = std::chrono::steady_clock::now();
+        const auto post = [&] {
+            if (batch.empty())
+                return;
+            auto engine = this;
+            auto names = std::move (batch);
+            auto keep = std::move (held);
+            batch.clear();
+            held.clear();
+            lastPost = std::chrono::steady_clock::now();
+            juce::MessageManager::callAsync ([engine, generation, names = std::move (names), keep = std::move (keep)] {
+                {
+                    const std::scoped_lock l (liveEnginesLock());
+                    if (liveEnginesSet().count (engine) == 0)
+                        return;
+                }
+                if (engine->lazyGeneration.load() == generation)
+                    engine->adoptLazySamples (names);
+            });
+        };
+        for (const auto& p : paths)
+        {
+            if (lazyStop.load())
+                return;
+            const auto t = std::chrono::steady_clock::now();
+            const auto name = lynx::utf8text::toJuce (p);
+            if (auto data = library.loadMapped (name))
+            {
+                if (const auto it = stretches.find (p); it != stretches.end() && data->frames() > 0)
+                    for (const auto& st : it->second)
+                    {
+                        if (lazyStop.load())
+                            return;
+                        const auto target = st.sampler.stretchBeats * 60.0 / bpm;
+                        const auto ratio = target / ((double) precompute::stretchedFrames (data, st.sampler, st.clip) / data->sampleRate);
+                        const auto map = warpStretchMap (st.sampler.warp, (double) data->frames(), data->sampleRate, (double) std::llround ((double) data->frames() * ratio));
+                        if (auto stretched = library.loadStretched (name, ratio, st.sampler.stretchMethod, (double) st.sampler.stretchPitch, map,
+                                                                    stretchOptionsOf (st.sampler, st.engineRev)))
+                            held.push_back (std::move (stretched));
+                    }
+                held.push_back (std::move (data));
+            }
+            loadtrace::add ("lazy_sample_read", loadtrace::msSince (t));
+            batch.push_back (p);
+            // a batch a second at most (each one is a rack build), the first one sooner
+            if (std::chrono::steady_clock::now() - lastPost > std::chrono::milliseconds (held.size() < 32 ? 1000 : 400) && batch.size() >= 16)
+                post();
+        }
+        post();
+    });
+}
+
+void AudioEngine::adoptLazySamples (const std::vector<std::string>& paths)
+{
+    std::set<std::string> now;
+    {
+        const std::scoped_lock l (lazyLock);
+        for (const auto& p : paths)
+            if (lazyPending.erase (p) > 0)
+                now.insert (p);
+    }
+    if (now.empty())
+        return;
+    bool any = false;
+    auto& last = lastPublishedShape.song.channels.edit();
+    for (auto& c : last)
+        if (now.count (c.samplePath) > 0)
+        {
+            c.samplePath.clear();
+            c.instrument = InstrumentKind::patcher; // (never reused: another instrument is made, with its sample)
+            any = true;
+        }
+    const loadtrace::Scope timing ("lazy_sample_adopt");
+    if (any)
+        publishSong();
+}
+
 int AudioEngine::reloadSampleEverywhere (const juce::String& path, bool& araKept)
 {
     // Round 190tg: the sample's decoded copy on disk was damaged (SampleLibrary's check after the open); it is decoded
@@ -3907,7 +4538,7 @@ int AudioEngine::restretchAll()
     for (const auto& c : song.channels)
         if ((c.instrument == InstrumentKind::sampler || c.instrument == InstrumentKind::audioClip) && ! c.samplePath.empty()
             && c.sampler.keepPitch && c.sampler.stretchBeats > 0.0f)
-            samples.forget (juce::String::fromUTF8 (c.samplePath.c_str()));
+            samples.forget (lynx::utf8text::toJuce (c.samplePath));
     lastPublishedShape.song.bpm = -1.0; // (no stretched channel is kept from the last rack: each one is built again)
     publishSong();
     return count;
@@ -3917,6 +4548,20 @@ double AudioEngine::shownTempo() const noexcept
 {
     const auto session = abletonLink.isEnabled() ? abletonLink.sessionTempo() : 0.0;
     return session > 0.0 ? session : song.bpm;
+}
+
+double AudioEngine::displayedTempo() noexcept
+{
+    const auto base = shownTempo();
+    if (abletonLink.isEnabled() && abletonLink.sessionTempo() > 0.0)
+        return base;
+    if (transport.playing.load (std::memory_order_relaxed))
+    {
+        const auto now = transport.songTempoNow.load (std::memory_order_relaxed);
+        playedTempo = transport.songTempoMap.load (std::memory_order_relaxed) && now > 0.0 ? now : 0.0;
+        playedTempoBase = base;
+    }
+    return playedTempo > 0.0 && playedTempoBase == base ? playedTempo : base;
 }
 
 void AudioEngine::setUndoLevels (int levels)
@@ -3932,6 +4577,9 @@ juce::StringArray AudioEngine::getActiveMidiInputs() const
     for (const auto& device : juce::MidiInput::getAvailableDevices())
         if (deviceManager.isMidiInputDeviceEnabled (device.identifier))
             names.add (device.name);
+    if (rawMidi != nullptr) // (issue #474)
+        for (const auto& name : rawMidi->openNames())
+            names.add (lynx::utf8text::toJuce (name));
 
     return names;
 }
@@ -3965,6 +4613,10 @@ void AudioEngine::setRecording (bool shouldRecord)
 {
     if (shouldRecord && ! transport.recording.load())
         recordingError = {}; // a new attempt
+    // issue #538 (round 191n): the Clip-launch and Simple layouts record notes into the track's new clip on the timeline
+    // (Live's Arrangement Record), so the take is a Song-mode take; switched before Play, as FL's one-click record does
+    if (shouldRecord && ! transport.recording.load() && song.mode != PlayMode::song && ! transport.playing.load() && noteTakeTarget() >= 0)
+        editSong ([] (Song& s) { s.mode = PlayMode::song; }, false);
     transport.recording.store (shouldRecord);
     liveInput.recording.store (shouldRecord);
     updateRecording();
@@ -4042,8 +4694,16 @@ void AudioEngine::updateRecording()
         if (recorder.isActive())
             return;
 
+        // issue #538 (round 191n): the Clip-launch and Simple layouts' take goes into a new clip of the armed track (Song
+        // mode; recording turned on while Pattern mode played switches now)
+        noteTakeTrack = noteTakeTarget();
+        noteTakePattern = -1;
+        if (noteTakeTrack >= 0 && song.mode != PlayMode::song)
+            editSong ([] (Song& s) { s.mode = PlayMode::song; }, false);
+
         const auto& pattern = std::as_const (song).activePattern();
         recorder.begin (pattern.effectiveLength (song.meter()));
+        recorder.setFreshClip (noteTakeTrack >= 0);
         // Pattern mode with Loop record off (round 170e5, FL's "never" play end [DECOMP 0x11d4800]): the pattern plays
         // once from the start of this pass and on past its end; the notes stay where they were played, so it grows
         if (recordloop::patternLinear (song.mode, recordOptions.loopRecord))
@@ -4126,22 +4786,67 @@ void AudioEngine::updateRecording()
     if (! recorder.isActive() && liveInput.patternOrigin.load (std::memory_order_relaxed) >= 0.0)
         liveInput.patternOrigin.store (-1.0); // the take is over: the pattern loops again
 
-    if (notes.empty())
-        return;
+    if (! notes.empty())
+    {
+        // the whole take is a single undo step: overdub or replace, quantised to the record grid; in song mode the notes
+        // go where they were played and a clip of the pattern is placed from the bar of the take's first note (FL; round
+        // 168k: they used to fold into the pattern's first bars)
+        const auto options = recordOptions;
+        editSong ([&] (Song& s) {
+            TakeQuantize q;
+            q.grid = options.quantise;
+            q.starts = options.quantiseStarts;
+            q.end = options.noteEnd;
+            q.stepSequencer = options.toStepSequencer;
+            // (Pattern mode switched on during the take: no place on the timeline, so FL's take, the notes kept)
+            if (noteTakeTrack < 0 || s.mode != PlayMode::song || recorder.songOrigin() < 0)
+            {
+                commitNoteBatch (s, recorder, std::move (notes), options.mode, q, takeClearedChannels, options.placeSongClip, ! takeHasUndoStep);
+                return;
+            }
+            // issue #538 (round 191n): the track's new clip (a track clip, core/TrackClips.h), made with the take's first
+            // notes and placed on the track at the bar of the first one; it grows with the take. A clip the user deleted
+            // meanwhile is made again.
+            auto fresh = false;
+            if (noteTakePattern < 0 || noteTakePattern >= (int) s.patterns.size() || ! s.patterns[(std::size_t) noteTakePattern].trackClip
+                || std::none_of (s.playlist.begin(), s.playlist.end(), [this] (const Clip& c) {
+                       return c.kind == ClipKind::pattern && c.pattern == noteTakePattern && c.track == noteTakeTrack;
+                   }))
+            {
+                noteTakePattern = trackclips::newClip (s, noteTakeTrack, s.barTicks());
+                fresh = true;
+            }
+            commitNoteBatch (s, recorder, std::move (notes), options.mode, q, takeClearedChannels, true, fresh, noteTakePattern, noteTakeTrack);
+        }, ! takeHasUndoStep);
+        takeHasUndoStep = true;
+    }
 
-    // the whole take is a single undo step: overdub or replace, quantised to the record grid; in song mode the notes
-    // go where they were played and a clip of the pattern is placed from the bar of the take's first note (FL; round
-    // 168k: they used to fold into the pattern's first bars)
-    const auto options = recordOptions;
-    editSong ([&] (Song& s) {
-        TakeQuantize q;
-        q.grid = options.quantise;
-        q.starts = options.quantiseStarts;
-        q.end = options.noteEnd;
-        q.stepSequencer = options.toStepSequencer;
-        commitNoteBatch (s, recorder, std::move (notes), options.mode, q, takeClearedChannels, options.placeSongClip, ! takeHasUndoStep);
-    }, ! takeHasUndoStep);
-    takeHasUndoStep = true;
+    if (! recorder.isActive() && noteTakeTrack >= 0)
+    {
+        lastTrackTake = { noteTakeTrack, noteTakePattern };
+        noteTakeTrack = noteTakePattern = -1; // the take is over
+        if (lastTrackTake.pattern >= 0)
+            sendChangeMessage(); // (the main window says where the notes went)
+    }
+}
+
+int AudioEngine::noteTakeTarget() const
+{
+    // the Pattern layout keeps FL's take into the current pattern (and the selected channel's notes there)
+    const auto style = layoutstyle::current();
+    if (style == layoutstyle::Style::pattern || ! recordOptions.recordNotes || ! trackTakes)
+        return -1;
+    const auto channel = liveChannel.load();
+    if (channel < 0 || channel >= (int) song.channels.size())
+        return -1;
+    // Live: what is played goes to the armed track. LYNX plays the selected channel (arming a track selects its
+    // instrument): the armed track that plays it, else the channel's own instrument track (the selected track, as Live
+    // records into the selected track when none is armed); a channel with no track of its own keeps FL's take
+    for (const auto t : gridArmed)
+        if (detailchain::forTrack (song, t).channel == channel)
+            return t;
+    const auto tracks = trackmodes::instrumentTracksOf (song, channel);
+    return tracks.empty() ? -1 : tracks.front();
 }
 
 void AudioEngine::launcherCommand (const launcher::Command& command)
@@ -4232,6 +4937,37 @@ int AudioEngine::switchPluginOn (const std::string& id)
 
 namespace
 {
+// Round 190zo-C (ledger E-streaming:2.0:3771c3): the samples only audio clips play (an audio-clip channel's sample that no
+// other channel, zone or effect reads), the RAM budget's candidates (SampleLibrary::setMappablePaths): the audio clip path
+// reads mapped samples ahead of the audio thread (StreamPrefetcher), as it does for long ones
+void noteClipOnlySamples (const Song& song)
+{
+    std::map<std::string, bool> paths;
+    const auto mark = [&paths] (const std::string& p, bool clipOnly) {
+        if (p.empty())
+            return;
+        const auto [it, fresh] = paths.emplace (p, clipOnly);
+        if (! fresh)
+            it->second = it->second && clipOnly;
+    };
+    for (const auto& c : song.channels)
+    {
+        const auto clip = c.instrument == InstrumentKind::audioClip && c.zones.empty();
+        mark (c.samplePath, clip);
+        mark (samplePlayKey (c.samplePath, c.mp3Gapless), clip);
+        for (const auto& z : c.zones)
+            mark (z.path, false);
+    }
+    for (const auto& track : song.mixer)
+        for (const auto& fx : track.effects)
+            mark (fx.samplePath, false);
+    std::set<juce::String> clipOnly;
+    for (const auto& [p, only] : paths)
+        if (only)
+            clipOnly.insert (lynx::utf8text::toJuce (p));
+    SampleLibrary::setMappablePaths (std::move (clipOnly));
+}
+
 // the sample files a song's channels and effects read (the instruments that load their channel's sample, zones,
 // effects with a sample): what RackState::build asks the sample provider for
 std::vector<std::string> songSamplePaths (const Song& song)
@@ -4260,22 +4996,47 @@ std::vector<std::string> songSamplePaths (const Song& song)
 // Round perfgate190id (community slice B12, the big-project gate): the samples of a song decoded in parallel (as an
 // .flp import does, round 112), so the rack build that follows finds them decoded instead of decoding them one by one
 // on the message thread. Keep the result alive until the song is published.
-std::vector<std::shared_ptr<const SampleData>> decodeSamplesInParallel (SampleLibrary& samples, const Song& forSong)
+// Round 190zo-D: `preload` (the asynchronous open's reading, AudioEngine::preloadSongSamples): every file (also a single
+// one), counted into it, no further file started once it is cancelled; the decoded samples go into it.
+std::vector<std::shared_ptr<const SampleData>> decodeSamplesInParallel (SampleLibrary& samples, const Song& forSong,
+                                                                      const std::function<bool (const std::string&)>& skip = {},
+                                                                      AudioEngine::SamplePreload* preload = nullptr,
+                                                                      std::vector<std::string> given = {})
 {
     std::vector<std::shared_ptr<const SampleData>> decoded;
-    const auto paths = songSamplePaths (forSong);
-    if (paths.size() < 2) // (one file: the rack build decodes it as fast)
+    auto paths = preload != nullptr ? std::move (given) : songSamplePaths (forSong);
+    if (skip) // (round 190xe: the samples read after the open)
+        paths.erase (std::remove_if (paths.begin(), paths.end(), skip), paths.end());
+    if (paths.size() < (preload != nullptr ? 1u : 2u)) // (one file: the rack build decodes it as fast)
         return decoded;
-    const loadtrace::Scope timing ("samples_parallel");
+    const loadtrace::Scope timing (preload != nullptr ? "samples_preload" : "samples_parallel");
     std::atomic<std::size_t> next { 0 };
     std::mutex keep;
     auto worker = [&] {
         for (auto i = next++; i < paths.size(); i = next++)
-            if (auto sample = samples.load (juce::String::fromUTF8 (paths[i].c_str())))
+        {
+            if (preload != nullptr)
+            {
+                if (preload->cancel.load())
+                    return;
+                if (const auto ms = AudioEngine::preloadDelayMsForTest.load(); ms > 0)
+                    std::this_thread::sleep_for (std::chrono::milliseconds (ms));
+            }
+            auto sample = samples.load (lynx::utf8text::toJuce (paths[i]));
+            if (preload != nullptr)
+            {
+                const std::scoped_lock l (preload->lock);
+                if (sample != nullptr)
+                    preload->held.push_back (std::move (sample));
+                preload->last = paths[i];
+                ++preload->done;
+            }
+            else if (sample != nullptr)
             {
                 const std::scoped_lock l (keep);
                 decoded.push_back (std::move (sample));
             }
+        }
     };
     const auto threads = (std::size_t) juce::jlimit (1, 6, juce::SystemStats::getNumCpus() - 1);
     std::vector<std::thread> pool;
@@ -4293,17 +5054,23 @@ std::vector<std::shared_ptr<const SampleData>> decodeSamplesInParallel (SampleLi
 
 void AudioEngine::setSong (Song newSong)
 {
+    // round 190xe: another project: an earlier one's samples still being read after its open are not this one's (the
+    // open that started them sets keepLazyOnce)
+    if (! std::exchange (keepLazyOnce, false))
+        stopLazySamples();
     // round 190ap: another project in the engine that was opened without third-party plugins: the mode ends
     if (pluginHoldOwner.load() == this)
     {
         pluginHoldOwner.store (nullptr);
         endPluginHold();
     }
+    playedTempo = 0.0; // (round 191p: displayedTempo; another project)
     if (clipLauncher != nullptr)
         clipLauncher->commands.push ({ launcher::Command::Type::reset });
     if (araHost != nullptr) // round 190kx: another project: its own ARA documents (made again from its archives)
         araHost->reset();
     undoStack.clear();
+    deltaListened.clear(); // (round 190zs, #524: Delta listen is this project's monitoring only)
     lastWheelControl = 0; // (round 190tv)
     redoStack.clear();
     sessionUndo.clear();
@@ -4311,7 +5078,7 @@ void AudioEngine::setSong (Song newSong)
     sessionAfterOpen = false;
     song = std::move (newSong);
     ++openCount; // (round 190oo: getOpenCount)
-    workSince = (double) juce::Time::currentTimeMillis();
+    workSince = workPaused ? 0.0 : (double) juce::Time::currentTimeMillis(); // (issue #498: a paused clock stays paused)
     flsettings::forgetSolos(); // (round 190bx: a solo's remembered mute states belong to the project that had it)
     clipops::updateCrossfades (song);
     selectedChannel = 0;
@@ -4324,10 +5091,52 @@ void AudioEngine::setSong (Song newSong)
         setInsertArmed (t, false);
     followProjectOnDevice();
 
+    noteClipOnlySamples (song); // (round 190zo-C: before any of its samples is read)
+    // (round 190zo-D: after an asynchronous open's reading, AudioEngine::preloadSongSamples, these are found loaded)
     // (round perfgate190id: a .lynx with 24 one-minute takes froze the window for 5-50 s while the rack build decoded
     // them one after the other into the stream cache)
-    const auto decoded = parallelSampleDecode ? decodeSamplesInParallel (samples, song) : std::vector<std::shared_ptr<const SampleData>> {};
+    const auto decoded = parallelSampleDecode ? decodeSamplesInParallel (samples, song, [this] (const std::string& p) { return isLazySample (p); })
+                                              : std::vector<std::shared_ptr<const SampleData>> {};
     publishSong();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 190zo-D: the asynchronous .lynx open's reading (ui/ProjectLoading openLynxWithProgress)
+std::atomic<int> AudioEngine::preloadDelayMsForTest { 0 };
+std::atomic<int> AudioEngine::prepareDelayMsForTest { 0 };
+
+std::vector<std::string> AudioEngine::samplesToPreload (SampleLibrary& library, const Song& song)
+{
+    auto paths = songSamplePaths (song);
+    paths.erase (std::remove_if (paths.begin(), paths.end(),
+                                 [&library] (const std::string& p) { return library.findLoaded (lynx::utf8text::toJuce (p)) != nullptr; }),
+                 paths.end());
+    return paths;
+}
+
+void AudioEngine::noteClipOnlySamplesOf (const Song& forSong)
+{
+    noteClipOnlySamples (forSong);
+}
+
+void AudioEngine::preloadSongSamples (SampleLibrary& library, const Song& song, SamplePreload& p)
+{
+    auto paths = samplesToPreload (library, song);
+    p.total = (int) paths.size();
+    decodeSamplesInParallel (library, song, {}, &p, std::move (paths));
+}
+
+void AudioEngine::restoreClipOnlySamples()
+{
+    noteClipOnlySamples (song);
+}
+
+void AudioEngine::setOpeningProject (bool opening) noexcept
+{
+    openingProject = opening;
+    if (! opening)
+        return;
+    playAfterOpen = false;
 }
 
 bool AudioEngine::followProjectOnDevice()
@@ -4411,6 +5220,7 @@ void AudioEngine::saveUndoStep()
             const ShareCopies share;
             undoStack.push_back ({ song, remote, {}, 0, action });
         }
+        ++undoPushes;
         undoStack.back().bytes = songbytes::songAfter (undoStack.back().song, undoStack.size() > 1 ? &undoStack[undoStack.size() - 2].song : nullptr);
         redoStack.clear();
         trimUndoHistory();
@@ -4556,8 +5366,10 @@ void AudioEngine::editSong (const std::function<void (Song&)>& edit, bool undoab
     const auto channelsBefore = song.channels.size(); // (round 190iu: Track-only mode, core/TrackOnly.h)
     const auto looksBefore = autolook::names (song); // (issue #239: the user's colour / icon rules; nothing when off)
     const auto automationsBefore = song.automations.size(); // (round 190od: FL's "clips use note colors")
+    const auto mp3Before = gaplessmp3::snapshot (song); // (round 190zb_c: empty unless the LYNX extra is on)
     edit (song);
     song.keepOnePattern(); // (round 190ea: what follows, and every listener, may read the current pattern)
+    gaplessmp3::follow (song, mp3Before); // MP3 samples added by this edit play gapless (the LYNX extra; core/GaplessMp3.h)
     newclipcolours::colourNew (song, channelsBefore, automationsBefore); // FL's theme option: new clips take note colours
     mixerops::keepCurrentLast (song); // (round 190mv: FL's Current track stays the last mixer track)
     // round 190ne (core/TrackClips.h): a track clip goes with its last clip, in this undo step (ordinary patterns stay, as
@@ -4594,6 +5406,22 @@ bool AudioEngine::setChannelAra (int channel, const std::string& pluginId, const
             s.araDocuments.clear(); // (the last one: no document is kept)
     });
     return true;
+}
+
+void AudioEngine::takeAraArchive (const AraDocumentArchive& archive, bool undoable)
+{
+    // (no publish: the rack plays nothing of it; the next sync finds the document holding what the song now says)
+    if (undoable)
+    {
+        nameNextStep (undonames::Action::channelEdit);
+        saveUndoStep();
+        modified = true;
+    }
+    auto it = std::find_if (song.araDocuments.begin(), song.araDocuments.end(), [&archive] (const AraDocumentArchive& a) { return a.pluginId == archive.pluginId; });
+    if (it != song.araDocuments.end())
+        *it = archive;
+    else
+        song.araDocuments.push_back (archive);
 }
 
 void AudioEngine::editSongPatternOrder (const std::function<void (Song&)>& edit)
@@ -4676,7 +5504,7 @@ void AudioEngine::sessionStep (bool redo)
         {
             before = song;
             capturePluginStatesInto (*before, false);
-            if (remoteHistoryApiStep && ! checkRemoteHistory (from.back().deviceHash, *before)) return;
+            if (remoteHistoryApiStep && ! checkRemoteHistory (from.back().deviceHash, *before, from.back().fenceSkip.get())) return;
         }
         // Prepare the pending after-state, selective result and all conflict labels before touching either stack.
         auto step = from.back();
@@ -4692,10 +5520,12 @@ void AudioEngine::sessionStep (bool redo)
         std::vector<live::Key> skipped;
         auto next = redo ? live::selectiveRevert (current, step.second, step.first, &skipped)
                          : live::selectiveRevert (current, step.first, step.second, &skipped);
+        if (remote && step.fenceSkip != nullptr && before) // (round 190zs, 5d)
+            keepUntouchedStates (*before, next, *step.fenceSkip);
         const auto savedTargetHash = remote ? remoteDeviceStateHashOf (next) : juce::String();
         juce::StringArray names;
         for (const auto& key : skipped)
-            names.addIfNotAlreadyThere (juce::String::fromUTF8 (live::describe (key, song, [] (const char* s) { return tr (s).toStdString(); }).c_str()));
+            names.addIfNotAlreadyThere (lynx::utf8text::toJuce (live::describe (key, song, [] (const char* s) { return tr (s).toStdString(); })));
         const auto fresh = remote ? remoteFreshTargets (*before, next) : std::unordered_set<std::uint64_t>();
         const juce::ScopedValueSetter<std::unordered_set<std::uint64_t>> freshPolicy (remoteFreshInstances, fresh);
         if (remoteHistoryApiStep && remoteHistoryCancelled && remoteHistoryCancelled())
@@ -4707,6 +5537,9 @@ void AudioEngine::sessionStep (bool redo)
         movementMayHaveBegun = true;
         to.push_back (std::move (step));
         from.pop_back();
+        // round 190zs (5d): an adjacent remote step that left some devices out of its fence is checked by its own measure
+        const auto* adjacentSkip = remote && ! from.empty() && from.back().remote ? from.back().fenceSkip.get() : nullptr;
+        const auto adjacentSaved = adjacentSkip != nullptr ? remoteFenceOf (next, *adjacentSkip) : juce::String();
         sessionAfterOpen = false;
         keepProjectClock (next.info, song.info); // (round 190re)
         song = std::move (next);
@@ -4722,7 +5555,10 @@ void AudioEngine::sessionStep (bool redo)
             auto& incoming = redo ? to.back().second : to.back().first;
             incoming.channels = song.channels;
             incoming.mixer = song.mixer;
-            remote_history::acceptRestoredState (to.back(), from.empty() ? nullptr : &from.back(), savedTargetHash, fence);
+            remote_history::acceptRestoredState (to.back(), adjacentSkip != nullptr || from.empty() ? nullptr : &from.back(), savedTargetHash, fence);
+            to.back().fenceSkip = nullptr; // (its fence is the whole device state now)
+            if (adjacentSkip != nullptr && from.back().deviceHash == adjacentSaved)
+                from.back().deviceHash = remoteFenceOf (song, *adjacentSkip);
         }
         if (! names.isEmpty() && onSessionUndoSkipped) onSessionUndoSkipped (names);
     }
@@ -4765,7 +5601,7 @@ void AudioEngine::historyStep (bool redo)
         {
             before = song;
             capturePluginStatesInto (*before, false);
-            if (remoteHistoryApiStep && ! checkRemoteHistory (from.back().deviceHash, *before)) return;
+            if (remoteHistoryApiStep && ! checkRemoteHistory (from.back().deviceHash, *before, from.back().fenceSkip.get())) return;
         }
         const auto savedTargetHash = remote ? remoteDeviceStateHashOf (from.back().song) : juce::String();
         // The model's saved blob can differ from the running vendor's normalized blob. Redo must restore the
@@ -4783,11 +5619,19 @@ void AudioEngine::historyStep (bool redo)
         // Moving song into a temporary may already change the live model even if push_back throws.
         movementMayHaveBegun = true;
         const auto clock = song.info;
+        const auto pluginInstance = from.back().pluginInstance; // (round 191c)
         if (remote) to.push_back (std::move (*inverse));
         else
             to.push_back ({ std::move (song), false, {}, 0, from.back().action }); // (round 190td: the step keeps its name)
+        to.back().pluginInstance = pluginInstance;
+        const auto stepSkip = from.back().fenceSkip; // (round 190zs, 5d)
         song = std::move (from.back().song);
         from.pop_back();
+        if (remote && stepSkip != nullptr && before)
+            keepUntouchedStates (*before, song, *stepSkip);
+        // round 190zs (5d): an adjacent remote step that left some devices out of its fence is checked by its own measure
+        const auto* adjacentSkip = remote && ! from.empty() && from.back().remote ? from.back().fenceSkip.get() : nullptr;
+        const auto adjacentSaved = adjacentSkip != nullptr ? remoteFenceOf (song, *adjacentSkip) : juce::String();
         // (round 190sp: what the step holds that the state before it does not: undo's step before is the song now,
         // redo's the step under it)
         to.back().bytes = songbytes::songAfter (to.back().song, redo ? (to.size() > 1 ? &to[to.size() - 2].song : nullptr) : &song);
@@ -4798,10 +5642,16 @@ void AudioEngine::historyStep (bool redo)
         lastUndoPress = {};
         gestureSaved = false;
         publishSong();
+        if (pluginInstance != 0) // (round 191c: a plugin editor's gesture: the running plugin takes the state back)
+            restorePluginEditStates ({ pluginInstance });
         const auto fence = finishRemoteHistory (before);
         if (remote && ! remoteHistoryFailed)
-            remote_history::acceptRestoredState (to.back(), from.empty() ? nullptr : &from.back(),
+        {
+            remote_history::acceptRestoredState (to.back(), adjacentSkip != nullptr || from.empty() ? nullptr : &from.back(),
                                                  savedTargetHash, fence);
+            if (adjacentSkip != nullptr && from.back().deviceHash == adjacentSaved)
+                from.back().deviceHash = remoteFenceOf (song, *adjacentSkip);
+        }
     }
     catch (...)
     {
@@ -4815,6 +5665,7 @@ void AudioEngine::undo()
     lastWheelControl = 0; // (round 190tv: a wheel run ends at a history move)
     if (isEditGestureHeld()) // (round 190rw: never under a held drag)
         return;
+    flushPluginEdits(); // (round 191c: a plugin editor's ended gesture is its own step first)
     remoteHistoryFailed = false;
     remoteHistoryUncertain = false;
     remoteHistoryError.clear();
@@ -4828,6 +5679,7 @@ void AudioEngine::redo()
     lastWheelControl = 0; // (round 190tv: a wheel run ends at a history move)
     if (isEditGestureHeld()) // (round 190rw: never under a held drag)
         return;
+    flushPluginEdits(); // (round 191c: a plugin editor's ended gesture is its own step first)
     remoteHistoryFailed = false;
     remoteHistoryUncertain = false;
     remoteHistoryError.clear();
@@ -4859,7 +5711,11 @@ ChangeLabel AudioEngine::getHistoryLabel (int index) const
         const auto& step = i < sessionUndo.size() ? sessionUndo[i] : sessionRedo[sessionRedo.size() - 1 - (i - sessionUndo.size())];
         auto label = describeChange (step.first, i + 1 == sessionUndo.size() && sessionAfterOpen ? song : step.second);
         if (step.action != undonames::Action::none)
+        {
             label.action = step.action;
+            if (const auto* own = undonames::names (step.action).lynx) // (round 190y0: LYNX's name of a range edit)
+                label.text = own, label.arg.clear();
+        }
         return label;
     }
 
@@ -4869,8 +5725,24 @@ ChangeLabel AudioEngine::getHistoryLabel (int index) const
     const auto step = (std::size_t) index - 1;
     const auto named = step < undoStack.size() ? undoStack[step].action : redoStack[redoStack.size() - 1 - (step - undoStack.size())].action;
     if (named != undonames::Action::none)
+    {
         label.action = named;
+        if (const auto* own = undonames::names (named).lynx) // (round 190y0: LYNX's name of a range edit, the Simple layout's)
+            label.text = own, label.arg.clear();
+    }
     return label;
+}
+
+void AudioEngine::resetHistory()
+{
+    if (isEditGestureHeld()) // (as the jumps: never under a held drag)
+        return;
+    lastWheelControl = 0;
+    undoStack.clear();
+    redoStack.clear();
+    sessionUndo.clear();
+    sessionRedo.clear();
+    sendChangeMessage();
 }
 
 void AudioEngine::jumpToHistory (int index)
@@ -4878,6 +5750,7 @@ void AudioEngine::jumpToHistory (int index)
     lastWheelControl = 0; // (round 190tv: a wheel run ends at a history move)
     if (isEditGestureHeld()) // (round 190rw: never under a held drag)
         return;
+    flushPluginEdits(); // (round 191c)
     index = juce::jlimit (0, getHistorySize() - 1, index);
 
     if (index == getHistoryPosition())
@@ -4916,9 +5789,13 @@ void AudioEngine::jumpToHistory (int index)
         return;
     }
     // move through the stacks, then publish once
+    std::set<std::uint64_t> plugins; // (round 191c: the plugin editors' steps passed: their plugins take the state back)
     while (getHistoryPosition() > index && ! undoStack.empty())
     {
         redoStack.push_back ({ std::move (song), undoStack.back().remote, {}, 0, undoStack.back().action });
+        redoStack.back().pluginInstance = undoStack.back().pluginInstance;
+        if (undoStack.back().pluginInstance != 0)
+            plugins.insert (undoStack.back().pluginInstance);
         song = std::move (undoStack.back().song);
         undoStack.pop_back();
         redoStack.back().bytes = songbytes::songAfter (redoStack.back().song, &song); // (round 190sp)
@@ -4927,6 +5804,9 @@ void AudioEngine::jumpToHistory (int index)
     while (getHistoryPosition() < index && ! redoStack.empty())
     {
         undoStack.push_back ({ std::move (song), redoStack.back().remote, {}, 0, redoStack.back().action });
+        undoStack.back().pluginInstance = redoStack.back().pluginInstance;
+        if (redoStack.back().pluginInstance != 0)
+            plugins.insert (redoStack.back().pluginInstance);
         song = std::move (redoStack.back().song);
         redoStack.pop_back();
         undoStack.back().bytes = songbytes::songAfter (undoStack.back().song, undoStack.size() > 1 ? &undoStack[undoStack.size() - 2].song : nullptr);
@@ -4937,6 +5817,8 @@ void AudioEngine::jumpToHistory (int index)
     gestureSaved = false;
     levelsPending = false;
     publishSong();
+    if (! plugins.empty())
+        restorePluginEditStates (plugins);
     historyStepStamp = songStamp;
 }
 
@@ -5109,6 +5991,122 @@ bool rootReachable (const std::string& root)
     return result->load() == 1; // still unknown after 2 s: treated as missing (the probe thread finishes on its own)
 }
 
+// Round 190yh (audit G-flm 7b9bb8: an .flm with 85 missing samples took 16 s to open, 0.18 s per missing sample):
+// an import probes several candidate places per sample (the project's folder, the path saved on the device, each
+// resources folder...), and every probe of a file that is not there is a full file-system query, slow on network and
+// mounted drives; on Linux / macOS platform::localFile also listed the file's folder each time, to match FL's Windows
+// spelling in any letter case (Elvira, 84 missing: the project folder listed 84 times, 7.5 s on a mounted drive).
+// The folders asked about are listed once per open instead: a folder that does not exist answers
+// every file in it at once, a listed one answers from its names (a hit is still confirmed with the file system).
+// A folder with more than `maxEntries` files is not listed (its files are probed one by one, as before); anything
+// the import writes (an embedded sample saved) clears the index.
+class FolderIndex
+{
+public:
+    // `utf8Path` as the importers give it (FL's Windows spelling on Linux / macOS too): platform::localFile semantics
+    bool fileExists (const std::string& utf8Path)
+    {
+        auto text = lynx::utf8text::toJuce (utf8Path);
+       #if ! JUCE_WINDOWS
+        text = text.replaceCharacter ('\\', '/');
+       #endif
+        if (! juce::File::isAbsolutePath (text))
+            return platform::localFile (utf8Path).existsAsFile();
+        const juce::File file (text);
+        const auto folder = file.getParentDirectory().getFullPathName();
+        const auto name = key (file.getFileName());
+        // -1 = not indexed yet, 0 = not there, 1 = ask the file system, 2 = the folder is not there (in any letter case)
+        const auto answer = [&]() -> int {
+            const std::lock_guard<std::mutex> lock (mutex);
+            const auto it = folders.find (folder);
+            if (it == folders.end())
+                return -1;
+            if (it->second.state == Listing::missing)
+                return 2;
+            return it->second.state == Listing::listed && it->second.names.count (name) == 0 ? 0 : 1;
+        };
+        auto known = answer();
+        if (known < 0)
+        {
+            Listing made;
+            auto dir = file.getParentDirectory();
+           #if ! JUCE_WINDOWS
+            if (! dir.isDirectory())
+                dir = platform::localFile (dir.getFullPathName()); // (a folder spelt in another letter case: found once, not per file)
+           #endif
+            if (dir.isDirectory())
+            {
+                made.state = Listing::listed;
+                int seen = 0;
+                // (round 190xe, kept at rollup 190yj: std::filesystem gives names and types from the directory read itself;
+                // JUCE's iterator asks every entry's size and times, one round trip each on a network or WSL drive: Live's
+                // Sample Reference.als, 2,679 probes in 39 folders, took 48 s one by one. UTF-16 on Windows: core/Utf8Path.h)
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it (lynx::upath::fromUtf8 (dir.getFullPathName().toStdString()), ec), end; ! ec && it != end; it.increment (ec))
+                {
+                    std::error_code typeError;
+                    if (it->is_directory (typeError))
+                        continue;
+                    if (++seen > maxEntries)
+                    {
+                        made.state = Listing::tooBig;
+                        made.names.clear();
+                        break;
+                    }
+                    made.names.insert (key (lynx::utf8text::toJuce (lynx::upath::toUtf8 (it->path().filename()))));
+                }
+                if (ec) // (a folder not read to its end: its files are asked one by one)
+                {
+                    made.state = Listing::tooBig;
+                    made.names.clear();
+                }
+            }
+            {
+                const std::lock_guard<std::mutex> lock (mutex);
+                folders.emplace (folder, std::move (made));
+            }
+            known = answer();
+        }
+        if (known == 0 || known == 2)
+            return false; // (no file of that name in any letter case, or no such folder: platform::localFile's walk would list the folders again)
+        {
+            const std::lock_guard<std::mutex> lock (mutex);
+            if (found.count (utf8Path) != 0)
+                return true; // (an importer asks for one file several times: candidates, then its length, then its data)
+        }
+        const auto exists = platform::localFile (utf8Path).existsAsFile(); // (a folder spelt in another case on Linux / macOS: the walk finds it)
+        if (exists)
+        {
+            const std::lock_guard<std::mutex> lock (mutex);
+            found.insert (utf8Path);
+        }
+        return exists;
+    }
+
+    void clear()
+    {
+        const std::lock_guard<std::mutex> lock (mutex);
+        folders.clear();
+        found.clear();
+    }
+
+    static constexpr int maxEntries = 5000; // (as the .blx folder walk: a project left in Downloads is not listed whole)
+
+private:
+    struct Listing
+    {
+        enum State { missing, listed, tooBig } state = missing;
+        std::set<juce::String> names;
+    };
+    static juce::String key (const juce::String& name)
+    {
+        return name.toLowerCase(); // (any letter case: platform::localFile matches names that way on Linux too)
+    }
+    std::mutex mutex;
+    std::map<juce::String, Listing> folders;
+    std::set<std::string> found; // paths found during this open
+};
+
 std::string userOf (const Song& song, std::size_t track)
 {
     return song.mixer[track].name.empty() ? (track == 0 ? std::string ("Master") : "Insert " + std::to_string (track)) : song.mixer[track].name;
@@ -5170,9 +6168,86 @@ std::vector<std::string> liveLibraryRoots()
     const auto music = juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("Ableton");
     add (music.getChildFile ("User Library"));
     add (music.getChildFile ("Factory Packs"));
-    return roots;
+    // round 190xe: the User Library and Factory Packs folders the user set in Live (Live's Library.cfg, newest Live first:
+    // ContentLibrary/UserLibrary/LibraryProject{ProjectPath, ProjectName}, PreferredFactoryPacksInstallationPath [DATA,
+    // Live 12.4.16's own file on this PC])
+   #if JUCE_WINDOWS
+    const auto prefs = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Ableton");
+   #elif JUCE_MAC
+    const auto prefs = juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Library/Preferences/Ableton");
+   #else
+    const juce::File prefs;
+   #endif
+    if (prefs.isDirectory())
+    {
+        auto lives = prefs.findChildFiles (juce::File::findDirectories, false, "Live*");
+        std::sort (lives.begin(), lives.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName() > b.getFileName(); });
+        for (const auto& live : lives)
+            for (const auto& cfg : { live.getChildFile ("Preferences/Library.cfg"), live.getChildFile ("Library.cfg") })
+                if (auto xml = juce::parseXML (cfg))
+                {
+                    if (auto* content = xml->getChildByName ("ContentLibrary"))
+                    {
+                        if (auto* user = content->getChildByName ("UserLibrary"))
+                            for (auto* project : user->getChildIterator())
+                            {
+                                const auto value = [project] (const char* tag) {
+                                    auto* e = project->getChildByName (tag);
+                                    return e != nullptr ? e->getStringAttribute ("Value") : juce::String();
+                                };
+                                const auto path = value ("ProjectPath");
+                                if (path.isNotEmpty() && juce::File::isAbsolutePath (path))
+                                {
+                                    const juce::File folder (path);
+                                    if (value ("ProjectName").isNotEmpty())
+                                        add (folder.getChildFile (value ("ProjectName")));
+                                    add (folder.getChildFile ("Factory Packs"));
+                                }
+                            }
+                        if (auto* packs = content->getChildByName ("PreferredFactoryPacksInstallationPath"))
+                            if (const auto path = packs->getStringAttribute ("Value"); path.isNotEmpty() && juce::File::isAbsolutePath (path))
+                                add (juce::File (path));
+                    }
+                }
+    }
+    std::vector<std::string> unique;
+    for (const auto& r : roots)
+        if (std::find (unique.begin(), unique.end(), r) == unique.end())
+            unique.push_back (r);
+    return unique;
 }
 } // namespace
+
+// Round 190xe (G-presets): the import options for a Live device / rack preset file — the library roots its samples'
+// RelativePath is read against: first the library the preset itself sits in (an ancestor folder that holds "Ableton
+// Folder Info", Live's own marker of a library or pack, or is named "Core Library" / "User Library"), then Live's
+// installed and configured libraries (liveLibraryRoots); the preset's folder for paths relative to it; files on disk.
+AlsImportOptions livePresetImportOptions (const juce::File& preset)
+{
+    AlsImportOptions o;
+    // (round 191h-A) Live 12 keeps an "Ableton Folder Info" in every device folder of its Core Library too
+    // ([DATA] Devices/Instruments/Simpler/Ableton Folder Info), so the first marked ancestor is not the library: a
+    // folder named "Core Library" / "User Library" wins, else every marked ancestor, nearest first (each one only adds
+    // candidates; the first file that exists is taken). Before, a Core Library Simpler / Sampler preset found no sample.
+    std::vector<std::string> marked;
+    for (auto dir = preset.getParentDirectory(); dir.exists() && dir != dir.getParentDirectory(); dir = dir.getParentDirectory())
+    {
+        if (dir.getFileName() == "Core Library" || dir.getFileName() == "User Library")
+        {
+            marked.insert (marked.begin(), dir.getFullPathName().toStdString());
+            break;
+        }
+        if (dir.getChildFile ("Ableton Folder Info").isDirectory())
+            marked.push_back (dir.getFullPathName().toStdString());
+    }
+    o.libraryRoots = std::move (marked);
+    for (auto& r : liveLibraryRoots())
+        if (std::find (o.libraryRoots.begin(), o.libraryRoots.end(), r) == o.libraryRoots.end())
+            o.libraryRoots.push_back (std::move (r));
+    o.common.projectFolder = preset.getParentDirectory().getFullPathName().toStdString();
+    o.common.fileExists = [] (const std::string& p) { return platform::localFile (p).existsAsFile(); };
+    return o;
+}
 
 // round 190tx: where an LMMS project's factory samples ("drums/kick01.ogg", "factorysample:...") and the user's own LMMS
 // folder are on this computer: LYNX_LMMS_DATA (folders separated by ';' or ':'), then LMMS's install folders; only
@@ -5243,13 +6318,30 @@ std::vector<std::string> flmFactoryRoots()
 }
 
 void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::string, std::string>& relocations, SampleLibrary& library,
-                                    PreparedFlp& out)
+                                    PreparedFlp& out, const std::atomic<bool>* cancel)
 {
+    // round 191d (B19): a cancelled open's reading stops at its next step instead of running to its end in the background
+    const auto cancelled = [cancel] { return cancel != nullptr && cancel->load (std::memory_order_relaxed); };
+    struct ReadCancelled {};
+    const auto stopIfCancelled = [&cancelled] {
+        if (cancelled())
+            throw ReadCancelled {};
+    };
+    const auto slowDiskForTest = [] {
+        if (const auto ms = prepareDelayMsForTest.load (std::memory_order_relaxed); ms > 0)
+            std::this_thread::sleep_for (std::chrono::milliseconds (ms));
+    };
     juce::MemoryBlock data;
     // a GarageBand project (round 190ic): a .band package folder, read file by file by its import
     const auto bandFolder = ProjectPackage::garageBandPackage (file);
     {
         const loadtrace::Scope timing ("read_project");
+        // (round 190wx, W5: a project file past 1 GB is not one; the readers' values cost 10 to 50 times the file)
+        if (bandFolder == juce::File() && ! file.hasFileExtension ("zip") && file.getSize() > (1ll << 30))
+        {
+            out.error = utf8 (saferead::damaged ("the file is larger than 1 GB").c_str());
+            return;
+        }
         if (bandFolder == juce::File() && ! file.loadFileAsData (data))
         {
             out.error = utf8 ("could not read the file");
@@ -5259,6 +6351,7 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
 
     try
     {
+        stopIfCancelled();
         loadtrace::stage (0.20, 0.30, TR_NOOP ("Reading the project..."));
         const auto started = std::chrono::steady_clock::now();
         const auto* fileBytes = static_cast<const std::uint8_t*> (data.getData());
@@ -5279,6 +6372,7 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
         if (! liveSet && ! mobileProject && ! garageBand && ! dawProject && ! bandLab && ! module && ! lmmsProject)
             project = flp::parseProject ({ fileBytes, data.getSize() });
         loadtrace::add ("parse", loadtrace::msSince (started));
+        stopIfCancelled();
 
         FlpImportOptions options;
         options.roots = findFlStudioRoots (flStudioImportWaitMs); // (round 190rh: the result depends on FL's files, so a slow drive is waited for)
@@ -5291,16 +6385,17 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
             loadtrace::add ("probe_root", loadtrace::msSince (t));
             return ok;
         });
-        options.fileExists = [roots] (const std::string& path) {
-            if (! roots->rootAvailable (path))
+        auto folderIndex = std::make_shared<FolderIndex>(); // (round 190yh: one listing per folder, not a query per file; round 190xe's listing: rollup 190yj)
+        options.fileExists = [roots, folderIndex, cancelled] (const std::string& path) {
+            if (cancelled() || ! roots->rootAvailable (path)) // (round 191d: a cancelled import's probes end at once)
                 return false;
             const auto t = std::chrono::steady_clock::now();
-            const auto exists = platform::localFile (path).existsAsFile();
+            const auto exists = folderIndex->fileExists (path);
             loadtrace::add ("probe_file", loadtrace::msSince (t));
             return exists;
         };
-        options.readFile = [roots] (const std::string& path) {
-            if (! roots->rootAvailable (path))
+        options.readFile = [roots, cancelled] (const std::string& path) {
+            if (cancelled() || ! roots->rootAvailable (path))
                 return std::vector<std::uint8_t> {};
             const auto t = std::chrono::steady_clock::now();
             juce::MemoryBlock data;
@@ -5310,21 +6405,28 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
             return std::vector<std::uint8_t> (bytes, bytes + data.getSize());
         };
         auto decoded = std::make_shared<std::vector<std::shared_ptr<const SampleData>>>();
-        options.sampleFrames = [&library, decoded] (const std::string& path) -> std::int64_t {
-            const auto sample = library.load (juce::String::fromUTF8 (path.c_str()));
+        options.sampleFrames = [&library, decoded, cancelled, slowDiskForTest] (const std::string& path) -> std::int64_t {
+            if (cancelled())
+                return 0;
+            slowDiskForTest();
+            const auto sample = library.load (lynx::utf8text::toJuce (path));
             if (sample != nullptr)
                 decoded->push_back (sample); // kept: the rack uses it next (it was decoded twice before)
             return sample != nullptr ? (std::int64_t) sample->frames() : 0;
         };
-        options.sampleSeconds = [&library, decoded] (const std::string& path) -> double {
-            const auto sample = library.load (juce::String::fromUTF8 (path.c_str()));
+        options.sampleSeconds = [&library, decoded, cancelled, slowDiskForTest] (const std::string& path) -> double {
+            if (cancelled())
+                return 0.0;
+            slowDiskForTest();
+            const auto sample = library.load (lynx::utf8text::toJuce (path));
             if (sample == nullptr || sample->sampleRate <= 0.0)
                 return 0.0;
             decoded->push_back (sample);
             return (double) sample->frames() / sample->sampleRate;
         };
         // WAV that only exists inside the .flp (Slicex): goes to %APPDATA%\LYNX\flp-embedded, keyed by content
-        options.saveEmbedded = [] (const std::vector<std::uint8_t>& wav, const std::string& name) -> std::string {
+        options.saveEmbedded = [folderIndex] (const std::vector<std::uint8_t>& wav, const std::string& name) -> std::string {
+            folderIndex->clear(); // (a file the index has not seen)
             const auto folder = PluginHost::settingsFolder().getChildFile ("flp-embedded");
             folder.createDirectory();
             const auto hash = juce::String::toHexString ((juce::int64) juce::DefaultHashFunctions::generateHash (
@@ -5412,7 +6514,7 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
                     folder.createDirectory();
                 }
                 moduleOptions.saveSample = [folder] (const std::vector<std::uint8_t>& wav, const std::string& name) -> std::string {
-                    const auto target = folder.getChildFile (juce::File::createLegalFileName (juce::String::fromUTF8 (name.c_str())));
+                    const auto target = folder.getChildFile (juce::File::createLegalFileName (lynx::utf8text::toJuce (name)));
                     juce::MemoryBlock existing;
                     if (target.existsAsFile() && target.loadFileAsData (existing) && existing.getSize() == wav.size()
                         && std::memcmp (existing.getData(), wav.data(), wav.size()) == 0)
@@ -5504,6 +6606,7 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
             }
             loadtrace::add ("import", loadtrace::msSince (t));
         }
+        stopIfCancelled();
         loadtrace::add ("missing_roots", 0.0, (int) roots->missingRoots().size());
         loadtrace::add ("probe_skipped", 0.0, roots->skipped());
 
@@ -5536,10 +6639,16 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
                 if (fx.kind == EffectKind::patcher)
                     patcherUses (fx.patcher, userOf (out.song, t));
 
-        // the samples, decoded now (in parallel, off the message thread) so building the rack only finds them ready
+        // the samples, decoded now (in parallel, off the message thread) so building the rack only finds them ready;
+        // round 190xe: those only the clip grid plays, in a project with hundreds of them, after the open (lazySamplesOf)
+        out.lazySamples = lazySamplesOf (out.song);
+        noteClipOnlySamples (out.song); // (round 190zo-C: the RAM budget's candidates, before the samples are read)
+        const std::set<std::string> lazySet (out.lazySamples.begin(), out.lazySamples.end());
+        loadtrace::add ("lazy_samples", 0.0, (int) lazySet.size());
         std::vector<std::string> paths;
-        auto addPath = [&paths] (const std::string& p) {
-            if (! p.empty() && std::find (paths.begin(), paths.end(), p) == paths.end())
+        std::set<std::string> pathSet; // (round 190xe: a set beside the list; 2,677 paths made the find() a quadratic scan)
+        auto addPath = [&paths, &pathSet, &lazySet] (const std::string& p) {
+            if (! p.empty() && lazySet.count (p) == 0 && pathSet.insert (p).second)
                 paths.push_back (p);
         };
         for (const auto& c : out.song.channels)
@@ -5548,7 +6657,7 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
                 || c.instrument == InstrumentKind::wavetraveller || c.instrument == InstrumentKind::fruityslicer
                 || c.instrument == InstrumentKind::slicex
                 || c.instrument == InstrumentKind::flkeys || c.instrument == InstrumentKind::directwave)
-                addPath (c.samplePath);
+                addPath (samplePlayKey (c.samplePath, c.mp3Gapless)); // (round 190yw: a gapless MP3 is decoded as it plays)
             for (const auto& z : c.zones)
                 addPath (z.path);
         }
@@ -5560,20 +6669,25 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
         const auto decodeStarted = std::chrono::steady_clock::now();
         std::atomic<std::size_t> next { 0 }, done { 0 };
         std::mutex keep;
+        std::vector<std::size_t> undecodable; // (round 190yh) found on disk, not decoded: they play silent
         auto worker = [&] {
-            for (auto i = next++; i < paths.size(); i = next++)
+            for (auto i = next++; i < paths.size() && ! cancelled(); i = next++)
             {
+                slowDiskForTest();
                 const auto t = std::chrono::steady_clock::now();
-                auto sample = library.load (juce::String::fromUTF8 (paths[i].c_str()));
+                auto sample = library.load (lynx::utf8text::toJuce (paths[i]));
                 loadtrace::add ("sample_decode", loadtrace::msSince (t));
+                const auto unreadable = sample == nullptr && platform::localFile (std::string (samplePathOfKey (paths[i]))).existsAsFile(); // (round 190yw: the file of a gapless MP3's name)
                 {
                     const std::scoped_lock l (keep);
                     if (sample != nullptr)
                         out.decoded.push_back (std::move (sample));
+                    else if (unreadable)
+                        undecodable.push_back (i);
                 }
                 const auto n = ++done;
                 loadtrace::step ((int) n, (int) paths.size(),
-                                 juce::File::createFileWithoutCheckingPath (juce::String::fromUTF8 (paths[i].c_str())).getFileName().toStdString());
+                                 juce::File::createFileWithoutCheckingPath (lynx::utf8text::toJuce (paths[i])).getFileName().toStdString());
             }
         };
         const auto threads = (std::size_t) juce::jlimit (1, 6, juce::SystemStats::getNumCpus() - 1);
@@ -5583,8 +6697,22 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
         worker();
         for (auto& t : pool)
             t.join();
+        stopIfCancelled();
         for (auto& d : *decoded)
             out.decoded.push_back (std::move (d));
+        // (round 190yh, audit G-audioDecode: a sample that exists but could not be decoded counted nowhere: no report line,
+        // missing_samples=0, and a silent export blamed muted clips) each one named with the reason and what to do
+        std::sort (undecodable.begin(), undecodable.end());
+        for (const auto i : undecodable)
+        {
+            const auto f = platform::localFile (paths[i]);
+            const auto reason = undecodableReason (f);
+            if (reason.empty())
+                continue; // (an audio file with no frames: silent in FL too)
+            ++out.report.undecodableSamples;
+            ++out.report.notReproduced["Could not decode " + f.getFileName().toStdString() + " (" + reason
+                                       + "): it plays silent - convert it to WAV"]; // (no ';': the report's list separator)
+        }
 
         // pitch-preserving stretch (audio clips that follow the tempo): the stretched copy too, in parallel, with the
         // same ratio the rack asks for (RackState::build) — it was computed on the message thread while building
@@ -5602,13 +6730,13 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
         std::vector<Stretch> stretches;
         for (const auto& c : out.song.channels)
             if ((c.instrument == InstrumentKind::sampler || c.instrument == InstrumentKind::audioClip) && c.zones.empty() && ! c.samplePath.empty()
-                && c.sampler.keepPitch && c.sampler.stretchBeats > 0.0f)
-                if (const auto data = library.load (juce::String::fromUTF8 (c.samplePath.c_str())); data != nullptr && data->frames() > 0)
+                && c.sampler.keepPitch && c.sampler.stretchBeats > 0.0f && lazySet.count (c.samplePath) == 0)
+                if (const auto data = library.load (lynx::utf8text::toJuce (c.samplePath)); data != nullptr && data->frames() > 0)
                 {
                     const auto target = c.sampler.stretchBeats * 60.0 / std::max (1.0, out.song.bpm);
                     const auto method = c.sampler.stretchMethod;
                     const auto semitones = (double) c.sampler.stretchPitch;
-                    const auto options = stretchOptionsOf (c.sampler);
+                    const auto options = stretchOptionsOf (c.sampler, c.engineRev); // (round 190zk-C: as RackRenderer)
                     // the same stretch as RackRenderer: the precomputed span when there is one (round 180d), else the file
                     const auto clip = c.instrument == InstrumentKind::audioClip;
                     auto settings = c.sampler;
@@ -5639,12 +6767,12 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
             const auto stretchStarted = std::chrono::steady_clock::now();
             std::atomic<std::size_t> nextStretch { 0 };
             auto stretchWorker = [&] {
-                for (auto i = nextStretch++; i < stretches.size(); i = nextStretch++)
+                for (auto i = nextStretch++; i < stretches.size() && ! cancelled(); i = nextStretch++)
                     if (auto stretched = ! stretches[i].variant.empty()
-                                             ? library.loadStretchedSpan (juce::String::fromUTF8 (stretches[i].path.c_str()), stretches[i].variant,
+                                             ? library.loadStretchedSpan (lynx::utf8text::toJuce (stretches[i].path), stretches[i].variant,
                                                                           stretches[i].span, stretches[i].ratio, stretches[i].method, stretches[i].semitones,
                                                                           stretches[i].options)
-                                             : library.loadStretched (juce::String::fromUTF8 (stretches[i].path.c_str()), stretches[i].ratio, stretches[i].method, stretches[i].semitones, stretches[i].map,
+                                             : library.loadStretched (lynx::utf8text::toJuce (stretches[i].path), stretches[i].ratio, stretches[i].method, stretches[i].semitones, stretches[i].map,
                                                                       stretches[i].options))
                     {
                         const std::scoped_lock l (keep); // held until the rack is built (the cache drops unused lengths)
@@ -5660,11 +6788,30 @@ void AudioEngine::prepareFlpImport (const juce::File& file, const std::map<std::
             loadtrace::add ("stretch_wall", loadtrace::msSince (stretchStarted), (int) stretches.size());
         }
         loadtrace::add ("samples_wall", loadtrace::msSince (decodeStarted), (int) paths.size());
+        stopIfCancelled();
         out.ok = true;
+    }
+    catch (const ReadCancelled&)
+    {
+        out.ok = false;
+        out.error = "cancelled";
+        out.decoded.clear();
     }
     catch (const flp::Error& e)
     {
-        out.error = juce::String::fromUTF8 (e.what());
+        out.error = lynx::utf8text::toJuce (e.what());
+    }
+    // round 190wx (G-3, L-9): a file whose sizes ask for more memory than there is, or that makes a reader throw, is
+    // refused as damaged; an uncaught std::bad_alloc ended LYNX
+    catch (const std::bad_alloc&)
+    {
+        out.ok = false;
+        out.error = juce::String (saferead::damaged ("it asks for more memory than any project needs").c_str());
+    }
+    catch (const std::exception& e)
+    {
+        out.ok = false;
+        out.error = juce::String (saferead::damaged (e.what()).c_str());
     }
 }
 
@@ -5753,6 +6900,11 @@ bool AudioEngine::finishFlpImport (PreparedFlp&& prepared, bool asEdit)
 
     plugins.clearLoadFailures();
     loadtrace::stage (0.90, 0.99, TR_NOOP ("Building the mixer..."));
+    if (! asEdit || ! prepared.lazySamples.empty()) // (round 190xe: read after the open; the rack built next only looks them up)
+    {
+        startLazySamples (std::move (prepared.lazySamples), prepared.song);
+        keepLazyOnce = ! asEdit;
+    }
     {
         const loadtrace::Scope timing ("set_song");
         if (asEdit)
@@ -5803,7 +6955,7 @@ bool AudioEngine::importFlpFile (const juce::File& file, juce::String& error, co
             PluginHost::newOpen();
             plugins.startModulesFor (flpForeignPlugins (flp::parseProject ({ static_cast<const std::uint8_t*> (data.getData()), data.getSize() })));
         }
-        catch (const flp::Error&)
+        catch (const std::exception&) // (round 190wx: also std::bad_alloc; flp::Error is one)
         {
         }
     PreparedFlp prepared;
@@ -5824,6 +6976,21 @@ bool AudioEngine::importFlpFile (const juce::File& file, juce::String& error, co
 
 bool AudioEngine::readOtherProject (const juce::File& file, OtherProject& out, juce::String& error)
 {
+    // (round 190yh, audit G-trackImport "MIDI files and zipped packages are not offered"): a MIDI file as File › Open
+    // reads it (one channel per track), a package unpacked as File › Open unpacks it, then the project inside
+    if (file.hasFileExtension ("mid;midi"))
+    {
+        auto song = MidiFileIo::loadSong (file, error);
+        if (! song)
+            return false;
+        out.song = std::move (*song);
+        return true;
+    }
+    if (file.hasFileExtension ("zip"))
+    {
+        const auto project = ProjectPackage::extractZip (file, ProjectPackage::defaultExtractRoot(), error);
+        return project != juce::File() && ! project.hasFileExtension ("zip") && readOtherProject (project, out, error);
+    }
     if (file.hasFileExtension (juce::String (ProjectFile::extension).substring (1)))
     {
         auto song = ProjectFile::load (file, error);
@@ -5982,18 +7149,34 @@ RackState::Factories AudioEngine::rackFactories()
 {
     RackState::Factories factories;
     factories.samples = [this] (const std::string& path) {
+        const auto name = lynx::utf8text::toJuce (path);
+        if (isLazySample (path)) // (round 190xe: read after the open; the channel gets it with its batch)
+        {
+            const loadtrace::Scope timing ("rack_samples_lazy");
+            return samples.findLoaded (name);
+        }
+        const auto asked = std::chrono::steady_clock::now();
+        if (auto held = samples.findLoaded (name)) // (round 190xe: hits and reads apart in the load log)
+        {
+            loadtrace::add ("rack_samples_held", loadtrace::msSince (asked));
+            return held;
+        }
         const loadtrace::Scope timing ("rack_samples");
-        return samples.load (juce::String::fromUTF8 (path.c_str()));
+        return samples.load (name);
     };
     factories.stretchedSamples = [this] (const std::string& path, double ratio, StretchMethod method, double semitones, const StretchMap& map,
-                                         const StretchOptions& options) {
+                                         const StretchOptions& options) -> std::shared_ptr<const SampleData> {
+        if (isLazySample (path) && samples.findLoaded (lynx::utf8text::toJuce (path)) == nullptr)
+            return nullptr; // (round 190xe: stretched once its file is read)
         const loadtrace::Scope timing ("rack_stretch");
-        return samples.loadStretched (juce::String::fromUTF8 (path.c_str()), ratio, method, semitones, map, options);
+        return samples.loadStretched (lynx::utf8text::toJuce (path), ratio, method, semitones, map, options);
     };
     factories.stretchedSpans = [this] (const std::string& path, const std::string& variant, const std::shared_ptr<const SampleData>& span,
-                                       double ratio, StretchMethod method, double semitones, const StretchOptions& options) {
+                                       double ratio, StretchMethod method, double semitones, const StretchOptions& options) -> std::shared_ptr<const SampleData> {
+        if (span == nullptr && isLazySample (path))
+            return nullptr; // (round 190xe)
         const loadtrace::Scope timing ("rack_stretch");
-        return samples.loadStretchedSpan (juce::String::fromUTF8 (path.c_str()), variant, span, ratio, method, semitones, options);
+        return samples.loadStretchedSpan (lynx::utf8text::toJuce (path), variant, span, ratio, method, semitones, options);
     };
     factories.pluginInstruments = [this] (const PluginRef& ref, double sr) { return plugins.makeInstrument (ref, sr); };
     factories.pluginEffects = [this] (const PluginRef& ref, double sr) { return plugins.makeEffect (ref, sr); };
@@ -6086,6 +7269,9 @@ void AudioEngine::publishSong()
     const Song& songNow = song;
     masterOutChannel.store (songNow.mixer.empty() ? outputDefault : songNow.mixer[0].outputChannel, std::memory_order_relaxed);
     masterOutMode.store (songNow.mixer.empty() ? 0 : (int) songNow.mixer[0].outputMode, std::memory_order_relaxed);
+    masterLayoutNow.store (surround::layoutOf (songNow.masterChannels), std::memory_order_relaxed); // (round 190ya)
+    masterFoldWanted.store (songNow.masterFoldDown, std::memory_order_relaxed);
+    refreshMasterFold (deviceManager.getCurrentAudioDevice());
     hwOutput.cueGain.store (sessionmixer::cueGain (sessionmixer::cueOf (song).volume), std::memory_order_relaxed); // (round 190nc)
     if (preview != nullptr) // round 190nc (DL-110): Browser previews to the Cue Out while Cue mode is in effect
     {
@@ -6194,7 +7380,7 @@ void AudioEngine::publishSong()
         if (const auto& f = songNow.channels[i].freeze; f.on())
         {
             const auto* whole = standins::find (f.stems, 0, false);
-            if (whole != nullptr && juce::File (juce::String::fromUTF8 (whole->path.c_str())).existsAsFile())
+            if (whole != nullptr && juce::File (lynx::utf8text::toJuce (whole->path)).existsAsFile())
                 continue;
             if (! thawedSong)
                 thawedSong = song;
@@ -6244,13 +7430,14 @@ void AudioEngine::publishSong()
     // "Low latency while recording" (round 190aq): the live inserts' paths, for this snapshot only (not the song)
     publishedLowLatency = lowLatencyTracksNow();
     factories.lowLatencyTracks = publishedLowLatency;
+    factories.deltaUnits = deltaUnitsNow(); // (round 190zs, #524: Delta listen, this engine's monitoring only)
     // round 190kx: ARA. The host is made the first time the song has an audio clip channel edited in an ARA plugin (a song
     // without one never makes it); an export engine that renders with the live plugins borrows the live instances instead
     if ((araHost != nullptr || ara::anyAraChannel (played)) && ! liveInstrumentSource && AraHost::available())
     {
         if (araHost == nullptr)
         {
-            araHost = std::make_unique<AraHost> (plugins, [this] (const std::string& path) { return samples.load (juce::String::fromUTF8 (path.c_str())); });
+            araHost = std::make_unique<AraHost> (plugins, [this] (const std::string& path) { return samples.load (lynx::utf8text::toJuce (path)); });
             araHost->onPlaybackRequest = [this] (int request, double seconds) {
                 if (request == 0)
                     play();
@@ -6258,6 +7445,12 @@ void AudioEngine::publishSong()
                     stop();
                 else // (round 190oq: through the tempo map)
                     seek (std::max (0.0, ara::timeMap (song).ticksAt (seconds)));
+            };
+            // round 190yd (B12): shared undo and the analysis progress
+            araHost->onDocumentChanged = [this] (const AraDocumentArchive& a, bool undoable) { takeAraArchive (a, undoable); };
+            araHost->onAnalysisProgress = [this] (const std::vector<AraHost::Progress>& p) {
+                if (onAraProgress)
+                    onAraProgress (p);
             };
         }
         araHost->sync (played, transport.sampleRate.load());
@@ -6334,7 +7527,19 @@ void AudioEngine::publishSong()
     lastPublishedShape.latencies = state->latencies;
     lastPublishedShape.lowLatencySlots = state->lowLatencySlots; // (currentLatencies() reads them)
     lastPublishedShape.lowLatencySaved = state->lowLatencySaved;
+    lastPublishedShape.deltaSlots = state->deltaSlots;   // (round 190zs: the next build keeps their stages)
+    lastPublishedShape.deltaStages = state->deltaStages;
     lastPublishedShape.pdc = state->pdc;
+    lastPublishedShape.bypassWhenIdle = state->bypassWhenIdle; // (round 190zd: setMetronomeTrack reads it between publishes)
+    {
+        const auto setting = transport.metronomeTrack.load (std::memory_order_relaxed);
+        const auto target = setting > 0 && setting < (int) state->pdc.inAlign.size() ? setting : 0; // (an absent insert plays on Master)
+        const auto offset = target < (int) state->pdc.inAlign.size() ? state->pdc.inAlign[(std::size_t) target] : 0;
+        transport.metronomeOffsetSamples.store (offset, std::memory_order_relaxed);
+        transport.metronomeOffsetBypassWhenRecording.store (
+            target >= 0 && target < (int) state->bypassWhenIdle.size() && state->bypassWhenIdle[(std::size_t) target] != 0,
+            std::memory_order_relaxed);
+    }
     lastPublishedShape.channelDelays = state->channelDelays;
     lastPublishedShape.sendDelays = state->sendDelays;
     lastPublishedShape.sideLines = state->sideLines; // (round 190hq: the side inputs' lines carry over as the sends' do)
@@ -6364,6 +7569,19 @@ void AudioEngine::publishSong()
     sendChangeMessage();
 }
 
+void AudioEngine::setMetronomeTrack (int track) noexcept
+{
+    const auto& plan = lastPublishedShape.pdc;
+    const auto setting = juce::jlimit (0, maxMixerTracks - 1, track);
+    transport.metronomeTrack.store (setting, std::memory_order_relaxed);
+    const auto target = setting > 0 && setting < (int) plan.inAlign.size() ? setting : 0; // (an absent insert plays on Master)
+    const auto offset = target < (int) plan.inAlign.size() ? plan.inAlign[(std::size_t) target] : 0;
+    transport.metronomeOffsetSamples.store (offset, std::memory_order_relaxed);
+    transport.metronomeOffsetBypassWhenRecording.store (
+        target < (int) lastPublishedShape.bypassWhenIdle.size() && lastPublishedShape.bypassWhenIdle[(std::size_t) target] != 0,
+        std::memory_order_relaxed);
+}
+
 std::vector<MidiLink> AudioEngine::getGlobalLinks() const
 {
     std::vector<MidiLink> out;
@@ -6377,6 +7595,7 @@ std::vector<MidiLink> AudioEngine::getGlobalLinks() const
         link.mode = l.mode;
         link.min = l.min;
         link.max = l.max;
+        link.encoding = l.encoding; // (round 190zb)
         out.push_back (std::move (link));
     }
     return out;
@@ -6435,6 +7654,7 @@ void AudioEngine::setGlobalLink (const AutomationTarget& target, const std::opti
         g.mode = link->mode;
         g.min = link->min;
         g.max = link->max;
+        g.encoding = link->encoding; // (round 190zb)
         p.globalLinks.push_back (std::move (g));
     }
     setMidiPrefs (p, saveGlobalLinks);
@@ -6478,6 +7698,55 @@ void AudioEngine::injectControllerForTest (int cc, int channel, int value, int p
 {
     controllerQueue.push ({ cc, channel, value, port });
     applyControllers();
+}
+
+// Round 190zb (LYNX extra "midi.learnDetect", core/MidiLearnDetect.h): after MIDI learn links a controller, its next
+// messages for a while say whether it is a 14-bit pair or an endless encoder; the link's coding follows what they show.
+void AudioEngine::watchLearnedController (const AutomationTarget& target, bool global, int port, int channel, int cc, int value)
+{
+    learnWatch.reset();
+    if (! midiPrefs.learnDetect || isNoteLink (cc) || cc < 0 || cc > 127)
+        return;
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    learnWatch = LearnWatch { target, global, port, channel, cc, now + midilearn::detectWindowMs, midilearn::Detector (cc) };
+    learnWatch->detector.feed (cc, value, now);
+}
+
+void AudioEngine::applyLearnWatch()
+{
+    if (! learnWatch)
+        return;
+    const auto found = (int) learnWatch->detector.result();
+    const auto& w = *learnWatch;
+    const auto same = [&w] (int cc, int channel, int port) { return cc == w.cc && channel == w.channel && port == w.port; };
+    if (w.global)
+    {
+        for (const auto& g : midiPrefs.globalLinks)
+            if (g.kind == (int) w.target.kind && g.index == w.target.index && g.slot == w.target.slot && g.param == w.target.param
+                && same (g.cc, g.channel, g.port) && g.encoding != found && found != 0)
+            {
+                auto p = midiPrefs;
+                for (auto& o : p.globalLinks)
+                    if (o == g)
+                        o.encoding = found;
+                setMidiPrefs (p, saveGlobalLinks);
+                break;
+            }
+    }
+    else
+        for (const auto& l : song.midiLinks)
+            if (l.target == w.target && same (l.cc, l.channel, l.port) && l.encoding != found && found != 0)
+            {
+                editSong ([w, found] (Song& s) {
+                    for (auto& o : s.midiLinks)
+                        if (o.target == w.target && o.cc == w.cc && o.channel == w.channel && o.port == w.port)
+                            o.encoding = found;
+                }, false);
+                sendChangeMessage();
+                break;
+            }
+    if (juce::Time::getMillisecondCounterHiRes() > w.untilMs || learnWatch->detector.result() == midilearn::Encoding::fourteenBit)
+        learnWatch.reset();
 }
 
 // The smoothing filters of the links being moved (FL's per-link "Smoothing"): each one walks towards the position its
@@ -6667,6 +7936,160 @@ std::optional<AutomationTarget> AudioEngine::targetOfPlugin (const juce::AudioPl
                 return AutomationTarget { AutomationTargetKind::effectParam, t, s, param };
 
     return std::nullopt;
+}
+
+// ---- round 191c (H-pluginState, 190zz decision D1): a plugin editor's gesture is one undo step -------------------------
+
+std::optional<std::string> AudioEngine::PluginPlace::capture() const
+{
+    return instrument != nullptr ? instrument->captureState() : effect != nullptr ? effect->captureState() : std::nullopt;
+}
+
+bool AudioEngine::PluginPlace::restore (const std::string& state) const
+{
+    return instrument != nullptr ? instrument->restoreState (state) : effect != nullptr && effect->restoreState (state);
+}
+
+std::optional<AudioEngine::PluginPlace> AudioEngine::placeOfPlugin (const juce::AudioPluginInstance* plugin, std::uint64_t instance)
+{
+    const Song& seen = song;
+    for (int c = 0; c < (int) seen.channels.size(); ++c)
+        if (seen.channels[(std::size_t) c].instrument == InstrumentKind::plugin && seen.channels[(std::size_t) c].plugin.playedBy == 0)
+        {
+            auto unit = getChannelInstrument (c);
+            auto* p = dynamic_cast<PluginInstrument*> (unit.get());
+            if (p != nullptr && (plugin != nullptr ? &p->getInstance() == plugin : seen.channels[(std::size_t) c].instance.id == instance))
+                return PluginPlace { c, -1, -1, seen.channels[(std::size_t) c].instance.id, std::move (unit), p, nullptr };
+        }
+    for (int t = 0; t < (int) seen.mixer.size(); ++t)
+        for (int k = 0; k < (int) seen.mixer[(std::size_t) t].effects.size(); ++k)
+        {
+            const auto& fx = seen.mixer[(std::size_t) t].effects[(std::size_t) k];
+            if (fx.kind != EffectKind::plugin || fx.plugin.playedBy != 0)
+                continue;
+            auto unit = getEffect (t, k);
+            auto* p = dynamic_cast<PluginEffect*> (unit.get());
+            if (p != nullptr && (plugin != nullptr ? &p->getInstance() == plugin : fx.instance.id == instance))
+                return PluginPlace { -1, t, k, fx.instance.id, std::move (unit), nullptr, p };
+        }
+    return std::nullopt;
+}
+
+const CowString& AudioEngine::savedStateOf (const PluginPlace& place) const
+{
+    const Song& seen = song;
+    return place.channel >= 0 ? seen.channels[(std::size_t) place.channel].plugin.state
+                              : seen.mixer[(std::size_t) place.track].effects[(std::size_t) place.slot].plugin.state;
+}
+
+void AudioEngine::setSavedState (const PluginPlace& place, const std::string& state)
+{
+    if (savedStateOf (place).str() == state)
+        return; // (a container shared with the history stays shared)
+    if (place.channel >= 0)
+        song.channels[(std::size_t) place.channel].plugin.state = state;
+    else
+        song.mixer[(std::size_t) place.track].effects[(std::size_t) place.slot].plugin.state = state;
+}
+
+void AudioEngine::pluginEditBegin (const juce::AudioPluginInstance& plugin, bool real)
+{
+    if (sessionHistory || ! flsettings::options().undoKnobTweaks.load()) // (FL's "Undo knob tweaks" off: no step, no capture)
+        return;
+    auto it = pluginEdits.find (&plugin);
+    if (it == pluginEdits.end())
+    {
+        const auto place = placeOfPlugin (&plugin, 0);
+        if (! place)
+            return;
+        PluginEdit edit;
+        edit.instance = place->instance;
+        // a real gesture: the state as it is now (before the plugin moves anything); a move seen without one has already
+        // happened: the state the song holds (taken at the last step, the open or the last save)
+        std::optional<std::string> now;
+        const ScopedStatePatience patience (StatePatience::background); // (round 191p: a knob is being turned)
+        if (real)
+            now = place->capture();
+        edit.before = now ? std::move (*now) : savedStateOf (*place).str();
+        it = pluginEdits.emplace (&plugin, std::move (edit)).first;
+    }
+    if (real)
+        ++it->second.open;
+    ++it->second.serial;
+}
+
+void AudioEngine::pluginEditEnd (const juce::AudioPluginInstance& plugin, bool real)
+{
+    auto it = pluginEdits.find (&plugin);
+    if (it == pluginEdits.end())
+        return;
+    if (real && it->second.open > 0)
+        --it->second.open;
+    const auto serial = ++it->second.serial;
+    if (it->second.open > 0)
+        return; // (another parameter's gesture is still held: one step for them all)
+    if (real)
+    {
+        finishPluginEdit (&plugin);
+        return;
+    }
+    juce::Timer::callAfterDelay (pluginEditQuietMs, [this, alive = previewAlive, key = &plugin, serial] {
+        if (! alive->load())
+            return;
+        if (const auto at = pluginEdits.find (key); at != pluginEdits.end() && at->second.serial == serial && at->second.open == 0)
+            finishPluginEdit (key);
+    });
+}
+
+void AudioEngine::flushPluginEdits()
+{
+    std::vector<const juce::AudioPluginInstance*> ended;
+    for (const auto& [key, edit] : pluginEdits)
+        if (edit.open == 0)
+            ended.push_back (key);
+    for (const auto* key : ended)
+        finishPluginEdit (key);
+}
+
+void AudioEngine::finishPluginEdit (const juce::AudioPluginInstance* plugin)
+{
+    const auto it = pluginEdits.find (plugin);
+    if (it == pluginEdits.end())
+        return;
+    const auto edit = std::move (it->second);
+    pluginEdits.erase (it);
+    // (by its tag: the plugin may have gone or moved since its gesture began)
+    const auto place = placeOfPlugin (nullptr, edit.instance);
+    if (! place || sessionHistory)
+        return;
+    const ScopedStatePatience patience (StatePatience::background); // (round 191p: not read = no step, never a wrong one)
+    const auto after = place->capture();
+    if (! after || *after == edit.before)
+        return; // (nothing changed: no step)
+    // the step holds the state before the gesture, the song the state after it; the running instance stays as it is
+    setSavedState (*place, edit.before);
+    nameNextStep (undonames::Action::channelEdit); // ("knob tweak", FL's name of a plugin's control change)
+    lastUndoPress = {}; // (its own step: never joined to the press of an edit before it)
+    gestureSaved = false;
+    const auto pushes = undoPushes;
+    saveUndoStep();
+    modified = true;
+    if (undoPushes != pushes && ! undoStack.empty())
+        undoStack.back().pluginInstance = edit.instance;
+    setSavedState (*place, *after);
+    ++songStamp;
+    sendChangeMessage();
+}
+
+void AudioEngine::restorePluginEditStates (const std::set<std::uint64_t>& instances)
+{
+    for (const auto id : instances)
+        if (const auto place = placeOfPlugin (nullptr, id))
+        {
+            const auto& wanted = savedStateOf (*place).str();
+            if (const auto live = place->capture(); ! live || *live != wanted)
+                place->restore (wanted);
+        }
 }
 
 void AudioEngine::takeRecordedBends()
@@ -6977,6 +8400,9 @@ void AudioEngine::applyControllers()
         }
         if (e.seenOnly)
             continue;
+        // round 190zb (LYNX extra "midi.learnDetect"): the controller MIDI learn just linked tells what it sends
+        if (learnWatch && e.port == learnWatch->port && e.channel == learnWatch->channel && ! isNoteLink (e.cc))
+            learnWatch->detector.feed (e.cc, e.value, juce::Time::getMillisecondCounterHiRes());
         if (isNoteLink (e.cc)) // (MIDI learn and Multilink take controllers, as before)
         {
             last[{ e.cc, e.channel, e.port }] = events.size();
@@ -6995,6 +8421,7 @@ void AudioEngine::applyControllers()
                                                  }),
                                  p.globalLinks.end());
             p.globalLinks.push_back (g);
+            watchLearnedController (learning, true, e.port, e.channel, e.cc, e.value);
             learning = {};
             learningGlobal = false;
             setMidiPrefs (p, saveGlobalLinks);
@@ -7042,6 +8469,7 @@ void AudioEngine::applyControllers()
                 made.port = e.port;
                 s.midiLinks.push_back (std::move (made));
             });
+            watchLearnedController (learning, false, e.port, e.channel, e.cc, e.value);
             learning = {};
         }
 
@@ -7049,6 +8477,7 @@ void AudioEngine::applyControllers()
         events.push_back (e);
     }
 
+    applyLearnWatch(); // (round 190zb)
     const auto links = linksWithGlobal (song.midiLinks, getGlobalLinks());
     // round 190hp: the Map Mode's mappings kept for every project that act here (the project's own win)
     const auto globalMappings = midiPrefs.globalMappings.empty() ? std::vector<RemoteMapping> {} : remotemap::activeGlobalMappings (song, midiPrefs);
@@ -7056,7 +8485,11 @@ void AudioEngine::applyControllers()
         std::uint64_t bits[2] {}, notes[2] {};
         for (const auto& link : links)
             if (link.cc >= 0 && link.cc < 128)
+            {
                 bits[link.cc >> 6] |= std::uint64_t { 1 } << (link.cc & 63);
+                if (link.cc < 32 && midilearn::encodingFrom (link.encoding) == midilearn::Encoding::fourteenBit) // (round 190zb: its fine part)
+                    bits[(link.cc + 32) >> 6] |= std::uint64_t { 1 } << ((link.cc + 32) & 63);
+            }
             else if (isNoteLink (link.cc))
                 notes[(link.cc - linkNoteBase) >> 6] |= std::uint64_t { 1 } << ((link.cc - linkNoteBase) & 63);
         remotemap::usedNumbers (song, bits, notes); // (round 190ef: the MIDI mappings of slots, scenes, transport)
@@ -7099,15 +8532,30 @@ void AudioEngine::applyControllers()
         const auto lastOfKey = last[{ ev.cc, ev.channel, ev.port }] == i;
         for (const auto& link : links)
         {
+            // round 190zb (LYNX extra): a 14-bit link takes its controller (the coarse part) and the one 32 higher (the fine part)
+            const auto encoding = midilearn::encodingFrom (link.encoding);
+            const auto fourteen = encoding == midilearn::Encoding::fourteenBit && link.cc >= 0 && link.cc < 32;
+            const auto finePart = fourteen && ev.cc == link.cc + 32;
             // (round 190bt: a link follows the devices with exactly its port number, as FL's controller id does)
-            if (link.cc != ev.cc || ! (link.channel < 0 || link.channel == ev.channel) || link.port != ev.port)
+            if ((link.cc != ev.cc && ! finePart) || ! (link.channel < 0 || link.channel == ev.channel) || link.port != ev.port)
                 continue;
             // round 190ld (FL's Sync indicator): a project link (the list's first part) or a global one took it
             if (&link - links.data() < (std::ptrdiff_t) song.midiLinks.size())
                 ++midiProjectLinked;
             else
                 ++midiGlobalLinked;
-            const auto absolute = linkformula::linkModeIsAbsolute (link.mode);
+            const auto relative = midilearn::isRelative (encoding) && ! isNoteLink (link.cc); // (round 190zb: an endless encoder's steps)
+            const auto absolute = linkformula::linkModeIsAbsolute (link.mode) && ! relative;
+            auto input = (float) ev.value / 127.0f;
+            if (fourteen)
+            {
+                auto& parts = fourteenBitParts[{ ev.port, ev.channel, link.cc }];
+                if (finePart)
+                    parts.second = ev.value;
+                else
+                    parts = { ev.value, 0 }; // (a new coarse part: its fine part follows)
+                input = midilearn::fourteenBitValue (parts.first, parts.second);
+            }
             if (absolute && ! lastOfKey)
                 continue; // (a controller's earlier values this frame: only the last one moves the control)
             static const linkformula::Formula oneToOne;
@@ -7134,18 +8582,26 @@ void AudioEngine::applyControllers()
                 else if (const auto now = currentTargetValue (t); now >= 0.0f)
                     current = now;
             }
-            const auto mapped = linkformula::linkModeValue (link.mode, *formula, (float) ev.value / 127.0f, current);
+            const auto mapped = relative ? std::optional<float> (midilearn::applyRelative (encoding, ev.value, current, link.min, link.max))
+                                         : linkformula::linkModeValue (link.mode, *formula, input, current);
             if (! mapped)
                 continue; // (a release in Latch / Inc / Stay)
             // round 190ef: the mapping's Min / Max (the reference's range; 0 / 1 keeps the position as it was)
-            const auto v = absolute ? remotemap::applyRange (*mapped, link.min, link.max) : *mapped;
+            auto v = absolute ? remotemap::applyRange (*mapped, link.min, link.max) : *mapped;
             // takeover: only parameters the song holds (a plugin's own parameters have no value to compare here), and
             // only for links that follow the controller's position
             const auto songHeld = t.kind != AutomationTargetKind::channelParam && t.kind != AutomationTargetKind::effectParam;
             if (midiPrefs.pickup && songHeld && absolute)
             {
-                auto& state = pickups[{ ev.cc, ev.channel, (int) t.kind, t.index, t.slot, t.param }];
-                if (! prefs::pickupUpdate (state, song.targetValue (t), v))
+                auto& state = pickups[{ link.cc, ev.channel, (int) t.kind, t.index, t.slot, t.param }];
+                if (midiPrefs.valueScaling) // round 190zb (LYNX extra): Live's Value Scaling takeover
+                {
+                    const auto scaled = prefs::valueScalingUpdate (state, song.targetValue (t), v);
+                    if (! scaled)
+                        continue;
+                    v = *scaled;
+                }
+                else if (! prefs::pickupUpdate (state, song.targetValue (t), v))
                     continue;
             }
             moved[id] = v;
@@ -7210,6 +8666,9 @@ void AudioEngine::applyTargetValues (const std::vector<std::pair<AutomationTarge
 
 void AudioEngine::timerCallback()
 {
+    liveBacklog.flush (liveEvents); // (round 190yb: the note-offs that did not fit the live queue)
+    pingAfterDeviceOpen(); // (round 190zn)
+
     // MIDI inputs: open the enabled devices that appeared (or were not ready) and reopen the ones that came back
     if (midiOpen && ++midiCheckTicks >= 60) // every 2 s
     {
@@ -7264,7 +8723,13 @@ void AudioEngine::timerCallback()
     // A plugin whose latency changed (preset change, lookahead) requests a new PDC plan.
     const auto rateChanged = std::abs (transport.sampleRate.load() - lastPublishedShape.sampleRate) > 0.5;
     // (round 190of: compared in place; the list is made only when it changed)
-    if (! publishing && (rateChanged || lastPublishedShape.latenciesDiffer (lastPublishedShape.latencies))) // (not inside a publish: see publishSong)
+    // (round 190yt, 190yp's D6: the walk over every unit's latency was 6-8 % of a stopped project's idle instructions:
+    // stopped, it runs on every 6th tick (5 times a second); playing or recording, on every tick, as before — a stop to
+    // play transition is a playing tick, so a latency that moved while stopped is planned before the first block plays)
+    const auto latencyPoll = transport.playing.load (std::memory_order_relaxed) || isRecording() || ++latencyPollTicks >= 6;
+    if (latencyPoll)
+        latencyPollTicks = 0;
+    if (! publishing && (rateChanged || (latencyPoll && lastPublishedShape.latenciesDiffer (lastPublishedShape.latencies)))) // (not inside a publish: see publishSong)
     {
         const auto latencies = lastPublishedShape.currentLatencies();
         // the plugins made for the new rate start from what the running ones hold now (issue #134: they started from
@@ -7276,7 +8741,26 @@ void AudioEngine::timerCallback()
             for (std::size_t i = 0; i < latencies.size() && i < lastPublishedShape.latencies.size(); ++i)
                 if (latencies[i] != lastPublishedShape.latencies[i])
                 {
-                    lastLatencyChange = juce::String ((int) i) + ": " + juce::String (lastPublishedShape.latencies[i]) + " -> " + juce::String (latencies[i]);
+                    // round 190zk (issue #427): the unit's name too (RackState::latencies: the instruments, then each insert's slots)
+                    juce::String unit;
+                    const auto& shape = lastPublishedShape;
+                    if (i < shape.instruments.size())
+                        unit = i < shape.song.channels.size() ? " (channel \"" + lynx::utf8text::toJuce (shape.song.channels[i].name) + "\")" : juce::String();
+                    else
+                        for (std::size_t t = 0, k = shape.instruments.size(); t < shape.effects.size(); ++t)
+                        {
+                            if (i < k + shape.effects[t].size())
+                            {
+                                const auto s = i - k;
+                                unit = " (insert " + juce::String ((int) t) + " slot " + juce::String ((int) s + 1)
+                                       + (t < shape.song.mixer.size() && s < shape.song.mixer[t].effects.size()
+                                              ? " \"" + [&fx = shape.song.mixer[t].effects[s]] { return fx.plugin.name.empty() ? juce::String (effectInfo (fx.kind).name) : lynx::utf8text::toJuce (fx.plugin.name); }() + "\")"
+                                              : juce::String (")"));
+                                break;
+                            }
+                            k += shape.effects[t].size();
+                        }
+                    lastLatencyChange = juce::String ((int) i) + unit + ": " + juce::String (lastPublishedShape.latencies[i]) + " -> " + juce::String (latencies[i]);
                     break;
                 }
         ++latencyRepublishes;
@@ -7286,7 +8770,7 @@ void AudioEngine::timerCallback()
 
 juce::String AudioEngine::retryHungAudioDevice()
 {
-    const auto xml = juce::XmlDocument::parse (hungDeviceSetup);
+    const auto xml = safeparse::parseXml (hungDeviceSetup);
     if (xml == nullptr)
         return "no device to try again";
     const auto type = xml->getStringAttribute ("deviceType");
@@ -7318,11 +8802,16 @@ void AudioEngine::watchAudioDevice()
         for (auto* type : deviceManager.getAvailableDeviceTypes())
             if (type->getTypeName().toStdString() == d.type)
             {
-                const auto name = juce::String::fromUTF8 (d.name.c_str());
+                const auto name = lynx::utf8text::toJuce (d.name);
                 return type->getDeviceNames (false).contains (name) || type->getDeviceNames (true).contains (name);
             }
         return false;
     };
+    // round 190xr: PipeWire with no session manager opens and never calls back (core/DeviceLoss.h SilenceWatch)
+    if (silenceWatch.update (now, device != nullptr && device->isPlaying(), blockTimeMs.load (std::memory_order_acquire),
+                             juce::Time::getMillisecondCounterHiRes())
+        && now.type == "PipeWire" && onAudioDeviceNoCallbacks)
+        onAudioDeviceNoCallbacks (lynx::utf8text::toJuce (now.name));
     switch (deviceWatch.update (now, listed))
     {
         case deviceloss::Event::none:
@@ -7334,7 +8823,7 @@ void AudioEngine::watchAudioDevice()
             lostDeviceSetup = runningDeviceSetup;
             deviceReopenTries = 0;
             deviceReopenMs = juce::Time::getMillisecondCounter();
-            const auto name = juce::String::fromUTF8 (deviceWatch.lost().name.c_str());
+            const auto name = lynx::utf8text::toJuce (deviceWatch.lost().name);
             const auto recordingStopped = transport.recording.load();
             if (recordingStopped)
             {
@@ -7352,9 +8841,9 @@ void AudioEngine::watchAudioDevice()
                 return;
             deviceReopenMs = ms;
             const auto wanted = deviceWatch.lost();
-            const auto name = juce::String::fromUTF8 (wanted.name.c_str());
+            const auto name = lynx::utf8text::toJuce (wanted.name);
             if (deviceManager.getCurrentAudioDeviceType().toStdString() != wanted.type)
-                deviceManager.setCurrentAudioDeviceType (juce::String::fromUTF8 (wanted.type.c_str()), true);
+                deviceManager.setCurrentAudioDeviceType (lynx::utf8text::toJuce (wanted.type), true);
             const auto error = deviceManager.setAudioDeviceSetup (lostDeviceSetup, true);
             auto* opened = deviceManager.getCurrentAudioDevice();
             const deviceloss::Device after { opened != nullptr ? opened->getTypeName().toStdString() : std::string(),
@@ -7692,7 +9181,7 @@ void AudioEngine::updateRealtimeStats()
         auto& mutableUnits = const_cast<RackRenderer::UnitTimes&> (units);
         for (std::size_t c = 0; c < units.channelNs.size(); ++c)
             take (units.channelNs[c], lastChannelNs[c], mutableUnits.channelMaxNs[c], [&] {
-                return c < song.channels.size() ? juce::String::fromUTF8 (song.channels[c].name.c_str()) : "Channel " + juce::String ((int) c + 1);
+                return c < song.channels.size() ? lynx::utf8text::toJuce (song.channels[c].name) : "Channel " + juce::String ((int) c + 1);
             });
         for (std::size_t k = 0; k < units.effectNs.size(); ++k)
             take (units.effectNs[k], lastEffectNs[k], mutableUnits.effectMaxNs[k], [&] {
@@ -7701,9 +9190,9 @@ void AudioEngine::updateRealtimeStats()
                 if (t < song.mixer.size() && slot < song.mixer[t].effects.size())
                 {
                     const auto& fx = song.mixer[t].effects[slot];
-                    effect = juce::String::fromUTF8 (fx.plugin.name.empty() ? effectInfo (fx.kind).name : fx.plugin.name.c_str());
+                    effect = lynx::utf8text::toJuce (fx.plugin.name.empty() ? effectInfo (fx.kind).name : fx.plugin.name);
                 }
-                const auto track = t == 0 ? juce::String ("Master") : (t < song.mixer.size() && ! song.mixer[t].name.empty() ? juce::String::fromUTF8 (song.mixer[t].name.c_str())
+                const auto track = t == 0 ? juce::String ("Master") : (t < song.mixer.size() && ! song.mixer[t].name.empty() ? lynx::utf8text::toJuce (song.mixer[t].name)
                                                                                                                : "Insert " + juce::String ((int) t));
                 return track + " / " + juce::String ((int) slot + 1) + " " + effect;
             });
@@ -7755,7 +9244,7 @@ juce::String AudioEngine::unitDisplayName (std::uint32_t unit) const
     if (dropouts::isChannel (unit))
     {
         const auto c = (std::size_t) dropouts::channelOf (unit);
-        return c < song.channels.size() ? juce::String::fromUTF8 (song.channels[c].name.c_str()) : "Channel " + juce::String ((int) c + 1);
+        return c < song.channels.size() ? lynx::utf8text::toJuce (song.channels[c].name) : "Channel " + juce::String ((int) c + 1);
     }
     const auto k = dropouts::effectKeyOf (unit);
     const auto t = k / (std::size_t) maxEffectSlots, slot = k % (std::size_t) maxEffectSlots;
@@ -7763,9 +9252,9 @@ juce::String AudioEngine::unitDisplayName (std::uint32_t unit) const
     if (t < song.mixer.size() && slot < song.mixer[t].effects.size())
     {
         const auto& fx = song.mixer[t].effects[slot];
-        effect = juce::String::fromUTF8 (fx.plugin.name.empty() ? effectInfo (fx.kind).name : fx.plugin.name.c_str());
+        effect = lynx::utf8text::toJuce (fx.plugin.name.empty() ? effectInfo (fx.kind).name : fx.plugin.name);
     }
-    const auto track = t == 0 ? juce::String ("Master") : (t < song.mixer.size() && ! song.mixer[t].name.empty() ? juce::String::fromUTF8 (song.mixer[t].name.c_str())
+    const auto track = t == 0 ? juce::String ("Master") : (t < song.mixer.size() && ! song.mixer[t].name.empty() ? lynx::utf8text::toJuce (song.mixer[t].name)
                                                                                                                : "Insert " + juce::String ((int) t));
     return track + " / " + juce::String ((int) slot + 1) + " " + effect;
 }
@@ -8033,7 +9522,17 @@ void AudioEngine::stampWorkTime()
     const auto now = (double) juce::Time::currentTimeMillis();
     if (workSince > 0.0 && now > workSince)
         song.info.workSeconds += (now - workSince) / 1000.0;
-    workSince = now;
+    workSince = workPaused ? 0.0 : now;
+}
+
+void AudioEngine::setWorkClockRunning (bool running)
+{
+    if (running == ! workPaused)
+        return;
+    if (! running)
+        stampWorkTime(); // (the time so far, before it stops)
+    workPaused = ! running;
+    workSince = running ? (double) juce::Time::currentTimeMillis() : 0.0;
 }
 
 double AudioEngine::workSecondsNow() const
@@ -8048,7 +9547,7 @@ void AudioEngine::resetWorkTime()
 {
     const auto now = (double) juce::Time::currentTimeMillis();
     lynx::resetWorkTime (song.info, now / 1000.0);
-    workSince = now;
+    workSince = workPaused ? 0.0 : now;
     modified = true;
     sendChangeMessage(); // (the Info page; nothing the audio thread plays changed)
 }
@@ -8068,11 +9567,27 @@ void AudioEngine::markCreatedFrom (const juce::File& file)
 
 void AudioEngine::pumpGrossBeatPicks()
 {
-    std::vector<std::pair<AutomationTarget, float>> changes;
+    // round 190yt (190yp's D6): the Gross Beat slots of the published snapshot, listed once per snapshot (its serial);
+    // the timer then looks at those only instead of walking every insert's slots 30 times a second
     const auto& effects = lastPublishedShape.effects;
-    for (std::size_t t = 0; t < song.mixer.size() && t < effects.size(); ++t)
-        for (std::size_t s = 0; s < song.mixer[t].effects.size() && s < effects[t].size(); ++s)
+    if (grossBeatSlotsSerial != lastPublishedShape.serial || grossBeatSlotsMixer != song.mixer.size())
+    {
+        grossBeatSlotsSerial = lastPublishedShape.serial;
+        grossBeatSlotsMixer = song.mixer.size();
+        grossBeatSlots.clear();
+        for (std::size_t t = 0; t < song.mixer.size() && t < effects.size(); ++t)
+            for (std::size_t s = 0; s < song.mixer[t].effects.size() && s < effects[t].size(); ++s)
+                if (grossbeat::midiPicksOf (effects[t][s].get()) != nullptr)
+                    grossBeatSlots.push_back ({ (int) t, (int) s });
+    }
+    if (grossBeatSlots.empty())
+        return;
+    std::vector<std::pair<AutomationTarget, float>> changes;
+    for (const auto& [tt, ss] : grossBeatSlots)
         {
+            const auto t = (std::size_t) tt, s = (std::size_t) ss;
+            if (t >= song.mixer.size() || t >= effects.size() || s >= song.mixer[t].effects.size() || s >= effects[t].size())
+                continue;
             const auto& fx = song.mixer[t].effects[s];
             if (fx.kind != EffectKind::grossBeat)
                 continue;
@@ -8187,6 +9702,9 @@ void AudioEngine::capturePluginStatesInto (Song& target, bool requireAll, int on
         for (auto& doc : araHost->archives())
         {
             auto it = std::find_if (target.araDocuments.begin(), target.araDocuments.end(), [&doc] (const AraDocumentArchive& a) { return a.pluginId == doc.pluginId; });
+            // (round 190yd: the live song keeps what the document now holds too, so no undo step is taken for it)
+            if (&target != &song)
+                takeAraArchive (doc, false);
             if (it != target.araDocuments.end())
                 *it = std::move (doc);
             else
@@ -8203,9 +9721,17 @@ void AudioEngine::capturePluginStatesInto (Song& target, bool requireAll, int on
                     bases.emplace_back (r.target.param, std::clamp (r.base, 0.0f, 1.0f));
         return bases;
     };
-    const auto capture = [requireAll] (auto* plugin, const std::vector<std::pair<int, float>>& bases = {}) {
+    const auto capture = [this, requireAll] (auto* plugin, const std::vector<std::pair<int, float>>& bases = {}) -> std::optional<std::string> {
+        // (round 190zo-A: a Remote API edit's second capture keeps what its first one took of an untouched instance)
+        if (remoteCaptureSkip != nullptr && remoteCaptureSkip->count (static_cast<const void*> (plugin)) > 0)
+            return std::nullopt;
         auto state = bases.empty() ? plugin->captureState() : plugin->captureState (bases);
-        if (! state && requireAll) throw RemoteError ("failed", "Cannot capture a live device; no project changes were made");
+        if (! state && requireAll && (plugin->hasCrashed() || ! pluginSavedNothing (plugin->getInstance()))) // (round 192a: a save that failed keeps the song's state)
+            throw RemoteError ("failed", "Cannot capture a live device; no project changes were made");
+        if (state && remoteCaptureRecord != nullptr)
+            remoteCaptureRecord->insert (static_cast<const void*> (plugin));
+        if (! state && ! plugin->hasCrashed()) // (round 191p: not read in time: the last one known, an answer that came late included)
+            state = lastKnownPluginState (plugin->getInstance());
         return state;
     };
     // round 190mc (discussion #202): a Transistor Bass whose notes chose another program (its sequencer on, FL's AF)
@@ -8326,7 +9852,14 @@ Song AudioEngine::snapshotForRemoteControl()
         throw RemoteError ("busy", "Stop playback and recording before capturing opaque device state");
     // The model belongs to the message thread. Live state capture runs beside processing (no lock, as on JUCE's own
     // hosts); only a restore holds a hosted plugin's callback lock. Do not stop the audio callback while copying.
-    auto snapshot = song;
+    // (round 190zo-A, audit 190zl finding 2: the copy shares the song's containers and plugin states, as an undo step
+    // does, core/CowVector.h; before, every hosted state was copied: 8 x 3.4 MB for 8 sonible smartEQ4, several times
+    // per remote edit)
+    Song snapshot;
+    {
+        const ShareCopies share;
+        snapshot = song;
+    }
     capturePluginStatesInto (snapshot, false);
     return snapshot;
 }
@@ -8336,13 +9869,21 @@ juce::String AudioEngine::remoteDeviceStateHash()
     return remoteDeviceStateHashOf (snapshotForRemoteControl());
 }
 
+namespace
+{
+std::string remoteJsonSha256 (const Song& song); // (round 190zo-A; below, with the other remote helpers)
+}
+
 juce::String AudioEngine::remoteDeviceStateHashOf (const Song& snapshot)
 {
     Song devices;
-    devices.channels = snapshot.channels;
-    devices.mixer = snapshot.mixer;
-    const auto json = ProjectFile::toJsonExact (devices).toStdString();
-    return juce::String (sha256Hex (reinterpret_cast<const std::uint8_t*> (json.data()), json.size()));
+    {
+        const ShareCopies share; // (round 190zo-A: read only, so shared, not copied)
+        devices.channels = snapshot.channels;
+        devices.mixer = snapshot.mixer;
+    }
+    // (round 190zo-A: the same bytes hashed, the states fed as they are: remoteJsonSha256)
+    return juce::String (remoteJsonSha256 (devices));
 }
 
 bool AudioEngine::auditionPreset (const juce::AudioPluginInstance& plugin)
@@ -8459,12 +10000,181 @@ void preserveRemoteTags (const Song& before, Song& after)
     }
 }
 
-void validateRemoteStates (const Song& song)
+// Round 190zo-A (audit 190zl finding 2): every hosted plugin's saved state in a song, in one fixed order (each channel,
+// its Patcher graph's nodes; each mixer slot, its stand-in's original, its graph). Writable: the song's containers are
+// made its own as they are reached (shared copies stay shared otherwise).
+void forEachRemoteState (PatcherDoc& doc, const std::function<void (CowString&)>& visit)
 {
-    const auto check = [] (const PluginRef& ref) {
-        if (ref.state.empty()) return;
+    for (std::size_t n = 0; n < doc.nodes.size(); ++n)
+    {
+        auto& node = doc.nodes[n];
+        if (node.generator)
+        {
+            visit (node.channel.plugin.state);
+            forEachRemoteState (node.channel.patcher, visit);
+        }
+        else
+        {
+            visit (node.effect.plugin.state);
+            visit (node.effect.substituteFor.state);
+            forEachRemoteState (node.effect.patcher, visit);
+        }
+    }
+}
+
+void forEachRemoteState (Song& song, const std::function<void (CowString&)>& visit)
+{
+    for (std::size_t i = 0; i < song.channels.size(); ++i)
+    {
+        auto& channel = song.channels[i];
+        visit (channel.plugin.state);
+        forEachRemoteState (channel.patcher, visit);
+    }
+    for (std::size_t t = 0; t < song.mixer.size(); ++t)
+        for (std::size_t i = 0; i < song.mixer[t].effects.size(); ++i)
+        {
+            auto& effect = song.mixer[t].effects[i];
+            visit (effect.plugin.state);
+            visit (effect.substituteFor.state);
+            forEachRemoteState (effect.patcher, visit);
+        }
+}
+
+std::vector<CowString> takeRemoteStates (Song& song)
+{
+    std::vector<CowString> out;
+    forEachRemoteState (song, [&out] (CowString& state) { out.push_back (std::move (state)); });
+    return out;
+}
+
+// ProjectFile::toJsonExact (song) with each hosted state that JSON writes as it is (printable ASCII but " and \: every
+// base64 state) replaced by a token: the document's text without the megabytes, and where each state goes back in. The
+// tokens carry a random 64-bit nonce, and each must appear at most once as a whole JSON string, else `ok` is false
+// (the caller then serialises the whole document as before). A state whose token is not in the text is not written
+// by the document at all (e.g. a channel's plugin when it plays another instrument). Pieces of text and states, in
+// order, give exactly the bytes toJsonExact (song).toStdString() gives.
+struct TokenJson
+{
+    bool ok = false;
+    std::string text;
+    std::vector<CowString> states;                         // by token index (empty: not tokenised)
+    std::vector<std::pair<std::size_t, std::size_t>> spans; // (token's place in `text`, its length) by place
+    std::vector<std::size_t> spanState;                    // each span's state index
+};
+
+TokenJson tokenJson (Song song, const std::string& nonce) // (a shared copy: its own containers as states are taken)
+{
+    TokenJson out;
+    std::size_t index = 0;
+    forEachRemoteState (song, [&] (CowString& state) {
+        const auto& text = state.str();
+        auto verbatim = ! text.empty();
+        for (const auto c : text)
+            if ((unsigned char) c < 32 || (unsigned char) c > 126 || c == '"' || c == '\\')
+            {
+                verbatim = false;
+                break;
+            }
+        out.states.push_back (verbatim ? std::move (state) : CowString());
+        if (verbatim)
+            state = nonce + std::to_string (index);
+        ++index;
+    });
+    out.text = ProjectFile::toJsonExact (song).toStdString();
+    const auto mark = "\"" + nonce;
+    std::vector<bool> seen (out.states.size(), false);
+    for (auto at = out.text.find (mark); at != std::string::npos; at = out.text.find (mark, at + 1))
+    {
+        auto end = at + mark.size();
+        std::size_t value = 0, digits = 0;
+        while (end < out.text.size() && out.text[end] >= '0' && out.text[end] <= '9' && digits < 18)
+            value = value * 10 + (std::size_t) (out.text[end++] - '0'), ++digits;
+        if (digits == 0 || end >= out.text.size() || out.text[end] != '"' || value >= out.states.size() || out.states[value].empty()
+            || seen[value] || (at > 0 && out.text[at - 1] == '\\'))
+            return {};
+        seen[value] = true;
+        out.spans.emplace_back (at + 1, end - (at + 1));
+        out.spanState.push_back (value);
+    }
+    out.ok = true;
+    return out;
+}
+
+std::string remoteNonce()
+{
+    return "lynx-state-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()).toStdString() + "-";
+}
+
+// The same answer as ProjectFile::toJsonExact (a) == toJsonExact (b), without serialising every hosted state: the texts
+// with tokens, then the states the texts write, byte for byte
+bool sameRemoteJson (const Song& a, const Song& b)
+{
+    Song x, y;
+    {
+        const ShareCopies share;
+        x = a;
+        y = b;
+    }
+    const auto nonce = remoteNonce();
+    const auto tx = tokenJson (std::move (x), nonce), ty = tokenJson (std::move (y), nonce);
+    if (! tx.ok || ! ty.ok)
+        return ProjectFile::toJsonExact (a) == ProjectFile::toJsonExact (b);
+    if (tx.text != ty.text)
+        return false; // (the same text has the same tokens in the same places)
+    for (const auto k : tx.spanState)
+        if (! tx.states[k].sharesWith (ty.states[k]) && tx.states[k].str() != ty.states[k].str())
+            return false;
+    return true;
+}
+
+// SHA-256 of ProjectFile::toJsonExact (song).toStdString(), fed in pieces (the states are not copied into one text)
+std::string remoteJsonSha256 (const Song& song)
+{
+    Song copy;
+    {
+        const ShareCopies share;
+        copy = song;
+    }
+    const auto t = tokenJson (std::move (copy), remoteNonce());
+    if (! t.ok)
+    {
+        const auto json = ProjectFile::toJsonExact (song).toStdString();
+        return sha256Hex (reinterpret_cast<const std::uint8_t*> (json.data()), json.size());
+    }
+    Sha256Stream hash;
+    const auto feed = [&hash] (const char* data, std::size_t size) { hash.update (reinterpret_cast<const std::uint8_t*> (data), size); };
+    std::size_t from = 0;
+    for (std::size_t i = 0; i < t.spans.size(); ++i)
+    {
+        feed (t.text.data() + from, t.spans[i].first - from);
+        const auto& state = t.states[t.spanState[i]].str();
+        feed (state.data(), state.size());
+        from = t.spans[i].first + t.spans[i].second;
+    }
+    feed (t.text.data() + from, t.text.size() - from);
+    return hash.hex();
+}
+
+// `before` (round 190zo-A): a state the edit left as it was (the same shared text as one of `before`'s) is not decoded
+// again; only those it brought are checked
+void validateRemoteStates (const Song& song, const Song* before = nullptr)
+{
+    std::unordered_set<const std::string*> kept;
+    if (before != nullptr)
+    {
+        Song old;
+        {
+            const ShareCopies share;
+            old = *before;
+        }
+        for (const auto& state : takeRemoteStates (old))
+            if (! state.empty())
+                kept.insert (&state.str()); // (the shared buffer, still held by `before`)
+    }
+    const auto check = [&kept] (const PluginRef& ref) {
+        if (ref.state.empty() || kept.count (&ref.state.str()) > 0) return;
         juce::MemoryBlock bytes;
-        if (! bytes.fromBase64Encoding (juce::String::fromUTF8 (ref.state.c_str())))
+        if (! bytes.fromBase64Encoding (lynx::utf8text::toJuce (ref.state)))
             throw RemoteError ("invalid", "Hosted device state must use the native base64 encoding");
     };
     std::function<void (const PatcherDoc&)> graph;
@@ -8495,41 +10205,46 @@ void validateRemoteStates (const Song& song)
 }
 }
 
-void AudioEngine::syncRemotePluginStates (const Song& before)
+void AudioEngine::syncRemotePluginStates (const Song& before, std::unordered_set<const void*>* restored)
 {
-    std::map<std::uint64_t, std::string> previous;
+    // (round 190zo-A: the states are looked at where `before` keeps them, not copied: 3.4 MB each for sonible smartEQ4)
+    std::map<std::uint64_t, const CowString*> previous;
     std::function<void (const PatcherDoc&)> collectGraph;
     collectGraph = [&] (const PatcherDoc& doc) {
         for (const auto& node : doc.nodes)
             if (node.generator)
             {
-                previous[node.channel.instance.id] = node.channel.plugin.state;
+                previous[node.channel.instance.id] = &node.channel.plugin.state;
                 collectGraph (node.channel.patcher);
             }
             else
             {
-                previous[node.effect.instance.id] = node.effect.plugin.state;
+                previous[node.effect.instance.id] = &node.effect.plugin.state;
                 collectGraph (node.effect.patcher);
             }
     };
     for (const auto& channel : before.channels)
     {
-        previous[channel.instance.id] = channel.plugin.state;
+        previous[channel.instance.id] = &channel.plugin.state;
         collectGraph (channel.patcher);
     }
     for (const auto& track : before.mixer)
         for (const auto& effect : track.effects)
         {
-            previous[effect.instance.id] = effect.plugin.state;
+            previous[effect.instance.id] = &effect.plugin.state;
             collectGraph (effect.patcher);
         }
-    const auto apply = [&] (auto* plugin, std::uint64_t identity, const std::string& desired) {
+    const auto apply = [&] (auto* plugin, std::uint64_t identity, const CowString& desired) {
         const auto old = previous.find (identity);
         // A new instance was loaded with its target state by the normal factory. An unchanged
         // instance needs no state call: saving bytes must never reset unrelated GUI state.
-        if (old == previous.end() || old->second == desired) return;
+        if (old == previous.end() || old->second->sharesWith (desired) || old->second->str() == desired.str()) return;
+        if (restored != nullptr)
+            restored->erase (static_cast<const void*> (plugin)); // (its state is asked for again after the edit)
         const auto current = plugin->captureState();
-        if (! current || (*current != desired && ! plugin->restoreState (desired)))
+        // (round 192a: a save that failed says nothing about what the plugin has now: it gets the state wanted)
+        const auto unknown = ! current && ! plugin->hasCrashed() && pluginSavedNothing (plugin->getInstance());
+        if ((! current && ! unknown) || ((unknown || *current != desired.str()) && ! plugin->restoreState (desired.str())))
             throw RemoteError ("uncertain", "The project changed but a running device could not restore its state; inspect it before further history actions", true);
     };
     std::function<void (const PatcherDoc&, patcher::Graph*)> graph;
@@ -8574,13 +10289,32 @@ void AudioEngine::failRemoteHistory (bool uncertain)
     remoteHistoryCode = uncertain ? "uncertain" : "failed";
     remoteHistoryError = uncertain
         ? tr ("The history operation did not finish; the project or its history may have changed. Inspect before further undo/redo.")
-        : tr ("The history operation could not be prepared. No history step was moved; inspect the device before retrying.");
+        : tr ("The history operation could not be prepared. No history step was moved; check the device, then try again.");
     try { juce::Logger::writeToLog (remoteHistoryError); } catch (...) {}
 }
 
-bool AudioEngine::checkRemoteHistory (const juce::String& expected, const Song& current)
+juce::String AudioEngine::remoteFenceOf (const Song& snapshot, const std::unordered_set<std::uint64_t>& skip)
 {
-    if (expected.isNotEmpty() && expected == remoteDeviceStateHashOf (current)) return true;
+    Song devices;
+    {
+        const ShareCopies share; // (read only, so shared; the left-out states are dropped from this copy only)
+        devices.channels = snapshot.channels;
+        devices.mixer = snapshot.mixer;
+    }
+    const Song& seen = devices;
+    for (std::size_t i = 0; i < seen.channels.size(); ++i)
+        if (skip.count (seen.channels[i].instance.id) > 0 && ! seen.channels[i].plugin.state.empty())
+            devices.channels[i].plugin.state = CowString();
+    for (std::size_t t = 0; t < seen.mixer.size(); ++t)
+        for (std::size_t k = 0; k < seen.mixer[t].effects.size(); ++k)
+            if (skip.count (seen.mixer[t].effects[k].instance.id) > 0 && ! seen.mixer[t].effects[k].plugin.state.empty())
+                devices.mixer[t].effects[k].plugin.state = CowString();
+    return remoteDeviceStateHashOf (devices);
+}
+
+bool AudioEngine::checkRemoteHistory (const juce::String& expected, const Song& current, const std::unordered_set<std::uint64_t>* skip)
+{
+    if (expected.isNotEmpty() && expected == (skip != nullptr ? remoteFenceOf (current, *skip) : remoteDeviceStateHashOf (current))) return true;
     remoteHistoryFailed = true;
     remoteHistoryUncertain = false;
     remoteHistoryCode = "changed";
@@ -8595,7 +10329,11 @@ juce::String AudioEngine::finishRemoteHistory (const std::optional<Song>& before
     try
     {
         syncRemotePluginStates (*before);
-        auto current = song;
+        Song current;
+        {
+            const ShareCopies share; // (round 190zo-A)
+            current = song;
+        }
         capturePluginStatesInto (current, false);
         const auto fence = remoteDeviceStateHashOf (current);
         adoptCapturedRemoteDevices (song, lastPublishedShape, std::move (current));
@@ -8614,15 +10352,110 @@ bool AudioEngine::editSongRemoteTransaction (const std::function<void (Song&)>& 
         throw RemoteError ("busy", "Stop playback/recording and finish the current gesture before remote edits");
     // Staging, serialization and publication stay off the audio-device lock. A hosted state restore holds only that
     // plugin's callback lock (the audio side skips the block meanwhile); capture takes no lock.
-    auto before = snapshotForRemoteControl();
-    auto next = before;
-    if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
-    stage (next); // all parsing, validation and allocations happen before history is changed
-    if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
-    if (ProjectFile::toJsonExact (before) == ProjectFile::toJsonExact (next)) return false;
-    validateRemoteStates (next);
+    // (round 190zo-A: the instances this snapshot captures; the second capture below keeps their states unless touched)
+    std::unordered_set<const void*> captured;
+    // every running unit is held until the edit ends, so no instance released by it can be followed by a new one at the
+    // same address (the addresses above are only compared, never used); a Patcher's own plugins live in its unit
+    std::vector<std::shared_ptr<const void>> heldUnits;
+    for (std::size_t i = 0; i < song.channels.size(); ++i)
+        if (auto unit = getChannelInstrument ((int) i))
+            heldUnits.push_back (std::move (unit));
+    for (std::size_t t = 0; t < song.mixer.size(); ++t)
+        for (std::size_t k = 0; k < song.mixer[t].effects.size(); ++k)
+            if (auto unit = getEffect ((int) t, (int) k))
+                heldUnits.push_back (std::move (unit));
+    const juce::ScopeGuard noRecord { [this] { remoteCaptureRecord = nullptr; remoteCaptureSkip = nullptr; } };
+    // Round 190zs (follow-up 5d of round 190zo): only the hosted plugins the edit touches have their live state captured.
+    // The edit is staged on the model as it is; the instances it leaves exactly as they were (remoteUntouchedHosted:
+    // same place, instance, plugin and saved state) are not captured (sonible smartEQ4: ~0.5 s each on Windows, for every
+    // instance in the project, at every edit), are not restored by it or by its undo / redo, and are left out of its fence.
+    // A song with a Patcher captures every state first, as before.
+    Song before, next;
+    std::optional<std::unordered_set<std::uint64_t>> untouched;
+    std::unordered_set<const void*> skipUnits;                       // (the untouched instances' plugin adapters)
+    std::map<std::uint64_t, std::pair<int, int>> untouchedAt;        // id -> (channel, -1) or (track, slot)
+    std::map<std::uint64_t, std::shared_ptr<Instrument>> channelBefore; // id -> its running unit before the edit
+    std::map<std::uint64_t, std::shared_ptr<Effect>> effectBefore;
+    const auto hasPatcher = [] (const Song& s) {
+        for (const auto& c : s.channels)
+            if (c.instrument == InstrumentKind::patcher) return true;
+        for (const auto& track : s.mixer)
+            for (const auto& fx : track.effects)
+                if (fx.kind == EffectKind::patcher) return true;
+        return false;
+    };
+    if (hasPatcher (song))
+    {
+        remoteCaptureRecord = &captured;
+        before = snapshotForRemoteControl();
+        remoteCaptureRecord = nullptr;
+        // (round 190zo-A, audit 190zl finding 2: the copies below share containers and plugin states until changed, as the
+        // undo history's do; the comparison and the check skip the states the edit did not touch. 8 x sonible smartEQ4
+        // (3.4 MB of state each) made every remote edit copy, serialise and decode all of them several times)
+        {
+            const ShareCopies share;
+            next = before;
+        }
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        stage (next); // all parsing, validation and allocations happen before history is changed
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        if (sameRemoteJson (before, next)) return false;
+    }
+    else
+    {
+        Song base;
+        {
+            const ShareCopies share;
+            base = song;
+            next = base;
+        }
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        stage (next); // all parsing, validation and allocations happen before history is changed
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        if (sameRemoteJson (base, next)) return false; // (the live states are not part of a no-op: no capture at all)
+        untouched = remoteUntouchedHosted (base, next);
+        if (untouched)
+        {
+            for (std::size_t i = 0; i < base.channels.size(); ++i)
+                if (untouched->count (base.channels[i].instance.id) > 0)
+                {
+                    untouchedAt[base.channels[i].instance.id] = { (int) i, -1 };
+                    if (auto unit = getChannelInstrument ((int) i))
+                    {
+                        if (auto* a = dynamic_cast<PluginInstrument*> (unit.get())) skipUnits.insert (static_cast<const void*> (a));
+                        channelBefore[base.channels[i].instance.id] = std::move (unit);
+                    }
+                }
+            for (std::size_t t = 0; t < base.mixer.size(); ++t)
+                for (std::size_t k = 0; k < base.mixer[t].effects.size(); ++k)
+                    if (untouched->count (base.mixer[t].effects[k].instance.id) > 0)
+                    {
+                        untouchedAt[base.mixer[t].effects[k].instance.id] = { (int) t, (int) k };
+                        if (auto unit = getEffect ((int) t, (int) k))
+                        {
+                            if (auto* a = dynamic_cast<PluginEffect*> (unit.get())) skipUnits.insert (static_cast<const void*> (a));
+                            effectBefore[base.mixer[t].effects[k].instance.id] = std::move (unit);
+                        }
+                    }
+        }
+        {
+            const ShareCopies share;
+            before = base;
+        }
+        remoteCaptureRecord = &captured;
+        remoteCaptureSkip = untouched ? &skipUnits : nullptr;
+        capturePluginStatesInto (before, false); // (what snapshotForRemoteControl did, for the touched ones only)
+        remoteCaptureRecord = nullptr;
+        remoteCaptureSkip = nullptr;
+        carryCapturedStates (base, before, next);
+    }
+    validateRemoteStates (next, &before);
     if (preserveRuntimeIdentity) preserveRemoteTags (before, next);
-    const auto capturedBefore = before;
+    Song capturedBefore;
+    {
+        const ShareCopies share;
+        capturedBefore = before;
+    }
     const auto fresh = remoteFreshTargets (capturedBefore, next);
     try
     {
@@ -8634,13 +10467,54 @@ bool AudioEngine::editSongRemoteTransaction (const std::function<void (Song&)>& 
         const juce::ScopedValueSetter<bool> remoteStep (nextRemoteHistoryStep, true);
         const juce::ScopedValueSetter<std::unordered_set<std::uint64_t>> freshPolicy (remoteFreshInstances, fresh);
         editSong ([&] (Song& current) { current = std::move (next); });
-        syncRemotePluginStates (capturedBefore);
-        auto committed = song;
+        syncRemotePluginStates (capturedBefore, &captured); // (an instance it restores is captured again)
+        Song committed;
+        {
+            const ShareCopies share; // (round 190zo-A)
+            committed = song;
+        }
+        // round 190zs (5d): an untouched instance is still the unit it was (its place did not change). Should the publish have
+        // made it again anyway, the new unit gets the old one's live state (the old unit is still held here) and is captured
+        auto skipAfter = captured;
+        if (untouched)
+            for (const auto& [id, at] : untouchedAt)
+            {
+                // (the old unit's live state into the new unit: false = it could not take it)
+                const auto keep = [&skipAfter] (auto* oldPlugin, auto* newPlugin, bool same) {
+                    if (same)
+                    {
+                        if (newPlugin != nullptr) skipAfter.insert (static_cast<const void*> (newPlugin));
+                        return true;
+                    }
+                    if (oldPlugin == nullptr || newPlugin == nullptr)
+                        return true; // (no plugin before or after: nothing live to keep; the capture takes the new one)
+                    const auto live = oldPlugin->captureState();
+                    return ! live || newPlugin->restoreState (*live);
+                };
+                bool kept = true;
+                if (at.second < 0)
+                {
+                    const auto now = getChannelInstrument (at.first);
+                    const auto was = channelBefore.count (id) > 0 ? channelBefore[id] : nullptr;
+                    kept = keep (dynamic_cast<PluginInstrument*> (was.get()), dynamic_cast<PluginInstrument*> (now.get()), now == was);
+                }
+                else
+                {
+                    const auto now = getEffect (at.first, at.second);
+                    const auto was = effectBefore.count (id) > 0 ? effectBefore[id] : nullptr;
+                    kept = keep (dynamic_cast<PluginEffect*> (was.get()), dynamic_cast<PluginEffect*> (now.get()), now == was);
+                }
+                if (! kept)
+                    throw RemoteError ("uncertain", "A running device was made again by the edit and could not take its state back", true);
+            }
+        remoteCaptureSkip = &skipAfter;
         capturePluginStatesInto (committed, false);
-        const auto fence = remoteDeviceStateHashOf (committed);
+        remoteCaptureSkip = nullptr;
+        const auto fence = untouched ? remoteFenceOf (committed, *untouched) : remoteDeviceStateHashOf (committed);
+        const auto skip = untouched ? std::make_shared<const std::unordered_set<std::uint64_t>> (*untouched) : nullptr;
         adoptCapturedRemoteDevices (song, lastPublishedShape, std::move (committed));
-        if (! undoStack.empty()) undoStack.back().deviceHash = fence;
-        if (sessionHistory && ! sessionUndo.empty()) sessionUndo.back().deviceHash = fence;
+        if (! undoStack.empty()) undoStack.back().deviceHash = fence, undoStack.back().fenceSkip = skip;
+        if (sessionHistory && ! sessionUndo.empty()) sessionUndo.back().deviceHash = fence, sessionUndo.back().fenceSkip = skip;
         remoteHistoryError.clear();
     }
     catch (...)
@@ -9020,6 +10894,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         transport.callbackSamples.store (numSamples, std::memory_order_relaxed);
         transport.callbackOffset.store (done, std::memory_order_relaxed);
         transport.callbackPlaying.store (playing, std::memory_order_relaxed); // (round 190hn: the rack plays what this part plays)
+        transport.renderedBpm.store (0.0, std::memory_order_relaxed); // (the rack says it, if it runs)
         transport.inDeviceCallback.store (true, std::memory_order_relaxed);
         player.audioDeviceIOCallbackWithContext (inputs.data(), numInputChannels, outputs.data(), numOutputChannels, n, context);
         transport.inDeviceCallback.store (false, std::memory_order_relaxed);
@@ -9103,9 +10978,20 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             }
         }
 
+        // issue #468 (round 190wm, LYNX extra on by default): the output guard mutes a signal that turned invalid or runs
+        // away, before the protection below would turn it into full-scale noise (core/OutputGuard.h; reads only otherwise)
+        outputGuard.process (outputs.data(), numOutputChannels, n, transport.sampleRate.load (std::memory_order_relaxed));
         for (int ch = 0; ch < numOutputChannels; ++ch)
             if (outputs[(std::size_t) ch] != nullptr)
                 clipOvers (outputs[(std::size_t) ch], n);
+        // issue #468 (round 191m): the input loop guard keeps what went out and what the monitored inputs brought in (only
+        // while an insert monitors a device input; core/LoopGuard.h). The message thread compares them (loopGuardTick)
+        if (const auto monitored = liveInput.monitoredMask.exchange (0, std::memory_order_relaxed); monitored != 0 || loopGuardFed)
+        {
+            loopGuard.push (liveInput.channels.data(), liveInput.numChannels, monitored, outputs.data(), numOutputChannels, n,
+                            transport.sampleRate.load (std::memory_order_relaxed));
+            loopGuardFed = monitored != 0;
+        }
 
         // oscilloscope: average of both sides into the ring buffer
         if (numOutputChannels > 0 && outputs[0] != nullptr)
@@ -9138,7 +11024,18 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 
         if (playing)
         {
-            auto position = transport.positionTicks.load (std::memory_order_relaxed) + n * tps;
+            const auto movedTps = transport.renderedTicksPerSample (tps); // (round 191p: the tempo the rack really rendered)
+            const auto blockStart = transport.positionTicks.load (std::memory_order_relaxed);
+            auto position = blockStart + n * movedTps;
+            // round 191p: the marker or quantized jump due was planned with the tempo before the block. One that rendered
+            // faster can end past a marker the plan did not reach: its jump, pause or stop was lost, as the next block looks
+            // from its own start on. (One that rendered slower ends short of the marker it planned: the next block gets to it)
+            if (movedTps > tps && tps > 0.0 && markerJump == nullptr && ! pendingDue && transport.songMode.load (std::memory_order_relaxed))
+            {
+                const auto passed = markerStep (rtMarkers, blockStart, n, movedTps, pendingAt);
+                markerJump = passed.jump;
+                pendingDue = passed.userJump;
+            }
 
             if (pendingDue && transportReached (position, pendingAt))
             {
@@ -9234,6 +11131,14 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         const auto counting = left > 0.0 && ! nowPlaying;
         const auto position = transport.positionTicks.load (std::memory_order_relaxed);
         clockTick.store (counting ? position - left : position, std::memory_order_relaxed);
+        // round 190xd (audit W6 F-midiInput: recorded MIDI landed early by this callback's own run time, 0.5 ms idle, up to a
+        // buffer under load): the clock's time is when this callback started, the moment its block was due, not when the
+        // processing ended
+        // Round 190zn (190zm finding 4, measured again here): the device's steady pace, not each wake-up's jitter
+        // (core/MidiInputTime.h SteadyClock)
+        clockTimeMs.store (steadyClock.at (callbackStart), std::memory_order_relaxed);
+        if (const auto rate = transport.sampleRate.load (std::memory_order_relaxed); rate > 0.0)
+            steadyClock.advance (1000.0 * numSamples / rate);
         clockTicksPerMs.store (tps * transport.sampleRate.load (std::memory_order_relaxed) * 0.001, std::memory_order_relaxed);
         clockRunning.store (nowPlaying || counting, std::memory_order_relaxed);
     }
@@ -9244,7 +11149,11 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 
 void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
+    loopGuard.resume(); // (issue #468, round 191m: another device or input set-up: the input is heard again)
+    liveInput.monitorHeld.store (false, std::memory_order_relaxed);
     rtStats.deviceRestarted();
+    deviceOpenedMs.store (juce::jmax<juce::uint32> (1, juce::Time::getMillisecondCounter())); // (round 190zn: measureOnOpen)
+    steadyClock.reset(); // (round 190zn: the live clock follows this device's pace from its first callback; no callback runs now)
     // (round 190ok: LYNX_SAFE_OVERLOADS="share=…,max=…,window=…,late=…,ui=0|1": the guard's numbers for an A/B)
     if (const auto spec = juce::SystemStats::getEnvironmentVariable ("LYNX_SAFE_OVERLOADS", {}); spec.isNotEmpty())
         overloadGuard.configure (spec.toRawUTF8());
@@ -9282,6 +11191,7 @@ void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     for (int c = 0; c < HardwareOutput::maxChannels; ++c)
         outputSlot[(std::size_t) c] = activeOut[c] ? slot++ : -1;
     hwOutput.clear();
+    refreshMasterFold (device); // (round 190ya)
     hwOutput.active.store (true);
     player.audioDeviceAboutToStart (device);
     joinDeviceWorkgroup (device);
@@ -9433,6 +11343,67 @@ void AudioEngine::setTrackOutput (int track, int channel, OutputMode mode)
     openTargetedOutputs();
 }
 
+// --- issue #289 (round 190ya): the N-channel Master --------------------------------------------------------------------
+
+// Master channels 3… fold into its pair unless the device has every output they go to open (and the switch is off).
+// Reads only atomics and the device: called on publish and when the device starts.
+void AudioEngine::refreshMasterFold (juce::AudioIODevice* device) noexcept
+{
+    if (hardwareRenderRunning.load())
+        return;
+    const auto channels = masterLayoutNow.load (std::memory_order_relaxed);
+    auto fold = masterFoldWanted.load (std::memory_order_relaxed) || device == nullptr;
+    if (! fold && channels > 2)
+    {
+        const auto target = masterOutChannel.load (std::memory_order_relaxed);
+        const auto first = target == outputDefault ? 0 : target;
+        const auto active = device->getActiveOutputChannels();
+        for (int k = 0; k < channels && ! fold; ++k)
+            fold = first < 0 || first + k >= HardwareOutput::maxChannels || ! active[first + k];
+    }
+    hwOutput.masterFold.store (fold, std::memory_order_relaxed);
+}
+
+void AudioEngine::setMasterChannels (int channels)
+{
+    channels = surround::layoutOf (channels);
+    if (song.masterChannels == channels)
+        return;
+    editSong ([channels] (Song& s) { s.masterChannels = channels; });
+    openTargetedOutputs();
+    refreshMasterFold (deviceManager.getCurrentAudioDevice());
+}
+
+void AudioEngine::setMasterFoldDown (bool on)
+{
+    if (song.masterFoldDown == on)
+        return;
+    editSong ([on] (Song& s) { s.masterFoldDown = on; });
+    openTargetedOutputs();
+    refreshMasterFold (deviceManager.getCurrentAudioDevice());
+}
+
+void AudioEngine::setTrackMasterChannel (int track, int channel, OutputMode mode)
+{
+    if (track <= 0 || track >= (int) song.mixer.size())
+        return;
+    channel = juce::jlimit (-1, surround::maxChannels - 1, channel);
+    editSong ([=] (Song& s) {
+        s.mixer[(std::size_t) track].masterChannel = channel;
+        s.mixer[(std::size_t) track].masterMode = channel < 0 ? OutputMode::monoSum : mode;
+    });
+}
+
+int AudioEngine::setupSurroundBed (const std::vector<int>& inserts, int channels)
+{
+    channels = surround::layoutOf (channels);
+    auto count = 0;
+    editSong ([&] (Song& s) { count = surround::setupBed (s, inserts, channels); });
+    openTargetedOutputs();
+    refreshMasterFold (deviceManager.getCurrentAudioDevice());
+    return count;
+}
+
 void AudioEngine::openHardwareInsertIo()
 {
     openTargetedOutputs();
@@ -9488,6 +11459,14 @@ void AudioEngine::openTargetedOutputs()
         const auto [first, count] = outputChannelsOf (t.outputChannel, t.outputMode);
         for (int c = first; c < first + count; ++c)
             if (c < available)
+                wanted.setBit (c);
+    }
+    // issue #289 (round 190ya): the N-channel Master's outputs, after its first one (unless it folds by choice)
+    if (const Song& s = song; surround::layoutOf (s.masterChannels) > 2 && ! s.masterFoldDown && ! s.mixer.empty() && s.mixer[0].outputChannel != outputNone)
+    {
+        const auto first = s.mixer[0].outputChannel == outputDefault ? 0 : s.mixer[0].outputChannel;
+        for (int c = first; c < first + surround::layoutOf (s.masterChannels); ++c)
+            if (c >= 0 && c < available)
                 wanted.setBit (c);
     }
     // round 190nc (DL-110): the Cue Out while Cue mode is on

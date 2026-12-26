@@ -1,5 +1,5 @@
 ---
-source: eb586aed65
+source: 8a54555c3e
 ---
 ![Główne okno z projektem demo: pasek narzędzi na górze, Browser po lewej, Playlist z tyłu i Channel Rack unoszący się nad nim](/assets/img/wiki/desktop.webp)
 
@@ -48,7 +48,7 @@ Istnieje też grupa o nazwie `Multilink do kontrolerów`, domyślnie ukryta.
 
 ## Pasek podpowiedzi
 
-W spoczynku pasek podpowiedzi pokazuje `Point at anything for help`, z `F1` dla ściągawki skrótów, `F5` do `F9` dla okien i `Space` dla odtwarzania i zatrzymania. Nad kontrolką podaje jej nazwę i wymienia, co robią tam przeciąganie, `Ctrl`, `Alt` i prawy klik. Długie zadania, takie jak skanowanie pluginów w tle, raportują w nim postęp.
+W spoczynku pasek podpowiedzi pokazuje `Wskaż cokolwiek, by zobaczyć pomoc`, z `F1` dla ściągawki skrótów, `F5` do `F9` dla okien i `Space` dla odtwarzania i zatrzymania. Nad kontrolką podaje jej nazwę i wymienia, co robią tam przeciąganie, `Ctrl`, `Alt` i prawy klik. Długie zadania, takie jak skanowanie pluginów w tle, raportują w nim postęp.
 
 ## Pięć okien
 
@@ -93,7 +93,7 @@ Przewodnik po narzędziach jest też w palecie poleceń (`?`). Nie ma klawisza, 
 - Dopóki niczego nie przesuniesz, nie zmienisz rozmiaru ani nie odłączysz, okna wracają na domyślne miejsca za każdym razem, gdy główne okno zmienia rozmiar. Potem Twój układ jest zapamiętywany i skaluje się razem z oknem.
 - `F12` zamyka okna pluginów, ustawień kanałów i narzędzi. Nie zamyka pięciu głównych okien.
 - Gdy pianino z klawiatury komputera jest włączone (`Ctrl+T`), klawisze liter grają nuty, a większość jednoliterowych skrótów jest wstrzymana.
-- `Widok › Styl układu` przełącza między układem Pattern (domyślnym) a układem z uruchamianiem klipów, który dodaje obok Playlisty siatkę klipów.
+- `Widok › Układ` przełącza między układem Pattern (domyślnym) a układem z uruchamianiem klipów, który dodaje obok Playlisty siatkę klipów.
 
 ## Powiązane
 

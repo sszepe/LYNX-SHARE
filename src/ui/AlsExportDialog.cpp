@@ -1,3 +1,4 @@
+#include "ui/WindowHints.h"
 #include "ui/AlsExportDialog.h"
 #include "engine/SafeWrite.h"
 
@@ -79,7 +80,7 @@ void showAlsReport (const juce::File& target, const juce::String& text)
     options.dialogBackgroundColour = theme::colour::bg2;
     options.useNativeTitleBar = true;
     options.resizable = true;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 } // namespace
@@ -325,7 +326,7 @@ juce::File writeAlsProject (const Song& song, PluginHost* host, AlsVersion versi
         notes.add (fromUtf8 (n));
     if (result.bytes.empty())
     {
-        error = tr ("The Live set could not be written");
+        error = tr ("The Live set could not be written: check the folder and the free disk space");
         return {};
     }
     const auto als = project.getChildFile (stem + ".als");
@@ -423,7 +424,7 @@ private:
                                   const auto als = writeAlsProject (engine.getSong(), &engine.getPluginHost(), lastLive11 ? AlsVersion::live11 : AlsVersion::live12, ! lastReference,
                                                                     folder, name, notes, error);
                                   if (als == juce::File())
-                                      juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export"), error);
+                                      juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Could not export: see the reason below, then try again"), error);
                                   else
                                       showAlsReport (als, notes.joinIntoString ("\n"));
                               });
@@ -458,7 +459,7 @@ void showAlsExportDialog (AudioEngine& engine, const juce::File& suggestedFolder
     options.dialogBackgroundColour = theme::colour::bg2;
     options.useNativeTitleBar = true;
     options.resizable = false;
-    if (auto* dialog = options.launchAsync())
+    if (auto* dialog = windowhints::launchAsync (options))
         keepAboveMainWindow (*dialog);
 }
 

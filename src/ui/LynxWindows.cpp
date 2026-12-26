@@ -1,10 +1,14 @@
 #include "ui/LynxWindows.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "engine/SafeWrite.h"
 
 #include <juce_events/juce_events.h>
 
+#include <algorithm>
+
 #include "platform/CrashGuard.h"
 #include "platform/Paths.h"
+#include "engine/SafeParse.h"
 
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -39,10 +43,12 @@ juce::var toVar (const Entry& e)
     auto o = std::make_unique<juce::DynamicObject>();
     o->setProperty ("pid", e.pid);
     o->setProperty ("project", e.project);
+    o->setProperty ("file", e.file); // (round 190yw)
     o->setProperty ("inbox", e.inbox);
     o->setProperty ("deviceType", e.deviceType);
     o->setProperty ("deviceName", e.deviceName);
     o->setProperty ("started", e.started);
+    o->setProperty ("opensFiles", e.opensFiles);
     return juce::var (o.release());
 }
 
@@ -51,16 +57,18 @@ Entry fromVar (const juce::var& v)
     Entry e;
     e.pid = (int) v.getProperty ("pid", 0);
     e.project = v["project"].toString();
+    e.file = v["file"].toString();
     e.inbox = v["inbox"].toString();
     e.deviceType = v["deviceType"].toString();
     e.deviceName = v["deviceName"].toString();
     e.started = (double) v.getProperty ("started", 0.0);
+    e.opensFiles = (bool) v.getProperty ("opensFiles", false); // (0.1.34 and older ignore "open-file": never hand a file to them)
     return e;
 }
 
 bool same (const Entry& a, const Entry& b)
 {
-    return a.pid == b.pid && a.project == b.project && a.inbox == b.inbox && a.deviceType == b.deviceType && a.deviceName == b.deviceName;
+    return a.pid == b.pid && a.project == b.project && a.file == b.file && a.inbox == b.inbox && a.deviceType == b.deviceType && a.deviceName == b.deviceName;
 }
 
 bool alive (int pid)
@@ -220,7 +228,11 @@ void deliver (const juce::String& line)
 
 void writeEntry (const Entry& e)
 {
-    if (folder().createDirectory())
+    // (round 191c: two windows started together both make the folder; JUCE's createDirectory fails for the one whose mkdir
+    // comes second (EEXIST), and that window's entry was never written: the other window never listed it. A folder that
+    // exists after the attempt, whoever made it, takes the entry.)
+    const auto dir = folder();
+    if (dir.createDirectory().wasOk() || dir.isDirectory())
         safewrite::replaceWithText (entryFile (e.pid), juce::JSON::toString (toVar (e)));
 }
 
@@ -334,7 +346,7 @@ std::vector<Entry> others()
     const auto me = processId();
     for (const auto& file : folder().findChildFiles (juce::File::findFiles, false, "*.json"))
     {
-        const auto e = fromVar (juce::JSON::parse (file.loadFileAsString()));
+        const auto e = fromVar (lynx::safejson::parse (file.loadFileAsString()));  // (rounds 190xd / 190wx: depth limit)
         if (e.pid <= 0 || e.pid == me)
             continue;
 #if JUCE_WINDOWS
@@ -360,7 +372,7 @@ bool send (int pid, const juce::String& verb, const juce::String& argument)
     const auto file = entryFile (pid);
     if (! file.existsAsFile())
         return false;
-    const auto e = fromVar (juce::JSON::parse (file.loadFileAsString()));
+    const auto e = fromVar (lynx::safejson::parse (file.loadFileAsString()));  // (rounds 190xd / 190wx: depth limit)
     auto line = verb + " " + juce::String (processId());
     if (argument.isNotEmpty())
         line << " " << argument.replaceCharacters ("\r\n", "  ");
@@ -376,6 +388,37 @@ void broadcast (const juce::String& verb, const juce::String& argument)
 {
     for (const auto& e : others())
         send (e.pid, verb, argument);
+}
+
+bool handOffEnabled()
+{
+    const auto f = platform::settingsFolder().getChildFile ("open-in-running.txt");
+    return ! f.existsAsFile() || f.loadFileAsString().trim() != "0";
+}
+
+void setHandOffEnabled (bool on)
+{
+    const auto f = platform::settingsFolder().getChildFile ("open-in-running.txt");
+    if (on)
+        f.deleteFile(); // (the default)
+    else
+        f.replaceWithText ("0\n");
+}
+
+bool handOff (const juce::File& file)
+{
+    if (! enabled() || ! handOffEnabled() || file == juce::File())
+        return false;
+    auto list = others();
+    list.erase (std::remove_if (list.begin(), list.end(), [] (const Entry& e) { return ! e.opensFiles; }), list.end());
+    if (list.empty())
+        return false;
+    const auto& target = list.front(); // (the oldest window that takes files: the one a single-instance program would have)
+    const auto line = "open-file " + juce::String (processId()) + " " + file.getFullPathName() + "\n";
+    if (file.getFullPathName().containsAnyOf ("\r\n") || line.getNumBytesAsUTF8() > (size_t) maxLine + 1)
+        return false;
+    allowToFront (target.pid); // (it comes to the front unless it is recording)
+    return deliverTo (target, line);
 }
 
 void allowToFront ([[maybe_unused]] int pid)

@@ -1,12 +1,12 @@
 ---
-source: 4d7ff13925
+source: 5b5bd8186e
 ---
 LYNX SHARE heeft drie lay-outs. Kom je van Logic, Cubase, REAPER, Pro Tools of Studio One, begin dan met de **Eenvoudige lay-out met de Mixer bij de hand**: één track per instrument of stem op een tijdlijn, zoals je het kent. De Patroonlay-out, de werkwijze van FL Studio, is er voor wanneer je patterns wilt.
 
 ## Je eerste stappen
 
-1. **Kies de lay-out.** De eerste keer dat LYNX SHARE start, vraagt een welkomstkaart waar je van komt. Klik op `Logic, Cubase, REAPER, Pro Tools of Studio One`: de Eenvoudige lay-out opent op de kaart New track en de Mixer verschijnt met je eerste track. Later schakel je op elk moment over met `Beeld › Lay-outstijl › Eenvoudige lay-out`, en `F9` opent de Mixer.
-2. **Voeg een track toe.** `+ Spoor toevoegen` biedt `Stem / audio`, `Instrument`, `Drums`, `Sampler`, `Gitaar / bas`, `Importeren` en `Loops`. Speel een instrumenttrack met de computertoetsen, het toetsenbord op het scherm of een MIDI-keyboard.
+1. **Kies de lay-out.** De eerste keer dat LYNX SHARE start, vraagt een welkomstkaart waar je van komt. Klik op `Logic, Cubase, REAPER, Pro Tools of Studio One`: de Eenvoudige lay-out opent op de kaart New track en de Mixer verschijnt met je eerste track. Later schakel je op elk moment over met `Beeld › Lay-out › Eenvoudig (BandLab)`, en `F9` opent de Mixer.
+2. **Voeg een track toe.** `+ Track toevoegen` biedt `Stem / audio`, `Instrument`, `Drums`, `Sampler`, `Gitaar / bas`, `Importeren` en `Loops`. Speel een instrumenttrack met de computertoetsen, het toetsenbord op het scherm of een MIDI-keyboard.
 3. **Neem op.** Kies je audioapparaat in `Opties › Audio-instellingen...` en zie dan [Neem je stem op](/learn/record-voice/).
 
 ## Wat hetzelfde is
@@ -43,7 +43,7 @@ LYNX SHARE heeft drie lay-outs. Kom je van Logic, Cubase, REAPER, Pro Tools of S
 ## Projecten overzetten
 
 - **Cubase, Studio One en Bitwig**: sla daar een DAWproject-bestand (`.dawproject`) op en open het met `Bestand › Openen...`. Tracks, mappen, clips, noten, audio met zijn warp-markeringen, automatisering, tempo, markers, de mixer met sends, en VST3-, VST2- en CLAP-plugins met hun staat komen mee. `Bestand › Exporteren › DAWproject (.dawproject)...` gaat de andere kant op.
-- **Logic, REAPER en Pro Tools**: exporteer elke track als audio- of MIDI-bestand vanaf het begin van het nummer naar één map. Klik in LYNX SHARE op `+ Spoor toevoegen` en daarna op `Map...` naast `Importeren`: elk bestand wordt een track die aan het begin start.
+- **Logic, REAPER en Pro Tools**: exporteer elke track als audio- of MIDI-bestand vanaf het begin van het nummer naar één map. Klik in LYNX SHARE op `+ Track toevoegen` en daarna op `Map...` naast `Importeren`: elk bestand wordt een track die aan het begin start.
 - **Terug naar buiten**: het exportvenster schrijft één bestand per mixerinsert of per kanaal, en `Bestand › Exporteren › MIDI-bestand...` schrijft de noten.
 
 Zie [Bestandsformaten](/wiki/file-formats/) en [Exporteren](/wiki/exporting/).

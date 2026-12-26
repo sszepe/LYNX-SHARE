@@ -384,7 +384,8 @@ TEST (als190bq_compressor_becomes_crest)
     CHECK (std::abs (kneeDb (p[knee]) - 6.0) < 1e-4 && std::abs (rangeDb (p[range]) - 60.0) < 1e-6);
     CHECK (std::abs (lookaheadMs (p[lookahead]) - 10.0) < 1e-4 && maxLookaheadMs (p[maxLookahead]) == 10.0);
     CHECK (std::abs (trimDb (p[output]) - 3.0) < 1e-4 && std::abs (p[mix] - 0.7f) < 1e-6);
-    CHECK (t->side.on && t->side.trackId == 20 && t->side.otherTap && p[scExternal] == 1.0f);
+    // (round 190zu-C: Post FX is a tap LYNX takes now, EffectSlot::sideTap; before, any tap but "PostMixerOut" was "other")
+    CHECK (t->side.on && t->side.trackId == 20 && ! t->side.otherTap && t->side.tap == (std::uint8_t) EffectSlot::SideTap::postFx && p[scExternal] == 1.0f);
     CHECK (std::abs (scLevelDb (p[scLevel]) - 6.0) < 1e-3);               // 1.995 linear = +6 dB
     CHECK (facet::shape (p[(std::size_t) scParam (0, 0)]) == facet::Shape::lowCut && std::abs (facet::hz (p[(std::size_t) scParam (0, 1)]) / 200.0 - 1.0) < 1e-4);
     CHECK (std::abs (facet::q (p[(std::size_t) scParam (0, 3)]) - 1.0) < 1e-3);
@@ -422,7 +423,8 @@ TEST (als190bq_compressor_becomes_crest)
     {
         const auto& g = glue->slot.params;
         CHECK (styleOf (g) == Style::bus && glue->from == "Glue Compressor" && glue->approximate);
-        CHECK (std::abs (thresholdDb (g[threshold]) + 17.14) < 1e-3 && std::abs (ratioOf (g[ratio]) - 10.0) < 1e-3);
+        // (round 190xx: Glue's static curve, glueStatic: the 10 button is threshold + 3.9 dB, ratio 11, a 3.5 dB knee)
+        CHECK (std::abs (thresholdDb (g[threshold]) + 17.14 - 3.9) < 1e-3 && std::abs (ratioOf (g[ratio]) - 11.0) < 1e-2 && std::abs (kneeDb (g[knee]) - 3.5) < 1e-3);
         CHECK (std::abs (attackMs (g[attack]) - 10.0) < 1e-2 && std::abs (releaseMs (g[release]) - 200.0) < 1e-1 && g[autoRelease] == 0.0f);
         // Range 25 → where Live's gain reduction stops (190cz: 1.1727·Range − 2.197 = 27.12 dB)
         CHECK (std::abs (rangeDb (g[range]) - 27.1205) < 1e-3 && std::abs (trimDb (g[output]) - 4.0) < 1e-4 && std::abs (g[mix] - 0.5f) < 1e-6);
@@ -433,7 +435,7 @@ TEST (als190bq_compressor_becomes_crest)
                par ("Release", 6) + par ("DryWet", 1.0) + "</GlueCompressor>");
     const auto automatic = alsdev::effectFromLiveDevice (doc.root());
     CHECK (automatic && automatic->slot.params[autoRelease] == 1.0f && std::abs (rangeDb (automatic->slot.params[range]) - 60.0) < 1e-6 &&
-           std::abs (ratioOf (automatic->slot.params[ratio]) - 4.0) < 1e-3);
+           std::abs (ratioOf (automatic->slot.params[ratio]) - 4.5) < 1e-2); // (round 190xx: the 4 button's effective 4.5)
     // Glue's Range law (190cz, ratio 10, 20 dB more input): 10 / 20 / 30 / 40 → the gain reduction stops at 9.53 / 21.20 /
     // 33.0 / 44.71 dB; 50 and up = no limit (Crest's 60 dB)
     for (const auto& [r, stop] : { std::array<double, 2> { 10.0, 9.53 }, { 20.0, 21.20 }, { 30.0, 33.0 }, { 40.0, 44.71 } })
@@ -595,14 +597,19 @@ TEST (als190bq_utility_is_the_same_maths)
     std::printf ("  Utility through LYNX's effect vs the device's maths: worst %.2e\n", worst);
     CHECK (worst < 1e-6);
 
-    // outside the exact part: kept, and listed
+    // beyond the knob's ±24 dB (round 190ym): the rest in the hidden parameter 6, exact, no note
     auto t = alsdev::effectFromLiveDevice (als190bq::parse (doc, device (56.2341309, false, false, false, 1, 1.0, false, 0.0)));
-    CHECK (t && std::abs (als190bq::utilDb (t->slot.params[0]) - 24.0f) < 1e-4 && als190bq::hasNote (t->notes.approximated, "gain 35.0 dB"));
+    CHECK (t && std::abs (als190bq::utilDb (t->slot.params[0]) - 24.0f) < 1e-4 && std::abs (utilityWideDb (t->slot.params[6]) - 11.0f) < 1e-3
+           && ! als190bq::hasNote (t->notes.approximated, "gain 35.0 dB"));
     t = alsdev::effectFromLiveDevice (als190bq::parse (doc, device (0.01, false, false, false, 1, 1.0, false, 0.0)));
-    CHECK (t && t->slot.params[0] > 0.0f && als190bq::hasNote (t->notes.approximated, "gain -40.0 dB")); // (never the knob's "mute")
+    CHECK (t && t->slot.params[0] > 0.0f && std::abs (utilityWideDb (t->slot.params[6]) + 16.0f) < 1e-2
+           && ! als190bq::hasNote (t->notes.approximated, "gain -40.0 dB")); // (never the knob's "mute")
     t = alsdev::effectFromLiveDevice (als190bq::parse (doc, device (1.0, false, false, false, 1, 4.0, false, -0.5, true)));
-    CHECK (t && als190bq::hasNote (t->notes.approximated, "width 400 % with a balance") && als190bq::hasNote (t->notes.dropped, "Bass Mono (below 120 Hz)"));
-    CHECK (t && std::abs (t->slot.params[1] - 0.5f) < 1e-6); // the balance is in the matrix, LYNX's own stays centred
+    // (round 190zj: a width the matrix cannot hold and Bass Mono go on the Utility's Live controls, exact: Formats190zj's
+    // utility test; before, "width 400 % with a balance" approximated and Bass Mono dropped)
+    CHECK (t && t->notes.approximated.empty() && t->notes.dropped.empty());
+    CHECK (t && std::abs (t->slot.params[1] - 0.25f) < 1e-6 && t->slot.params[(std::size_t) utilstage::liveBalance] == 1.0f
+           && t->slot.params[(std::size_t) utilstage::bassMono] == 1.0f && t->slot.params[(std::size_t) utilstage::width] == 2.0f);
     t = alsdev::effectFromLiveDevice (als190bq::parse (doc, device (1.0, false, false, false, 1, 0.5, false, 0.0)));
     CHECK (t && t->notes.approximated.empty() && std::abs (als190bq::utilCoef (t->slot.params[2]) - 0.75f) < 1e-6 &&
            std::abs (als190bq::utilCoef (t->slot.params[3]) - 0.25f) < 1e-6);
@@ -642,7 +649,7 @@ TEST (als190bq_reverb_becomes_atrium)
     const auto& p = t->slot.params;
     CHECK (t->slot.kind == EffectKind::atrium && t->approximate && t->from == "Reverb" && t->to == "Atrium");
     CHECK (std::abs (p[0] - 0.35f) < 1e-6);                                    // dry/wet
-    CHECK (std::abs (500.0 * p[1] - 25.0) < 1e-3);                             // predelay, ms
+    CHECK (std::abs (500.0 * p[1] - (25.0 - 3.8)) < 1e-3);                     // predelay, ms (190ym: less Atrium's own 3.8 ms)
     CHECK (std::abs (verbs::atrium::decaySec (p[2]) - 0.94 * 4.0) < 1e-3);     // decay, s (190cz / 190da: × 0.94)
     CHECK (std::abs ((100.0 + 14900.0 * p[3]) - 3200.0) < 0.5);                // input high edge 800 · 2² Hz
     CHECK (std::abs (1000.0 * p[21] - 200.0) < 0.1);                           // input low edge 800 / 2² Hz
@@ -651,7 +658,8 @@ TEST (als190bq_reverb_becomes_atrium)
     CHECK (std::abs ((0.5 + 1.5 * p[9]) - 1.0) < 1e-6);                        // low shelf off: bass multiplier 1 X
     // the high shelf (gain 0.7 = 3.1 dB per pass) as Atrium's High mult at this decay (190cz): 1 / (1 + 0.08 · 3.098 · 4)
     CHECK (std::abs ((0.1 + 0.9 * p[11]) - 1.0 / (1.0 + 0.08 * 3.0980392 * 4.0)) < 1e-4 && std::abs ((100.0 + 14900.0 * p[12]) - 4500.0) < 0.5);
-    CHECK (als190bq::hasNote (t->notes.approximated, "wet level (Atrium's fully wet tail is louder than Live's"));
+    // (round 190xx: Atrium's Live law trims the wet level with Decay; no longer listed)
+    CHECK (! als190bq::hasNote (t->notes.approximated, "wet level") && p[(std::size_t) verbs::atrium::liveLaw] == 2.0f); // (round 190yu: 2, the later build)
     CHECK (p[16] == 0.0f && std::abs (p[18] - 0.5f) < 1e-6);                   // spin off; density 0.48 of 0.96
     CHECK (als190bq::hasNote (t->notes.dropped, "Freeze") && als190bq::hasNote (t->notes.dropped, "Stereo 120") && ! als190bq::hasNote (t->notes.dropped, "Shape"));
     doc.parse ("<Reverb>" + par ("PreDelay", 2.5) + par ("DecayTime", 60000.0) + par ("RoomSize", 500.0) + flag ("BandHighOn", false) + flag ("BandLowOn", false) + "</Reverb>");

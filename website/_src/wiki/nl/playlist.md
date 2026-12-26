@@ -1,5 +1,6 @@
 ---
-source: e07aed1797
+source: 26a1c34449
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![De Playlist met clips op tracks](/assets/img/playlist.webp)
 
@@ -22,7 +23,7 @@ Audiobestanden kun je vanuit de [Browser](/wiki/browser/) naar de Playlist slepe
 
 ![De werkbalk van de Playlist met het arrangementvak, de tools en het snapvak](/assets/img/wiki/playlist-tools.webp)
 
-De letters werken zolang de pianofunctie van het typtoetsenbord (`Ctrl+T`) uit staat.
+De letters werken zolang de pianofunctie van het typetoetsenbord (`Ctrl+T`) uit staat.
 
 | Tool | Toets | Wat het doet |
 |---|---|---|
@@ -52,6 +53,17 @@ De letters werken zolang de pianofunctie van het typtoetsenbord (`Ctrl+T`) uit s
 - `Uniek maken als sample` in het menu van een audioclip geeft de clip een nieuw bestand met wat hij speelde, met pitch, stretch en reverse al in de audio verwerkt.
 - Een audioclip met warpmarkers toont die als kleine vlaggetjes op zijn bovenrand. Sleep een vlaggetje zijwaarts om de marker te verplaatsen.
 
+### Als Auto-warp het verkeerde tempo kiest
+
+Auto-warp leest het tempo eerst uit de bestandsnaam (`loop_140bpm.wav`), anders uit de audio. Alleen uit de audio kan het op een verwant tempo uitkomen in plaats van het juiste: half of dubbel (70 in plaats van 140 BPM), of twee derde of drie halve (een shuffle die als recht wordt gelezen). De clip speelt dan twee keer zo snel, half zo snel of uit de maat. Om dat te herstellen open je de clip in de audio-editor (`Sample bewerken` in het menu van de clip), zet je in zijn menu `Warp-markeringen › Warp-markeringen tonen` aan en klik je met rechts in de warpbaan boven de golfvorm op de eerste downbeat. Dezelfde opdrachten staan onder `Warp-markeringen`:
+
+- `Warp from here (start at … BPM)` warpt opnieuw, uitgaande van het tempo van het project. Zet het projecttempo eerst op het echte tempo van de loop als je dat weet.
+- `Warp … BPM from here` zet de markers recht in het tempo van het project, zonder analyse. Gebruik het voor een loop die op een klik is gespeeld.
+- `Warp as …-bar loop` past het hele bestand op zoveel maten. Gebruik het voor een loop die precies 1, 2, 4 of 8 maten lang is.
+- `Hier 1.1.1 instellen` verschuift het begin van de maat naar de marker, als het tempo klopt maar de clip een halve tel verschoven begint.
+
+`Alle warp-markeringen verwijderen` en `Ctrl+Z` brengen de clip terug naar hoe hij was.
+
 ## De menu's Edit en Select
 
 Het menu van de Playlist heeft een submenu `Bewerken` en een submenu `Selecteren`. `Bewerken` bevat de clipcommando's: knippen, kopiëren en plakken, `Naar links schuiven`, `Naar rechts schuiven`, `Omhoog schuiven`, `Omlaag schuiven`, `Uniek maken`, `Uniek maken als sample`, `Ruimte invoegen`, `Ruimte verwijderen`, de samenvoegcommando's en de fade-opties. `Selecteren` heeft `Selecteren op geselecteerde bron` (`Shift+C`), `Selectie omkeren` (`Shift+I`), `Deselecteren` (`Ctrl+D`), de gemute en de overlappende clips, en `Magische lasso`. Met `Magische lasso` aan beweeg je de muis in een lus om clips heen, zonder een knop in te drukken, om ze te selecteren.
@@ -60,15 +72,15 @@ Het menu van de Playlist heeft een submenu `Bewerken` en een submenu `Selecteren
 
 In de kop van een track selecteert klikken, voegt `Ctrl`+klikken toe of haalt weg, selecteert `Shift`+klikken een reeks en opent rechtsklikken het trackmenu. `Shift`+wiel verplaatst de track omhoog of omlaag. Het lampje van de track mute hem (klikken) of zet hem solo (`Ctrl`+klikken of rechtsklikken). Sleep de deler tussen twee tracks om er één in grootte te wijzigen, of `Shift`+slepen om ze allemaal aan te passen.
 
-Gewoon slepen aan de kop van een track verplaatst de track omhoog of omlaag, samen met zijn groep; naar rechts of links gesleept gaat hij een groep in of uit. Dit is `Een trackkop slepen verplaatst de track (LYNX)` in Instellingen › LYNX extras, standaard aan. FL Studio doet niets bij dat slepen, en met de extra uit verplaatst alleen `Alt`+slepen een track. `Alt+Up` en `Alt+Down` verplaatsen de geselecteerde tracks.
+Gewoon slepen aan de kop van een track verplaatst de track omhoog of omlaag, samen met zijn groep; naar rechts of links gesleept gaat hij een groep in of uit. Dit is `Een trackkop slepen verplaatst de track (LYNX)` in Settings › LYNX extras, standaard aan. FL Studio doet niets bij dat slepen, en met de extra uit verplaatst alleen `Alt`+slepen een track. `Alt+Up` en `Alt+Down` verplaatsen de geselecteerde tracks.
 
-Met `Playlist-sporen koppelen aan mixersporen` aan gaan de mute van een track en de schakelaar van zijn mixertrack samen: de ene muten mute ook de andere, zodat beide altijd dezelfde toestand tonen.
+Met `Playlist-tracks koppelen aan mixertracks` aan gaan de mute van een track en de schakelaar van zijn mixertrack samen: de ene muten mute ook de andere, zodat beide altijd dezelfde toestand tonen.
 
 `Beeld` in het menu van de Playlist kiest wat de trackkoppen tonen: `Bediening op audiotracks tonen`, `Niveaus op audiotracks tonen` en `Niveaus op instrumenttracks tonen`.
 
 `Trackmodus` in het trackmenu maakt van een track een `Niet toegewezen`, een `Audiotrack` of een `Instrumenttrack`, zoals in FL Studio. `Audiotrack` toont eerst `Nieuwe mixertrack(s)` en daarna elke mixerinsert op nummer en naam. De keuze geldt voor alle geselecteerde tracks. `Instrumenttrack` heeft `Bestaand kanaal gebruiken`, `Meer plug-ins...` en de lijst instrumenten van het Channel rack.
 
-De `+` linksboven in de trackkoppen opent dezelfde keuzes voor een nieuwe track: `Audiospoor toevoegen`, `Meer plug-ins...` en de instrumenten. Een rechtsklik op `+` voegt meteen een audiotrack toe.
+De `+` linksboven in de trackkoppen opent dezelfde keuzes voor een nieuwe track: `Audiotrack toevoegen`, `Meer plug-ins...` en de instrumenten. Een rechtsklik op `+` voegt meteen een audiotrack toe.
 
 ## Patternblokken
 
@@ -83,9 +95,22 @@ Met `Patternblokken (huidig project)` aan in het menu van de Playlist heeft een 
 - `Ctrl`+wiel zoomt, `Alt`+wiel wijzigt de trackhoogte.
 - De strook boven de liniaal toont de hele song. Sleep hem om te scrollen, of sleep de randen van zijn venster om te zoomen. Gewoon klikken doet daar niets, zodat een klik die voor de liniaal bedoeld was de weergave niet kan verschuiven.
 
+### Bestandsmarkers in audioclips
+
+Een WAV-bestand kan markers bevatten die een ander programma erin heeft gezet, zoals cuepunten, benoemde regio's, een loop en tempo-informatie. LYNX SHARE leest ze wanneer het bestand een `.wav` is:
+
+- **Cuepunten** worden getoond als kleine vlaggetjes bovenop de audioclip met een dunne lijn door de clip: oranje voor een marker, blauw voor het begin van een regio en donkerder blauw voor het einde. Hun namen komen uit het bestand. Wijs een vlaggetje aan en de hintbalk noemt de naam.
+- **Regio's** zijn cuepunten met een lengte. Klik met rechts op de clip en open `Regio › Regio selecteren`: de lijst heeft `Volledig` en elk cuepunt met zijn naam, en als je er een kiest wordt dat deel van de clip geselecteerd.
+- `Markers van het bestand naar de Playlist kopiëren` in het menu van de clip voegt de markers van het bestand toe aan de eigen markers van de Playlist (`Alt+T` voegt er met de hand een toe).
+- De **loop** van het bestand (de eerste in zijn `smpl`-chunk) wordt de loop van de sample. Ook de **tempo**-informatie (de `acid`-beats) en het aantal slices van FL worden gelezen.
+
+Wanneer je een WAV exporteert, schrijven de vakken `Tempo-informatie`, `Loopmarkeringen` en `Playlistmarkeringen` van het exportvenster ze terug in het bestand: de Playlist-markers als cuepunten met hun namen, de loop en het tempo. Zie [Exporteren](/wiki/exporting/).
+
+Wat niet wordt gelezen: markers in andere bestandstypen (AIFF, FLAC, MP3 enzovoort), in WAV-bestanden waarvan de naam niet op `.wav` eindigt, of in 64-bit-WAV-bestanden (RF64); en de broadcast time reference en `iXML`-gegevens. Zulke bestanden spelen wel af, maar zonder hun markers.
+
 ## Automatisering
 
-Rechtsklik op een knop of fader en kies `Automation clip maken`. De clip verschijnt in de Playlist. Sleep met het Potlood de punten ervan en klik op de curve om er een toe te voegen. Automatiseringsbanen onder tracks zijn optioneel en staan standaard uit. Zie [Automation](/wiki/automation/).
+Klik met rechts op een knop of fader en kies `Automation clip maken`. De clip verschijnt in de Playlist. Sleep met het Potlood de punten ervan en klik op de curve om er een toe te voegen. Automatiseringsbanen onder tracks zijn optioneel en staan standaard uit. Zie [Automation](/wiki/automation/).
 
 Klik met rechts op een punt voor zijn menu. De lijst `Modus` heeft de 13 curvemodi van FL Studio voor het segment dat bij dat punt eindigt: `Smooth`, `Hold`, drie enkele curves, drie dubbele curves, `Halve sinus`, `Trap`, `Vloeiende trap`, `Puls` en `Golf`. Een nieuw punt neemt de laatst gebruikte modus. Modi worden uit .flp-bestanden gelezen en ernaar geschreven.
 
@@ -122,7 +147,7 @@ Het arrangementvak in de werkbalk wisselt tussen arrangementen. Een project kan 
 ## Goed om te weten
 
 - De Playlist hoor je alleen in de Song-modus. In de Pattern-modus speelt `Space` het huidige pattern, wat er ook op de tracks staat.
-- `Beeld › Lay-outstijl › Clipstart-lay-out` voegt naast de Playlist een raster van clips en scènes toe. Het is optioneel. Zie [Lay-outs](/wiki/layouts/).
+- `Beeld › Lay-out › Clipstart (Ableton Live)` voegt naast de Playlist een raster van clips en scenes toe. Het is optioneel. Zie [Lay-outs](/wiki/layouts/).
 - Bij meerdere overlappende automatiseringsclips op één regelaar kan de keuze welke speelt afwijken van die van FL Studio (releasenotities van 0.1.25).
 - Zoals in FL Studio speelt een pattern vanuit één clip tegelijk. Wanneer een latere clip van hetzelfde pattern begint, op welke track dan ook, start de eerdere clip vanaf daar geen noten meer. Clips van verschillende patterns spelen samen. Dit geldt in nieuwe projecten en FL Studio-projecten. Een .lynx-project dat vóór 0.1.27 is opgeslagen, blijft elke clip volledig afspelen.
 - Een tempo dat door een gekoppelde MIDI-controller wordt verschoven, wijzigt de grootte van audioclips niet.
@@ -135,3 +160,4 @@ Het arrangementvak in de werkbalk wisselt tussen arrangementen. Een project kan 
 - [Opnemen](/wiki/recording/)
 - [Exporteren](/wiki/exporting/)
 - [Lay-outs](/wiki/layouts/)
+- [Stretch- en warpmodi](/wiki/stretch-and-warp-modes/)

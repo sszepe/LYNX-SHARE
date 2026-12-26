@@ -1,4 +1,5 @@
 #include "ui/VideoTracks.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include "core/SessionIds.h"
 #include "core/Song.h"
 #include "engine/AudioEngine.h"
+#include "engine/OpusFormat.h"
 #include "platform/Paths.h"
 #include "ui/Dialogs.h"
 #include "ui/FileChoosers.h"
@@ -25,6 +27,7 @@
 #include "ui/Theme.h"
 #include "ui/VideoMedia.h"
 #include "ui/VisualEditors.h"
+#include "ui/WindowPlaces.h"
 
 namespace lynx
 {
@@ -192,7 +195,7 @@ juce::Image thumbAt (ThumbStrip& strip, double fileSeconds)
 juce::String trackName (const Song& song, int track)
 {
     const auto& n = song.videoTracks[(std::size_t) track].name;
-    return n.empty() ? tr ("Video {0}", { juce::String (track + 1) }) : juce::String::fromUTF8 (n.c_str());
+    return n.empty() ? tr ("Video {0}", { juce::String (track + 1) }) : lynx::utf8text::toJuce (n);
 }
 
 juce::Colour trackColour (const Song& song, int track)
@@ -226,6 +229,9 @@ public:
         centreWithSize (640, 360);
         decoder.startThread (juce::Thread::Priority::low);
         setVisible (true);
+        // round 190xt (audit C-videoTracks "always 640x360 centred"): back where it was, at its size, kept with the
+        // project as the other windows' places (ui/WindowPlaces.h)
+        windowplaces::tag (*this, "video:" + juce::String (track));
         startTimerHz (60);
         timerCallback();
     }
@@ -282,7 +288,7 @@ private:
             {
                 // the burn-in: white on a black box, bottom centre (as a video editor's window burn)
                 const auto fh = juce::jlimit (14.0f, 48.0f, (float) getHeight() * 0.06f);
-                g.setFont (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), fh, juce::Font::bold));
+                g.setFont (theme::monoFont (fh).boldened()); // (round 190zp-a: the theme's monospaced face, as the tracker's)
                 const auto w = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), timecode)) + 16;
                 const auto box = juce::Rectangle<int> ((getWidth() - w) / 2, getHeight() - (int) (fh * 1.9f), w, (int) (fh * 1.4f));
                 g.setColour (juce::Colours::black.withAlpha (0.75f));
@@ -331,7 +337,7 @@ private:
         juce::PopupMenu m;
         const auto& song = engine.getSong();
         m.addItem (tr ("Burn-in timecode"), true, song.video.burnIn, [this] {
-            engine.editSong ([] (Song& s) { s.video.burnIn = ! s.video.burnIn; });
+            engine.editSong (undonames::Action::videoSettings, [] (Song& s) { s.video.burnIn = ! s.video.burnIn; });
         });
         m.addItem (tr ("Keep aspect ratio"), true, surface.keepAspect, [this] {
             surface.keepAspect = ! surface.keepAspect;
@@ -371,17 +377,21 @@ private:
         juce::String path;
         if (show)
         {
-            path = juce::String::fromUTF8 (vt.clips[(std::size_t) show->clip].path.c_str());
+            path = lynx::utf8text::toJuce (vt.clips[(std::size_t) show->clip].path);
             path = platform::localFile (path).getFullPathName();
         }
-        if (path != shownPath)
+        media::Probe probed;
+        // (round 190zc-W, 4a5a54: the probe runs on a thread; this timer asks again until it is there)
+        if (path != shownPath && (path.isEmpty() || media::probeCached (path, probed)))
         {
             shownPath = path;
-            info = path.isNotEmpty() ? media::probe (path).info : video::Info {};
+            info = path.isNotEmpty() ? probed.info : video::Info {};
             decoder.setSource (info.hasVideo ? path : juce::String(), info);
             sizeDecoder();
             frames = -1;
         }
+        else if (path != shownPath)
+            media::probeInBackground (path, {});
         const auto name = title + (show ? juce::String (" - ") + juce::File (path).getFileName() : juce::String());
         if (name != getName())
             setName (name);
@@ -431,14 +441,64 @@ private:
 };
 
 const juce::StringArray videoExtensions { "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "mxf", "mpg", "mpeg", "m2v", "ts", "m2ts", "mts", "3gp", "flv", "dv", "ogv" };
+
+// round 190zc-W (C-videoTracks 763da0, UX-videoTracks-D03): without ffmpeg the box names it as the cause and offers
+// "Locate ffmpeg..." (as the Video player does); `again` runs once a program was chosen. With ffmpeg: OK only.
+std::function<int()> ffmpegBoxAnswerForCheck; // (checks: set = no box is shown; nullptr = ask)
+juce::String lastFfmpegBoxForCheck;
+void problemBox (const juce::String& title, const juce::String& message, std::function<void()> again)
+{
+    lastFfmpegBoxForCheck = (findFfmpeg().existsAsFile() ? "" : "[Locate ffmpeg] ") + message;
+    if (findFfmpeg().existsAsFile())
+    {
+        if (ffmpegBoxAnswerForCheck == nullptr)
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, title, message);
+        return;
+    }
+    auto done = [again] (int answer) {
+        if (answer != 1)
+            return;
+        static std::shared_ptr<juce::FileChooser> chooser;
+        chooser = lynx::ui::makeFileChooser (tr ("Locate ffmpeg"), juce::File(),
+#if JUCE_WINDOWS
+                                             "ffmpeg.exe");
+#else
+                                             "*");
+#endif
+        lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [again] (const juce::FileChooser& fc) {
+            if (! fc.getResult().existsAsFile())
+                return;
+            setFfmpegLocation (fc.getResult());
+            media::clearCaches();
+            if (again)
+                again();
+        });
+    };
+    if (ffmpegBoxAnswerForCheck != nullptr) // (the check: no box, no file chooser)
+        return;
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                      .withTitle (title)
+                                      .withMessage (message)
+                                      .withButton (tr ("Locate ffmpeg..."))
+                                      .withButton (tr ("OK")),
+                                  done);
+}
 } // namespace
+
+juce::String videoProblemBoxForCheck (std::function<int()> answer)
+{
+    ffmpegBoxAnswerForCheck = std::move (answer);
+    return std::exchange (lastFfmpegBoxForCheck, juce::String());
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 namespace videotracks
 {
 bool isVideoFile (const juce::File& file)
 {
-    return videoExtensions.contains (file.getFileExtension().trimCharactersAtStart (".").toLowerCase());
+    // (round 190xc: a .webm / .mkv with no video track is a sample, engine/OpusFormat)
+    return videoExtensions.contains (file.getFileExtension().trimCharactersAtStart (".").toLowerCase()) && ! isAudioOnlyMatroska (file);
 }
 
 namespace
@@ -546,15 +606,16 @@ bool importVideo (AudioEngine& engine, const juce::File& file, double songSecond
     const auto pr = media::probe (file.getFullPathName());
     if (! pr.info.hasVideo)
     {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Import video file"),
-                                                file.getFileName() + "\n\n" + media::cannotReadMessage (file.getFullPathName()));
+        // (round 190zc-W, 763da0: with "Locate ffmpeg..." when ffmpeg is what is missing; the import runs again after it)
+        problemBox (tr ("Import video file"), file.getFileName() + "\n\n" + media::cannotReadMessage (file.getFullPathName()),
+                    [&engine, file, songSeconds, track] { importVideo (engine, file, songSeconds, track); });
         return false;
     }
     const auto path = file.getFullPathName().toStdString();
     const auto duration = pr.info.duration > 0.0 ? pr.info.duration : 10.0;
     const auto fps = pr.info.fps;
     const auto start = std::max (0.0, songSeconds);
-    engine.editSong ([=] (Song& s) {
+    engine.editSong (undonames::Action::videoClipAdd, [=] (Song& s) {
         auto t = track;
         if (t < 0 || t >= (int) s.videoTracks.size())
         {
@@ -802,7 +863,7 @@ void VideoLanesView::paint (juce::Graphics& g)
                 g.setColour (colour.darker (0.75f));
                 g.fillRect (box);
                 const auto body = box.withTrimmedTop (titleH).reduced (1, 1);
-                if (auto strip = thumbsFor (juce::String::fromUTF8 (clip.path.c_str())); strip->h > 0 && body.getHeight() > 6)
+                if (auto strip = thumbsFor (lynx::utf8text::toJuce (clip.path)); strip->h > 0 && body.getHeight() > 6)
                 {
                     juce::Graphics::ScopedSaveState s2 (g);
                     g.reduceClipRegion (body);
@@ -830,7 +891,7 @@ void VideoLanesView::paint (juce::Graphics& g)
                 g.fillRect (box.getX() + 3, box.getY() + titleH / 2 - 3, 6, 1);
                 g.fillRect (box.getX() + 3, box.getY() + titleH / 2, 6, 1);
                 g.fillRect (box.getX() + 3, box.getY() + titleH / 2 + 3, 6, 1);
-                textcache::drawText (g, juce::File (juce::String::fromUTF8 (clip.path.c_str())).getFileName(), box.getX() + 12, box.getY(),
+                textcache::drawText (g, juce::File (lynx::utf8text::toJuce (clip.path)).getFileName(), box.getX() + 12, box.getY(),
                                      box.getWidth() - 14, titleH, juce::Justification::centredLeft, true);
                 g.setColour (hovered ? colour::textPrimary.withAlpha (0.8f) : colour.brighter (0.2f).withAlpha (0.8f));
                 g.drawRect (box, 1);
@@ -968,7 +1029,7 @@ void VideoLanesView::mouseDown (const juce::MouseEvent& e)
     }
     if (h.part == Hit::mute && ! e.mods.isPopupMenu())
     {
-        engine.editSong ([t = h.track] (Song& s) { s.videoTracks[(std::size_t) t].muted = ! s.videoTracks[(std::size_t) t].muted; });
+        engine.editSong (undonames::Action::videoTrackEdit, [t = h.track] (Song& s) { s.videoTracks[(std::size_t) t].muted = ! s.videoTracks[(std::size_t) t].muted; });
         return;
     }
     if (h.part == Hit::header || h.part == Hit::mute)
@@ -984,7 +1045,7 @@ void VideoLanesView::mouseDown (const juce::MouseEvent& e)
         if (h.clip >= 0 && ! e.mods.isShiftDown())
         {
             // FL's Playlist: right click deletes the clip
-            engine.editSong ([t = h.track, c = h.clip] (Song& s) {
+            engine.editSong (undonames::Action::videoClipDelete, [t = h.track, c = h.clip] (Song& s) {
                 auto& clips = s.videoTracks[(std::size_t) t].clips;
                 if (c < (int) clips.size())
                     clips.erase (clips.begin() + c);
@@ -1031,7 +1092,7 @@ void VideoLanesView::mouseDrag (const juce::MouseEvent& e)
     const auto frame = 1.0 / song.video.rate.fps();
     const auto kind = drag;
     auto newIndex = dragClip;
-    engine.editSong ([t = dragTrack, c = dragClip, at, frame, kind, &newIndex] (Song& s) {
+    engine.editSong (undonames::Action::videoClipEdit, [t = dragTrack, c = dragClip, at, frame, kind, &newIndex] (Song& s) {
         auto& vt = s.videoTracks[(std::size_t) t];
         if (kind == Drag::move)
             newIndex = videotrack::moveClip (vt, c, at);
@@ -1099,7 +1160,15 @@ void VideoLanesView::showHeaderMenu (int track)
 {
     if (track < 0)
         return;
+    headerMenu (track).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+}
+
+// round 191i (C-videoTracks 2da502): the header and lane menus are builders, so the checks name and run their rows
+juce::PopupMenu VideoLanesView::headerMenu (int track)
+{
     juce::PopupMenu m;
+    if (track < 0 || track >= (int) engine.getSong().videoTracks.size())
+        return m;
     const auto& song = engine.getSong();
     m.addItem (tr ("Rename and color..."), [this, track] {
         const auto& s = engine.getSong();
@@ -1107,7 +1176,7 @@ void VideoLanesView::showHeaderMenu (int track)
             return;
         showNameAndColourDialog (tr ("Rename video track"), trackName (s, track), s.videoTracks[(std::size_t) track].colour,
                                  [this, track] (const juce::String& name, std::uint32_t colour) {
-                                     engine.editSong ([track, n = name.trim().toStdString(), colour] (Song& s2) {
+                                     engine.editSong (undonames::Action::videoTrackEdit, [track, n = name.trim().toStdString(), colour] (Song& s2) {
                                          if (track < (int) s2.videoTracks.size())
                                          {
                                              s2.videoTracks[(std::size_t) track].name = n;
@@ -1117,30 +1186,49 @@ void VideoLanesView::showHeaderMenu (int track)
                                  });
     });
     m.addItem (tr ("Mute"), true, song.videoTracks[(std::size_t) track].muted, [this, track] {
-        engine.editSong ([track] (Song& s) { s.videoTracks[(std::size_t) track].muted = ! s.videoTracks[(std::size_t) track].muted; });
+        engine.editSong (undonames::Action::videoTrackEdit, [track] (Song& s) { s.videoTracks[(std::size_t) track].muted = ! s.videoTracks[(std::size_t) track].muted; });
     });
     m.addItem (tr ("Open the video window"), [this, track] { videotracks::showWindow (engine, track); });
     juce::PopupMenu size;
     for (const auto px : { 36, 60, 90, 140 })
         size.addItem (juce::String (px) + " px", true, laneHeight (track) == px, [this, track, px] {
-            engine.editSong ([track, px] (Song& s) { s.videoTracks[(std::size_t) track].height = px; });
+            engine.editSong (undonames::Action::videoTrackEdit, [track, px] (Song& s) { s.videoTracks[(std::size_t) track].height = px; });
             playlist.setVideoHeight (0);
         });
     m.addSubMenu (tr ("Size"), size);
     m.addSeparator();
     m.addItem (tr ("Add a video track"), [this] {
-        engine.editSong ([] (Song& s) { s.videoTracks.push_back ({}); });
+        engine.editSong (undonames::Action::videoTrackAdd, [] (Song& s) { s.videoTracks.push_back ({}); });
     });
     m.addItem (tr ("Delete this video track"), [this, track] {
-        engine.editSong ([track] (Song& s) {
+        engine.editSong (undonames::Action::videoTrackDelete, [track] (Song& s) {
             if (track < (int) s.videoTracks.size())
                 s.videoTracks.erase (s.videoTracks.begin() + track);
         });
     });
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+    return m;
 }
 
 void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
+{
+    laneMenu (h, at).showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+}
+
+juce::PopupMenu VideoLanesView::headerMenuForCheck (int track)
+{
+    return headerMenu (track);
+}
+
+juce::PopupMenu VideoLanesView::laneMenuForCheck (int track, int clip, int x)
+{
+    Hit h;
+    h.track = track;
+    h.clip = clip;
+    h.part = clip >= 0 ? Hit::body : Hit::none;
+    return laneMenu (h, { x, 0 });
+}
+
+juce::PopupMenu VideoLanesView::laneMenu (const Hit& h, juce::Point<int> at)
 {
     juce::PopupMenu m;
     const auto& song = engine.getSong();
@@ -1148,17 +1236,17 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
     if (h.track >= 0 && h.clip >= 0)
     {
         const auto t = h.track, c = h.clip;
-        m.addSectionHeader (juce::File (juce::String::fromUTF8 (song.videoTracks[(std::size_t) t].clips[(std::size_t) c].path.c_str())).getFileName());
+        m.addSectionHeader (juce::File (lynx::utf8text::toJuce (song.videoTracks[(std::size_t) t].clips[(std::size_t) c].path)).getFileName());
         m.addItem (tr ("Split at the play position"), [this, t, c] {
             const auto split = videotrack::snapToFrame (engine.getSong().video, playheadSeconds (engine));
-            engine.editSong ([t, c, split] (Song& s) {
+            engine.editSong (undonames::Action::videoClipSplit, [t, c, split] (Song& s) {
                 if (t < (int) s.videoTracks.size())
                     videotrack::splitClip (s.videoTracks[(std::size_t) t], c, split, uids::next (s));
             });
         });
         m.addItem (tr ("Move the clip's start to the play position"), [this, t, c] {
             const auto start = videotrack::snapToFrame (engine.getSong().video, playheadSeconds (engine));
-            engine.editSong ([t, c, start] (Song& s) {
+            engine.editSong (undonames::Action::videoClipEdit, [t, c, start] (Song& s) {
                 if (t < (int) s.videoTracks.size())
                     videotrack::moveClip (s.videoTracks[(std::size_t) t], c, start);
             });
@@ -1175,7 +1263,7 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
                     return;
                 const auto& s2 = engine.getSong();
                 if (const auto tc = vtime::parseSeconds (w->getTextEditorContents ("tc").toStdString(), s2.video.rate))
-                    engine.editSong ([t, c, start = videotrack::songOf (s2.video, *tc)] (Song& s3) {
+                    engine.editSong (undonames::Action::videoClipEdit, [t, c, start = videotrack::songOf (s2.video, *tc)] (Song& s3) {
                         if (t < (int) s3.videoTracks.size() && c < (int) s3.videoTracks[(std::size_t) t].clips.size())
                             videotrack::moveClip (s3.videoTracks[(std::size_t) t], c, std::max (0.0, start));
                     });
@@ -1183,7 +1271,7 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
         });
         m.addItem (tr ("Extract the sound to an audio clip"), [this, t, c] { extractAudio (t, c); });
         m.addItem (tr ("Delete"), [this, t, c] {
-            engine.editSong ([t, c] (Song& s) {
+            engine.editSong (undonames::Action::videoClipDelete, [t, c] (Song& s) {
                 auto& clips = s.videoTracks[(std::size_t) t].clips;
                 if (c < (int) clips.size())
                     clips.erase (clips.begin() + c);
@@ -1204,7 +1292,7 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
                                    videotracks::importVideo (self->engine, fc.getResult(), when, track);
                            });
     });
-    m.addItem (tr ("Add a video track"), [this] { engine.editSong ([] (Song& s) { s.videoTracks.push_back ({}); }); });
+    m.addItem (tr ("Add a video track"), [this] { engine.editSong (undonames::Action::videoTrackAdd, [] (Song& s) { s.videoTracks.push_back ({}); }); });
     if (h.track >= 0)
         m.addItem (tr ("Open the video window"), [this, track = h.track] { videotracks::showWindow (engine, track); });
     m.addSeparator();
@@ -1213,7 +1301,7 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
     {
         const auto r = vtime::rateAt (i);
         rates.addItem (juce::String (vtime::rateName (r)), true, song.video.rate == r, [this, r] {
-            engine.editSong ([r] (Song& s) {
+            engine.editSong (undonames::Action::videoSettings, [r] (Song& s) {
                 s.video.rate = r;
                 s.video.rateFromVideo = false;
             });
@@ -1230,16 +1318,16 @@ void VideoLanesView::showMenu (const Hit& h, juce::Point<int> at)
             if (r != 1)
                 return;
             if (const auto tc = vtime::parseSeconds (w->getTextEditorContents ("tc").toStdString(), engine.getSong().video.rate); tc && ! (*tc < 0.0))
-                engine.editSong ([v = *tc] (Song& s2) { s2.video.startTimecode = v; });
+                engine.editSong (undonames::Action::videoSettings, [v = *tc] (Song& s2) { s2.video.startTimecode = v; });
         }), true);
     });
     m.addItem (tr ("Timecode ruler"), true, song.video.showTimecodeRuler, [this] {
-        engine.editSong ([] (Song& s) { s.video.showTimecodeRuler = ! s.video.showTimecodeRuler; });
+        engine.editSong (undonames::Action::videoSettings, [] (Song& s) { s.video.showTimecodeRuler = ! s.video.showTimecodeRuler; });
     });
     m.addItem (tr ("Burn-in timecode"), true, song.video.burnIn, [this] {
-        engine.editSong ([] (Song& s) { s.video.burnIn = ! s.video.burnIn; });
+        engine.editSong (undonames::Action::videoSettings, [] (Song& s) { s.video.burnIn = ! s.video.burnIn; });
     });
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition());
+    return m;
 }
 
 void VideoLanesView::extractAudio (int track, int clipIndex)
@@ -1261,8 +1349,12 @@ void VideoLanesView::extractAudio (int track, int clipIndex)
                 return;
             if (! ok)
             {
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Extract the sound to an audio clip"),
-                                                        name + "\n\n" + tr ("This video has no sound that can be read."));
+                // (round 190zc-W, 763da0: without ffmpeg the cause is ffmpeg, not the video: it said "no sound")
+                problemBox (tr ("Extract the sound to an audio clip"),
+                            name + "\n\n"
+                                + (findFfmpeg().existsAsFile() ? tr ("This video has no sound that can be read.")
+                                                               : tr ("Extracting the sound needs ffmpeg.") + "\n" + media::ffmpegInstallHelp()),
+                            {});
                 return;
             }
             auto& eng = self->engine;
@@ -1342,7 +1434,8 @@ juce::String runFfmpeg (const juce::StringArray& args, int& exitCode)
     if (! p.start (args, juce::ChildProcess::wantStdErr | juce::ChildProcess::wantStdOut))
     {
         exitCode = -1;
-        return "ffmpeg did not start";
+        // (round 190zc-W, 763da0: translated, with the next step)
+        return tr ("ffmpeg did not start. Check that it is installed, or choose Locate ffmpeg... in the Video player again.");
     }
     // (read as it runs: a full pipe would stall ffmpeg)
     juce::MemoryOutputStream log;
@@ -1369,7 +1462,7 @@ juce::File videoFileFor (const Song& song, const juce::File& audio)
     juce::String ext = ".mp4";
     if (const auto* c = exportClip (song))
     {
-        const auto source = juce::File (juce::String::fromUTF8 (c->path.c_str())).getFileExtension().toLowerCase();
+        const auto source = juce::File (lynx::utf8text::toJuce (c->path)).getFileExtension().toLowerCase();
         if (source == ".mov" || source == ".mkv" || source == ".m4v" || source == ".mp4")
             ext = source;
     }
@@ -1394,7 +1487,7 @@ juce::String muxWithVideo (const Song& song, double origin, const juce::File& au
     }
     if (audioLength <= 0.0)
         return tr ("Could not read {0}", { audio.getFullPathName() });
-    const auto video = juce::File (juce::String::fromUTF8 (clip->path.c_str()));
+    const auto video = juce::File (lynx::utf8text::toJuce (clip->path));
     if (! video.existsAsFile())
         return tr ("Could not read {0}", { video.getFullPathName() });
     // where the clip's picture starts in the export, and from where in its file
@@ -1443,7 +1536,7 @@ juce::String muxWithVideo (const Song& song, double origin, const juce::File& au
             return {};
     }
     out.deleteFile();
-    return tr ("FFmpeg could not write the video:") + "\n" + log.trim().getLastCharacters (600);
+    return tr ("FFmpeg could not write the video (check the folder and the free disk space):") + "\n" + log.trim().getLastCharacters (600);
 }
 } // namespace videotracks
 } // namespace lynx

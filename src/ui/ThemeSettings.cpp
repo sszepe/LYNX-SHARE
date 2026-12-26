@@ -1,4 +1,7 @@
 #include "ui/ThemeSettings.h"
+#include "platform/FileTypes.h" // (round 191t: openWithSystem)
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 #include "engine/SafeWrite.h"
 
 #include <array>
@@ -12,8 +15,10 @@
 #include "ui/FileChoosers.h"
 #include "ui/I18n.h"
 #include "ui/SettingsPages.h"
+#include "ui/TextCache.h" // (issue #528, round 190zy: the preset names)
 #include "ui/Theme.h"
 #include "ui/WindowOwner.h"
+#include "engine/SafeParse.h"
 
 namespace lynx::themeui
 {
@@ -44,6 +49,10 @@ void remapComponentColours (juce::Component& c, const std::map<std::uint32_t, st
         const auto argb = (std::uint32_t) (int) props.getValueAt (i);
         if (auto it = remap.find (argb); it != remap.end())
             changes.emplace_back (name.substring (6).getHexValue32(), juce::Colour (it->second));
+        // issue #454 (round 190wm, audit 190wd C1): a faded copy of a token (the accent at 30 %) follows it, its alpha kept
+        else if (const auto alpha = argb & 0xff000000u; alpha != 0xff000000u && alpha != 0u)
+            if (auto opaque = remap.find ((argb & 0x00ffffffu) | 0xff000000u); opaque != remap.end())
+                changes.emplace_back (name.substring (6).getHexValue32(), juce::Colour ((opaque->second & 0x00ffffffu) | alpha));
     }
     for (const auto& [id, colour] : changes)
         c.setColour (id, colour);
@@ -122,6 +131,9 @@ void applyDrawingDots (const themes::Spec& spec)
     colour::stepOn = theme::stepOn = dot (themes::Dot::steps, colour::accent);
     colour::selection = dot (themes::Dot::selection, colour::accent);
     colour::defaultTrack = juce::Colour (themes::defaultTrackColour (spec)); // (issue #238: the dot, a muted accent or FL's grey)
+    // round 191m (issue #422): the area dots: an area's own colour (0 = the tone worked out from the theme)
+    for (int a = 0; a < (int) colour::areas::count; ++a)
+        colour::areas::own[(std::size_t) a] = spec.dots[(std::size_t) (themes::firstAreaDot + a)];
     // round 190qh (D2-MX7): the track meters' own thresholds, when set
     colour::meterZonesOwn = spec.meterZones;
     colour::meterYellowDb = spec.meterYellowDb;
@@ -172,16 +184,16 @@ juce::String toJson (const themes::Spec& spec)
     auto* o = new juce::DynamicObject();
     o->setProperty ("format", "LYNX theme");
     o->setProperty ("version", 1);
-    o->setProperty ("name", juce::String::fromUTF8 (spec.name.c_str()));
+    o->setProperty ("name", lynx::utf8text::toJuce (spec.name));
     o->setProperty ("accent", juce::String (themes::toHex (spec.accent)));
     o->setProperty ("background", juce::String (themes::toHex (spec.background)));
     o->setProperty ("workspace", spec.workspace == 0 ? juce::String ("auto") : juce::String (themes::toHex (spec.workspace)));
-    o->setProperty ("image", juce::String::fromUTF8 (spec.image.c_str()));
+    o->setProperty ("image", lynx::utf8text::toJuce (spec.image));
     o->setProperty ("fit", juce::String (themes::imageFitId (spec.fit)));
     o->setProperty ("imageOpacity", spec.imageOpacity);
     o->setProperty ("dim", spec.dim);
     if (! spec.startupSound.empty())
-        o->setProperty ("startupSound", juce::String::fromUTF8 (spec.startupSound.c_str()));
+        o->setProperty ("startupSound", lynx::utf8text::toJuce (spec.startupSound));
     // round 190jp (FW-20): the Adjustments and the colour dots, only when set (older files read as before)
     for (auto [key, value] : { std::pair<const char*, float> { "hue", spec.hue }, { "saturation", spec.saturation }, { "brightness", spec.brightness },
                                { "contrast", spec.contrast }, { "textAdjust", spec.text } })
@@ -215,7 +227,7 @@ juce::String toJson (const themes::Spec& spec)
 
 std::optional<themes::Spec> fromJson (const juce::String& json)
 {
-    const auto v = juce::JSON::parse (json);
+    const auto v = lynx::safejson::parse (json);  // (rounds 190xd / 190wx: depth limit)
     if (! v.isObject())
         return std::nullopt;
     themes::Spec spec;
@@ -273,6 +285,17 @@ std::optional<themes::Spec> loadFile (const juce::File& file)
     return fromJson (file.loadFileAsString());
 }
 
+// round 190yv (K-theme:4.0:361b53): an FL Studio theme (.flstheme, core/ThemePalette.h parseFlTheme), named after its file
+std::optional<themes::Spec> loadFlTheme (const juce::File& file)
+{
+    if (! file.existsAsFile() || file.getSize() > 64 * 1024)
+        return std::nullopt;
+    themes::Spec spec;
+    if (! themes::parseFlTheme (file.loadFileAsString().toStdString(), file.getFileNameWithoutExtension().toStdString(), spec))
+        return std::nullopt;
+    return spec;
+}
+
 juce::File userThemesFolder()
 {
     return platform::settingsFile ("Themes");
@@ -305,7 +328,7 @@ juce::File imageFile (const std::string& image)
 {
     if (image.empty())
         return {};
-    const auto path = juce::String::fromUTF8 (image.c_str());
+    const auto path = lynx::utf8text::toJuce (image);
     return juce::File::isAbsolutePath (path) ? juce::File (path) : backgroundsFolder().getChildFile (path);
 }
 
@@ -514,7 +537,52 @@ public:
         themes::Spec spec;
         juce::File file; // a user's preset (none: built in)
         juce::Image thumbnail;
+        // issue #528 (round 190zy): the thumbnail scaled once to its box at the display's scale (see drawScaledThumbnail)
+        juce::Image scaled;
+        int scaledW = 0, scaledH = 0;
+        float scaledScale = 0.0f;
+        bool scaledOpaque = false;
     };
+
+    // Issue #528 (round 190zy): the thumbnails were resampled at every paint (40 % of the Theme page's scroll frames). The
+    // scaled picture is made once per box size and display scale and blitted; only when it is wholly opaque (an opaque
+    // picture covers its box completely, so blitting it gives the pixels resampling there gave) and the box lands on
+    // whole device pixels. Otherwise drawn as before.
+    bool drawScaledThumbnail (juce::Graphics& g, Item& item, juce::Rectangle<int> box) const
+    {
+        if (! ui::paintCaches528() || ! item.thumbnail.isValid() || box.isEmpty())
+            return false;
+        const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const auto pw = (float) box.getWidth() * scale, ph = (float) box.getHeight() * scale;
+        const auto corner = getTopLevelComponent()->getLocalPoint (this, box.getPosition().toFloat()) * scale;
+        const auto whole = [] (float v) { return std::abs (v - std::round (v)) <= 0.001f; };
+        if (! whole (pw) || ! whole (ph) || ! whole (corner.x) || ! whole (corner.y)) // (whole device pixels only)
+            return false;
+        if (! item.scaled.isValid() || item.scaledW != box.getWidth() || item.scaledH != box.getHeight() || item.scaledScale != scale)
+        {
+            item.scaled = juce::Image (juce::Image::ARGB, (int) std::round (pw), (int) std::round (ph), true); // (the platform's own type, as the wheel's)
+            {
+                juce::Graphics sg (item.scaled);
+                sg.drawImageWithin (item.thumbnail, 0, 0, item.scaled.getWidth(), item.scaled.getHeight(), juce::RectanglePlacement::fillDestination);
+            }
+            item.scaledOpaque = true;
+            const juce::Image::BitmapData px (item.scaled, juce::Image::BitmapData::readOnly);
+            for (int y = 0; y < px.height && item.scaledOpaque; ++y)
+                for (int x = 0; x < px.width; ++x)
+                    if (px.getPixelColour (x, y).getAlpha() != 255)
+                    {
+                        item.scaledOpaque = false;
+                        break;
+                    }
+            item.scaledW = box.getWidth();
+            item.scaledH = box.getHeight();
+            item.scaledScale = scale;
+        }
+        if (! item.scaledOpaque)
+            return false;
+        g.drawImageTransformed (item.scaled, juce::AffineTransform::scale (1.0f / scale).translated ((float) box.getX(), (float) box.getY()), false);
+        return true;
+    }
 
     std::function<void (int)> onPick;
     // issue #237 (round 190od): `frame` = room for the chosen thumbnail's frame (2 px, drawn outside the picture), so
@@ -560,14 +628,15 @@ public:
         {
             const auto cell = cellOf (i);
             const auto thumb = cell.withHeight (thumbHeight (getWidth()));
-            g.drawImageWithin (list[(std::size_t) i].thumbnail, thumb.getX(), thumb.getY(), thumb.getWidth(), thumb.getHeight(),
-                               juce::RectanglePlacement::fillDestination);
+            if (! drawScaledThumbnail (g, list[(std::size_t) i], thumb))
+                g.drawImageWithin (list[(std::size_t) i].thumbnail, thumb.getX(), thumb.getY(), thumb.getWidth(), thumb.getHeight(),
+                                   juce::RectanglePlacement::fillDestination);
             const auto on = i == chosen, over = i == hovered;
             g.setColour (on ? colour::accent : over ? colour::textSecondary : colour::borderStrong);
             g.drawRect (thumb.expanded (on ? 2 : 1), on ? 2 : 1);
             g.setColour (on ? colour::textPrimary : colour::textSecondary);
             g.setFont (font (type::body, on));
-            g.drawFittedText (list[(std::size_t) i].name, cell.withTop (thumb.getBottom() + 3).withHeight (nameHeight - 3), juce::Justification::centred, 1, 1.0f);
+            textcache::drawFittedText (g, list[(std::size_t) i].name, cell.withTop (thumb.getBottom() + 3).withHeight (nameHeight - 3), juce::Justification::centred, 1, 1.0f);
         }
     }
     void mouseMove (const juce::MouseEvent& e) override { setHovered (indexAt (e.getPosition())); }
@@ -692,7 +761,7 @@ public:
         clipsNoteColours.onClick = [this] { edit ([on = clipsNoteColours.getToggleState()] (themes::Spec& s) { s.clipsUseNoteColours = on; }); };
         // issue #238 (round 190qj, LYNX extra): tracks take a muted shade of the accent (off: FL's grey)
         tracksFromAccent.setButtonText (tr ("Tracks take a muted shade of the accent color (LYNX extra)"));
-        tracksFromAccent.setTooltip (tr ("Tracks, mixer tracks and channels without a color of their own take a muted shade of the accent. Off, or with LYNX's own red accent: FL's grey. The Tracks dot overrides it."));
+        tracksFromAccent.setTooltip (tr ("Tracks, mixer tracks and channels without a color of their own take a muted shade of the accent. Off, or with LYNX's own red accent: FL's gray. The Tracks dot overrides it."));
         tracksFromAccent.setComponentID ("theme.tracksFromAccent");
         tracksFromAccent.onClick = [this] { edit ([on = tracksFromAccent.getToggleState()] (themes::Spec& s) { s.tracksFromAccent = on; }); };
 
@@ -726,7 +795,7 @@ public:
             if (i >= 0 && i < backgroundFiles.size())
                 edit ([path = imagePathFor (backgroundFiles[i])] (themes::Spec& s) { s.image = path; });
         };
-        openBackgrounds.onClick = [] { backgroundsFolder().startAsProcess(); };
+        openBackgrounds.onClick = [] { lynx::openWithSystem (backgroundsFolder()); };
         openBackgrounds.setTooltip (tr ("Open the Backgrounds folder: images put there show in the list (refreshed when this page opens)"));
         styleNote (imageNote, tr ("Images you choose are copied into the Backgrounds folder next to LYNX.exe, so a portable LYNX SHARE keeps them, "
                                   "and a saved theme preset keeps its image."));
@@ -735,7 +804,7 @@ public:
         soundButton.onClick = [this] { chooseSound(); };
         soundPlay.onClick = [this] {
             if (previewStartupSound)
-                previewStartupSound (juce::String::fromUTF8 (spec.startupSound.c_str()));
+                previewStartupSound (lynx::utf8text::toJuce (spec.startupSound));
         };
         soundDefault.onClick = [this] { edit ([] (themes::Spec& s) { s.startupSound.clear(); }); };
         styleNote (soundNote, tr ("Played when LYNX SHARE starts (if Settings › General › \"Play the startup sound\" is on). Default: LYNX SHARE's own sound."));
@@ -749,7 +818,7 @@ public:
         resetButton.onClick = [this] { edit ([] (themes::Spec& s) { s = themes::Spec {}; }); };
         styleNote (presetNote, tr ("Themes change the accent color, the background and the workspace behind the panels. Your own presets are "
                                    "saved as .lynxtheme files and can be shared."));
-        importButton.setTooltip (tr ("Load a .lynxtheme file"));
+        importButton.setTooltip (tr ("Load a .lynxtheme file or an FL Studio theme (.flstheme)")); // round 190yv (361b53)
         exportButton.setTooltip (tr ("Save the current theme as a .lynxtheme file"));
         savePreset.setTooltip (tr ("Keep the current theme in the preset list"));
 
@@ -788,7 +857,8 @@ public:
             add (l);
         }
         // FL's colour dots: a click lets the picker below edit that colour, a double-click gives it back to the theme
-        const juce::String dotNames[] = { tr ("Selection"), tr ("Highlight"), tr ("Mute"), tr ("Option"), tr ("Steps"), tr ("Meters"), tr ("Waves"), tr ("Text"), tr ("Tracks") };
+        const juce::String dotNames[] = { tr ("Selection"), tr ("Highlight"), tr ("Mute"), tr ("Option"), tr ("Steps"), tr ("Meters"), tr ("Waves"), tr ("Text"), tr ("Tracks"),
+                                          tr ("Top bar"), tr ("Browser"), tr ("Mixer"), tr ("Instruments"), tr ("Effects") }; // (round 191m: + the area dots, issue #422)
         for (int i = 0; i < themes::dotCount; ++i)
         {
             auto& d = dots[(std::size_t) i];
@@ -796,11 +866,19 @@ public:
             d.setComponentID ("theme.dot." + juce::String (themes::dotId ((themes::Dot) i))); // (round 190od: tests find a dot)
             d.setTooltip (i == (int) themes::Dot::tracks // (issue #238)
                               ? tr ("Tracks, mixer tracks and channels without a color of their own. Click: edit this color with the picker. Double-click: the theme's own color.")
+                          : i == (int) themes::Dot::instruments // (round 191m, issue #422)
+                              ? tr ("The title strip of instrument windows. Click: edit this color with the picker. Double-click: the tone LYNX works out from the theme.")
+                          : i == (int) themes::Dot::effects
+                              ? tr ("The title strip of effect windows. Click: edit this color with the picker. Double-click: the tone LYNX works out from the theme.")
+                          : i >= themes::firstAreaDot
+                              ? tr ("This area's color. Click: edit this color with the picker. Double-click: the tone LYNX works out from the theme.")
                               : tr ("Click: edit this color with the picker. Double-click: the theme's own color."));
             d.onClick = [this, i] { selectDot (i); };
             d.addMouseListener (this, false);
             add (d);
         }
+        styleNote (areasLabel, tr ("Areas (LYNX): the top bar, the Browser, the Mixer and the plugin windows' title strips"));
+        add (areasLabel);
         styleNote (adjustNote, tr ("Adjustments shift the whole theme. The dots set single colors: click one to edit it below."));
 
         for (auto* w : { &accentWell, &backgroundWell, &workspaceWell })
@@ -894,7 +972,7 @@ public:
             fitBox.setTooltip (tr ("How the image fills the workspace"));
             opacitySlider.setTooltip (tr ("How strongly the image shows (0 %: hidden)"));
             dimSlider.setTooltip (tr ("Darkens the image so the panels stay easy to read"));
-            menuStyleBox.setTooltip (tr ("The colors of every menu: LYNX's dark menus or FL Studio's classic light grey ones"));
+            menuStyleBox.setTooltip (tr ("The colors of every menu: LYNX's dark menus or FL Studio's classic light gray ones"));
             words (menuStyleBox, "menu light dark FL classic grey");
             words (gridSlider, "grid lines contrast piano roll playlist");
             soundButton.setTooltip (tr ("Choose an audio file of 30 seconds or less to play at start-up"));
@@ -966,20 +1044,40 @@ private:
         }
         {
             auto r = row (56);
-            const auto pitch = juce::jmin (64, r.getWidth() / themes::dotCount);
-            for (auto& d : dots)
-                d.setBounds (r.removeFromLeft (pitch));
+            const auto pitch = juce::jmin (64, r.getWidth() / themes::flDotCount);
+            for (int i = 0; i < themes::flDotCount; ++i)
+                dots[(std::size_t) i].setBounds (r.removeFromLeft (pitch));
+        }
+        {
+            // round 191m (issue #422): LYNX's area dots, a row of their own after a caption
+            areasLabel.setBounds (row (18));
+            auto r = row (56);
+            const auto areaDots = themes::dotCount - themes::firstAreaDot;
+            const auto pitch = juce::jmin (64 + juce::jmin (24, theme::translationExtra (theme::font (theme::type::small), { "Instruments", "Top bar" })),
+                                           r.getWidth() / areaDots);
+            for (int i = themes::firstAreaDot; i < themes::dotCount; ++i)
+                dots[(std::size_t) i].setBounds (r.removeFromLeft (pitch));
         }
         {
             // round 190qh: the meters' own thresholds, under the dots (the Meters dot sets their green)
             auto r = row (24);
             meterZones.setBounds (r.removeFromLeft (juce::jmin (220, r.getWidth() / 3)));
-            const auto label = juce::jmin (90, r.getWidth() / 6);
+            // (round 190wt: the captions take their text's width; "Yellow fr..." was cut at 100 % in English)
+            // (round 190zp-a, issue #519's picture: on macOS, whose font measures wider, "Yellow fr..." was cut again: when the
+            // captions and two boxes do not fit beside the switch, they take a row of their own under it)
+            const auto wanted = theme::labelColumnWidth ({ &meterYellowLabel, &meterRedLabel }, 40, 260);
+            if (2 * wanted + 2 * 60 + 8 > r.getWidth())
+            {
+                r = row (24);
+                r.removeFromLeft (24); // (under the switch's text)
+            }
+            const auto label = juce::jmin (r.getWidth() / 3, wanted);
+            const auto box = juce::jlimit (60, 110, (r.getWidth() - 2 * label - 8) / 2);
             meterYellowLabel.setBounds (r.removeFromLeft (label));
-            meterYellow.setBounds (r.removeFromLeft (juce::jmin (110, r.getWidth() / 2)));
+            meterYellow.setBounds (r.removeFromLeft (juce::jmin (box, r.getWidth() / 2)));
             r.removeFromLeft (8);
             meterRedLabel.setBounds (r.removeFromLeft (label));
-            meterRed.setBounds (r.removeFromLeft (juce::jmin (110, r.getWidth())));
+            meterRed.setBounds (r.removeFromLeft (juce::jmin (box, r.getWidth())));
         }
         adjustNote.setBounds (row (18));
         optionsTitle.setBounds (row (24)); // (FL's Options, round 190od)
@@ -1140,6 +1238,12 @@ private:
             case D::waves: return theme::colour::audioClip;
             case D::text: return juce::Colour (palette.textPrimary);
             case D::tracks: return juce::Colour (themes::defaultTrackColour (spec)); // (FL's grey or a muted accent, issue #238)
+            // (round 191m, issue #422: the tones the areas get from the theme; the page's edits are applied as they are made)
+            case D::topBar: return theme::colour::areas::toolbar();
+            case D::browser: return theme::colour::areas::browser();
+            case D::mixer: return theme::colour::areas::mixer();
+            case D::instruments: return theme::colour::areas::pluginTitle (true);
+            case D::effects: return theme::colour::areas::pluginTitle (false);
         }
         return juce::Colour (palette.textPrimary);
     }
@@ -1193,7 +1297,12 @@ private:
         {
             if (chosen < 0 && t.accent == spec.accent && t.background == spec.background && ! spec.hasAdjustments() && ! spec.hasDots())
                 chosen = (int) items.size();
-            items.push_back ({ juce::String::fromUTF8 (t.name.c_str()) + (items.empty() ? " " + tr ("(default)") : juce::String()), t, {}, {} });
+            // (round 190yv: the built-in names as "@theme preset: <name>" words: "Light" / "High contrast" are translated, LYNX,
+            // Ocean... have no entry and stay as they are)
+            static const char* const translatedNames[] = { TR_NOOP ("@theme preset: Light"), TR_NOOP ("@theme preset: High contrast") };
+            juce::ignoreUnused (translatedNames);
+            const auto shown = trc (("@theme preset: " + t.name).c_str());
+            items.push_back ({ shown + (items.empty() ? " " + tr ("(default)") : juce::String()), t, {}, {} });
         }
         auto files = userThemesFolder().findChildFiles (juce::File::findFiles, false, juce::String ("*") + fileExtension);
         files.sort();
@@ -1202,7 +1311,7 @@ private:
             {
                 if (*t == spec)
                     chosen = (int) items.size();
-                items.push_back ({ juce::String::fromUTF8 (t->name.c_str()), *t, f, {} });
+                items.push_back ({ lynx::utf8text::toJuce (t->name), *t, f, {} });
             }
         const auto count = items.size();
         presetGrid.setItems (std::move (items));
@@ -1226,7 +1335,7 @@ private:
         }
         imageList.setTextWhenNothingSelected (backgroundFiles.isEmpty() ? tr ("(no images in the folder yet)") : tr ("Pick an image..."));
         imageList.setEnabled (! backgroundFiles.isEmpty());
-        soundName.setText (spec.startupSound.empty() ? tr ("LYNX SHARE's own sound") : juce::File (juce::String::fromUTF8 (spec.startupSound.c_str())).getFileName(),
+        soundName.setText (spec.startupSound.empty() ? tr ("LYNX SHARE's own sound") : juce::File (lynx::utf8text::toJuce (spec.startupSound)).getFileName(),
                            juce::dontSendNotification);
         soundDefault.setEnabled (! spec.startupSound.empty());
         removeImage.setEnabled (! spec.image.empty());
@@ -1276,18 +1385,21 @@ private:
 
     void importTheme()
     {
-        chooser = lynx::ui::makeFileChooser (tr ("Import theme"), userThemesFolder(), juce::String ("*") + fileExtension);
+        // round 190yv (K-theme 361b53): FL Studio's .flstheme files too (its Artwork/Themes presets, or one saved from FL)
+        chooser = lynx::ui::makeFileChooser (tr ("Import theme"), userThemesFolder(), juce::String ("*") + fileExtension + ";*.flstheme");
         juce::Component::SafePointer<ThemePage> safe (this);
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [safe] (const juce::FileChooser& fc) {
             if (safe == nullptr || ! fc.getResult().existsAsFile())
                 return;
-            if (auto t = loadFile (fc.getResult()))
+            const auto fl = fc.getResult().hasFileExtension ("flstheme"); // round 190yv (361b53)
+            if (auto t = fl ? loadFlTheme (fc.getResult()) : loadFile (fc.getResult()))
             {
                 safe->edit ([&t] (themes::Spec& s) { s = *t; });
                 safe->select (safe->selected);
             }
             else
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Import theme"), tr ("This file is not a LYNX SHARE theme."));
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Import theme"),
+                                                        fl ? tr ("This file is not an FL Studio theme.") : tr ("This file is not a LYNX SHARE theme.")); // (round 190yv)
         });
     }
 
@@ -1316,7 +1428,7 @@ private:
         if (asPreset)
         {
             auto* window = new juce::AlertWindow (tr ("Save theme preset"), tr ("Name of the preset:"), juce::MessageBoxIconType::NoIcon);
-            window->addTextEditor ("name", spec.name == "LYNX" ? tr ("My theme") : juce::String::fromUTF8 (spec.name.c_str()));
+            window->addTextEditor ("name", spec.name == "LYNX" ? tr ("My theme") : lynx::utf8text::toJuce (spec.name));
             window->addButton (tr ("Save"), 1, juce::KeyPress (juce::KeyPress::returnKey));
             window->addButton (tr ("Cancel"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
             window->enterModalState (true, juce::ModalCallbackFunction::create ([safe, window] (int result) {
@@ -1335,7 +1447,7 @@ private:
             return;
         }
         chooser = lynx::ui::makeFileChooser (tr ("Export theme"),
-                                                       userThemesFolder().getChildFile (juce::File::createLegalFileName (juce::String::fromUTF8 (spec.name.c_str())) + fileExtension),
+                                                       userThemesFolder().getChildFile (juce::File::createLegalFileName (lynx::utf8text::toJuce (spec.name)) + fileExtension),
                                                        juce::String ("*") + fileExtension);
         lynx::ui::launchChooser (chooser, juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [safe] (const juce::FileChooser& fc) {
             if (safe == nullptr || fc.getResult() == juce::File())
@@ -1368,7 +1480,7 @@ private:
             const std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (fc.getResult()));
             if (reader == nullptr || reader->sampleRate <= 0.0)
             {
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Startup sound"), tr ("LYNX SHARE can't read this audio file."));
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Startup sound"), tr ("LYNX SHARE can't read this audio file. Choose a WAV, AIFF or FLAC file."));
                 return;
             }
             if ((double) reader->lengthInSamples / reader->sampleRate > 30.0)
@@ -1393,7 +1505,9 @@ private:
     std::array<juce::Slider, knobCount> knobs;
     std::array<juce::Label, knobCount> knobLabels;
     std::array<DotButton, themes::dotCount> dots { DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}),
-                                                   DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}) };
+                                                   DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}),
+                                                   DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}), DotButton ({}) }; // (round 191m: + 5 area dots)
+    juce::Label areasLabel; // (round 191m, issue #422)
     int selectedDot = -1;
     juce::TextButton slotA, slotB;
     std::array<themes::Spec, 2> slots;
@@ -1440,7 +1554,7 @@ void chooseWorkspaceImage (std::function<void (const juce::File&)> done)
             return;
         if (! juce::ImageFileFormat::loadFrom (fc.getResult()).isValid())
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Workspace image"), tr ("LYNX SHARE can't read this image (PNG, JPEG or GIF)."));
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, tr ("Workspace image"), tr ("LYNX SHARE can't read this image. Choose a PNG, JPEG or GIF file."));
             return;
         }
         // kept in the Backgrounds folder (issue #12): a copy, unless it is there already (the same file under that

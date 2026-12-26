@@ -1,12 +1,16 @@
 #include "ui/MixerRowsView.h"
+#include "engine/SafeText.h"
 
+#include "core/KnobWheel.h" // (issue #457)
 #include "core/ProjectContents.h"
 #include "core/SessionMixer.h"
 #include "engine/AudioEngine.h"
+#include "ui/FlMods.h"
 #include "ui/I18n.h"
 #include "ui/PlaylistComponent.h"
 #include "ui/ShotShowing.h"
 #include "ui/Theme.h"
+#include "ui/ValueControl.h" // (issue #457: wheelTurnsKnobs)
 #include "ui/WideMeterPaint.h"
 #include "ui/WorkflowExtras.h"
 
@@ -166,7 +170,7 @@ void MixerRowsView::paint (juce::Graphics& g)
         g.fillRect (plate.withWidth (3));
         g.setColour (m.muted ? colour::textDisabled : colour::textPrimary);
         g.setFont (font (type::small, true));
-        g.drawFittedText (juce::String::fromUTF8 (projectcontents::insertName (song, insert).c_str()), plate.withTrimmedLeft (6).withHeight (juce::jmin (18, row.getHeight() / 2)),
+        g.drawFittedText (lynx::utf8text::toJuce (projectcontents::insertName (song, insert)), plate.withTrimmedLeft (6).withHeight (juce::jmin (18, row.getHeight() / 2)),
                           juce::Justification::centredLeft, 1, 1.0f);
         // M and S
         const auto button = [&] (juce::Rectangle<int> b, const char* label, bool on, juce::Colour lit) {
@@ -175,7 +179,7 @@ void MixerRowsView::paint (juce::Graphics& g)
             g.setColour (on ? lit : colour::bg4);
             g.fillRoundedRectangle (b.toFloat(), 2.0f);
             g.setColour (on ? colour::bg0 : colour::textSecondary);
-            g.setFont (font (9.0f, true));
+            g.setFont (font (theme::px (9.0f), true));
             g.drawText (label, b, juce::Justification::centred, false);
         };
         button (muteButton (r), "M", m.muted, colour::meterMid);
@@ -183,7 +187,7 @@ void MixerRowsView::paint (juce::Graphics& g)
         // the volume: its value, and the fader on rows tall enough
         const auto db = sessionmixer::volumeText (m.volume);
         g.setColour (colour::textSecondary);
-        g.setFont (font (9.0f));
+        g.setFont (font (theme::px (9.0f)));
         const auto valueLeft = (soloButton (r).isEmpty() ? muteButton (r) : soloButton (r)).getRight() + 3;
         g.drawText (juce::String (db), juce::Rectangle<int> (valueLeft, muteButton (r).getY(), juce::jmax (0, plate.getRight() - 3 - valueLeft), 13),
                     juce::Justification::centredRight, false);
@@ -430,7 +434,13 @@ void MixerRowsView::mouseMagnify (const juce::MouseEvent& e, float scale)
 void MixerRowsView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
     const auto r = rowAt (e.y);
-    if (r >= 0 && e.x < playlist.headerWidth && ! e.mods.isAnyModifierKeyDown()) // the wheel on a header: the volume
+    // the wheel on a header: the volume. Issue #457 (round 190wc): as Settings › "Mouse wheel on knobs and faders" says
+    // (Always: the plain wheel, as before; Only with Ctrl held: Ctrl+wheel; Never: the Playlist scrolls); else the wheel
+    // goes on to the Playlist (Ctrl+wheel: its zoom)
+    const auto mode = knobwheel::mode();
+    const auto turns = mode == knobwheel::withCtrl ? flmods::ctrl (e.mods) && ! e.mods.isAltDown() && ! e.mods.isShiftDown()
+                                                   : mode == knobwheel::always && ! e.mods.isAnyModifierKeyDown();
+    if (r >= 0 && e.x < playlist.headerWidth && turns)
     {
         const auto insert = rows[(std::size_t) r];
         const auto step = (wheel.deltaY > 0.0f ? 1.0f : -1.0f) * 0.01f;
@@ -459,7 +469,7 @@ ui::Hint MixerRowsView::hintAt (juce::Point<int> p)
         return h;
     const auto insert = rows[(std::size_t) r];
     const auto& song = engine.getSong();
-    const auto name = juce::String::fromUTF8 (projectcontents::insertName (song, insert).c_str());
+    const auto name = lynx::utf8text::toJuce (projectcontents::insertName (song, insert));
     if (meterArea (r).contains (p))
         h.text = tr ("{0}: level, highest peak since a reset  [LMB] reset  [Alt+LMB] reset every row", { name });
     else if (muteButton (r).expanded (1).contains (p))

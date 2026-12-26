@@ -1,4 +1,6 @@
 #include "engine/SessionPack.h"
+#include "engine/SafeText.h"
+#include "engine/SafeJson.h" // round 190wx: depth-checked JSON (G-1)
 
 #include <mutex>
 
@@ -25,7 +27,7 @@ namespace lynx::sessionpack
 {
 namespace
 {
-juce::String str (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+juce::String str (const std::string& s) { return lynx::utf8text::toJuce (s); }
 std::string utf8 (const juce::String& s) { return s.toStdString(); }
 
 juce::String colourHex (std::uint32_t c) { return juce::String::toHexString ((juce::int64) (c & 0xFFFFFF)).paddedLeft ('0', 6); }
@@ -289,7 +291,7 @@ juce::String manifestToJson (const Manifest& m)
 std::optional<Manifest> manifestFromJson (const juce::String& json, juce::String& error)
 {
     juce::var root;
-    if (juce::JSON::parse (json, root).failed() || root["format"].toString() != "lynxpack")
+    if (lynx::safejson::parse (json, root).failed() || root["format"].toString() != "lynxpack")
     {
         error = "not a LYNX SHARE package";
         return std::nullopt;
@@ -372,6 +374,7 @@ std::string sourceHash (const Song& song, bool insert, int index, int pattern, d
         mini.beatsPerBar = song.beatsPerBar;
         mini.beatUnit = song.beatUnit;
         mini.swing = song.swing;
+    mini.swingEighths = song.swingEighths; // (issue #479)
         mini.masterPitch = song.masterPitch;
         auto c = song.channels[(std::size_t) index];
         c.uid = 0;
@@ -595,11 +598,13 @@ std::string freezeSource (const Song& song, int channel, double sampleRate, int 
         const bool level = (t.kind == AutomationTargetKind::channelVolume || t.kind == AutomationTargetKind::channelPan
                             || (t.kind == AutomationTargetKind::channelAdjust && (t.param == leveladjust::pan || t.param == leveladjust::volume)))
                            && t.index == channel;
-        const bool effects = (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix) && t.index == insert;
+        const bool effects = (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix
+                              || t.kind == AutomationTargetKind::effectEnabled) && t.index == insert; // (round 190zh)
         return level || effects;
     };
     auto remapped = [&] (AutomationTarget t) {
-        t.index = t.index == insert && (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix) ? 1 : 0;
+        t.index = t.index == insert && (t.kind == AutomationTargetKind::effectParam || t.kind == AutomationTargetKind::effectMix
+                                        || t.kind == AutomationTargetKind::effectEnabled) ? 1 : 0;
         return t;
     };
     Song mini;
@@ -607,6 +612,7 @@ std::string freezeSource (const Song& song, int channel, double sampleRate, int 
     mini.beatsPerBar = song.beatsPerBar;
     mini.beatUnit = song.beatUnit;
     mini.swing = song.swing;
+    mini.swingEighths = song.swingEighths; // (issue #479)
     mini.masterPitch = song.masterPitch;
     auto c = song.channels[(std::size_t) channel];
     c.uid = 0;

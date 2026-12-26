@@ -40,7 +40,7 @@ void MainComponent::setUpLookParts()
     for (auto* c : std::initializer_list<juce::Component*> { &signatureBox, &quantBox, &saveStatus, &moreButton, &browserToggleButton,
                                                              &backToArrangementButton, &captureButton, &automationArmButton, &reEnableAutomationButton, &sessionRecordButton, &drawModeButton,
                                                              &keyMapButton, &midiMapButton, &sessionViewButton, &arrangementViewButton, &cycleButton, &metronomeMenuButton,
-                                                             &liveLoopButton, &punchOutButton, &nudgeDownButton, &nudgeUpButton })
+                                                             &liveLoopButton, &punchOutButton, &nudgeDownButton, &nudgeUpButton, &liveLoopStartField, &liveLoopLengthField })
     {
         addChildComponent (c);
         c->setMouseClickGrabsKeyboardFocus (false);
@@ -56,8 +56,9 @@ void MainComponent::setUpLookParts()
     ui::setHint (browserToggleButton, tr ("Browser"));
     browserToggleButton.onClick = [this] { runAction ("panel.browser"); };
 
-    backToArrangementButton.setTooltip (tr ("Tracks that launched a clip stay silent in the Playlist until this is pressed"));
-    ui::setHint (backToArrangementButton, tr ("Back to Playlist") + ": " + tr ("Tracks that launched a clip stay silent in the Playlist until this is pressed"));
+    // round 191i (K-lang-en 0b99f8): Live's control bar names the Arrangement in the tooltip too (round 190zp-B's key)
+    backToArrangementButton.setTooltip (tr ("Tracks that launched a clip stay silent in the Arrangement until this is pressed"));
+    ui::setHint (backToArrangementButton, tr ("Back to Arrangement") + ": " /* (round 190zp-a: Live's name, in Live's look) */ + tr ("Tracks that launched a clip stay silent in the Arrangement until this is pressed"));
     backToArrangementButton.onClick = [this] { engine.launcherCommand ({ launcher::Command::Type::backToArrangement }); };
 
     // round 190oa (DL-58, capture 190oa L1; Live's Info View texts)
@@ -187,6 +188,7 @@ public:
             repaint (volumeText);
         };
         volume.onDragEnd = [this] { save(); };
+        ui::setOwnReadout (volume); // (issue #445: the dB on the right is its read-out; no bubble over the title)
         addAndMakeVisible (volume);
         const juce::String names[] { tr ("Off"), tr ("1 Bar"), tr ("2 Bars") };
         for (int i = 0; i < 3; ++i)
@@ -374,7 +376,7 @@ std::vector<juce::Component*> MainComponent::lookOnlyParts()
 {
     std::vector<juce::Component*> parts { &signatureBox, &quantBox, &saveStatus, &moreButton, &browserToggleButton, &backToArrangementButton, &captureButton, &automationArmButton, &reEnableAutomationButton,
                                           &sessionRecordButton, &drawModeButton, &keyMapButton, &midiMapButton, &sessionViewButton, &arrangementViewButton, &cycleButton, &metronomeMenuButton,
-                                          &liveLoopButton, &punchOutButton, &nudgeDownButton, &nudgeUpButton };
+                                          &liveLoopButton, &punchOutButton, &nudgeDownButton, &nudgeUpButton, &liveLoopStartField, &liveLoopLengthField };
     if (simpleWorkflow != nullptr)
         if (auto* finish = simpleWorkflow->finishComponent(); finish != nullptr && finish->getParentComponent() == this)
             parts.push_back (finish);
@@ -625,6 +627,7 @@ void MainComponent::layoutSimpleToolbar (juce::Rectangle<int> bar, int menuWidth
         const auto menu = row.withWidth (juce::jmin (menuWidth + 8, row.getWidth()));
         put (menuBar, menu);
         titleArea = {};
+        layoutSwitchButton.setVisible (false); // (round 191u c3: no room without the toolbar)
         paletteButton.setVisible (false);
         placeHintBar (row.withTrimmedLeft (menu.getWidth() + 12).withWidth (juce::jmin (900, row.getWidth() - menu.getWidth() - 12)).reduced (0, 1));
         fixedToolbarArea = bar;
@@ -659,7 +662,14 @@ void MainComponent::layoutSimpleToolbar (juce::Rectangle<int> bar, int menuWidth
     for (int i = 0; i < sb::partCount; ++i)
         used += shown[(std::size_t) i] ? widths[(std::size_t) i] + sb::gap : 0;
     // (the hint column keeps FL's width, so the transport capsule sits where FL's transport does: owner decision SG-A)
-    const auto hintWidth = juce::jlimit (minHint, juce::jmax (minHint, 340), toolbar.getWidth() - used);
+    // (round 191u c3: plus the layout switch's room beside the menus, when the bar has it free)
+    auto switchRoom = 0;
+    if (discover::layoutSwitch)
+    {
+        layoutSwitchButton.setText (tr (discover::layoutShortName (layoutStyle)));
+        switchRoom = juce::jmax (0, menuWidth + 8 + 12 + juce::jmin (layoutSwitchButton.getIdealWidth (juce::jmin (h, 24)), 130) + 4 - 340);
+    }
+    const auto hintWidth = juce::jlimit (minHint, juce::jmax (minHint, 340 + switchRoom), toolbar.getWidth() - used);
 
     // 1. the menu over the hint bar, as in the FL layout
     {
@@ -667,10 +677,13 @@ void MainComponent::layoutSimpleToolbar (juce::Rectangle<int> bar, int menuWidth
         const auto menu = column.withY (row1).withHeight (h).removeFromLeft (juce::jmin (menuWidth + 8, column.getWidth()));
         put (menuBar, menu);
         titleArea = column.withY (row1).withHeight (h).withTrimmedLeft (menu.getWidth() + 12).withTrimmedRight (4);
+        const auto switchUp = placeLayoutSwitch (titleArea, 0); // round 191u (c3)
         if (titleArea.getWidth() < 60)
             titleArea = {};
         auto hintRow = column.withY (row2).withHeight (h).reduced (0, 1); // (round 190on: the palette's magnifier at its right end)
         placePaletteButton (hintRow, true);
+        if (! switchUp)
+            placeLayoutSwitch (hintRow, 190, true, true);
         placeHintBar (hintRow);
         fixedToolbarArea = juce::Rectangle<int> (column.getX() - 4, 0, column.getWidth() + 8, toolbarHeight);
     }
@@ -810,6 +823,7 @@ void MainComponent::layoutLiveControlBar (juce::Rectangle<int> bar, int menuWidt
         row.removeFromLeft (2);
         placePaletteButton (row); // (round 190on: the palette's magnifier right of the menus)
         row.removeFromLeft (paletteButton.isVisible() ? 8 : 10);
+        placeLayoutSwitch (row, 260); // round 191u (c3; the hint keeps its room)
         titleArea = row.removeFromRight (juce::jmin (320, row.getWidth() / 3));
         if (titleArea.getWidth() < 60)
             titleArea = {};
@@ -826,6 +840,21 @@ void MainComponent::layoutLiveControlBar (juce::Rectangle<int> bar, int menuWidt
     widths[(std::size_t) I::key] = toolbarLayout.isShown (Group::key) ? lb::defaultWidth (I::key) : 0;
     widths[(std::size_t) I::cpu] = toolbarLayout.isShown (Group::meters) ? lb::defaultWidth (I::cpu) : 0;
     widths[(std::size_t) I::metronome] = 24; // (the ring-and-dot box; its options are on the right-click, as FL's)
+    {
+        // round 190wt (audit W3, K-layoutClipLaunch): "Key" was "Ta..." / "Кл..." in 7 languages and "1 bar" "1 m...": the
+        // text boxes take their translation's width (English keeps Live's measured widths)
+        const auto captionFont = theme::font (theme::type::caption);
+        const auto wants = [&captionFont] (const juce::String& text, int extra) {
+            return (int) std::ceil (juce::GlyphArrangement::getStringWidth (captionFont, text)) + extra;
+        };
+        widths[(std::size_t) I::keyMap] = juce::jmax (widths[(std::size_t) I::keyMap], juce::jmin (90, wants (trc ("@computer key: Key"), 10)));
+        widths[(std::size_t) I::midiMap] = juce::jmax (widths[(std::size_t) I::midiMap], juce::jmin (90, wants (tr ("MIDI"), 10)));
+        juce::String widestQuant;
+        for (const auto* name : { "8 bars", "4 bars", "2 bars", "1 bar" })
+            if (tr (name).length() > widestQuant.length())
+                widestQuant = tr (name);
+        widths[(std::size_t) I::quantisation] = juce::jmax (widths[(std::size_t) I::quantisation], juce::jmin (110, wants (widestQuant, 22)));
+    }
     liveShown = lb::fit (widths, bar.getWidth() - 16 - 3 * lb::sectionGap);
     for (int i = 0; i < lb::itemCount; ++i) // (round 190qg)
         liveWanted[(std::size_t) i] = widths[(std::size_t) i] > 0;
@@ -857,6 +886,8 @@ void MainComponent::layoutLiveControlBar (juce::Rectangle<int> bar, int menuWidt
             case I::punch: return &punchButton;
             case I::loopSwitch: return &liveLoopButton;
             case I::punchOut: return &punchOutButton;
+            case I::loopStart: return &liveLoopStartField;   // (round 190yl)
+            case I::loopLength: return &liveLoopLengthField;
             case I::draw: return &drawModeButton;
             case I::computerKeys: return &typingPianoButton;
             case I::keyMap: return &keyMapButton;
@@ -906,7 +937,7 @@ void MainComponent::layoutLiveControlBar (juce::Rectangle<int> bar, int menuWidt
     const auto rightW = runWidth (I::draw, I::arrangementView);
     placeRun (I::draw, I::arrangementView, rightEnd - rightW);
     const auto centreW = runWidth (I::backToArrangement, I::sessionRecord);
-    const auto punchW = runWidth (I::punch, I::punchOut); // (round 190lx: Punch-In, Loop, Punch-Out)
+    const auto punchW = runWidth (I::loopStart, I::loopLength); // (round 190lx: Punch-In, Loop, Punch-Out; 190yl: the loop boxes)
     const auto tail = punchW > 0 ? lb::sectionGap + punchW : 0;
     // the transport where Live's is: Live centres its transport group together with the loop / punch group after it
     // (CL-2: 716..1011 and 1033..1267 at 1920 px); LYNX has only punch there, so the group keeps Live's loop width
@@ -915,7 +946,7 @@ void MainComponent::layoutLiveControlBar (juce::Rectangle<int> bar, int menuWidt
     centreX = juce::jmax (centreX, leftEnd + lb::sectionGap);
     const auto centreEnd = placeRun (I::backToArrangement, I::sessionRecord, centreX);
     if (punchW > 0)
-        placeRun (I::punch, I::punchOut, centreEnd + lb::sectionGap);
+        placeRun (I::loopStart, I::loopLength, centreEnd + lb::sectionGap);
 }
 
 // --- paint --------------------------------------------------------------------------------------------------------------
@@ -933,8 +964,7 @@ void MainComponent::paintLookToolbar (juce::Graphics& g)
     }
     else
     {
-        g.setColour (colour::bg3);
-        g.fillRect (bar);
+        colour::areas::fillToolbarBand (g, bar); // issue #422 (round 190xm): the top bar's baked-in band
         g.setColour (colour::border);
         g.fillRect (bar.withHeight (1).withY (bar.getBottom() - 1));
         // BandLab's capsules: bg4, fully round, 1 px darker lines between the segments (SG-1)
@@ -1016,6 +1046,8 @@ void MainComponent::updateLookFields()
         backToArrangementButton.setToggleState (taken, juce::dontSendNotification);
     if (const auto on = engine.getSong().loopPlays(); liveLoopButton.getToggleState() != on) // round 190lx (DL-61)
         liveLoopButton.setToggleState (on, juce::dontSendNotification);
+    liveLoopStartField.update(); // (round 190yl: Live's Loop Start / Loop Length boxes)
+    liveLoopLengthField.update();
     if (const auto on = engine.isSessionRecording(); sessionRecordButton.getToggleState() != on)
         sessionRecordButton.setToggleState (on, juce::dontSendNotification);
     if (const auto on = engine.getRecordOptions().recordAutomation; automationArmButton.getToggleState() != on) // (round 190oa, DL-58)
@@ -1037,7 +1069,10 @@ void MainComponent::refreshSaveStatus()
     if (saveStatusFrozen || toolbarLook != Look::simple)
         return;
     const auto backedUp = lastBackupProject == engine.getSong().projectId && lastBackupMs > 0;
-    const auto state = toolbarlayout::saveState (engine.isModified(), currentFile.existsAsFile(), backedUp);
+    auto state = toolbarlayout::saveState (engine.isModified(), currentFile.existsAsFile(), backedUp);
+    // round 190xw (B8): an imported song is not "fresh": it is not in a LYNX song file yet (the "not saved" look)
+    if (state == toolbarlayout::SaveState::fresh && importedFileName.isNotEmpty())
+        state = toolbarlayout::SaveState::unsaved;
     const auto text = state == toolbarlayout::SaveState::fresh ? tr ("Nothing to save yet") : simpleSaveStatus();
     saveStatus.set (state, text);
 }
@@ -1121,11 +1156,17 @@ juce::PopupMenu MainComponent::makeToolbarMoreMenu()
     // the bar's items the window had no room for (round 190qg: every one of them, ui/ToolbarOverflow.inc)
     addLookDroppedItems (menu);
 
-    // Pattern / Song (FL's switch in front of its transport)
-    menu.addSectionHeader (tr ("Transport"));
-    const auto songMode = engine.getSong().mode == PlayMode::song;
-    menu.addItem (tr ("Pattern mode: plays the current pattern in a loop") + "  (L)", true, ! songMode, [this] { patternModeButton.triggerClick(); });
-    menu.addItem (tr ("Song mode: plays the Playlist arrangement") + "  (L)", true, songMode, [this] { songModeButton.triggerClick(); });
+    // Pattern / Song (FL's switch in front of its transport). Round 190zg-A (audit K-consistency c9b8d2 / K-layoutClipLaunch
+    // 6660ab): FL's model stays out of the other looks, as Live's control bar and BandLab's top bar have no Pattern / Song
+    // switch and no patterns [Live: uxcons035_190yl raw/l02bar.png; BandLab: bandlab190p shots/09, 24]
+    const auto flModel = toolbarLook == Look::fl;
+    if (flModel)
+    {
+        menu.addSectionHeader (tr ("Transport"));
+        const auto songMode = engine.getSong().mode == PlayMode::song;
+        menu.addItem (tr ("Pattern mode: plays the current pattern in a loop") + "  (L)", true, ! songMode, [this] { patternModeButton.triggerClick(); });
+        menu.addItem (tr ("Song mode: plays the Playlist arrangement") + "  (L)", true, songMode, [this] { songModeButton.triggerClick(); });
+    }
 
     // the recording options (FL's recording panel)
     juce::PopupMenu recording;
@@ -1149,19 +1190,45 @@ juce::PopupMenu MainComponent::makeToolbarMoreMenu()
     for (int i = 0; i < gridBox.getNumItems(); ++i)
         snap.addItem (gridBox.getItemText (i), true, gridBox.getSelectedItemIndex() == i, [this, i] { gridBox.setSelectedItemIndex (i); });
     menu.addSubMenu (tr ("Snap"), snap);
-    juce::PopupMenu patterns;
-    const auto& song = engine.getSong();
-    for (int p = 0; p < (int) song.patterns.size() && p < 200; ++p)
-        patterns.addItem (juce::String::fromUTF8 (song.patterns[(std::size_t) p].name.c_str()), true, song.currentPattern == p, [this, p] { selectPattern (p); });
-    patterns.addSeparator();
-    patterns.addSubMenu (tr ("Pattern"), makePatternMenu());
-    menu.addSubMenu (tr ("Patterns"), patterns);
+    if (flModel)
+    {
+        juce::PopupMenu patterns;
+        const auto& song = engine.getSong();
+        for (int p = 0; p < (int) song.patterns.size() && p < 200; ++p)
+            patterns.addItem (lynx::utf8text::toJuce (song.patterns[(std::size_t) p].name), true, song.currentPattern == p, [this, p] { selectPattern (p); });
+        patterns.addSeparator();
+        patterns.addSubMenu (tr ("Pattern"), makePatternMenu());
+        menu.addSubMenu (tr ("Patterns"), patterns);
+    }
 
     // the windows and the file buttons
     juce::PopupMenu windows;
-    for (const auto& [name, action] : { std::pair<const char*, const char*> { "Playlist", "panel.playlist" }, { "Channel rack", "panel.channelRack" },
-                                        { "Piano roll", "panel.pianoRoll" }, { "Mixer", "panel.mixer" }, { "Browser", "panel.browser" } })
-        windows.addItem (juce::String (name) + shortcutText (action), [this, action = std::string (action)] { runAction (action); });
+    if (live)
+    {
+        // round 190zg-A (6660ab): Live's views with its Navigate keys (core/LiveKeys.h, Alt+1 ... Alt+6), not FL's windows
+        using LC = livekeys::Command;
+        const auto key = [] (LC c) { return juce::String (livekeys::menuKey (c, layoutstyle::Style::clipLaunch)); };
+        const auto grid = clipGridView != nullptr && shownGridView != PlaylistArea::GridView::song;
+        windows.addItem (tr ("Session") + key (LC::focusSession), true, grid, [this] { runLiveKey (LC::focusSession); });
+        windows.addItem (tr ("Arrangement") + key (LC::focusArrangement), true, shownGridView != PlaylistArea::GridView::grid,
+                         [this] { runLiveKey (LC::focusArrangement); });
+        windows.addItem (tr ("Clip View") + key (LC::focusClipView), detailView != nullptr, false, [this] { runLiveKey (LC::focusClipView); });
+        windows.addItem (tr ("Device View") + key (LC::focusDeviceView), detailView != nullptr, false, [this] { runLiveKey (LC::focusDeviceView); });
+        windows.addItem (tr ("Browser") + key (LC::focusBrowser), [this] { runLiveKey (LC::focusBrowser); });
+        windows.addItem (tr ("Mixer") + shortcutText ("panel.mixer"), [this] { runAction ("panel.mixer"); });
+    }
+    else if (toolbarLook == Look::simple)
+    {
+        // round 190zg-A (c9b8d2): BandLab has no Channel rack, Piano roll or Playlist window (its View menu: Grid Size,
+        // Lyrics/Notes, Samples, MIDI Mappings, Chat, Full Screen; shot bandlab190p/shots/24-menu-view.png): the Simple look
+        // lists the mixer and the browser
+        for (const auto& [name, action] : { std::pair<const char*, const char*> { TR_NOOP ("Mixer"), "panel.mixer" }, { TR_NOOP ("Browser"), "panel.browser" } })
+            windows.addItem (tr (name) + shortcutText (action), [this, action = std::string (action)] { runAction (action); });
+    }
+    else
+        for (const auto& [name, action] : { std::pair<const char*, const char*> { TR_NOOP ("Playlist"), "panel.playlist" }, { TR_NOOP ("Channel rack"), "panel.channelRack" },
+                                            { TR_NOOP ("Piano roll"), "panel.pianoRoll" }, { TR_NOOP ("Mixer"), "panel.mixer" }, { TR_NOOP ("Browser"), "panel.browser" } })
+            windows.addItem (tr (name) + shortcutText (action), [this, action = std::string (action)] { runAction (action); });
     windows.addItem (tr ("Plugin picker") + shortcutText ("view.pluginPicker"), [this] { togglePluginPicker(); });
     menu.addSubMenu (tr (toolbarlayout::groupName (Group::windows)), windows);
     juce::PopupMenu file;

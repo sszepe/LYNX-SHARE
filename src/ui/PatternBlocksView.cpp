@@ -1,4 +1,5 @@
 #include "ui/PatternBlocksView.h"
+#include "engine/SafeText.h"
 
 #include <algorithm>
 #include <cmath>
@@ -246,9 +247,9 @@ void PatternBlocksView::paint (juce::Graphics& g)
         // the Select tool's box, the Zoom tool's range and the Slice tool's cut
         if (! band.isEmpty())
         {
-            g.setColour (colour::accent.withAlpha (0.12f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::faint));
             g.fillRect (band);
-            g.setColour (colour::accent.withAlpha (0.8f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::strong));
             g.drawRect (band, 1);
         }
         if (drag == Drag::slice && sliceTick >= 0)
@@ -258,7 +259,7 @@ void PatternBlocksView::paint (juce::Graphics& g)
             g.setColour (colour::accent);
             if (r >= 0)
                 g.fillRect (juce::Rectangle<float> (x - 0.75f, (float) rowTop (r), 1.5f, (float) rowHeight));
-            g.setColour (colour::accent.withAlpha (0.35f));
+            g.setColour (colour::accent.withAlpha (theme::alpha::fill));
             g.fillRect (juce::Rectangle<float> (x - 0.5f, (float) grid.getY(), 1.0f, (float) grid.getHeight()));
         }
 
@@ -304,7 +305,7 @@ void PatternBlocksView::paint (juce::Graphics& g)
             }
             g.setColour (current ? colour::textPrimary : colour::textSecondary);
             const auto& name = song.patterns[(std::size_t) r].name;
-            textcache::drawFittedText (g, name.empty() ? juce::String (r + 1) : juce::String::fromUTF8 (name.c_str()), 10,
+            textcache::drawFittedText (g, name.empty() ? juce::String (r + 1) : lynx::utf8text::toJuce (name), 10,
                                        y, playlist.headerWidth - 16, rowHeight, juce::Justification::centredLeft, 1, 1.0f);
         }
         g.setColour (colour::border);
@@ -677,9 +678,9 @@ ui::Hint PatternBlocksView::hintAt (juce::Point<int> p)
     if (row < 0)
         return {};
     const auto& name = engine.getSong().patterns[(std::size_t) row].name;
-    const auto label = name.empty() ? juce::String (row + 1) : juce::String::fromUTF8 (name.c_str());
+    const auto label = name.empty() ? juce::String (row + 1) : lynx::utf8text::toJuce (name);
     if (p.x < playlist.headerWidth)
-        return { tr ("Pattern block row: click selects the pattern, double-click opens it, right-click renames and colours it"), label, false, true };
+        return { tr ("Pattern block row: click selects the pattern, double-click opens it, right-click renames and colors it"), label, false, true };
     const auto tool = playlist.currentTool();
     if (tool == EditTool::pencil)
         return { tr ("Pattern blocks: click places one block and drags it along its row, right-click erases"), label };

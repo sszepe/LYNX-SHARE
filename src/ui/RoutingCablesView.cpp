@@ -1,4 +1,5 @@
 #include "ui/RoutingCablesView.h"
+#include "engine/SafeText.h"
 
 #include <cmath>
 
@@ -145,7 +146,7 @@ RoutingCablesView::Layout RoutingCablesView::layout() const
         {
             // an insert with no row in view: a numbered tag at the foot of the tracks, stacked upwards
             const auto label = c.insert == 0 ? juce::String ("M") : juce::String (c.insert);
-            const auto w = juce::jmax (tagHeight, juce::GlyphArrangement::getStringWidth (theme::font (10.0f, true), label) + 8.0f);
+            const auto w = juce::jmax (tagHeight, juce::GlyphArrangement::getStringWidth (theme::font (theme::px (10.0f), true), label) + 8.0f);
             const auto box = juce::Rectangle<float> ((float) getWidth() - 3.0f - w, tagBottom - tagHeight, w, tagHeight);
             tagBottom -= tagHeight + 3.0f;
             tags.emplace_back (c.insert, (int) l.sockets.size());
@@ -217,9 +218,9 @@ void RoutingCablesView::paint (juce::Graphics& g)
         auto colourOf = [&] {
             switch (c.cable.kind)
             {
-                case routecables::Kind::master: return colour::accent.withAlpha (0.55f);
+                case routecables::Kind::master: return colour::accent.withAlpha (theme::alpha::line);
                 case routecables::Kind::send: return colour::accent.withAlpha (0.55f + 0.45f * juce::jlimit (0.0f, 1.0f, c.cable.level));
-                case routecables::Kind::sidechain: return colour::accent.withAlpha (0.9f);
+                case routecables::Kind::sidechain: return colour::accent.withAlpha (theme::alpha::strong);
                 case routecables::Kind::receive: return colour::info.withAlpha (0.55f + 0.45f * juce::jlimit (0.0f, 1.0f, c.cable.level));
                 case routecables::Kind::sidechainIn: return colour::info.withAlpha (0.9f);
                 case routecables::Kind::plays: return colour::textSecondary.withAlpha (0.8f);
@@ -263,7 +264,7 @@ void RoutingCablesView::paint (juce::Graphics& g)
             g.setColour (colour::borderStrong);
             g.drawRoundedRectangle (s.tagBounds.reduced (0.5f), tagHeight * 0.5f, 1.0f);
             g.setColour (colour::textPrimary);
-            g.setFont (theme::font (10.0f, true));
+            g.setFont (theme::font (theme::px (10.0f), true));
             g.drawText (s.insert == 0 ? juce::String ("M") : juce::String (s.insert), s.tagBounds, juce::Justification::centred, false);
         }
 
@@ -306,7 +307,7 @@ int RoutingCablesView::socketAt (const Layout& l, juce::Point<float> p) const
 juce::String RoutingCablesView::describe (const routecables::Cable& c) const
 {
     const auto& song = engine.getSong();
-    const auto name = c.insert == 0 ? tr ("the Master") : juce::String::fromUTF8 (projectcontents::insertName (song, c.insert).c_str());
+    const auto name = c.insert == 0 ? tr ("the Master") : lynx::utf8text::toJuce (projectcontents::insertName (song, c.insert));
     const auto number = juce::String (c.insert);
     const auto db = [] (float gain) {
         return gain <= 0.0f ? juce::String ("-inf dB") : juce::String (juce::Decibels::gainToDecibels (gain), 1) + " dB";
@@ -339,7 +340,7 @@ ui::Hint RoutingCablesView::hintAt (juce::Point<int> position)
     {
         const auto& socket = l.sockets[(std::size_t) s];
         const auto& song = engine.getSong();
-        const auto name = socket.insert == 0 ? tr ("the Master") : socket.insert > 0 ? juce::String::fromUTF8 (projectcontents::insertName (song, socket.insert).c_str()) : juce::String();
+        const auto name = socket.insert == 0 ? tr ("the Master") : socket.insert > 0 ? lynx::utf8text::toJuce (projectcontents::insertName (song, socket.insert)) : juce::String();
         if (socket.tag)
             h.text = tr ("{0} (insert {1}) has no row in view  [2xLMB] open the Mixer on it", { name, juce::String (socket.insert) });
         else if (socket.track >= 0)

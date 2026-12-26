@@ -272,14 +272,22 @@ std::optional<Plist> readBinaryPlist (const Bytes& bytes)
         || p.table >= t || ! p.valid (p.table, p.count * p.offsetSize))
         return std::nullopt;
     Plist out;
-    // every data object, in object order
+    // every data object, in object order. Round 190wx (W5 RAM): an object is copied once, however many offsets name it,
+    // and all copies together never exceed the file (offsets that repeat one object asked for count × its size: 10^12
+    // bytes from a 2 MB file)
+    std::set<std::size_t> seen;
+    std::size_t copied = 0;
     for (std::size_t k = 0; k < p.count; ++k)
     {
         const auto at = p.offsetOf (k);
         std::uint8_t marker = 0;
         std::size_t length = 0, body = 0;
-        if (at && p.header (*at, marker, length, body) && (marker >> 4) == 0x4 && p.valid (body, length))
+        if (at && p.header (*at, marker, length, body) && (marker >> 4) == 0x4 && p.valid (body, length) && seen.insert (*at).second
+            && copied + length <= bytes.size())
+        {
+            copied += length;
             out.data.emplace_back (bytes.begin() + (std::ptrdiff_t) body, bytes.begin() + (std::ptrdiff_t) (body + length));
+        }
     }
     // the top dictionary's scalars
     if (const auto at = p.offsetOf (p.top))
@@ -368,7 +376,11 @@ std::vector<Placement> placementsIn (const Record& r)
 // controller / pressure / bend / lane events (extended ones + 16 per extension word, as GarageBand for iOS 2.3+ writes
 // them: byte +1 = 0x40), a 32-byte region-settings event (0x32, its second word marked 0x88 @+0x17: GarageBand for iOS
 // 2.3+, nothing to play), the 16-byte tail (F1). Anything else: content this reader can't play.
-void readEvents (const Record& r, Region& region)
+// round 191d (B18, robust035_190wx's optional clamps): every placement of a sequence reads its events again, so a
+// damaged song placing one big sequence many times made placements × notes notes; one budget for the whole song
+constexpr std::size_t maxSongNotes = 4000000;
+
+void readEvents (const Record& r, Region& region, std::size_t& notesLeft)
 {
     const auto* b = r.pay();
     // the extension words after an extended event (byte +1 = 0x40): their byte +7 is 0xA3 / 0xA4 / 0xA7
@@ -395,8 +407,13 @@ void readEvents (const Record& r, Region& region)
             n.length = std::max<std::int64_t> (1, (std::int64_t) u32 (b + o + 0x1C));
             if (n.tick < 0 || (region.length > 0 && n.tick >= region.length))
                 ++region.hiddenNotes;
+            else if (notesLeft == 0)
+                return;
             else
+            {
                 region.notes.push_back (n);
+                --notesLeft;
+            }
             o += extended (o, 32);
             continue;
         }
@@ -578,6 +595,7 @@ std::optional<Project> parseSong (const std::vector<std::uint8_t>& song, std::st
             *error = why;
         return std::nullopt;
     };
+    std::size_t notesLeft = maxSongNotes;
     const auto walked = walk (song.data(), song.size());
     if (! walked)
         return fail (hasMagic (song.data(), song.size()) ? "a damaged or unknown GarageBand song layout" : "not a GarageBand song");
@@ -907,7 +925,7 @@ std::optional<Project> parseSong (const std::vector<std::uint8_t>& song, std::st
                 if (bySeq.count (pl.child) && ! bySeq[pl.child].empty())
                     region.folder = true; // a folder / take folder: a sequence of regions
                 else if (const auto events = seqEvents.find (pl.child); events != seqEvents.end())
-                    readEvents (*events->second, region);
+                    readEvents (*events->second, region, notesLeft);
                 if (region.length <= 0)
                 {
                     std::int64_t end = 0;

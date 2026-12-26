@@ -14,6 +14,7 @@
 #include "core/AnvilBus.h"
 #include "core/DynamicsSuite.h"
 #include "core/Effects.h"
+#include "core/LiveAutoFilter.h"
 #include "core/FacetEq.h"
 #include "core/MixSuite.h"
 #include "core/Rack.h"
@@ -99,6 +100,11 @@ bool eqThreeToPrism (const Element& device, Translated& out)
         out.notes.approximated.push_back ("a band gain under -30 dB (Prism's lowest band level)");
     p[mix] = 1.0f;
     out.notes.approximated.push_back (text ("the bands as Prism's minimum-phase crossover sum at %.0f dB/oct (Live's filters: law assumed)", slopeDb));
+    // round 190zj (owner decision R2 a): the slot opens on Prism's Live EQ Three face, its L / M / H keys as Live's band
+    // switches (hidden parameters, never read by Prism's engine: the solos above play the kills)
+    p[(std::size_t) eqThreeFace] = 1.0f;
+    for (int b = 0; b < 3; ++b)
+        p[(std::size_t) (eqThreeKill0 + b)] = sounds[(std::size_t) b] ? 0.0f : 1.0f;
     return true;
 }
 
@@ -467,6 +473,8 @@ bool drumBussToEngine (const Element& device, Translated& out)
     p[an::trim] = an::trimValue (trimDb);
     p[an::output] = an::outputValue (outDb);
     p[an::dryWet] = unit (manual (device, "DryWet", 1.0));
+    p[an::revision] = 1.0f; // round 190y3: Medium's type EQ before the curve, as Live (live-rows §4)
+    p[an::liveCeilingOn] = 1.0f; // round 190ym: Live's 0 dBFS output ceiling (190ei e1: no Drum Buss render peaks over 1.0)
 
     out.links.push_back ({ "DriveAmount", an::drive, [] (double v) { return unit (v); } });
     out.links.push_back ({ "DriveType", an::driveType, [] (double v) { return an::typeValue ((an::Type) std::clamp ((int) std::lround (v), 0, 2)); } });
@@ -530,7 +538,7 @@ float peakDecayValue (double ms, double bpm) noexcept
     return unit ((d - 5.0) / 123.0);
 }
 
-CutoffModulation cutoffModulation (double c0, double lfoDepth, double envDepth, bool turnOver) noexcept
+CutoffModulation cutoffModulation (double c0, double lfoDepth, double envDepth, bool turnOver, double envHeadroom, int points, double top) noexcept
 {
     // the output o = E'·peak + L'·(w + 1)/2 (bases 0) and the cutoff = y0 + S·o: S = ±(2L + |E|) carries both at full
     // scale without clipping the output; a negative E (or `turnOver`, an LFO alone) turns the curve over, and the LFO
@@ -538,15 +546,16 @@ CutoffModulation cutoffModulation (double c0, double lfoDepth, double envDepth, 
     CutoffModulation m;
     const auto L = std::abs (lfoDepth), E = envDepth;
     const auto sign = E < 0.0 || (turnOver && std::abs (E) < 1.0e-12) ? -1.0 : 1.0;
-    const auto span = std::max (2.0 * L + std::abs (E), 1.0e-6);
+    const auto span = std::max (2.0 * L + std::abs (E) * std::max (1.0, envHeadroom), 1.0e-6);
     const auto S = sign * span;
     m.invert = sign < 0.0;
     m.lfoAmount = peakLfoAmountValue (2.0 * L / span);
     m.peakAmount = peakAmountValue (std::abs (E) / span);
     const auto y0 = c0 - sign * L;
-    constexpr int points = 33;
-    for (int i = 0; i < points; ++i)
-        m.curve.push_back (unit (y0 + S * (double) i / (double) (points - 1)));
+    const auto n = std::max (2, points);
+    const auto highest = std::clamp (top, 0.0, 1.0);
+    for (int i = 0; i < n; ++i)
+        m.curve.push_back ((float) std::clamp (y0 + S * (double) i / (double) (n - 1), 0.0, highest));
     return m;
 }
 
@@ -605,7 +614,10 @@ void autoFilterModulation (const Element& device, const Context& context, Transl
     const auto random = type == 5 || (type == 6 && ! newer);
     // a falling saw alone (no envelope) is the rising one with the curve turned over
     const auto fallingSaw = lfoOn && ! envOn && type == 4;
-    const auto m = cutoffModulation (out.slot.params[1], lfoOn ? lfoDepth : 0.0, envOn ? envDepth : 0.0, fallingSaw);
+    // (round 190zv-A) the follower's level passes 1 on loud input and Live's cutoff follows it to the range's ends: the curve
+    // carries it up to 4 × (legacy) / 6 × (AutoFilter2), in 1025 points; the legacy device's cutoff stops at pitch 135
+    const auto m = cutoffModulation (out.slot.params[1], lfoOn ? lfoDepth : 0.0, envOn ? envDepth : 0.0, fallingSaw, newer ? 6.0 : 4.0, 1025,
+                                     newer ? 1.0 : (double) filterCutoffValue (hzOfLiveNote (135.0)));
     Translated::Modulator mod;
     mod.controller = makeEffectSlot (EffectKind::peakController);
     auto& p = mod.controller.params;
@@ -617,6 +629,10 @@ void autoFilterModulation (const Element& device, const Context& context, Transl
     p[6] = 0.5f;                                         // LFO tension (linear)
     p[10] = 0.0f;                                        // Mute off: the audio passes
     p[11] = 0.0f;                                        // Ramp off
+    // round 190zv-A: the controller plays Live's Auto Filter law (hidden; core/LiveAutoFilter.h, EffectSlot::engineRev 24 on):
+    // the follower's attack / release as the device's own, the LFO on the legacy device's grid (its lead set by Hz or synced)
+    const auto lfoSynced = newer || (int) manual (device, "Lfo/RateType", 0) == 1;
+    p[liveaf::lawParam] = liveaf::lawValue (newer ? liveaf::autoFilter2 : lfoSynced ? liveaf::legacySynced : liveaf::legacyFree);
     mod.param = 1;
     mod.curve = m.curve;
     if (envOn)
@@ -625,10 +641,13 @@ void autoFilterModulation (const Element& device, const Context& context, Transl
         const auto release = newer ? manual (device, "Envelope_Release", 0.25) * 1000.0 : manual (device, "Release", 200.0); // [DATA s / ms]
         const auto attack = newer ? manual (device, "Envelope_Attack", 0.001) * 1000.0 : manual (device, "Attack", 6.0);
         p[3] = peakDecayValue (release, context.bpm);
-        mod.notes.push_back (text ("envelope follower: amount %.2f as %.1f semitones at a full-scale peak (measured), release %.0f ms as a straight fall",
-                                   envRaw, envSemitones, release));
-        if (attack > 1.0)
-            mod.notes.push_back (text ("envelope follower attack %.1f ms (the Peak Controller rises at once)", attack));
+        // (round 190zv-A) the law's follower [MEASURED: the legacy device's Attack / Release are its time constants;
+        // AutoFilter2's measured at one setting, taken as proportional]
+        p[liveaf::attackParam] = liveaf::secondsValue (attack / 1000.0 * (newer ? liveaf::af2AttackScale : 1.0));
+        p[liveaf::releaseParam] = liveaf::secondsValue (release / 1000.0 * (newer ? liveaf::af2ReleaseScale : 1.0));
+        // (round 190zv-A: the controller follows with Live's attack / release and smoother at revision 24 on)
+        mod.notes.push_back (text ("envelope follower: amount %.2f as %.1f semitones per unit of its level (measured)", envRaw, envSemitones)
+                             + text (", attack %.1f ms, release %.0f ms", attack, release));
         if (manualBool (device, "SideChain/OnOff", false))
         {
             const auto side = sideInputOf (device);
@@ -689,12 +708,50 @@ void setOscillatorPitch (SynthOscillator& osc, double semitones) noexcept
 
 namespace
 {
-// the synth's level and the channel volume for a linear gain (the channel's curve tops at 1 = 0 dB)
+// the synth's level and the channel volume for a linear gain (the channel's curve tops at 1 = 0 dB); above 1 (round
+// 190y3) the channel's Levels adjustment multiplier carries the rest (up to its ×12)
 void setLevel (ChannelDef& channel, double gain)
 {
-    const auto g = std::clamp (gain, 0.0, 1.0);
-    channel.volume = g <= 0.0 ? 0.0f : (float) (std::log (10.0 * g + 1.0) / std::log (11.0));
+    const auto curve = [] (double g) { return g <= 0.0 ? 0.0f : (float) (std::log (10.0 * g + 1.0) / std::log (11.0)); };
+    const auto g = std::max (0.0, gain);
+    channel.volume = curve (std::min (g, 1.0));
+    if (g > 1.0)
+        channel.misc.levels.volume = std::min (2.0f, curve (g));
 }
+
+// round 190y3 (live-rows §10) [MEASURED: Live 190ei m1, osc tracks r00 / r01 / r04 (sine, triangle, saw at gain 1,
+// Global_Volume 0.316) 5.39 dB above the synth; the noise tracks r20 / r22 (below the filter) 4.08 dB under it after that]
+constexpr double driftLevelTrim = 1.8597;  // +5.39 dB
+constexpr double driftNoiseTrim = 0.33613; // −9.47 dB (the synth's noise against Drift's, before the level trim)
+
+// Round 190yg (A-LiveDrift): Drift's oscillator waves at Shape 0 as the synth's spectral table, harmonics 1 … 88 (amplitude
+// in the table's units, a sine of peak 1 = π / 2, relative to type 0's first harmonic; phase in cycles of a sine)
+// [MEASURED: Live 190ei m1 renders r00 … r06 at C3 (261.63 Hz), 1 s of the held note, harmonics below −66 dBc left out;
+// oscillator 2's types are the same waves, r10 … r14]. Type 0 is no pure sine (H2 −27, H3 −21 dBc), type 1 no pure
+// triangle (H3 −22 dBc), type 2 (shark tooth) = type 1 up to H6 with a slow 1 / n tail above it, type 3 (saturated) has
+// H2 2.6 dB above H1, type 5 (pulse) is a 1 : 4 pulse (no H5, H10, H15). Saw (4) and rectangle (6) stay the synth's own
+// waves (1 / n and odd 1 / n within 0.8 dB). Order: osc 1 types 0, 1, 2, 3, 5.
+struct DriftWave
+{
+    float amplitude[88];
+    float phase[88];
+};
+constexpr DriftWave driftWaves[5] {
+// generated by round 190yg py/drift_tables.py from Live m1 renders (190ei), Shape 0, 88 harmonics
+    { { 1.5708f, 0.0687817f, 0.138642f, 0.0346104f, 0.00107212f, 0.0035714f, 0.0f, 0.00759618f, 0.0087332f, 0.00335423f, 0.00133031f, 0.00249981f, 0.00218829f, 0.00225121f, 0.00138461f, 0.0f, 0.00186371f, 0.00147258f, 0.0f, 0.0f, 0.0f, 0.000937222f, 0.000970354f },
+      { 0.0f, 0.238f, 0.9778f, 0.7171f, 0.4881f, 0.2066f, 0.0f, 0.1816f, 0.924f, 0.6744f, 0.9181f, 0.6517f, 0.3864f, 0.1384f, 0.8709f, 0.0f, 0.851f, 0.6061f, 0.0f, 0.0f, 0.0f, 0.06468f, 0.8151f } },
+    { { 1.28533f, 0.0267022f, 0.0991772f, 0.0253195f, 0.021571f, 0.021207f, 0.00382228f, 0.0161991f, 0.0f, 0.0113181f, 0.0f, 0.0070685f, 0.00124652f, 0.00356631f, 0.00232031f, 0.00128678f, 0.00297926f, 0.0f, 0.00293375f, 0.0f, 0.0023043f, 0.0f, 0.00149308f, 0.0f, 0.00079881f, 0.000987824f, 0.0f, 0.00110206f, 0.0f, 0.00105331f, 0.0f, 0.000844553f },
+      { 0.0f, 0.2383f, 0.4776f, 0.7174f, 0.959f, 0.2018f, 0.4491f, 0.685f, 0.0f, 0.1658f, 0.0f, 0.6505f, 0.8983f, 0.1357f, 0.3764f, 0.6138f, 0.8551f, 0.0f, 0.3414f, 0.0f, 0.8266f, 0.0f, 0.3031f, 0.0f, 0.7871f, 0.03259f, 0.0f, 0.5164f, 0.0f, 0.9914f, 0.0f, 0.4756f } },
+    { { 1.28515f, 0.0264491f, 0.0975859f, 0.0243285f, 0.020359f, 0.0190836f, 0.012928f, 0.0134238f, 0.0152119f, 0.00898626f, 0.0135143f, 0.00633676f, 0.0096709f, 0.00594252f, 0.005896f, 0.00580575f, 0.00405997f, 0.00505439f, 0.00472579f, 0.00418448f, 0.00503499f, 0.00340457f, 0.00429704f, 0.00320523f, 0.00320263f, 0.00316032f, 0.00243772f, 0.0028432f, 0.00259837f, 0.00249815f, 0.00278659f, 0.00213769f, 0.00249405f, 0.00201444f, 0.00201288f, 0.00198672f, 0.0016163f, 0.00180885f, 0.00165776f, 0.00163196f, 0.00175354f, 0.00142545f, 0.0015982f, 0.00134909f, 0.00134872f, 0.00132769f, 0.00111032f, 0.00120968f, 0.00112175f, 0.00111739f, 0.00117247f, 0.000978131f, 0.0010689f, 0.000931132f, 0.000936677f, 0.000920075f, 0.000777979f, 0.000828927f, 0.000777135f, 0.000782711f, 0.000811149f, 0.000685227f, 0.000732307f, 0.000651307f, 0.000660076f, 0.000645281f },
+      { 0.0f, 0.2039f, 0.4652f, 0.6496f, 0.8642f, 0.09269f, 0.141f, 0.52f, 0.5515f, 0.9217f, 0.999f, 0.2893f, 0.4387f, 0.6512f, 0.8452f, 0.04552f, 0.1829f, 0.4461f, 0.5415f, 0.8387f, 0.9564f, 0.2147f, 0.3754f, 0.5828f, 0.7754f, 0.9722f, 0.1333f, 0.3651f, 0.4897f, 0.7539f, 0.8915f, 0.1326f, 0.299f, 0.5017f, 0.6936f, 0.8895f, 0.05968f, 0.2778f, 0.4168f, 0.6628f, 0.8116f, 0.04252f, 0.2116f, 0.4102f, 0.6005f, 0.7953f, 0.9697f, 0.1802f, 0.326f, 0.5602f, 0.715f, 0.9383f, 0.1081f, 0.3027f, 0.4913f, 0.6838f, 0.8587f, 0.06259f, 0.2121f, 0.4379f, 0.5954f, 0.8105f, 0.978f, 0.1682f, 0.355f, 0.5447f } },
+    { { 0.619398f, 0.835701f, 0.222595f, 0.000559486f, 0.0461515f, 0.07502f, 0.0252129f, 0.00768843f, 0.00903259f, 0.0214106f, 0.00515203f, 0.00730565f, 0.000951404f, 0.00766249f, 0.0f, 0.00639755f, 0.00154709f, 0.00266092f, 0.00161798f, 0.00531249f, 0.00214577f, 0.000704843f, 0.00191219f, 0.00422703f, 0.00200244f, 0.0f, 0.00166757f, 0.00318937f, 0.00155763f, 0.0f, 0.00124418f, 0.00227788f, 0.00102956f, 0.0f, 0.000783973f, 0.00153021f, 0.000551633f, 0.0f, 0.000376112f, 0.000945568f, 0.0f, 0.000489414f, 0.0f, 0.000529517f, 0.0f, 0.000609366f, 0.0f, 0.0f, 0.0f, 0.000641619f, 0.0f, 0.0f, 0.0f, 0.000602241f, 0.0f, 0.0f, 0.0f, 0.000507686f, 0.0f, 0.0f, 0.0f, 0.000385742f },
+      { 0.0f, 0.7376f, 0.478f, 0.6549f, 0.9604f, 0.7014f, 0.4426f, 0.6827f, 0.9289f, 0.6679f, 0.4063f, 0.6519f, 0.9057f, 0.6355f, 0.0f, 0.6189f, 0.3556f, 0.6038f, 0.8447f, 0.5856f, 0.3253f, 0.5791f, 0.8072f, 0.5516f, 0.2937f, 0.0f, 0.7708f, 0.5161f, 0.2601f, 0.0f, 0.7348f, 0.4798f, 0.226f, 0.0f, 0.6971f, 0.4412f, 0.1896f, 0.0f, 0.6623f, 0.4008f, 0.0f, 0.3775f, 0.0f, 0.3592f, 0.0f, 0.3402f, 0.0f, 0.0f, 0.0f, 0.3012f, 0.0f, 0.0f, 0.0f, 0.2588f, 0.0f, 0.0f, 0.0f, 0.2102f, 0.0f, 0.0f, 0.0f, 0.1551f } },
+    { { 1.07723f, 0.867401f, 0.576442f, 0.265611f, 0.00162392f, 0.178487f, 0.245463f, 0.213141f, 0.115585f, 0.00162219f, 0.0961633f, 0.140438f, 0.127991f, 0.0719755f, 0.0016115f, 0.0646491f, 0.0962483f, 0.0892934f, 0.0508492f, 0.00158442f, 0.0477171f, 0.0715404f, 0.066886f, 0.0382451f, 0.00153615f, 0.0370179f, 0.0556051f, 0.0521616f, 0.0298348f, 0.0014655f, 0.0295927f, 0.0444299f, 0.041729f, 0.0238328f, 0.00137781f, 0.0241267f, 0.036165f, 0.0339697f, 0.0193552f, 0.00128014f, 0.0199463f, 0.0298323f, 0.0280043f, 0.0159058f, 0.00118578f, 0.0166648f, 0.0248533f, 0.0233024f, 0.0131843f, 0.00109851f, 0.0140344f, 0.0208583f, 0.0195215f, 0.0109906f, 0.0010218f, 0.0118916f, 0.0176f, 0.0164279f, 0.00919819f, 0.000951489f, 0.0101153f, 0.0148998f, 0.0138664f, 0.00772008f, 0.000879505f, 0.00861954f, 0.0126403f, 0.0117291f, 0.00649989f, 0.000799299f, 0.00734706f, 0.0107415f, 0.00994204f, 0.00549369f, 0.000715394f, 0.00626513f, 0.00914589f, 0.00844145f, 0.00465392f, 0.000644744f, 0.00535271f, 0.00780061f, 0.00716336f, 0.00393122f, 0.000595998f, 0.00456188f, 0.00658897f, 0.00594745f },
+      { 0.0f, 0.7371f, 0.4773f, 0.2179f, 0.456f, 0.2006f, 0.9416f, 0.6831f, 0.4243f, 0.6631f, 0.4074f, 0.1485f, 0.8901f, 0.6312f, 0.8711f, 0.6143f, 0.3555f, 0.09692f, 0.838f, 0.0804f, 0.821f, 0.562f, 0.3033f, 0.04412f, 0.2899f, 0.02705f, 0.7677f, 0.5087f, 0.2492f, 0.4984f, 0.232f, 0.9722f, 0.7128f, 0.4528f, 0.7049f, 0.4351f, 0.1748f, 0.9149f, 0.6542f, 0.9078f, 0.6359f, 0.3749f, 0.1143f, 0.8529f, 0.1063f, 0.8335f, 0.5717f, 0.3103f, 0.04798f, 0.2998f, 0.02686f, 0.7641f, 0.5017f, 0.2382f, 0.488f, 0.2149f, 0.9508f, 0.6871f, 0.4221f, 0.6706f, 0.3959f, 0.13f, 0.8644f, 0.5973f, 0.8455f, 0.5676f, 0.2991f, 0.03107f, 0.761f, 0.008725f, 0.7263f, 0.4544f, 0.1829f, 0.909f, 0.1534f, 0.8666f, 0.5901f, 0.3137f, 0.03449f, 0.27f, 0.9794f, 0.6958f, 0.4115f, 0.1234f, 0.3468f, 0.04453f, 0.7465f, 0.4433f } },
+};
+// osc 1 type → driftWaves row (−1: the synth's own wave); osc 2 types 0 … 4 = osc 1 types 0, 1, 3, 4, 6
+constexpr int driftWaveRow1[7] { 0, 1, 2, 3, -1, 4, -1 };
+constexpr int driftWaveRow2[5] { 0, 1, 3, -1, -1 };
 
 } // namespace
 
@@ -707,7 +764,9 @@ bool driftToSynth (const Element& device, ChannelDef& channel, double bpm, Notes
     s = SynthSettings {};
     // oscillator 1 [DOC order: sine, triangle, shark tooth, saturated, saw, pulse, rectangle; DATA 0 … 6] and 2 [DOC:
     // sine, triangle, saturated, saw, rectangle; DATA 0 … 4] as the synth's nearest waves; octaves [DATA −2 … 3 / −3 … 2]
-    static constexpr Waveform waves1[7] { Waveform::sine, Waveform::triangle, Waveform::saw, Waveform::sine, Waveform::saw, Waveform::square, Waveform::square };
+    // (round 190y3: shark tooth as the triangle [MEASURED 190ei: = type 1 up to H6; m1 r02 octave-band error 11.8 dB as the
+    // saw, 2.4 as the triangle])
+    static constexpr Waveform waves1[7] { Waveform::sine, Waveform::triangle, Waveform::triangle, Waveform::sine, Waveform::saw, Waveform::square, Waveform::square };
     static constexpr Waveform waves2[5] { Waveform::sine, Waveform::triangle, Waveform::sine, Waveform::saw, Waveform::square };
     const auto t1 = std::clamp ((int) manual (device, "Oscillator1_Type", 0), 0, 6);
     const auto t2 = std::clamp ((int) manual (device, "Oscillator2_Type", 0), 0, 4);
@@ -719,10 +778,27 @@ bool driftToSynth (const Element& device, ChannelDef& channel, double bpm, Notes
     setOscillatorPitch (s.osc[1], 12.0 * manual (device, "Oscillator2_Transpose", 0.0) + manual (device, "Oscillator2_Detune", 0.0) + transpose);
     s.osc[1].level = manualBool (device, "Mixer_OscillatorOn2", true) ? (float) std::clamp (manual (device, "Mixer_OscillatorGain2", 1.0), 0.0, 1.0) : 0.0f;
     s.osc[2].wave = Waveform::noise;
-    s.osc[2].level = manualBool (device, "Mixer_NoiseOn", true) ? (float) std::clamp (manual (device, "Mixer_NoiseLevel", 0.0), 0.0, 1.0) : 0.0f;
-    if (t1 == 2 || t1 == 3 || t2 == 2)
-        notes.approximated.push_back ("shark tooth / saturated waves as the synth's saw / sine");
-    if (std::abs (manual (device, "Oscillator1_Shape", 0.0)) > 1.0e-3)
+    s.osc[2].level = manualBool (device, "Mixer_NoiseOn", true) ? (float) (driftNoiseTrim * std::clamp (manual (device, "Mixer_NoiseLevel", 0.0), 0.0, 1.0)) : 0.0f;
+    // round 190yg: at Shape 0, Drift's own waves through the synth's spectral table (one table per channel: the louder
+    // oscillator takes it, the other keeps the nearest wave)
+    const auto shaped = std::abs (manual (device, "Oscillator1_Shape", 0.0)) > 1.0e-3;
+    const int row1 = shaped ? -1 : driftWaveRow1[t1], row2 = driftWaveRow2[t2];
+    int row = -1, onOsc = -1;
+    if (row1 >= 0 && s.osc[0].level > 0.0f && (row2 < 0 || s.osc[1].level <= 0.0f || row2 == row1 || s.osc[0].level >= s.osc[1].level))
+        row = row1, onOsc = 0;
+    else if (row2 >= 0 && s.osc[1].level > 0.0f)
+        row = row2, onOsc = 1;
+    if (row >= 0)
+    {
+        for (int h = 0; h < 88; ++h)
+            s.spectrum[(std::size_t) h] = driftWaves[row].amplitude[h], s.spectrumPhase[(std::size_t) h] = driftWaves[row].phase[h];
+        s.osc[(std::size_t) onOsc].wave = Waveform::spectral;
+        if (onOsc == 0 && row2 == row1 && s.osc[1].level > 0.0f)
+            s.osc[1].wave = Waveform::spectral;
+    }
+    if ((t1 == 2 || t1 == 3 || t2 == 2) && (s.osc[0].wave != Waveform::spectral || (t2 == 2 && s.osc[1].level > 0.0f && s.osc[1].wave != Waveform::spectral)))
+        notes.approximated.push_back ("shark tooth / saturated waves as the synth's triangle / sine");
+    if (shaped)
         notes.dropped.push_back ("oscillator 1 shape");
     // the filter: low pass [DOC: type I 12 dB/oct, II 24 dB/oct ladder; DATA Filter_Type 0 … 1], key tracking, the high pass
     s.filterType = 0;
@@ -747,12 +823,23 @@ bool driftToSynth (const Element& device, ChannelDef& channel, double bpm, Notes
     const auto glide = manual (device, "Global_Glide", 0.0);
     s.porta = glide > 0.001;
     s.portaBeats = (float) (glide * bpm / 60.0);
-    setLevel (channel, manual (device, "Global_Volume", 0.5));
+    // (round 190y3) the ladder's feedback lowers its pass band by 1 + feedback (Instruments.cpp setLadder: feedback =
+    // resonance · R(fc)); Drift's type II keeps it [MEASURED m1 r22 / r23: res 0.5 at 1 kHz 10.3 dB under res 0]
+    auto passBand = 1.0;
+    if (s.ladder && s.resonance > 0.0f)
+    {
+        const auto fc = std::clamp ((double) s.cutoff, 32.0, 16384.0), f = 2.0 * fc / 44100.0;
+        const auto kk = 3.6 * f - 1.6 * f * f - 1.0, p = (kk + 1.0) / 2.0;
+        const auto u = std::clamp ((std::log2 (fc) - 5.0) / 9.0, 0.0, 1.0);
+        const auto r = 1.96 * std::pow (1.0 - u, 1.5) + 0.98 * (0.95 * std::exp ((1.0 - p) * 1.386249) + (u > 0.7 ? 8.0 / 9.0 * (u - 0.7) * (u - 0.7) : 0.0));
+        passBand = 1.0 + (double) s.resonance * r;
+    }
+    setLevel (channel, driftLevelTrim * passBand * manual (device, "Global_Volume", 0.5));
     // what the built-in synth has no place for
     notes.dropped.push_back ("modulation (envelope 2, LFO, cycling envelope and the modulation matrix)");
     if (manual (device, "Global_DriftDepth", 0.0) > 1.0e-3)
         notes.dropped.push_back ("drift (the random detune of each voice)");
-    notes.approximated.push_back ("oscillators, filter and amp envelope on the built-in synth (level not matched to Live's)");
+    notes.approximated.push_back ("oscillators, filter and amp envelope on the built-in synth");
     return true;
 }
 } // namespace lynx::alsdev

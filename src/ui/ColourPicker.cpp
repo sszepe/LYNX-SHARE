@@ -7,6 +7,12 @@
 
 namespace lynx::ui
 {
+bool& paintCaches528() noexcept
+{
+    static bool on = true;
+    return on;
+}
+
 // --- the hue/saturation wheel ----------------------------------------------------------------------------------------
 class ColourPicker::Wheel final : public juce::Component
 {
@@ -19,7 +25,8 @@ public:
         if (size <= 4)
             return;
         const auto origin = juce::Point<int> ((getWidth() - size) / 2, (getHeight() - size) / 2);
-        paintWheel (g, origin.toFloat(), size);
+        if (! paintCachedWheel (g, origin, size))
+            paintWheel (g, origin.toFloat(), size);
 
         // the marker
         const auto radius = (float) size * 0.5f - 1.0f;
@@ -78,7 +85,42 @@ private:
         g.fillEllipse (juce::Rectangle<float> (radius * 2.0f + 1.0f, radius * 2.0f + 1.0f).withCentre (centre));
     }
 
+    // Issue #528 (round 190zy): the 360 wedges and the grey fade drawn once into a picture per size, display scale and
+    // brightness, then blitted (the Theme page's scroll frames spent 16 % here). Only in an opaque window: issue #180's
+    // see-through "Custom color" box showed no picture under Direct2D, so there (and with no window yet) the shapes are
+    // drawn as before. The picture's anti-aliased rim is blended once more onto the page, which may move a rim pixel by
+    // a level or two (measured: see the round's HANDOFF).
+    bool paintCachedWheel (juce::Graphics& g, juce::Point<int> origin, int size)
+    {
+        auto* peer = getPeer();
+        if (! paintCaches528() || peer == nullptr || (peer->getStyleFlags() & juce::ComponentPeer::windowIsSemiTransparent) != 0)
+            return false;
+        const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        const auto physical = (float) size * scale;
+        // (and only where the picture's corner lands on a whole device pixel: a scroll position that puts it between two,
+        // at 150 %, would resample the picture, up to 73 levels off the shapes)
+        const auto corner = getTopLevelComponent()->getLocalPoint (this, origin.toFloat()) * scale;
+        const auto whole = [] (float v) { return std::abs (v - std::round (v)) <= 0.001f; };
+        if (! whole (physical) || ! whole (corner.x) || ! whole (corner.y))
+            return false;
+        if (! wheel.isValid() || wheelSize != size || wheelScale != scale || wheelBrightness != picker.brightness)
+        {
+            wheel = juce::Image (juce::Image::ARGB, (int) std::round (physical), (int) std::round (physical), true); // (the platform's own image type: a software picture drawn into a Direct2D window is uploaded at every paint)
+            juce::Graphics wg (wheel);
+            wg.addTransform (juce::AffineTransform::scale (scale));
+            paintWheel (wg, {}, size);
+            wheelSize = size;
+            wheelScale = scale;
+            wheelBrightness = picker.brightness;
+        }
+        g.drawImageTransformed (wheel, juce::AffineTransform::scale (1.0f / scale).translated ((float) origin.x, (float) origin.y), false);
+        return true;
+    }
+
     ColourPicker& picker;
+    juce::Image wheel;
+    int wheelSize = 0;
+    float wheelScale = 0.0f, wheelBrightness = -1.0f;
 };
 
 // --- the brightness strip ---------------------------------------------------------------------------------------------
@@ -257,7 +299,7 @@ void ColourPicker::paint (juce::Graphics& g)
     g.setColour (juce::Colour (themes::readableTextOn (original.getARGB())));
     g.drawText (tr ("Before"), half.toNearestInt(), juce::Justification::centred);
     g.setColour (juce::Colour (themes::readableTextOn (getColour().getARGB())));
-    g.drawText (trc ("@colour after change: New"), half.withX (half.getRight()).toNearestInt(), juce::Justification::centred);
+    g.drawText (trc ("@color after change: New"), half.withX (half.getRight()).toNearestInt(), juce::Justification::centred);
     g.setColour (theme::colour::borderStrong);
     g.drawRoundedRectangle (r, 4.0f, 1.0f);
 }
@@ -366,6 +408,91 @@ void showColourPickerPopup (juce::Rectangle<int> screenArea, const juce::String&
 {
     auto content = std::make_unique<PickerPopup> (title, initial, std::move (onPreview), std::move (onDone), std::move (onCancel), std::move (onReset));
     juce::CallOutBox::launchAsynchronously (std::move (content), screenArea, nullptr);
+}
+
+namespace
+{
+// Live's swatch grid inside a popup menu (round 190xt): one cell per colour, the current one framed, the hovered one lit
+class SwatchGrid final : public juce::PopupMenu::CustomComponent
+{
+public:
+    SwatchGrid (std::uint32_t current, std::function<void (std::uint32_t)> setColour, std::function<std::uint32_t (int)> colourAt, int count, int columns)
+        : juce::PopupMenu::CustomComponent (false), now (current), set (std::move (setColour)), at (std::move (colourAt)), cells (count), across (juce::jmax (1, columns))
+    {
+    }
+
+    void getIdealSize (int& width, int& height) override
+    {
+        width = left + pad + across * cell;
+        height = pad * 2 + rows() * cell;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        for (int i = 0; i < cells; ++i)
+        {
+            const auto r = cellBounds (i);
+            const auto c = juce::Colour (at (i));
+            g.setColour (c);
+            g.fillRect (r.reduced (2));
+            if (i == hover || (c.getARGB() | 0xff000000u) == (now | 0xff000000u))
+            {
+                g.setColour (theme::colour::textPrimary);
+                g.drawRect (r.reduced (1), 1);
+            }
+        }
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override { setHover (indexAt (e.getPosition())); }
+    void mouseDrag (const juce::MouseEvent& e) override { setHover (indexAt (e.getPosition())); }
+    void mouseExit (const juce::MouseEvent&) override { setHover (-1); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        const auto i = indexAt (e.getPosition());
+        if (i < 0)
+            return;
+        const auto colour = at (i);
+        auto apply = set;
+        triggerMenuItem(); // (closes the menu)
+        juce::MessageManager::callAsync ([apply, colour] { apply (colour); });
+    }
+
+private:
+    static constexpr int cell = 16, pad = 4, left = 36; // (left: the grid starts under the items' text, as Live's)
+    int rows() const noexcept { return (cells + across - 1) / across; }
+    juce::Rectangle<int> cellBounds (int i) const noexcept { return { left + (i % across) * cell, pad + (i / across) * cell, cell, cell }; }
+    int indexAt (juce::Point<int> p) const noexcept
+    {
+        for (int i = 0; i < cells; ++i)
+            if (cellBounds (i).contains (p))
+                return i;
+        return -1;
+    }
+    void setHover (int i)
+    {
+        if (i != hover)
+        {
+            hover = i;
+            repaint();
+        }
+    }
+
+    std::uint32_t now;
+    std::function<void (std::uint32_t)> set;
+    std::function<std::uint32_t (int)> at;
+    int cells, across, hover = -1;
+};
+} // namespace
+
+void addColourSwatches (juce::PopupMenu& menu, std::uint32_t current, std::function<void (std::uint32_t)> set, std::function<std::uint32_t (int)> paletteAt,
+                        int count, int columns, juce::Rectangle<int> screenArea)
+{
+    menu.addItem (tr ("No Color"), true, current == 0, [set] { set (0); });
+    menu.addCustomItem (0x190f7, std::make_unique<SwatchGrid> (current, set, std::move (paletteAt), count, columns), nullptr, tr ("Change color"));
+    menu.addItem (tr ("Custom color..."), [set, current, screenArea] {
+        showColourPickerPopup (screenArea, tr ("Custom color"), current != 0 ? juce::Colour (current) : juce::Colour (lynxPalette()[0]), {},
+                               [set] (juce::Colour c) { set (c.getARGB()); });
+    });
 }
 
 juce::PopupMenu colourMenu (std::uint32_t current, std::function<void (std::uint32_t)> set, juce::Rectangle<int> screenArea)

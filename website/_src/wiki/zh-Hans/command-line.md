@@ -1,5 +1,6 @@
 ---
-source: 4ad450a61a
+source: 3fa28e09e2
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 LYNX SHARE 也可以不打开窗口直接运行。一个选项可以把工程渲染为音频，另外一些可以把它转换为 FL Studio 工程或 Ableton Live 套装，还有几个用于测试。工程自身的检查也使用同样的选项。
 
@@ -30,11 +31,12 @@ LYNX.exe --no-plugins project.lynx
 
 | 选项 | 作用 |
 |---|---|
+| `--safe-mode` | 以安全启动方式启动：空工程、没有起始页、不使用保存的窗口位置和面板布局，也不扫描插件。见[故障排除](/wiki/troubleshooting/) |
 | `--export <project> <out>` | 渲染整首歌曲及其尾音，与导出窗口一致。`<out>` 的扩展名决定格式：`.wav`（24 位）、`.flac`、`.ogg`、`.mp3`（320 kbps）、`.aif` / `.aiff`（24 位）或 `.m4a`（192 kbps，Linux 上不可用） |
 | `--export ... --pattern` | 只渲染当前样式 |
-| `--export ... --insert N` | 只渲染混音台插入轨 N 的输出 |
+| `--export ... --insert N` | 只渲染混音器插入轨 N 的输出 |
 | `--export ... --rate N` | 以另一个采样率渲染，单位为 Hz |
-| `--stems <project> <base.wav>` | 为每个带有通道的混音台插入轨写出一个 WAV：`base - 1.wav`、`base - 2.wav`，依此类推 |
+| `--stems <project> <base.wav>` | 为每个带有通道的混音器插入轨写出一个 WAV：`base - 1.wav`、`base - 2.wav`，依此类推 |
 | `--export-flp <project> <out.flp>` | 写出 FL Studio 工程。若为 `out.zip`，则写出压缩的循环包 |
 | `--export-flp ... --substitute` | 把仅限 LYNX 的插件换成最接近的 FL 插件，而不是把它们渲染为音频 |
 | `--export-flm <project> <out.flm>` | 写出 FL Studio Mobile 工程，并把采样复制到旁边的 `<name> Samples` 文件夹 |
@@ -78,7 +80,7 @@ LYNX --lang de
 | `--scantest <folder> <report.txt>` | 在独立进程中扫描文件夹里的插件 |
 | `--fldb <report.txt> [project.flp]` | 报告在此处找到的 FL Studio 安装、它的插件数据库，以及工程的插件匹配情况 |
 | `--devicetest <type> <device> <report.txt>` | 打开音频驱动，输出一秒静音并报告结果 |
-| `--uiperf <project> <report.txt>` | 为混音台、播放列表和通道机架的绘制计时 |
+| `--uiperf <project> <report.txt>` | 为混音器、播放列表和通道机架的绘制计时 |
 
 示例：
 
@@ -103,3 +105,4 @@ LYNX --devicetest PipeWire "System default" out.txt
 - [文件格式](/wiki/file-formats/)
 - [从源码构建](/wiki/build-from-source/)
 - [故障排除](/wiki/troubleshooting/)
+- [远程 API](/wiki/remote-api/)

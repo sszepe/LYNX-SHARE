@@ -1,4 +1,5 @@
 #include "plugin/ExportProcessor.h"
+#include "engine/SafeText.h"
 
 #include <array>
 #include <atomic>
@@ -137,7 +138,7 @@ public:
         {
             const auto& info = effectInfo (entry.effect);
             for (std::size_t i = 0; i < info.params.size(); ++i)
-                add (new Parameter (*this, (int) i, (int) i, juce::String::fromUTF8 (info.params[i].name), slot().params[i]));
+                add (new Parameter (*this, (int) i, (int) i, lynx::utf8text::toJuce (info.params[i].name), slot().params[i]));
         }
         if (! entry.instrument)
             live = slot().params;
@@ -216,15 +217,35 @@ public:
             return false;
         if (! entry.instrument)
             addSideTrack (*loaded);
-        const juce::ScopedLock sl (songLock);
-        song = std::move (*loaded);
-        if (entry.instrument)
-            song.channels[0].name = entry.name; // (the name of this build's table, plugin/plugins.def)
-        else
-            slot().smartDisable = false;
-        showValues();
-        if (rate > 0.0)
-            publish();
+        auto latency = getLatencySamples();
+        {
+            const juce::ScopedLock sl (songLock);
+            song = std::move (*loaded);
+            if (entry.instrument)
+                song.channels[0].name = entry.name; // (the name of this build's table, plugin/plugins.def)
+            else
+                slot().smartDisable = false;
+            showValues();
+            if (rate > 0.0)
+            {
+                if (! entry.instrument)
+                {
+                    // what a new engine of this state has at the prepared rate: a running one of the same kind and engine
+                    // revision is kept by the build below and learns its new latency only in its next block. With another
+                    // latency the state starts new engines, as prepareToPlay does.
+                    const auto fresh = RackState::build (song, nullptr, rate);
+                    const auto& effect = fresh->effects[(std::size_t) insertTrack][0];
+                    latency = effect != nullptr ? effect->latencySamples() : 0;
+                    if (latency != getLatencySamples())
+                        shape = RackState {};
+                }
+                publish();
+            }
+        }
+        // Round 191o: a state may bring another latency (a lookahead setting; an engine revision: Timeprism of 0.1.34 has
+        // 4096 samples, of 0.1.35 5120), and a host that restores it after prepareToPlay kept compensating the old one.
+        // Outside songLock, as the host may answer at once; JUCE tells nobody when the number is the same.
+        setLatencySamples (latency);
         editorDirty.store (true, std::memory_order_relaxed);
         return true;
     }
@@ -417,7 +438,7 @@ juce::String Parameter::getText (float v, int) const
 {
     if (! owner.entry.instrument)
     {
-        return juce::String::fromUTF8 (formatEffectParam (owner.entry.effect, engineIndex, v, 120.0).c_str());
+        return lynx::utf8text::toJuce (formatEffectParam (owner.entry.effect, engineIndex, v, 120.0));
     }
     if (const auto* p = modelparams::find (owner.entry.synth, engineIndex))
         return juce::String (p->low + v * (p->high - p->low), 2);

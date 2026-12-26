@@ -18,6 +18,8 @@
 #include "ui/TimerWhileShowing.h"
 #include "ui/DragSongWatch.h"
 #include "ui/FrameTicker.h"
+#include "ui/AccessibilityLynx.h" // (round 190zg-b, K-a11yScreenReader d5a8e4)
+#include "ui/MenuKey.h" // (round 190yv, K-a11yKeyboard 4d044a)
 #include "ui/ValueControl.h"
 #include "ui/WrapperMenu.h"
 
@@ -45,10 +47,22 @@ class ChannelRackComponent final : public juce::Component,
                                    public juce::FileDragAndDropTarget,
                                    public juce::DragAndDropTarget,
                                    public ui::HintSource,
+                                   public ui::ContextMenuTarget,
                                    private juce::ChangeListener,
                                    private juce::Timer
 {
 public:
+    // round 190yv (a11yKeyboard 4d044a): Shift+F10 / the Menu key: the selected channel's menu at its channel button (a
+    // selected automation clip row's menu at its row); false when nothing is selected
+    bool openContextMenuFromKeyboard() override;
+    juce::PopupMenu contextMenuForPalette (juce::String& title) override; // round 190zg-b (K-a11yKeyboard 8571de)
+    // round 190yl (C-channelRack b0de49): "\t" + the key map's key of an action id for a menu row (MainComponent sets it,
+    // as for the Piano roll and the Playlist); unset: the default key given
+    static inline std::function<juce::String (const std::string& id)> shortcutText;
+    static juce::String menuKey (const std::string& id, const char* defaultKey)
+    {
+        return shortcutText ? shortcutText (id) : juce::String ("\t") + defaultKey;
+    }
     // round 190qr (--selftest issues190qr, #279): the steps shown for the pattern and an off step's colour
     int numStepsForSnapshot() const { return numSteps(); }
     juce::Colour stepOffForSnapshot (int step) const { return stepOffAt (step); }
@@ -61,6 +75,11 @@ public:
     // FL's rack option "Show complete piano roll preview" (feedback 190bm): a row's miniature shows the whole pattern
     // in the visible width when the pattern is longer than the rack shows; off: step-aligned, it scrolls with the steps
     static inline std::atomic<bool> completePreview { true };
+    // round 190y6 (--selftest round190y6): a step of a row on its own grid, the rate box, the side columns' width
+    juce::Rectangle<int> rowStepBoundsForTests (int row, int step) const { return rowStepBounds (row, step); }
+    juce::Rectangle<int> rateBoxBoundsForTests (int row) const { return rateBoxBounds (row); }
+    bool rateColumnShownForTests() const { return rateColumnShown(); }
+    juce::PopupMenu rateMenuForTests (int row) { return rateMenu (row); }
     explicit ChannelRackComponent (AudioEngine& engine);
     ~ChannelRackComponent() override;
     void visibilityChanged() override;
@@ -92,6 +111,17 @@ public:
     static bool nameAlignLeft;
     // FL's Options › "Show a mute button on the piano roll preview" (on; round 190mk, DE-33): saved ("rackPreviewMute")
     static inline bool previewMuteButton = true;
+    // FL's Options › "Focus selected channel on playback" (round 190zg-b, rack-0117; FLEngine_x64.dll's SSAutoScrollOnPlayback,
+    // off; captures fl28c.png): while playing, the rack scrolls so the first selected channel's row is in view (8 px
+    // around it), at the start and when the selection moves. Saved ("rackFocusOnPlayback"), not in the project
+    static inline bool focusOnPlayback = false;
+    // FL's Options › "Auto resize" › Off / Minimum height / Maximum height (radio), Resize now (round 190zg-b, rack-0101..0104;
+    // FLEngine_x64.dll's SSAutoResize = 1, captures fl28c.png / fl29-31-rack-submenus.png): Minimum height (FL's default
+    // and LYNX's way so far) fits the rack's window to its rows when channels come or go; Maximum height gives it the
+    // desktop's height; Off leaves it as sized. Saved ("rackAutoResize"), not in the project
+    enum AutoResize { autoResizeOff = 0, autoResizeMinimum = 1, autoResizeMaximum = 2 };
+    static inline int autoResize = autoResizeMinimum;
+    bool revealRowForCheck (int row) { return revealRow (row); }
     // FL's Options › "Zip selected" (Alt+Z) / "Unzip all" (Alt+U) (round 190mk, DE-38; core/RackZip.h): zipped
     // channels show as bars in a half-row strip; a right-click on a bar unzips that channel (FL's manual)
     void zipSelected();
@@ -103,6 +133,8 @@ public:
     juce::Point<int> muteSwitchForTests (int row) const;
     juce::Point<int> panKnobForTests (int row) const;
     juce::Point<int> volumeKnobForTests (int row) const;
+    // round 191p: a row's two knobs where they are painted (`automation`: the MIN / MAX knobs of an automation clip's row)
+    juce::Rectangle<int> knobsForTests (int row, bool automation) const { return automation ? knobsBounds (Area::autoMin, Area::autoMax, row) : knobsBounds (Area::pan, Area::volume, row); }
     juce::Rectangle<int> routeBoxForCheck (int row) const { return controlBounds (Area::route, row); } // (round 190tv)
 
     void paint (juce::Graphics& g) override;
@@ -230,6 +262,10 @@ public:
     void showAddChannelMenu (int insertAt = -1);
     // The same items into `menu` (also the main window's Add menu, REA round 139).
     void addInstrumentItems (juce::PopupMenu& menu, int insertAt);
+    // a new channel playing `c` at the end (insertAt < 0) or at a row, selected and its window opened, as the + menu adds one
+    // (round 191u: also the command palette's instrument rows)
+    void addGeneratorChannel (ChannelDef c, int insertAt = -1);
+    std::function<void()> onGeneratorAdded; // round 191u (f1): an instrument was added from the menus (the "Did you know" count)
 
     // Channel filter groups (FL's "All" dropdown in the rack's title, REA round 104): -1 shows every channel,
     // otherwise only the channels of that group (Song::channelGroups). New channels join the group shown.
@@ -260,7 +296,9 @@ public:
     // button grows in the same proportion. Saved ("rackButtonWidth")
     static inline int nameWidth = 150;
     static inline int buttonWidthPercent = 100;
-    static int widthForPercent (int percent) noexcept { return juce::roundToInt (150.0 * (1.0 + 1.05 * (juce::jlimit (100, 400, percent) / 100.0 - 1.0))); }
+    // round 190zg-b (rack-0183): FL's splitter drags it from 77 to 346 px of its 84 (92 % to 412 %); the menu's stops stay
+    static constexpr int minButtonPercent = 92, maxButtonPercent = 412;
+    static int widthForPercent (int percent) noexcept { return juce::roundToInt (150.0 * (1.0 + 1.05 * (juce::jlimit (minButtonPercent, maxButtonPercent, percent) / 100.0 - 1.0))); }
     void setButtonWidth (int percent); // 0 = size to fit the longest name
     static constexpr int selectWidth = 12;
     static constexpr int stepWidth = 18; // (round 190io, FM-11: FL's keycap pitch is 16, LYNX 18; was 22)
@@ -271,7 +309,7 @@ private:
     // automation's index (Song::automations), never a channel
     // round 190ow (DE-123): its mute light, MIN / MAX knobs, selector and steps
     enum class Area { none, mute, pan, volume, route, name, select, grid, addRow, laneLevels, lane, loop, zipped, autoName, autoRow,
-                      autoMute, autoMin, autoMax, autoSelect, autoStep };
+                      autoMute, autoMin, autoMax, autoSelect, autoStep, rate };
     static bool isAutomationArea (Area a) noexcept
     {
         return a == Area::autoName || a == Area::autoRow || a == Area::autoMute || a == Area::autoMin || a == Area::autoMax
@@ -280,6 +318,17 @@ private:
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
+    // round 190zg-b (K-a11yScreenReader d5a8e4; ui/RackAccessibility190zg.inc): the rows' stand-ins for a screen reader,
+    // made only once one asks for the rack
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+    bool a11yOn = false;
+    std::vector<std::unique_ptr<a11y::Proxy>> a11yRows;
+    void syncA11yRows();
+    int focusShownFor = -2; // (rack-0117: the channel last brought into view while playing; -2: not playing)
+    void followSelectedOnPlayback();
+    bool revealRow (int row); // scrolls the rack's viewport so the row (8 px around it) shows; true when it scrolled
+    bool validChannel (int row) const;
+    a11y::Value a11yValue (Area area, int row);
     // the playing step (and the selectors' hit flashes), at the display's refresh (round 174e; was the 30 Hz timer)
     bool playheadFrame (double nowMs);
     void followPlayhead();
@@ -304,6 +353,27 @@ private:
     void setLoopPoint (int row, int setting);
     int loopDragRow = -1, loopDragStart = 0;
     float loopDragY = 0.0f;
+    // Issue #451 (round 190y6, core/RowGrid.h): a row's own step length. Its steps are cells at their real duration
+    // (stepWidth per 1/16), its loop point counts them. rowUnit = its length in ticks (FL's 240 for every other row).
+    int rowUnit (int row) const;
+    bool ownRateRow (int row) const { return rowUnit (row) != ticksPerStep; }
+    int rowStepAt (int row, int x) const;              // the row's step under x (its own grid; FL's step otherwise)
+    int gridStepAt (int row, int x) const;             // the same, a loop repeat mapped to the step it repeats
+    int rowPatternSteps (int row) const;               // the row's steps in the pattern (numSteps() for FL's step)
+    int rowShownSteps (int row) const;                 // ... and in the ghost steps after it (shownSteps())
+    juce::Rectangle<int> rowStepBounds (int row, int step) const;
+    void paintRateRow (juce::Graphics& g, int row, const Pattern& pattern, bool selected, juce::Colour stepOn, juce::Rectangle<int> clip);
+    // the step-length column (LYNX extra): left of the loop column, shown with it or while a row has a length of its own
+    bool rateColumnShown() const;
+    static constexpr int rateColumnWidth = 58;
+    int sideColumnsWidth() const;                      // the loop + step-length columns at the right edge (0: none)
+    juce::Rectangle<int> rateBoxBounds (int row) const;
+    void paintRateColumn (juce::Graphics& g);
+    juce::PopupMenu rateMenu (int row);
+    void showRateMenu (int row);
+    void setRowRate (int row, int ticks);
+    double playheadTicks = -1.0;                       // the playing position in the pattern (ticks; −1 stopped)
+    std::uint64_t rateCellsKey = 0;                    // the playing cells of the rows with their own length
     void parentSizeChanged() override { updateSize(); repaint(); } // (the fitted miniatures follow the visible width)
     int nameLeft() const noexcept { return muteWidth + 2 * knobWidth + (showMixerSelectors ? routeWidth : 0) + 2; }
     int selectLeft() const noexcept { return nameLeft() + nameWidth + 4; }
@@ -414,6 +484,7 @@ private:
     // channels): FL's full window (onImportMidiFile).
     void importMidiOnChannel (int channel, const juce::File& file, bool withWindow);
     void openPluginWindow (int channel);
+    void openMisc (int channel); // (round 191y: a hosted plugin's on its window's third tab)
     // Freeze (round 190ay, ui/ExportDialog.h freezeChannel): the frozen channel's hint; "Unfreeze to edit" in the hint
     // bar when an edit of a frozen channel is refused (true = refused); Freeze / Re-freeze of several channels, one
     // render after the other (by uid: the rack may change between two renders)
@@ -421,6 +492,7 @@ private:
     bool refuseFrozenEdit (int channel);
     void freezeChannels (std::vector<std::uint64_t> uids);
     void sliceChannel (int channel);
+    void sliceChannelAt (int channel, const SampleData& sample, const std::vector<float>& slices); // (round 190wr: after the detection job)
     bool isEditorOpen (int channel);
     void closeEditor (int channel);
 
@@ -439,13 +511,20 @@ private:
     // hover feedback
     void setHover (Area area, int row, int step);
     juce::Rectangle<int> controlBounds (Area area, int row) const; // knob / route box under the mouse (value tip)
+    juce::Rectangle<int> knobsBounds (Area first, Area second, int row) const;
     std::uint32_t shownAutomation = 0; // AutomationDisplay generation last drawn (issue #12)
     std::vector<int> automatedRows;
     // round 190ih: each channel's activity light (FL's selector lights with every note the channel plays, then fades)
     std::vector<activity::Light> activityLights;
-    void updateActivityLights();
+    // round 190xz (audit row 294): stepped by the rack's frame ticker (~30 steps a second on the display's frames, nothing while covered),
+    // `elapsedMs` of display time; true while a light still changes. The 30 Hz timer only wakes the ticker.
+    bool updateActivityLights (double elapsedMs);
+    bool activityLightsWantFrames() const;
+    double lastLightsMs = 0.0;
+    bool lightsMoving = false; // (the last step's answer: the ticker runs on between the lights' ~30 Hz steps)
     juce::Rectangle<int> selectorBounds (int row) const;
     std::vector<std::array<float, 2>> shownLevels; // volume, pan per channel at the last full refresh (round 173f)
+    std::vector<std::array<float, 2>> shownRanges; // MIN, MAX per automation then (round 191p)
     void showTip (Area area, int row, bool transient);
     Area hoverArea = Area::none;
     int hoverRow = -1, hoverStep = -1;

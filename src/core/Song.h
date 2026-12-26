@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <map>
@@ -443,6 +444,10 @@ struct WarpModeSettings
     // the clip's pitch shifted in real time), kept bit for bit for projects saved before then.
     static constexpr std::uint8_t warpLawClassic = 0, warpLawMeasured = 1;
     std::uint8_t warpLaw = warpLawMeasured;
+    // Round 190yt (LYNX's own, off by default: off renders as before): Complex / Complex Pro splice the material's
+    // percussive attacks back unstretched (Settings of the clip's warp mode, "Transients"; core/TimeStretch.cpp). Saved as
+    // the warpModes list's twelfth number, only when on.
+    bool complexTransients = false;
     bool operator== (const WarpModeSettings&) const = default;
 };
 
@@ -562,6 +567,12 @@ struct SamplerSettings
     // (core/FlVoiceProcessor.h); ADSR, cutoff/resonance/type, the modulation envelopes and LFOs above are then unused.
     // Editing the envelope or the filter by hand clears it.
     std::vector<std::int32_t> flChannel;
+    // Round 191v: FL's voice above was given to a LYNX Sampler by its Envelope / instrument tab (FL's page, edited on a
+    // channel that had none: core/FlpImport.h flVoiceFromLynxSampler). Its articulators, filter and tick stepping are FL's,
+    // but the note and channel levels stay LYNX's (the note's velocity through LYNX's law instead of FL's Init.Vol, the
+    // channel's gains at LYNX's centre level instead of FL's -3 dB pan law), so the channel keeps its loudness when the
+    // tab is first used. False (every FL import, every project saved before): FL's own levels.
+    bool flVoiceLynxLevels = false;
     // FL Studio Mobile's sample slot as the .flm stored it (round 190bs, core/FlmPad.h): EG A, EG D, EG S, EG R, Length
     // and Sample Start (0…1 each), then 1 when the lane holds its notes — 7 values. When present the sampler runs FLM's
     // pad envelope (one-pole segments, a hit is a one-shot unless the lane holds notes) instead of
@@ -574,6 +585,10 @@ struct SamplerSettings
     // FL's Init.Vol law (11^(v·0.01) − 1)/10, unity at velocity 100, instead of LYNX's linear velocity (REA_rodada76 §1,
     // REA_rodada170i §6)
     bool flVelocityLaw = false;
+    // round 190xx: Live Simpler's Vel > Vol amount (0 … 1; −1 = unset: LYNX's linear velocity, every project saved before):
+    // the level is (1 − a + a · velocity)^1.27 [MEASURED 190ug s14: −15.20 dB at amount 1, velocity 32; DOC: amount 0 =
+    // no velocity response; the amounts between assumed on that form]. Set only by the Simpler translator
+    float liveVelVol = -1.0f;
     // FL's "Declicking mode" (.flp 0xD7 byte 0x53, REA_rodada167h §3): 0 out only, 1 transient (no bleeding),
     // 2 transient, 3 generic, 4 smooth, 5 crossfade — how fast a cut voice fades out (10 / 10 / 20 / 20 / 100 / 200 ms)
     int declickMode = 0;
@@ -705,6 +720,13 @@ struct SynthSettings
     float fm = 0.0f;         // FM index: osc 3 (muted) shifts the phase of osc 1 + 2 by fm·output cycles; 0 = off
     float fmDecay = 0.0f;    // seconds for the index to fall to fmSustain (0 = constant index)
     float fmSustain = 1.0f;  // fraction of the index that remains after the decay
+    // Round 191v: FL's plugin voice processor on LYNX Synth's voices, as its Envelope / instrument tab (FL's page) sets it:
+    // the same 90 values as SamplerSettings::flChannel (five articulators, Mod X, Mod Y, the filter type, PPQ, pan law).
+    // The articulators and FL's channel filter act on each voice after LYNX's own envelope, filter and modulation (which
+    // stay: the "Modulation (envelopes and LFOs)..." window), at LYNX's levels. Off (every project saved before): none.
+    // (A fixed array: the audio thread copies these settings and must not allocate.)
+    bool flVoiceOn = false;
+    std::array<std::int32_t, 90> flVoice {};
 
     bool operator== (const SynthSettings&) const = default;
 };
@@ -903,6 +925,12 @@ struct NoteTracking
     int mid = 0;            // velocity 0..128 (FL default 100) or key 0..131 (FL default 60 = C5)
     float pan = 0.0f;       // −1..1: the pan at the far end of the range
     float modX = 0.0f, modY = 0.0f;
+    // Round 191k-A (ChannelDef::engineRev 32): FL Studio Mobile's own velocity -> pan law, for an FLM 3x Osc that FL
+    // hosts (core/ChannelMiscFx.h trackedPan): the pan moves flmPan · (w − flmMid) with the module's velocity
+    // w = (min(v, 126) − 1) / 127 of FL's velocity v (0…128), flmPan = 4(p − 0.5) of its "Velocity Tracking To Pan" p
+    // (not clamped) and flmMid = 0.1(e^(2.2480268·m) − 1) of its "Velocity Tracking Middle Value" m (REA spec of round
+    // 190n §5 item 7; FL 2026's renders of round 191k-A). 0 = FL's desktop law above. Saved only when set.
+    float flmPan = 0.0f, flmMid = 0.0f;
 
     bool operator== (const NoteTracking&) const = default;
 };
@@ -1004,6 +1032,25 @@ struct FlOrigin
     bool operator== (const FlOrigin&) const = default;
 };
 
+// Round 190xe (G-alsExport): the Live device an effect was translated from by an .als import (core/AlsImport.cpp
+// nativeEffectFrom): the device element as Live saved it, and a fingerprint of the slot right after the import. The .als
+// export writes that device back instead of dropping the LYNX built-in: as it was when the slot is unchanged, with the
+// changed settings mapped back through the translator's laws otherwise (core/AlsExport.cpp). Saved in .lynx
+// ("liveOrigin", gzip + base64); FL exports ignore it.
+struct LiveOrigin
+{
+    // the device element's XML (null / "" = not from a Live set), shared by the slot's copies (undo, snapshots)
+    std::shared_ptr<const std::string> device;
+    std::uint64_t fingerprint = 0; // EffectSlot's settings at the import (liveOriginFingerprint)
+    bool empty() const noexcept { return device == nullptr || device->empty(); }
+    const std::string& xml() const noexcept
+    {
+        static const std::string none;
+        return device != nullptr ? *device : none;
+    }
+    bool operator== (const LiveOrigin& o) const noexcept { return fingerprint == o.fingerprint && (device == o.device || xml() == o.xml()); }
+};
+
 struct StandIn
 {
     std::uint64_t pattern = 0; // pattern uid; 0 = the whole song (a timeline stem, Song mode)
@@ -1046,6 +1093,24 @@ struct FreezeState
     bool operator== (const FreezeState&) const = default;
 };
 
+// Round 191k-7 (B-LiveMidiVelocity): Live's Velocity MIDI effect as a channel note-effect slot (core/VelocityFx.h). It
+// changes every note the channel plays — the song's and the pattern's, the Piano roll's preview, the typing keyboard and
+// MIDI input — while it plays, so its Random stays random and the notes keep their own velocities. Live's controls in
+// Live's units: Drive / Compand −1 … 1 (Live's −64 … 64), Random 0 … 64 velocity steps, Out Hi / Out Low 1 … 127, Range
+// 0 … 127 above Lowest 0 … 127, Mode (Clip / Gate / Fixed), Operation (Velocity / Release / Both). `on` = the slot is
+// there (absent = none: every project saved before); `enabled` = Live's device switch. Saved as the channel's
+// "velocityFx" only while on.
+struct VelocityFx
+{
+    bool on = false;
+    bool enabled = true;
+    float drive = 0.0f, compand = 0.0f, random = 0.0f;
+    int outHi = 127, outLow = 1, range = 127, lowest = 1;
+    int mode = 0;      // 0 Clip, 1 Gate, 2 Fixed
+    int operation = 0; // 0 Velocity, 1 Release velocity, 2 Both
+    bool operator== (const VelocityFx&) const = default;
+};
+
 struct ChannelDef
 {
     std::string name;
@@ -1075,7 +1140,108 @@ struct ChannelDef
     // Player does (before: the pitch only).
     // Envelope Controller 6 (round 190qz): an output sends nothing to its links before
     // a note has reached it, so their targets keep their own values, as in FL (before: the output's base from the start).
-    int engineRev = 6;
+    // 7 (round 190wp): taken by its Sytrus FLAT fix in its own branch; that fix plays from 15 (rollup 190yj, below), so 7
+    // changes nothing any more.
+    // 8 (round 190wv, W4; 7 is round 190wp's Sytrus FLAT): an export with "HQ for all plugins" switches the channel's
+    // instrument to its render mode as FL's export does (Sytrus, Ogun / Autogun, Granulizer: RackRenderer::
+    // armRenderModeSwitch; before, only when the device's restart prepared the rack again, so a project exported right
+    // after it was opened kept the playback mode).
+    // Braid 9 (round 190xo; 7 and 8 are taken by rounds 190wp / 190wv): LFO 1's two transformers play the types of
+    // Live's menu at their indices (before: a list of LYNX's own, so e.g. Slew Down played an inverted LFO); Tetra: an
+    // envelope looping in Sync mode behaves like Beat while the transport is stopped (before: it never restarted; a
+    // song's first block runs "stopped" too).
+    // Harmless / Harmor 10 (round 190xs): the rack compressor's latency is reported to the host, which compensates it as
+    // FL does (FL's renders start 88 / 153 samples earlier with compression type 1 / 2; before: reported 0).
+    // Harmless 11 (round 190xx): with Release velocity on, a note's release velocity scales its release time as in FL
+    // (2 - 2 x velocity; before: as released at the default 64).
+    // Sawer 12 (round 190y3, X4): the instance has been through FL's 4 rate sets when its first note comes (read with
+    // Frida in FL's process: the DLL's voice-reset generator at the first note-on; before: 1), so its voices start with
+    // FL's phases. SimSynth 12: its random-table index moves by FL's project-load draws around the state restore (+60
+    // before, +24 after; Frida: FL's index at the first note 780 for Default, LYNX's before 696), so its oscillators start
+    // with FL's phases.
+    // Sawer 13 (round 190y8): two of those four rate sets come after the state restore, and FL's repeats (sets 2 to 4)
+    // run with a rate of 0, which keeps the effects' rate state (Frida in FL's /R render: defaults, set, defaults, set,
+    // the state, set, set). The state's filter output and master gain are there from the first sample (before: the
+    // output weights glided from the default low pass, "FG Angry Walk" +6 dB).
+    // SimSynth 14 (round 190yg): while the song plays it renders FL's calls of one tick of the project's PPQ, as Sawer 13
+    // does (core/FlCalls.h; before: the host's blocks in 512-sample pieces), so its per-call state follows FL's.
+    // Drumaxx and PoiZone 14 (round 190yg): FL's calls too (each call one Gen_Render: Drumaxx's slide step, PoiZone's
+    // song position at the call's first sample). Sytrus keeps the host's blocks (core/FlCalls.h).
+    // A generator node of a Patcher, 14 (round 190yg): it hears whether the song plays, the project's PPQ and the moving
+    // tempo as a channel does (before: none of them), so a Sawer / SimSynth node renders FL's calls too.
+    // Sytrus 15 (round 190wp's 7, moved at rollup 190yj so channels saved at 7 … 14 keep their sound): FLAT on a Chocolate
+    // filter whose cutoff moves rescales the filter as FL's DLL does (FL's Fargas, Lemuria…; before: FLAT was ignored while
+    // the cutoff moved).
+    // Sampler / audio clip 16 (round 190yk, E-resampling): past the sample's end the voice keeps reading through FL's
+    // end fade, the taps past the last frame being that frame, as FL's render does (before: the last value read was
+    // held); an audio clip's sharp end (declick modes 0 / 1) holds its last frame through that fade (mode 1: its release),
+    // a clip from its sample's first frame takes no start transient (modes 1 / 2), and a start offset half-way between
+    // two frames plays from the even one (FL's renders, flpgen190yk clipend / clipstart / clipoffs).
+    // 17 (round 190yt, issue #502): an automation clip on the Misc tab's Levels adjustment Mod X / Mod Y offset moves the
+    // channel's Mod X / Y (before: the rack bound only the pan and volume offsets, so the clip did nothing), and the
+    // offsets add to the knobs' own automation and to an FL Sampler voice's filter, as FL's FUN_00fea140 adds them.
+    // (17 is round 190yt's.) GMS 18 (round 190yu): the voices' random phases start where FL's /R render has them, four
+    // voice resets further on the LCG (FL's GMS renders: the first note of "Default" within -78 dB of FL; before: the
+    // phases of the constructor's and the rate set's resets only). Also 18 (round 190yu, DSP health): LYNX's Kick / Snare /
+    // Hat / Clap end a voice at the sample its level runs out and give each voice its own noise (the same samples at every
+    // host block size), their noise keeps its high-pass corner and level per Hz at any rate; LYNX Model's strike noise
+    // keeps its level per Hz at any rate; LYNX Drumpad tests a voice's end on a 512-sample grid counted from its hit
+    // (before: at each host block's end); Kepler / Kepler Exo carry the song position on through the pieces of a block
+    // and stop on test points of their own rendered time (before: the beat clock went back at every note and the stop
+    // fell at a host block's end).
+    // GMS 19 (round 190zb, issue #510; 18 is taken by rounds 190yu / 190yy): the channel's automation names LYNX's own GMS
+    // parameters (its state floats P[i]), which the .flp import translates FL's ProcessParam numbers to and the .flp export
+    // translates back (core/FlGeneratorRanges.h). Before, an imported clip kept FL's number and moved another float
+    // (FL's filter cutoff, 32, moved the first LFO's shape), and the export wrote LYNX's numbers as FL's. Nothing else
+    // plays differently.
+    // 20 (round 190zf; Sytrus is round 190zb's decision D1): Sytrus plays FL's automation of its operators' volumes and its
+    // filters' cutoff / resonance / low, band and high gains (FL's ProcessParam numbers, FL's measured raw ranges) on the
+    // sounding voices, as FL's renders do (before: those clips and pattern events reached no control; LYNX's own test
+    // projects syt-opvol / syt-cutoff against FL: ESR -1.1 -> -49.0 dB, -2.9 -> -57.2 dB). The round's other instrument
+    // parity fixes under 20 say so at their code ("Round 190zf (ChannelDef::engineRev 20)").
+    // 21 (round 190zj, sub-round dspq): Fruity DX10 renders FL's calls while the song plays (one per tick, from the sample
+    // FL's sequencer places the tick on, ties to even; an export renders whole calls ahead: core/FlCalls.h), so its
+    // plugin-wide vibrato oscillator, which every sounding voice steps a call at a time, reads as in FL (FL's bank
+    // presets Violin / Space Pad: ESR −22.5 / −36.1 dB against FL from their second note; before: ticks one sample late
+    // where the tick's fraction is below one half, and the host's blocks cut the calls). A Patcher channel hands its
+    // volume and pan to its generator nodes (FL's Final.Vol / Final.Pan) and its output takes no gain of its own, as FL's
+    // Patcher does (FL's render tests "Patcher (generator)" and "Sytrus" are bit-identical; before: the nodes at unit
+    // gain and the gains on the Patcher's output, so Sytrus' bounded gain ramps ran longer: −24.0 dB ESR).
+    // 22 (round 190zk-C): an FL project's Slice stretch / Slice map (flStretchMode 3 / 4) renders by FL's slice law (core/SliceStretch.h).
+    // 23 (round 190zq-A2): FastMath in the six engines (FL Sampler's resampler, LYNX Model, Helix, Braid, Tetra, Harmor: core/DetMath.h).
+    // Also 23 (round 190zu-A): an imported FL project's Harmor renders FL's calls of one PPQ tick while the song plays (core/FlCalls.h,
+    // as SimSynth); LYNX Synth's noise oscillator draws from each voice's own generator (the same samples at any host block size,
+    // as 190yu's drums); and a LYNX song whose channels and effect slots are all at 23 plays its automation inside the units it
+    // drives (RackState::unitSplit, core/UnitSplit.h) instead of cutting the whole mix into 128-sample pieces.
+    // 24 (round 190zv; 23 is round 190zq's, in round 190zu's branch): the SoundFont takes its filter's resonance off the
+    // level as FL's SoundFont Player does (0.5 dB per dB of initialFilterQ above 2.24 dB; FL 2026's renders of Default.sf2
+    // copies at Q 0…960 cB, core/SoundFont.cpp qCompensation). The round's other instrument fixes under 24 say so at
+    // their code ("Round 190zv (ChannelDef::engineRev 24)").
+    // Also 24 (round 191a-B): an imported FL Studio Mobile app channel plays at unity (FL hands the app its channel volume /
+    // pan as MIDI only), and the SoundFont takes FL's EMU-envelope level law and FL's "Standard" 8-tap resampling.
+    // (25 and 26: not used; they were set aside for rounds 190zu and 190zy, which needed none of their own.)
+    // 27 (round 190zz-B, ledger G-samplerFormats 194524): the SoundFont volume envelope on FL's / FluidSynth's 960 cB scale
+    // (decay / release over 96 dB, sustain 0.96 x cB; core/SoundFont.h envelope96Rev).
+    // 28 (round 191g lead, 191g-B's B-Patcher:2.0 finding): a Patcher channel is not cut by its cut group, as FL leaves its
+    // plugin generators uncut (RackState flCutsIt; the default group 0x10001 cut the old voice's release at each new note).
+    // 28 (round 191g-B, A-GMS:4.0:610f30): GMS's song lock of a tempo-synced LFO sets the first LFO's phase for either LFO,
+    // as FL's GMS does (both locks write LFO 1's phase; LFO 2's own phase only runs on), so a synced LFO 2 drives LFO 1's
+    // phase while the song plays (FL's "Prophet Alive LS": its sync-ratio LFO follows LFO 2's 8-beat phase).
+    // 28 (round 191g-C, FL 2026 /R renders): the Keyboard Controller's attack / release smoothing (one-pole, 0.214 s ·
+    // (S / 256)², core/FlSynths.h) and its output at 0 before the first note; an imported FL Studio Mobile app channel
+    // takes its module's arpeggiator (not with a named chord or range 0: flmThreeOscArpConverts), velocity / key tracking,
+    // echo and mono where FL's channel sets none (FlpImport).
+    // (29 to 31: not used here; they are rounds 191h, 191i and 191j's.)
+    // 32 (round 191k-A, FL 2026 /R renders flr/keep/vp_*): an FL Studio Mobile 3x Osc inside FL pans by FLM's own
+    // velocity law (NoteTracking::flmPan / flmMid, core/ChannelMiscFx.h trackedPan), linear in the velocity and not
+    // clamped at ±1, instead of FL's desktop curve; its oscillators on Free Run (FLM 146…148; LYNX's version-15 3x Osc
+    // state) start at the phase the song's time gives them, and a new note on a key still sounding ends that key's voice
+    // (fr_*); and in the whole-song render of an FL project a note still held one FL tick before the end is released
+    // there, as FL's render stops there (Song::flRenderStop, end_lim*).
+    // Also 32 (round 191k-7, B-LiveMidiVelocity): an .als import puts Live's Velocity MIDI effect into the channel's Velocity slot
+    // (VelocityFx, played live: Drive, Compand, Random, Gate and the release velocity apply) instead of writing its
+    // straight line into the clips' notes.
+    int engineRev = 32;
     SamplerSettings sampler; // used when instrument == sampler
     SynthSettings synth;     // used when instrument == synth
     float swingMix = 1.0f;   // how much of the global swing applies to this channel (0..1), as in FL
@@ -1139,6 +1305,7 @@ struct ChannelDef
     std::string loopStarterSlot, loopStarterCategory;
     bool loopStarterLocked = false;
     FlOrigin flOrigin;    // imported from FL: the original generator (round 171e)
+    LiveOrigin liveOrigin; // imported from a Live set: the original instrument (Operator / Meld; round 190xe)
     // Round 190fo (core/SimplePads.h): a pad of a Simple Sampler track (16 pads, one Sampler channel each, in one group
     // through one insert). index −1 = not a pad. The pad's own settings that a Sampler channel has no field for; the
     // rest (sample, region, reverse, attack, pitch, gain, volume, pan, cut groups) live in the channel as usual.
@@ -1163,6 +1330,17 @@ struct ChannelDef
     // 1 chord tones (each note moves to the nearest note of the chord under it), 2 bass (to the chord's bass / root).
     // The pattern keeps its notes; only what plays moves. Saved as the channel's "followChords" when not 0.
     std::uint8_t followChords = 0;
+    // Issue #451 (round 190y6, core/RowGrid.h; a LYNX extra, Studio One's per-lane resolution): the length of one of this
+    // row's steps in the Channel rack, in ticks (1/8T = 320, 1/16 5:4 = 192...); 0 = FL's 1/16 step (every FL import and
+    // every project saved before). Its steps are notes at k · stepTicks and its loop point counts its own steps. Saved as
+    // the channel's "stepTicks" when not 0.
+    int stepTicks = 0;
+    // Round 190yw (audit G-audioDecode:6.0; a LYNX extra): an MP3 sample of this channel plays gapless — the encoder's
+    // delay and the Xing/Info frame left out (core/SampleFiles.h samplePlayKey, core/Mp3Decoder.h Timing::gapless), 2257
+    // samples (51 ms) earlier at 44.1 kHz than FL Studio plays it for a LAME file. Off = FL's timing: every FL import and
+    // every project saved before. Saved as the channel's "mp3Gapless" when on.
+    bool mp3Gapless = false;
+    VelocityFx velocityFx; // round 191k-7: Live's Velocity as the channel's note-effect slot (saved while on)
     InstanceTag instance; // runtime identity of the channel (never saved)
 
     bool hasKeyRegion() const noexcept { return keyLow > 0 || keyHigh < 127; }
@@ -1347,10 +1525,11 @@ enum class EffectKind : std::uint8_t
     platter,         // LYNX's record-wear effect (round 190kk, core/Platter.h): tracing / pinch distortion on a band, crackle; Live's Vinyl Distortion imports onto it
     timeprism,       // LYNX's spectral freezer and delay (round 190ko, core/Timeprism.h); Live's Spectral Time imports onto it
     harmonia,        // LYNX's spectral resonator (round 190ko, core/Harmonia.h): a bank of partials the input's spectrum excites; Live's Spectral Resonator imports onto it
-    diptych          // LYNX's stereo dimension chorus (round 190vk, issue #398, core/Diptych.h): two companded BBD lines swept in opposite phase, 7 controls
+    diptych,         // LYNX's stereo dimension chorus (round 190vk, issue #398, core/Diptych.h): two companded BBD lines swept in opposite phase, 7 controls
+    surroundPanner   // LYNX's 2D VBAP panner (round 190ya, issue #289, core/SurroundPanner.h): sends its input to the Master's channels or to bed inserts
 };
 // the last EffectKind (loops over every kind; update when one is appended)
-constexpr EffectKind lastEffectKind = EffectKind::diptych;
+constexpr EffectKind lastEffectKind = EffectKind::surroundPanner;
 
 // round 165x: 160 → 192 (Ember had reached 160; a slot's parameters are 768 bytes, project files store only an engine's
 // own count, so older projects load unchanged). Round 150: 128 → 160 (Prism Multiband 155, Ember 133).
@@ -1397,6 +1576,18 @@ struct EffectSlot
     std::string title;
     int sidechain = -1;   // mixer track whose (post-fader) output feeds the effect's detector (compressor); −1 = none
     int sidechain2 = -1;  // second side input (vocoder carrier); −1 = none
+    // Round 190zu-C (E-routing dfa6c9, owner decision 9 = (a)): where `sidechain` is taken from its insert, Live's "Audio
+    // From" second chooser [DATA: SideChain/RoutedInput/Routable/Target "AudioIn/Track.<id>/PreFxOut" "Pre FX",
+    // ".../PostFxOut" "Post FX", ".../TrackOut" "Post Mixer"]. postMixer = FL's tap, the default: the source's output
+    // after its effects, EQ, fader, pan and mute, the buffer its sends use (REA_rodada2 §2.1, REA_rodada22 FUN_01277bd0).
+    // preFx = the insert's input (what came in, before its first slot); postFx = after its effect slots (before its EQ and
+    // fader). Both are silent while the source insert is muted, as its pre-fader sends. Saved ("sideTap") only when not
+    // postMixer; .als import / export carry it.
+    enum class SideTap : std::uint8_t { postMixer, preFx, postFx };
+    SideTap sideTap = SideTap::postMixer;
+    // Round 190zu-C: the detector hears `sidechain` summed to mono ((L + R) / 2 on both sides). Saved ("sideMono") only
+    // when on.
+    bool sideMono = false;
     // Extra stereo outputs sent to other inserts (round 167b, FL's Transmitter: [0] the transient part, [1] the
     // sustain part, after their tilt and section effect and before their level / on switch); 0 = not sent
     std::array<int, 2> sendTracks { 0, 0 };
@@ -1410,8 +1601,69 @@ struct EffectSlot
     // plugin quality gate): LYNX's own devices compute their per-sample tanh / exp / log / pow / sin with core/FastMath.h
     // (Effect::setEngineRev; a project saved with 0 or 1 keeps the C library's results, bit for bit). 3 (round 190qz): the
     // Peak Controller sends nothing to its links until it has processed a block (a slot bypassed from the start leaves its
-    // targets at their own values, as in FL; before: 0 from the start).
-    int engineRev = 3;
+    // targets at their own values, as in FL; before: 0 from the start). 4 (round 190wp): Maximus plays drawn curves with
+    // FL's other segment shapes (Double curve, Hold…: FL's "Destruction" and "Nawak" presets; before, such a state left
+    // the slot dry). 5 (round 190wp): Transporter gets FL's Flush when playback starts (its output fades out and back
+    // in, ~0.17 s at 44.1 kHz, as in FL's renders; before: it played through). 6 (round 190wv, W4):
+    // LYNX's Pitch shift reports its average delay (1 + window / 2 samples) to PDC (before: 0, its path late by ~1441).
+    // 7 (round 190wv, W4 P4): the LYNX reverbs' law 1 (core/LynxVerbs: Epoch, Atrium, Foil, Nebula, Halo, Horizon and the
+    // devices that run them) turns its per-sample sines into rotations (the plugin quality gate: the same sound, cheaper).
+    // 8 (round 190xo):
+    // Echoform's delay-time glide is bounded, so a large jump of the time (1/4 -> 8/1) no longer runs the read
+    // head backwards at ~128x through the line (a burst of noise); before: a plain 0.12 s one-pole glide. 9 (round 190xs):
+    // Echoform's Hybrid engine (both laws) and Tape voicings glide a new time the same way, reading between samples while
+    // it moves; before, their reads jumped to the new whole-sample times (a step in the echoes). 10 (round 190ym, 190yf's
+    // owner decision D4 through the plugin quality gate): CPU rewrites whose output moves only at float precision (Ember's
+    // classic curve in float with LYNX's own log2 / exp2, …), and the FL-parity fixes of that round for FL imports
+    // (Vintage Phaser's 44 samples of latency among them). 16 (round 190yk; 11…15 are left to the rounds that run beside
+    // it): Vintage Phaser reports its up-sampler's 44 samples of latency, as FL does (the same fix as 190ym's 10, found
+    // apart; merge 190yt keeps the report from 10). 18 (round 190yu; 17 is round 190yt's): FL's render runs the plugin
+    // on silence before the song's first sample (1024…2304 samples, varying between FL runs; 1536 taken): Multiband
+    // Delay, Love Philter (then its play-start rate set-up), Vintage Chorus (then FL's flush, which keeps the smoothers),
+    // EQUO and Vocodex warm up that long on their first block; Vocodex renders without Draft in an export, as FL's "HQ"
+    // render does (before: 85 samples late against FL with Draft on). An imported FL Studio Mobile Rack FX runs 8 × 256
+    // samples of silence through its modules once (FL's start-up run), its Comb Filter starts on its pitch, its reverbs'
+    // modulation runs from the first call and its Gate reports FLM's 256 samples. The round's other parity fixes under
+    // 18 say so at their code ("Round 190yu (EffectSlot::engineRev 18)"). DSP health (also 18): Volume gate's steps
+    // switch at the same sample whatever the host's block size; Auto-pan's FL source runs on through a block when the
+    // host sends no song position; Distortion's tone filter keeps its response at every sample rate (a matched low pass
+    // in place of the cookbook's bilinear one); Glow Leveler's Opto classic voicing moves its idle response to the
+    // running rate (before: its 48 kHz coefficients at every rate); Corrode reads its moving delay through a windowed
+    // sinc (before: a four-point Lagrange read that lost up to 1.7 dB at 14.5 kHz at 44.1 kHz and 0.1 dB at 96 kHz).
+    // 19 (round 190yz; 17 and 18 are left to the rounds beside it): Lattice Mod's taps glide to a new delay time at most
+    // 0.9 sample per sample, as Echoform's 8 (fxaudit's click when Delay sync
+    // changes; before: the read heads swept the line at up to ~10x its speed). Fruity PanOMatic's LFO and gain ramps
+    // start one 512-frame FL call on (FL's mixer runs that call on silence before the song: its render test "Fruity
+    // PanOMatic.flp" had LYNX's gain curve 512 samples late).
+    // 20 (round 190zf; 19 is round 190yz's: Lattice Mod's bounded tap glide, PanOMatic's LFO start): Vocodex's internal
+    // carrier starts its keys 16 samples into the synth's running time, as FL's renders have it (Helium, Old_school:
+    // the operators that follow the running time were 16 samples late); the round's other effect parity fixes under 20
+    // say so at their code ("Round 190zf (EffectSlot::engineRev 20)").
+    // 22 (round 190zk; 21 is not used here: round 190zj's 21 is ChannelDef's): law 1 of LYNX's reverbs (Atrium, Epoch Verb, Foil Plate, Halo, Horizon) runs its tank without the
+    // 1e-18 offset (renders run with flush-to-zero), so a reverb that has heard nothing sleeps; the round's other fixes under 22 say so at their code.
+    // 23 (round 190zq, 190zj's Q1): in an imported FL project the mixer calls Fruity Squeeze once per FL tick, as FL's mixer
+    // does (RackRenderer.cpp flTickCallKind): its "silent call: untouched" test then stops the filter's ring where FL's does.
+    // Also 23 (round 190zu-A): a LYNX song whose channels and slots are all at 23 plays its automation inside the units it
+    // drives (RackState::unitSplit): a slot whose values move is called per sub-range of the 128-sample grid, the others whole.
+    // 24 (round 190zv-A; 23 is round 190zq's): Live's Auto Filter modulation as an .als import carries it
+    // (core/LiveAutoFilter.h, measured on Live 12 renders): a Peak Controller holding the hidden Auto Filter law (set only
+    // by that translator) follows the envelope per sample with the device's attack / release and smoother and reads its
+    // LFO where the Filter will be at the end of the next block (on the legacy device's 100-sample grid); a Filter in its
+    // Live law runs a state-variable filter and glides a moved cutoff across the block. Below 24 both play as before.
+    // Also 24 (round 191a, E-determinism 242d6c): in an imported FL project the mixer calls FL's Transporter and EQUO once
+    // per FL tick, as Fruity Squeeze at 23 (RackRenderer.cpp flTickCallKind24).
+    // (25 to 27: not used here; they are ChannelDef's.)
+    // 28 (round 191g-A): Glow Leveler's Opto classic voicing keeps its side chain's 48 kHz response at the other rates (its
+    // filters fitted once per rate to the 48 kHz design's level, VoiceMatch opto::Settings::rateSideChain; 48 kHz the
+    // same bits; before, the cookbook design at the running rate heard 14.5 kHz 1.6 dB louder at 96 kHz).
+    // (29 to 31: not used here; they are rounds 191h, 191i and 191j's.)
+    // 32 (round 191k-A, owner decision A2): Timeprism spreads each spectral frame's work over the next hop and reports
+    // that hop as latency to PDC (4096 + 1024 samples; core/Timeprism.h setRevision, spectral::Stft's deferred mode):
+    // the same output one hop later, bit for bit, without the ~88x block where Ultra's frame landed. Transporter is
+    // flushed at the music's end of an FL project's whole-song render, as FL's render does (Effect::flRenderEnd).
+    // Also 32 (round 191k-6, B-FacetEQ): the Pro-Q 4 translator fills Facet EQ's per-band dynamics (attack / release, external
+    // side chain, Free side-chain filter: FacetEq.h bandAttackParam0 …); below 32 its bands take the global times as before.
+    int engineRev = 32;
     std::string samplePath;                       // audio file the effect plays (Newtone/Newtime source sample); "" = none
     // When set (id or foreign), this built-in effect is a LYNX substitute for that missing third-party plugin
     // (core/PluginSubstitutes.h): the original reference is kept byte for byte, saved with the project, and the slot
@@ -1449,6 +1701,7 @@ struct EffectSlot
     // only when on ("ara"); FL hosts no ARA (an FL import never has it).
     bool ara = false;
     FlOrigin flOrigin;    // imported from FL: the original effect plugin (round 171e)
+    LiveOrigin liveOrigin; // imported from a Live set: the original device (round 190xe)
     InstanceTag instance; // runtime identity of the slot (never saved, not compared)
 
     bool operator== (const EffectSlot& o) const; // every field (Song.cpp)
@@ -1563,6 +1816,14 @@ struct RackDoc
     bool selectorFiltersCtrl = false;
     std::vector<RackVariation> variations;
     int selectedVariation = -1;
+    // round 190yz: the variation saved or recalled last (Live's "Latest Variation Launch" relaunches it); the session's
+    // own, not saved and not compared (−1 none)
+    struct SessionIndex
+    {
+        int value = -1;
+        bool operator== (const SessionIndex&) const noexcept { return true; }
+    };
+    SessionIndex latestVariation;
     // LYNX's own (decision D6, off by default): a Morph knob between variations A and B, and a glide on launch
     bool morphOn = false;
     int morphA = -1, morphB = -1;
@@ -1724,6 +1985,12 @@ struct MixerTrack
     bool toMaster = true;            // inserts: output to Master (besides the sends)
     float masterLevel = 1.0f;        // level of that route to Master (linear gain, 0..maxFaderGain; FL's route knob)
     float stereo = 0.0f;             // separation: -1 = widest, 0 = normal, +1 = mono (as in FL)
+    // Live 12's Split Stereo Pan Mode (round 190zp-B, audit C-sessionMixer 287434; Live 12 capture 190zp raw/lv-splitpan-*): the
+    // pan knob becomes two controls, the left input's place (panLeft) and the right input's (panRight), -1..1 (Live's 50L..50R,
+    // 50L / 50R by default = the input as it is); `pan` and the separation then rest. Saved only when on ("splitPan": [l, r]),
+    // so every other project's file and sound stay as they were (core/RackRenderer.cpp mixerMatrix).
+    bool splitPan = false;
+    float panLeft = -1.0f, panRight = 1.0f;
     std::uint32_t colour = 0;        // 0xFFRRGGBB; 0 = theme default
     bool invertPhase = false;
     bool swapChannels = false;
@@ -1757,6 +2024,12 @@ struct MixerTrack
     // Master (and its sends) as in FL — the hardware output is a parallel path
     int outputChannel = outputDefault;
     OutputMode outputMode = OutputMode::stereo;
+    // Issue #289 (round 190ya, a LYNX extra): where the insert's route to the Master lands. −1 = the Master's own pair
+    // as always; k ≥ 0 = Master channel k + 1 alone (masterMode: the mono sum (L+R)/2, the left or the right side) or,
+    // in stereo mode, channels k + 1 and k + 2. A channel the Master's layout lacks (Song::masterChannels) plays as −1.
+    // The route keeps its level knob, the insert's fader, pan and sends. Saved ("masterChannel", "masterMode").
+    int masterChannel = -1;
+    OutputMode masterMode = OutputMode::monoSum;
     // FL's mixer track menu "CPU › Allow threaded processing" (REA round 134): off = this insert always runs on the
     // audio thread itself (as do inserts holding a plugin whose own option is off)
     bool threaded = true;
@@ -1766,6 +2039,10 @@ struct MixerTrack
     // LYNX's folded mixer group (round 177a, an addition to FL's groups): set on a group's first strip, the group is shown
     // folded — only its bus strip when the group is a summing group, else a slim tab (mixerops::foldView). View only.
     bool folded = false;
+    // Issue #503 (round 190yv, core/TrackSpacers.h; REAPER's "Visual spacer", the Playlist's spacers' twin): an empty band
+    // right of this strip in the Pattern layout's Mixer, to set groups of strips apart. View only, no group meaning (FL's
+    // own Separator above keeps that); saved ("spacerAfter") only when on.
+    bool spacerAfter = false;
     // FL's "Layout › Dock to" (.flp insert flags bits 6-7 = dock 0 left / 1 middle / 2 right): the strip is shown in the
     // left block, the middle or the right block of the mixer
     MixerDock dock = MixerDock::middle;
@@ -1817,6 +2094,10 @@ struct MixerTrack
     CrossfadeAssign crossfade = CrossfadeAssign::none;
     // LYNX extra, round 190tj (issue #358, core/ItemNotes.h): the insert's notes in the Notes window. Saved ("notes").
     std::string notes;
+    // Round 190zk (audit M-pdcReplan 31f7b4, issue #427): the insert's runtime identity (never saved, not compared), as a
+    // channel's or a slot's: a rebuild after inserts were put in, removed or moved finds each insert's running delay
+    // compensation and the renderer's state of it by this tag, not by its number
+    InstanceTag instance;
     bool operator== (const MixerTrack&) const = default; // (Online Sessions P2: entity comparison, round 169b)
 };
 
@@ -1882,7 +2163,7 @@ struct Note
     int key = 60;             // MIDI; 60 = C4 (FL's C5)
     float velocity = 0.78f;   // 0..1
     float pan = 0.0f;         // -1..1 (per note, as in FL)
-    float finePitch = 0.0f;   // cents of a semitone, -120..120
+    float finePitch = 0.0f;   // cents, -1200..1200 as FL (core/NoteFinePitch.h; ±120 before round 191z)
     bool muted = false;       // disabled note (does not play, stays in the pattern)
     bool slide = false;       // glides the sounding note to this pitch (without retriggering), as in FL
     bool porta = false;       // inverts the channel's porta on this note (the note glides from the previous one; as in FL)
@@ -1940,6 +2221,10 @@ constexpr int noteColourCount = 16;
 // Swing delay (FL's formula, docs/analise/REA_rodada3.md §3): only notes whose nearest step
 // is odd move, with triangular weight by distance to the grid; half a step at swing 1.
 std::int64_t swingDelay (std::int64_t start, float swing, float channelMix = 1.0f) noexcept;
+// Issue #479 (round 190yt): the swing value the scheduler takes for `song` (playedTiming / schedulePatternLoop's `swing`):
+// Song::swing, or with Song::swingEighths on 1 + Song::swing, which swingDelay reads as the same amount on eighths. A
+// project's swing is 0…1 (clamped when it is loaded or set), so a value above 1 never meant anything else.
+inline float scheduledSwing (float swing, bool eighths) noexcept { return eighths && swing > 0.0f ? 1.0f + std::min (swing, 1.0f) : swing; }
 
 // What an automation clip controls. Values always 0..1 (like the model's knobs).
 enum class AutomationTargetKind : std::uint8_t
@@ -1961,8 +2246,69 @@ enum class AutomationTargetKind : std::uint8_t
     // Live's crossfader (round 190kc, the Main track's CrossFade): 0..1 = left..right (Song::crossfader -1..1)
     crossfader,
     // index = modulator (Song::modulators): a Macro modulator's knob (round 190ox; LYNX's own). 0..1 = its value
-    modulatorMacro
+    modulatorMacro,
+    // index = mixer track: its stereo separation knob (round 190zc, audit C-automation a324c5; FL's 0x1FC2, ±64):
+    // 0..1 = MixerTrack::stereo −1..1. New in 0.1.35: no older project holds it, so nothing they play changes
+    mixerStereo,
+    // Round 190zh (audit C-automation a324c5, the rest of FL's mixer and global targets). Each is new in 0.1.35, so no
+    // older project holds one and nothing it plays changes (an .flp imported before kept such a clip without a target).
+    // The values are FL's: its setter maps a clip value v to min + Round (Round (v · 2^30) · 2^-30 · (max − min)), both
+    // Round to even (fltarget::raw below; REA_rodada190zh).
+    // index = mixer track, slot = effect slot: the slot's on / off switch (FL 0x1F00, 0…1: on above 0.5)
+    effectEnabled,
+    // index = mixer track, param = fltarget::eqParam (quantity · 3 + band): the track's built-in EQ (FL 0x1FD0 +
+    // quantity · 8 + band; gain −1800…1800 = ±18 dB, frequency and width 0…65536)
+    mixerEq,
+    // the toolbar's master pitch (FL 0x40000002, −1200…1200 cents; Song::masterPitch)
+    masterPitch,
+    // the main swing (FL 0x40000001, 0…128; Song::swing = raw / 128)
+    swing
 };
+
+// Round 190zh: FL's values for the automation targets above (and the conversions back for a knob's value)
+namespace fltarget
+{
+// FL's normalised setter (FLEngine 0x1046a70, every case under flag 0x20): the clip value as an integer of 2^30, then the
+// control's min + Round (that · 2^-30 · (max − min)); Round is to even (the tempo's law, REA_rodada190xg §3)
+inline int raw (float v, int lo, int hi) noexcept
+{
+    const auto clip = std::nearbyint ((double) std::clamp (v, 0.0f, 1.0f) * 1073741824.0);
+    return lo + (int) std::nearbyint (clip * ((double) (hi - lo) / 1073741824.0));
+}
+inline bool slotOn (float v) noexcept { return raw (v, 0, 1) > 0; } // (FL: on = 0 < raw)
+inline float masterPitchCents (float v) noexcept { return (float) raw (v, -1200, 1200); }
+inline float masterPitchValue (float cents) noexcept { return std::clamp ((cents + 1200.0f) / 2400.0f, 0.0f, 1.0f); }
+inline float swingAmount (float v) noexcept { return (float) raw (v, 0, 128) / 128.0f; }
+inline float swingValue (float swing) noexcept { return std::clamp (swing, 0.0f, 1.0f); }
+// the EQ: param = quantity · 3 + band (quantity 0 gain, 1 frequency, 2 width; band 0…2), FL's id 0x1FD0 + quantity · 8 + band
+constexpr int eqParams = 9;
+constexpr int eqParam (int quantity, int band) noexcept { return quantity * 3 + band; }
+constexpr bool eqValid (int param) noexcept { return param >= 0 && param < eqParams; }
+inline float eqGainDb (int raw) noexcept { return (float) std::clamp (raw * 0.01, -18.0, 18.0); } // (FlpImport's reading)
+inline float eqHz (int raw) noexcept { return (float) std::clamp (10.0 + 159.9 * (std::pow (101.0, raw / 65536.0) - 1.0), 10.0, 16000.0); }
+inline float eqWidth (int raw) noexcept { return (float) std::clamp (raw / 65536.0, 0.0, 1.0); }
+inline float eqValueOf (int param, int raw) noexcept
+{
+    return param / 3 == 0 ? eqGainDb (raw) : param / 3 == 1 ? eqHz (raw) : eqWidth (raw);
+}
+// a clip value's EQ quantity (dB, Hz or width)
+inline float eqFromValue (int param, float v) noexcept
+{
+    return eqValueOf (param, param / 3 == 0 ? raw (v, -1800, 1800) : raw (v, 0, 65536));
+}
+// the clip value of an EQ quantity (the knob's place, for a clip made from it)
+inline float eqToValue (int param, float x) noexcept
+{
+    double r = 0.0;
+    if (param / 3 == 0)
+        r = ((double) x * 100.0 + 1800.0) / 3600.0;
+    else if (param / 3 == 1)
+        r = std::log ((std::max ((double) x, 10.0) - 10.0) / 159.9 + 1.0) / std::log (101.0);
+    else
+        r = x;
+    return (float) std::clamp (r, 0.0, 1.0);
+}
+} // namespace fltarget
 
 namespace leveladjust
 {
@@ -2093,11 +2439,12 @@ struct Pattern
     // The pattern's set length: lengthTicks, or 0 (automatic) for a draft length once the pattern has notes (round 190uf)
     std::int64_t setLength() const noexcept { return draftLength && (! notes.empty() || ! autoNotes.empty()) ? 0 : lengthTicks; }
 
-    bool hasStep (int channel, int step) const noexcept;
+    // (round 190y6, issue #451: `unit` = the row's step length, rowgrid::stepTicks; FL's step by default)
+    bool hasStep (int channel, int step, int unit = ticksPerStep) const noexcept;
     // A muted note on the step counts as an empty step. Turning a step off deletes its notes, or with `muteRemoved` (FL's
     // Channel Rack option "Mute removed steps") mutes them; turning it on with `muteRemoved` unmutes them, data and all,
     // without it adds a new note (as FL's SetStep, REA round 169f: a muted note there is left alone).
-    void toggleStep (int channel, int step, bool muteRemoved = false);
+    void toggleStep (int channel, int step, bool muteRemoved = false, int unit = ticksPerStep);
     // the same for automation `automation`'s step on its automation clip row (round 190ow; autoNotes, no mute option:
     // FL's automation clip channels have no "Mute removed steps" state worth keeping)
     bool hasAutoStep (int automation, int step) const noexcept;
@@ -2250,6 +2597,10 @@ struct Automation
     // FL's mute light of the automation clip channel (round 190ow; .flp channel event 0x00): a muted clip drives
     // nothing, neither from the Playlist nor from its steps. Saved as "muted" when set.
     bool muted = false;
+    // Round 190wr: set only on the copy a stem / freeze / bounce render plays, where the automation's target was taken
+    // away (takeTargetAway): it drives nothing, but its clips still cut FL's ticks (RackState::flChangeTicks) where the
+    // song's own render cuts them, so every instrument plays in the same pieces as in the song. Never saved.
+    bool cutsOnly = false;
     bool reranged() const noexcept { return rangeMin != pointsMin || rangeMax != pointsMax; }
     float rerange (float v) const noexcept; // a played value from pointsMin..pointsMax into rangeMin..rangeMax
     float mapLive (float v) const noexcept; // applies the curve
@@ -2266,6 +2617,18 @@ struct Automation
     std::int64_t length() const noexcept; // tick of the last point (minimum 1)
     bool operator== (const Automation&) const = default;
 };
+
+// Round 190wr: a render copy (a channel's freeze stem, a stem / bounce render, the frozen song's projection) takes an
+// automation's target away. The pieces the renderer cuts the song into follow every bound automation clip of an
+// imported FL project (round 190tk), and FL's engines do not all make the same samples in other pieces (Harmless,
+// 3x Osc's noise): with the cuts gone, Thief's frozen Synth Bass and White Noise were +2.6 / +2.8 dB off their sound in
+// the song. The automation keeps cutting where it did (Automation::cutsOnly) and drives nothing.
+inline void takeTargetAway (Automation& a) noexcept
+{
+    if (a.target.kind != AutomationTargetKind::none)
+        a.cutsOnly = true;
+    a.target = {};
+}
 
 // Round 177b: LYNX's modulators (not FL: FL's controllers stay as they are). A modulator moves its targets around their
 // own value (relative, as Bitwig's and Live's "Mod"): the played value = clamp (the knob's value, or its automation, +
@@ -2519,6 +2882,9 @@ struct MidiLink
     // The reference DAW's mapping range (round 190ef, core/RemoteMap.h; Live's Mapping Browser "Min" / "Max"): the
     // controller's travel covers min..max of the control (0..1 positions); min above max inverts the mapping.
     float min = 0.0f, max = 1.0f;
+    // Round 190zb (LYNX extra, core/MidiLearnDetect.h): what the controller sends: 0 a position (FL's only kind for a plain
+    // MIDI controller), 1 a 14-bit pair (CC n + CC n + 32), 2...4 an endless encoder's steps (midilearn::Encoding)
+    int encoding = 0;
 
     MidiLink() = default;
     MidiLink (int controller, int midiChannel, AutomationTarget control) : cc (controller), channel (midiChannel), target (control) {}
@@ -2526,7 +2892,7 @@ struct MidiLink
     // Has the link anything a plain learned link lacks?
     bool hasSettings() const noexcept
     {
-        return port >= 0 || ! formula.empty() || smooth || smoothing != 469 || omni || mode != 0 || min != 0.0f || max != 1.0f;
+        return port >= 0 || ! formula.empty() || smooth || smoothing != 469 || omni || mode != 0 || min != 0.0f || max != 1.0f || encoding != 0;
     }
     bool operator== (const MidiLink&) const = default;
 };
@@ -2572,8 +2938,19 @@ enum class RemoteAction : std::uint8_t
     // marks them in the Control Bar; DOC Live 12 manual 30.2 "Switches and buttons — Among them [...] the Control Bar's
     // tap tempo, metronome and transport controls"; STR live-exe-strings-u16.txt 2180-2186, 5273: "Arrangement Overdub",
     // "Arrangement Loop switch", "Punch-in switch", "Punch-out switch"]. Appended: saved projects keep their numbers.
-    overdub, loopSwitch, punchIn, punchOut
+    overdub, loopSwitch, punchIn, punchOut,
+    // round 190yz (ledger A-InstrumentRack:6.0:e1d1f5, B-LiveAudioEffectRack:3.0:42455c): Live 12's mappable rack variation
+    // commands [SHOT rest035_190yo/raw/l15z.png: Map Mode's strip under the variations' "New" — ▶, ↓, ↑, the value box,
+    // "Last"; raw/hall.png: their info texts "Variation Launch" (the selected variation), "Variation Down" / "Variation Up"
+    // (move the highlighted selection), "Variation Select" (an endless encoder scrolls through them), "Latest Variation
+    // Launch" (the last saved or recalled one)] and "New". The rack is RemoteMapping::target: the automation target of its
+    // published parameters (channelParam: a channel's rack, effectParam: a mixer slot's; param 0). Appended.
+    rackVariationLaunch, rackVariationUp, rackVariationDown, rackVariationSelect, rackVariationLatest, rackVariationNew
 };
+constexpr bool isRackCommand (RemoteAction a) noexcept
+{
+    return a >= RemoteAction::rackVariationLaunch && a <= RemoteAction::rackVariationNew;
+}
 // A mapping of a computer key (Key Map Mode), or of a MIDI controller / key to something other than a parameter (MIDI
 // Map Mode; a parameter's MIDI mapping is a MidiLink, FL's storage). Saved with the project (the reference saves key
 // and MIDI mappings with the set).
@@ -2586,7 +2963,7 @@ struct RemoteMapping
     int port = -1;    // MIDI: the input device's port number (-1 = none), as MidiLink::port
     int key = 0;      // computer key: its upper-case character or JUCE key code, no modifiers
     RemoteAction action = RemoteAction::parameter;
-    AutomationTarget target; // parameter
+    AutomationTarget target; // parameter; a rack command: the rack (isRackCommand)
     int track = -1, scene = -1; // clipSlot: both; trackStop: track; sceneLaunch: scene
     float min = 0.0f, max = 1.0f; // parameter: the range (a key toggles between them)
     bool operator== (const RemoteMapping&) const = default;
@@ -2697,6 +3074,9 @@ struct PlaylistTrack
     // LYNX extra, round 190so (issue #293, REAPER's "Pin tracks to top of arrange view"; core/PinnedTracks.h): the row stays
     // in a band at the top of the Playlist while the other tracks scroll. View only; saved ("playlistTracksPinned").
     bool pinned = false;
+    // LYNX extra, issue #503 (round 190yr, REAPER's "Visual spacer"; core/TrackSpacers.h): an empty band under the row in the
+    // Pattern layout's Playlist. View only; saved ("playlistTrackSpacers").
+    bool spacerBelow = false;
     // LYNX extra, round 190pe (P20): the track's versions (TrackVersion); empty = none, the track as always. With some,
     // there are at least two and versions[activeVersion] holds only its name. They belong to the arrangement with index
     // `versionArrangement` (clips are per arrangement; the lanes and the mixer are shared). Saved ("playlistTrackVersions").
@@ -2706,6 +3086,10 @@ struct PlaylistTrack
     // LYNX extra, round 190tj (issue #358, core/ItemNotes.h): the track's notes in the Notes window. Saved
     // ("playlistTrackNotes").
     std::string notes;
+    // Live 12's Link Tracks (round 190zp-B, audit 611380; core/LinkTracks.h): tracks with the same number > 0 are linked (a
+    // time selection and clip edits on one apply to the others in the Clip-launch Arrangement); 0 = not linked. Saved only
+    // when set ("playlistTrackLinks"), so a project without links stays byte-identical.
+    int linkGroup = 0;
     bool operator== (const PlaylistTrack&) const = default;
 };
 
@@ -3084,6 +3468,25 @@ struct Song
     // LYNX's own timing (the value at each piece's start, a piece of at most 128 samples); > 0 = FL's, on ticks of this
     // PPQ (an imported .flp: its file's PPQ; saved as "flAutomationPpq").
     int flAutomationPpq = 0;
+    // Round 191k-A (ChannelDef::engineRev 32; FL 2026's /R renders flr/keep/end_lim*: FL's render equals LYNX's with the
+    // last note one tick shorter, to int16 rounding): FL's render of an FL project stops one tick of flAutomationPpq
+    // before the song's end, so a note still held there is released there (its release then rings out). Set by
+    // makeExportSong on a whole-song export of an FL import (the music's end minus one FL tick); 0 = none. Not saved.
+    std::int64_t flRenderStop = 0;
+    // Round 191k-A (EffectSlot::engineRev 32): the music's end in that same render (set with flRenderStop): FL's render
+    // stops the transport there and its effects get Effect::flRenderEnd() (RackRenderer, between two calls). Not saved.
+    std::int64_t flRenderEnd = 0;
+    // Round 190wv (0.1.35, W4 E-tempoMap): how a moving tempo (tempo automation, FL's pattern Tempo events) moves the song
+    // on. 1: FL's law — the tempo holds over each tick of the FL timing's PPQ (flAutomationPpq; LYNX's own songs FL's
+    // default 96) at the tempo of the tick's start, whatever the audio block; FL's render of a 90 → 180 BPM ramp matches
+    // it within half a sample. 0 (every project saved before 0.1.35): the tempo at each audio block's start holds for the
+    // whole block. Hidden: saved as "tempoRev" with a moving tempo only; new songs and imports get 1, a file without the
+    // key 0 when its tempo moves (the newest when it does not: nothing differs until a tempo change is added).
+    // 2 (round 190xg, core/TempoMap.h): also FL's reading of a tempo clip — the clip's time runs on (float) (1 / PPQ)
+    // beats per FL tick, and the tempo is FL's integer of 0.001 BPM (FL's renders of 42 test ramps and Thief's to the
+    // sample). A file saved with 1 keeps 1.
+    static constexpr int newestTempoRev = 2;
+    int tempoRev = newestTempoRev;
     // round 190fg: the meter's denominator (a beat is a 1/beatUnit note; Meter). 4 in every project before 0.1.28;
     // saved only when it is not 4. A launched scene with its own "n / d" sets both.
     int beatUnit = 4;
@@ -3091,6 +3494,10 @@ struct Song
     std::int64_t barTicks() const noexcept { return meter().bar(); }   // a bar of the song's meter, in ticks
     std::int64_t beatTicks() const noexcept { return meter().beat(); } // one of its beats, in ticks
     float swing = 0.0f; // 0..1: delays off-beat sixteenth notes (like the swing of FL's Channel Rack)
+    // Issue #479 (round 190yt, a LYNX extra; FL has no such switch): the swing moves the off-beat eighths (the "and" of
+    // each beat) instead of the off-beat sixteenths, by FL's law on a grid of eighths (100 % = a dotted eighth + a
+    // sixteenth; about 67 % lands the "and" on the beat's triplet). Off by default; saved ("swingEighths") only when on.
+    bool swingEighths = false;
     // the seed of the notes' Chance and Velocity Range draws (round 187c, core/NoteChance.h); saved, "New chance seed"
     std::uint32_t chanceSeed = 0;
     std::vector<std::string> channelGroups; // the Channel Rack's filter groups (FL's "All" dropdown), by name
@@ -3124,6 +3531,9 @@ struct Song
     bool loopOff = false;
     // round 190pa (P14, LYNX extra): the range on chosen tracks (empty: none); FL's time selection above is apart
     TrackRange trackRange;
+    // round 190y2 (issue #426, REAPER's Shift+drag "add to razor selection"): the set's other ranges, after trackRange
+    // (core/RangeEdit.h rangesOf / setRanges keep the set normalised). Saved with the project ("moreRanges").
+    std::vector<TrackRange> moreRanges;
     // round 190pa (P21, core/AutomationModes.h): the automation write mode, 0 = Read (FL's Record automation, the
     // default), 1 Touch, 2 Latch, 3 Write. Saved with the project ("automationWriteMode", only when not Read).
     int automationWriteMode = 0;
@@ -3152,7 +3562,7 @@ struct Song
         for (auto& l : midiLinks)
             fn (l.target);
         for (auto& m : remoteMappings) // round 190ef
-            if (m.action == RemoteAction::parameter)
+            if (m.action == RemoteAction::parameter || isRackCommand (m.action)) // (round 190yz: a rack command's rack)
                 fn (m.target);
         for (auto& v : initialValues)
             fn (v.target);
@@ -3350,6 +3760,20 @@ struct Song
     // mixer's centre 0 dB, +3 dB on the side panned to), triangular = linear (the louder side stays at the level, the
     // other falls to 0). It sets the mixer inserts' pan (FLEngine FUN_0127b050) and the FL Sampler voices' pan.
     bool panTriangular = false;
+    // Round 190zu-C (E-panLaws 822115, owner decision 12 = (a)): the mixer's pan law after FL's two, as REAPER / Pro Tools
+    // name them: 0 = FL's (panTriangular above, as every project before); 1 = constant power −3 dB; 2 = −4.5 dB; 3 = −6 dB
+    // (linear); 4 = 0 dB (balance). Inserts and the Master (RackRenderer panLawGains); the Sampler channels' own pan keeps
+    // FL's law. Saved ("panLawDb") only when not 0; an .flp export writes FL's law (panTriangular).
+    std::uint8_t panLawDb = 0;
+    // Issue #289 (round 190ya, a LYNX extra; FL Studio's Master is stereo): the Master's channel count, 2 (stereo, every
+    // project before), 6 (5.1), 8 (7.1) or 12 (7.1.4); core/Surround.h names the channels. Channels 1-2 are the Master's
+    // own pair (its effects, EQ, pan); the others take the inserts routed to them (MixerTrack::masterChannel), pass its
+    // fader and mute, and leave on the device outputs after the Master's pair (or fold to stereo, below). Saved only
+    // when not 2 ("masterChannels"); an .flp / .als export writes the stereo mix.
+    int masterChannels = 2;
+    // Issue #289 (round 190ya): "Fold down to stereo for monitoring" — the Master's channels play folded into its pair
+    // (ITU-R BS.775, core/Surround.h) even on a device that has the outputs. A stereo export always folds. Saved when on.
+    bool masterFoldDown = false;
     // FL's levels for hosted plugins (round 190ad, REA_rodada190ad.md): Fruity Wrapper scales a plugin's output by the
     // host's pan kernel of (channel pan, 2 × the channel volume curve), i.e. √2 (+3.01 dB) at the centre where LYNX's
     // own channel law is 1, and sends a note's velocity as round(128 v) where LYNX sends round(127 v). On: this
@@ -3602,5 +4026,13 @@ int applyBounce (Song& song, int track, const std::string& samplePath, std::int6
 // The first channel (rack order) with notes in pattern `pattern`, −1 if none: FL's "Select first channel with notes
 // when the pattern changes" (FLEngine FUN_00e67f20 over the channels' note counts, REA_rodada167j §5).
 int firstChannelWithNotes (const Song& song, int pattern) noexcept;
+
+// Issue #479 (round 190yr): what FL's swing can move in pattern `pattern`, for the hint the Swing knob gives. `moves`: a
+// note (not muted) starts near an odd 1/16 step (FL's off-beat sixteenths, the ones swingDelay moves) on a channel whose
+// Swing mix is above 0. Otherwise why nothing is heard: no notes, no note on an off-beat sixteenth (eighth notes and
+// beats only), or the channels with off-beat notes have Swing mix 0 %. With Song::swingEighths on (round 190yt) the same
+// on the grid of eighths: `moves` means a note near an off-beat eighth, `noOffbeatSixteenths` none there.
+enum class SwingReach { moves, noNotes, noOffbeatSixteenths, swingMixZero };
+SwingReach swingReach (const Song& song, int pattern) noexcept;
 
 } // namespace lynx

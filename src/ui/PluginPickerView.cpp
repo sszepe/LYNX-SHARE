@@ -1,7 +1,9 @@
 #include "ui/PluginPickerView.h"
+#include "engine/SafeText.h"
 
 #include "core/PickerView.h"
 #include "core/PluginCatalog.h"
+#include "core/ToolsGuideCatalog.h"
 #include "ui/AutomationUi.h"
 #include "ui/BrowserComponent.h"
 #include "ui/DemoMode.h"
@@ -10,7 +12,10 @@
 #include "ui/PluginThumbs.h"
 #include "ui/QuickPick.h"
 #include "ui/Theme.h"
+#include "ui/UiTrace.h"
+#include "ui/Motion.h" // (round 190yl: the fade token)
 #include "ui/ValueControl.h"
+#include "ui/Motion.h" // (round 190wd)
 
 #if JUCE_WINDOWS
  #ifndef WIN32_LEAN_AND_MEAN
@@ -133,7 +138,7 @@ public:
                     return t.bounds;
         if (row == 1)
             for (int i = 0; i < tabs.count() && i < (int) tabRects.size(); ++i)
-                if (juce::String::fromUTF8 (tabs.name (i).c_str()) == name || tr (juce::String::fromUTF8 (tabs.name (i).c_str())) == name)
+                if (lynx::utf8text::toJuce (tabs.name (i)) == name || tr (lynx::utf8text::toJuce (tabs.name (i))) == name)
                     return tabRects[(std::size_t) i];
         return {};
     }
@@ -145,7 +150,10 @@ public:
         setWantsKeyboardFocus (true);
         setOpaque (true);
         collectTiles();
-        setAlpha (0.0f); // FL fades the picker in; the mouse waits until it is mostly there
+        // FL fades the picker in; the mouse waits until it is mostly there (round 190wd: not with Settings › General ›
+        // Animations off, which snaps every other fade)
+        fade = ui::motion::enabled() ? 0.0f : 1.0f;
+        setAlpha (fade);
         openedAt = t0;
         startTimerHz (60);
         buildMs = juce::Time::getMillisecondCounterHiRes() - t0;
@@ -166,6 +174,10 @@ public:
         const auto scale = display != nullptr ? display->scale : 1.0;
         backdrop = pickerlook::captureScreen ((logical.toDouble() * scale).toNearestInt());
         backdropShown = {};
+        // round 190y4 (audit row 298): with the screen's picture, the fade-in is painted over it (fadesInPaint) and the
+        // window stays opaque
+        if (fadesInPaint())
+            setAlpha (1.0f);
     }
 
     void parentHierarchyChanged() override
@@ -201,10 +213,28 @@ public:
 
     void paint (juce::Graphics& g) override
     {
+        const uitrace::Scope scope ("plugin picker: paint", true, g.getClipBounds()); // (round 190y4: LYNX_TRACE_UI, the slow ones)
         const auto pixelScale = g.getInternalContext().getPhysicalPixelScaleFactor();
         if (pixelScale != paintScale && ! isTimerRunning())
             startTimerHz (60); // (the pictures are refitted for the new display scale)
         paintScale = pixelScale;
+        // round 190y4 (audit row 298): the fade-in over the screen's picture taken before the picker showed (the window
+        // itself stays opaque; see fadesInPaint)
+        const auto fading = fade < 1.0f && fadesInPaint();
+        if (fading)
+        {
+            if (! backdropNative.isValid())
+                backdropNative = juce::NativeImageType().convert (backdrop);
+            g.drawImage (backdropNative, getLocalBounds().toFloat());
+            g.beginTransparencyLayer (fade);
+        }
+        paintContent (g, pixelScale);
+        if (fading)
+            g.endTransparencyLayer();
+    }
+
+    void paintContent (juce::Graphics& g, double pixelScale)
+    {
         paintVeil (g, pixelScale);
 
         // FL's titles over the halves, on the All tab only
@@ -397,13 +427,46 @@ public:
         return false;
     }
 
+    // Round 190wt (audit W3 C-pluginPicker B01 / C01): what a built-in plugin is for, in one sentence: the first sentence of
+    // its Tools guide text (core/ToolsGuideCatalog.h, the site's catalogue, already in the i18n tables). Empty for a
+    // third-party plugin.
+    static juce::String purposeOf (const Tile& tile)
+    {
+        // (round 190zc-W, C-pluginPicker 0ad34a: LYNX's own Pitch shift / Frequency shifter / Pitch correction are listed as
+        // "{0} (LYNX SHARE)" next to FL's look-alikes: matched without the mark, the exact spelling first ("Frequency
+        // shifter" is LYNX's, "Frequency Shifter" FL's), so each near-duplicate's hint says what that one does)
+        auto wanted = tile.name.trim();
+        if (const auto mark = tr ("{0} (LYNX SHARE)", { juce::String() }).trim(); mark.isNotEmpty() && wanted.endsWith (mark))
+            wanted = wanted.dropLastCharacters (mark.length()).trim();
+        const toolsguide::catalog::Plugin* found = nullptr;
+        for (int pass = 0; pass < 2 && found == nullptr; ++pass)
+            for (const auto& p : toolsguide::catalog::plugins)
+                if ((pass == 0 ? wanted == lynx::utf8text::toJuce (p.name) : wanted.equalsIgnoreCase (lynx::utf8text::toJuce (p.name)))
+                    && (juce::String (p.id).startsWith ("gen-") == tile.generator))
+                {
+                    found = &p;
+                    break;
+                }
+        if (found == nullptr)
+            return {};
+        const auto text = tr (found->what);
+        for (const auto* end : { ". ", "\xe3\x80\x82", "\xef\xbc\x8e" }) // ". ", "。", "．"
+            if (const auto at = text.indexOf (lynx::utf8text::toJuce (end)); at > 0)
+                return text.substring (0, at + (end[0] == '.' ? 1 : (int) lynx::utf8text::toJuce (end).length()));
+        return text;
+    }
+
     ui::Hint hintAt (juce::Point<int> p) override
     {
         ui::Hint h;
         if (const auto i = tileAt (p); i >= 0)
-            h.text = tiles[(std::size_t) i].name + " — "
-                     + (tiles[(std::size_t) i].generator ? tr ("double-click, right-click or Enter: a new channel; drag it onto the Channel Rack (onto a channel: replaces its instrument)")
-                                                         : tr ("double-click, right-click or Enter: into the selected mixer insert; drag it onto a mixer insert or one of its slots"));
+        {
+            const auto& tile = tiles[(std::size_t) i];
+            const auto purpose = purposeOf (tile);
+            h.text = tile.name + " — " + (purpose.isNotEmpty() ? purpose + " " : juce::String())
+                     + (tile.generator ? tr ("double-click, right-click or Enter: a new channel; drag it onto the Channel Rack (onto a channel: replaces its instrument)")
+                                       : tr ("double-click, right-click or Enter: into the selected mixer insert; drag it onto a mixer insert or one of its slots"));
+        }
         else if (const auto k = tabAt (p); k >= 0)
             h.text = tabLabel (k) + " — " + tr ("point at a category to show it; click it to open it in the Browser");
         return h;
@@ -564,7 +627,15 @@ private:
             c();
     }
 
-    bool ready() const noexcept { return getAlpha() >= 0.75f || dragging; } // (FL: the mouse waits for 75 % of the fade)
+    bool ready() const noexcept { return fade >= 0.75f || dragging; } // (FL: the mouse waits for 75 % of the fade)
+
+    // Round 190y4 (audit row 298): on Windows a desktop window whose alpha is below 1 is a layered window: JUCE draws each
+    // of its frames into a GDI-compatible bitmap, reads it back from the GPU and copies the whole screen-sized window
+    // (and again at every alpha step), then makes a new swap chain when the alpha reaches 1. The picker's first frame and
+    // its 140 ms fade went that way. With the screen's picture (taken anyway for the
+    // veil) the fade is painted instead: that picture, then the picker over it at the fade's opacity, in an opaque window.
+    // Without one (Linux, macOS: no picture of the screen) the window's alpha fades as before.
+    bool fadesInPaint() const noexcept { return backdrop.isValid(); }
 
     void startTileDrag (int i)
     {
@@ -641,11 +712,19 @@ private:
             return;
         }
         const auto now = juce::Time::getMillisecondCounterHiRes();
-        if (getAlpha() < 1.0f)
-            setAlpha ((float) juce::jlimit (0.0, 1.0, (now - openedAt) / fadeMs));
+        if (fade < 1.0f)
+        {
+            fade = (float) juce::jlimit (0.0, 1.0, (now - openedAt) / fadeMs);
+            if (fadesInPaint())
+                repaint();
+            else
+                setAlpha (fade);
+            if (fade >= 1.0f)
+                backdropNative = {}; // (painted only while fading)
+        }
 
         // the pictures: decoded and scaled to their shown size on a worker thread, a few at a time
-        bool waiting = getAlpha() < 1.0f || inFlight > 0;
+        bool waiting = fade < 1.0f || inFlight > 0;
         bool nativeMissing = false;
         for (int i = 0; i < (int) tiles.size(); ++i)
         {
@@ -1156,7 +1235,8 @@ private:
     PluginPickerTargets targets;
     std::vector<Tile> tiles;
     pickerview::Tabs tabs;
-    juce::Image backdrop, backdropShown;
+    juce::Image backdrop, backdropShown, backdropNative; // (backdropNative: the screen's picture as drawn during the fade)
+    float fade = 1.0f;                                   // round 190y4: the fade-in, 0..1
     mutable std::vector<juce::Rectangle<int>> tabRects;
     mutable juce::Rectangle<int> tabLayoutFor;
     mutable int genTabFont = 19, fxTabFont = 19, tabRowHeight = 0;
@@ -1174,13 +1254,21 @@ private:
     juce::Component::SafePointer<juce::Component> dragContainerOwner;
     float wheelAccum = 0.0f;
     double buildMs = 0.0, openedAt = 0.0, lastRenderingSeen = 0.0;
-    static constexpr double fadeMs = 140.0;
+    static constexpr double fadeMs = ui::motion::fastMs; // (round 190yl, audit K-animation 7aa8a2: the motion token; was 140)
 };
 } // namespace
 
 std::unique_ptr<juce::Component> makePluginPickerView (AudioEngine& engine, PluginPickerTargets targets)
 {
     return std::make_unique<PluginPickerView> (engine, std::move (targets));
+}
+
+juce::String pluginPickerPurposeForCheck (const juce::String& name, bool generator)
+{
+    Tile tile;
+    tile.name = name;
+    tile.generator = generator;
+    return PluginPickerView::purposeOf (tile);
 }
 
 void takePluginPickerBackdrop (juce::Component& view, juce::Rectangle<int> screenArea)

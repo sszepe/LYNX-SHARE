@@ -1,5 +1,6 @@
 ---
-source: cbd205f138
+source: a5e400b4e0
+review: machine-translated, native review due in 0.1.36 (round 190xn)
 ---
 ![Die MIDI-Seite der Einstellungen: Eingabegeräte, Ausgabegeräte mit Master-Sync und externer Sync](/assets/img/wiki/settings-midi.webp)
 
@@ -29,27 +30,27 @@ LYNX SHARE nimmt Noten und Controller-Bewegungen von jedem MIDI-Eingabegerät en
 ## Einen Regler mit einem Parameter verknüpfen
 
 1. Klicke in LYNX SHARE mit rechts auf den Regler oder Fader.
-2. Wähle `Mit MIDI-Controller verknüpfen (einen Regler am Controller bewegen)`.
+2. Wähle `Schnellverknüpfung: einen Regler am Controller bewegen (LYNX)`.
 3. Bewege den Regler oder Fader an deiner Hardware. Die Verknüpfung steht.
 
 Die Verknüpfung wird mit dem Projekt gespeichert. Um sie zu entfernen, klicke erneut mit rechts auf den Regler und wähle `Controller-Verknüpfung lösen`. Der Menüeintrag zeigt die verwendete CC-Nummer.
 
 | Befehl | Taste | Was er tut |
 |---|---|---|
-| `Mit Controller verknüpfen...` | none | Öffnet das Fenster `Fernsteuerungs-Einstellungen` für den Regler, in dem du seine Verknüpfung von Hand siehst und einstellst (unten) |
+| `Mit Controller verknüpfen...` | keine | Öffnet das Fenster `Fernsteuerungs-Einstellungen` für den Regler, in dem du seine Verknüpfung von Hand siehst und einstellst (unten) |
 | `Globale Verknüpfung überschreiben...` | keine | Erzeugt eine Verknüpfung, die in jedem Projekt gilt. Sie wird in den Einstellungen gespeichert, nicht im Projekt |
-| `Globale Verknüpfung überschreiben... (für alle Projekte: Regler am Controller bewegen)` | none | Legt eine globale Verknüpfung in einem Schritt an: Bewege als Nächstes den Hardware-Regler. Der Eintrag ohne die Klammern öffnet stattdessen das Fenster `Einstellungen für globale Verknüpfung` |
+| `Globale Schnellverknüpfung, für alle Projekte: einen Regler am Controller bewegen (LYNX)` | keine | Legt eine globale Verknüpfung in einem Schritt an: Bewege als Nächstes den Hardware-Regler. `Globale Verknüpfung überschreiben...` öffnet stattdessen das Fenster `Einstellungen für globale Verknüpfung` |
 | `Globale Verknüpfung entfernen` | keine | Entfernt sie wieder |
 | `Multilink zu Controllern` | `Ctrl+J` | Solange es an ist, werden die Regler, die du bewegst, der Reihe nach mit den Hardware-Reglern verknüpft, die du als Nächstes bewegst. Es steht im Menü `Optionen` |
 | `Pickup (Übernahmemodus)` | keine | Auf der MIDI-Seite. Ein Controller bewegt einen Parameter erst, wenn er dessen aktuellen Wert erreicht hat, damit nichts springt |
 
 Die MIDI-Seite listet die Verknüpfungen unter `Verknüpfungen (Projekt, global)` auf. Ein Gerät, dessen `Controller-Typ` auf `Generischer Controller` steht, macht nur das, was du von Hand verknüpfst.
 
-Die Parameter eines Plugins von Drittanbietern erreichst du über `Plugin-Parameter automatisieren` im Menü des Kanals oder des Effekt-Slots. Jeder Parameter dort hat dieselben Verknüpfungseinträge. Siehe [Automation](/wiki/automation/).
+Die Parameter eines Fremd-Plugins erreichst du über `Plugin-Parameter automatisieren` im Menü des Kanals oder des Effekt-Slots. Jeder Parameter dort hat dieselben Verknüpfungseinträge. Siehe [Automation](/wiki/automation/).
 
-## Fernsteuerungs-Einstellungen
+## Remote control settings
 
-`Mit Controller verknüpfen...` öffnet dieses Fenster, wie in FL Studio. `Einstellungen für globale Verknüpfung` (über `Globale Verknüpfung überschreiben...`) hat dieselben Felder bis auf die Verknüpfungsliste, `Omni`, den internen Controller und `Konflikte entfernen`. Auch ein Doppelklick auf eine Verknüpfung in der Liste der MIDI-Seite öffnet es.
+`Mit Controller verknüpfen...` öffnet dieses Fenster, wie in FL Studio. `Einstellungen für globale Verknüpfung` (über `Globale Verknüpfung überschreiben...`) hat dieselben Felder bis auf die Verknüpfungsliste, `Omni`, den internen Controller und `Konflikte entfernen`. Auch ein Doppelklick auf eine Verknüpfung in der Liste der MIDI-Seite öffnet es. Trotz des Namens, der aus FL Studio stammt, hat dieses Fenster nichts mit dem Abschnitt `Fernsteuerung` in `Optionen › Allgemeine Einstellungen...` zu tun: Der schaltet die [Remote-API](/wiki/remote-api/) ein.
 
 | Einstellung | Was sie tut |
 |---|---|
@@ -95,7 +96,7 @@ MPE ist in einer ersten Stufe. Ein MPE-Controller spielt jede Note mit eigenem P
 
 - Eine aufgenommene Note behält von jedem einen Wert: ihr Bend als Fine pitch, ihr Timbre als Mod X und ihren stärksten Druck als Mod Y. Es ist keine Kurve.
 - Von den eingebauten Instrumenten folgen der Sampler und der eingebaute Synth diesen Werten.
-- Ein Fremd-Plugin erhält MPE, wenn `MPE` unter `MIDI` in den `Wrapper-Einstellungen` des Plugin-Fensters an ist. Jede Note geht dann auf einem eigenen MIDI-Kanal hinaus, 2 bis 16.
+- Ein Fremd-Plugin erhält MPE, wenn `MPE` unter `MIDI` in den `Plugin-Optionen` des Plugin-Fensters an ist. Jede Note geht dann auf einem eigenen MIDI-Kanal hinaus, 2 bis 16.
 - Es wurde noch nicht mit einem echten MPE-Controller ausprobiert.
 
 ## MIDI Map Mode und Key Map Mode
@@ -154,3 +155,7 @@ Im [Clip-Start-Arbeitsablauf](/wiki/layouts/) lassen sich Clips, Szenen und Scha
 - [Channel Rack](/wiki/channel-rack/)
 - [Einstellungen](/wiki/settings/)
 - [Tastenkürzel](/wiki/shortcuts/)
+- [MPE: Expression pro Note](/wiki/mpe/)
+- [Mit Hardware synchronisieren](/wiki/sync-with-hardware/)
+- [Touch und Gamepad](/wiki/touch-and-gamepad/)
+- [Einen Hardware-Synth spielen](/wiki/hardware-synth/)
